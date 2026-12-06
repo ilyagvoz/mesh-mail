@@ -10,6 +10,19 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Slow suites run on request only, never in CI (see CLAUDE.md):
+#   cargo test --workspace --locked --features slow-tests
+slow-tests = []
+
+[[test]]
+name = "faults"
+required-features = ["slow-tests"]
+
+[[test]]
+name = "mesh"
+required-features = ["slow-tests"]
+
 [dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "io-std", "process"] }
 tracing = "0.1.44"

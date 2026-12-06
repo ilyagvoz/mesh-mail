@@ -1,13 +1,19 @@
 name: CI
 
+# The owner's rule (see CLAUDE.md): CI runs on Linux only, never macOS or
+# Windows, and every run finishes within 4 minutes. Slow suites and other-OS
+# testing run locally. Do not add jobs, OSes or schedules here.
+
 on:
   pull_request:
+    paths-ignore: ["**.md"]
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
 
-# Cancel superseded runs on the same branch to save Actions minutes.
+# Cancel a superseded run of the same pull request or branch.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -16,36 +22,43 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # No debug info in CI: smaller, faster builds and a smaller cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   RUST_BACKTRACE: short
 
 jobs:
   check:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    name: Linux
+    runs-on: ubuntu-latest
+    # Hard cap. A run that would go longer fails instead of burning minutes.
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
 
       # Installs the toolchain pinned in rust-toolchain.toml, with rustfmt
       # and clippy.
       - name: Install Rust toolchain
-        shell: bash
-        run: rustup toolchain install --no-self-update && rustc --version && cargo clippy --version
+        run: rustup toolchain install --no-self-update && rustc --version
 
-      # Caches ~/.cargo and target/ per OS and lockfile; later runs on the
-      # same branch, and pull requests after main has run, start warm.
+      # Caches ~/.cargo and compiled dependencies. Saved even when a step
+      # fails, so a cold run that hits a step limit still leaves the next
+      # run warm.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Format
-        if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
+      # Step limits sit inside the 4-minute job limit, so a slow step fails
+      # on its own and the cache step above still has time to save.
       - name: Clippy
+        timeout-minutes: 2
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Fast suites only. The desktop app (mm-desktop) is linted above but
+      # not built for tests here: its GUI stack is too heavy for the budget.
+      # Its tests, the slow suites and other OSes run locally (CLAUDE.md).
       - name: Test
-        run: cargo test --workspace --locked
+        timeout-minutes: 2
+        run: cargo test --workspace --exclude mm-desktop --locked
