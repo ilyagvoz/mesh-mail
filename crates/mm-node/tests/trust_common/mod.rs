@@ -199,7 +199,7 @@ pub fn rotated_root(seed: u64) -> Rotated {
         &old,
         &mut m.root_chain,
         mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         Some(new_root.public_key().to_bytes()),
         None,
         hlc(T0 + 10 * DAY),
