@@ -1079,6 +1079,9 @@ impl Inner {
         loop {
             let info = self.store().manifest(&root)?;
             if info.is_some_and(|m| m.complete) {
+                // Verified for an earlier item, perhaps with a smaller
+                // chunk size than this one's: the root does not fix it.
+                self.store().widen_chunk_size(object)?;
                 break;
             }
             // A partial manifest begun for another count or size is

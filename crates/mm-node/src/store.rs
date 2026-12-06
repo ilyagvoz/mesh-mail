@@ -1149,8 +1149,10 @@ impl Store {
             .optional()?;
         match held {
             Some((_, _, true)) => {
-                // Verified already: the root fixed its ids.
+                // Verified already: the root fixed its ids, but not the
+                // chunk size, which only caps the pieces held.
                 drop(tx);
+                self.widen_chunk_size(object)?;
                 return self
                     .manifest(root)?
                     .ok_or_else(|| StoreError("manifest vanished".into()));
@@ -1221,6 +1223,19 @@ impl Store {
             have,
             complete,
         })
+    }
+
+    /// Raises a complete manifest's chunk size to `object`'s. The root
+    /// commits to the chunk ids and their count, not to the chunk size, so
+    /// an earlier item could have understated it; the size only caps the
+    /// pieces held of a chunk (each chunk is checked against its id), so
+    /// it is never lowered, and an honest item's chunks always fit.
+    pub fn widen_chunk_size(&mut self, object: &ChunkRef) -> Result<()> {
+        self.conn.execute(
+            "UPDATE manifests SET chunk_size = ?2 WHERE root = ?1 AND complete = 1 AND chunk_size < ?2",
+            params![&object.root[..], object.chunk_size],
+        )?;
+        Ok(())
     }
 
     /// The bytes of chunk `index` of `root`, if held.
@@ -2053,6 +2068,35 @@ mod tests {
         let info = s.put_manifest_page(&object, 0, &ids).unwrap();
         assert!(info.complete, "{info:?}");
         assert_eq!((info.total, info.have), (3, 3));
+    }
+
+    /// The root does not commit to the chunk size: a manifest verified for
+    /// an item that understated it still takes the full chunks of a later,
+    /// honest item with the same root.
+    #[test]
+    fn an_understated_chunk_size_does_not_stick_to_a_verified_manifest() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 241) as u8).collect();
+        let (chunks, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let understated = ChunkRef {
+            chunk_size: 1024,
+            ..object
+        };
+        assert!(s.put_manifest_page(&understated, 0, &ids).unwrap().complete);
+        // Through the next page stored, as when the manifest is fetched again.
+        let info = s.put_manifest_page(&object, 0, &ids).unwrap();
+        assert_eq!(info.chunk_size, 4096);
+        // And directly, as when the fetch finds it complete; never lowered.
+        s.widen_chunk_size(&understated).unwrap();
+        assert_eq!(s.manifest(&root).unwrap().unwrap().chunk_size, 4096);
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(
+                s.put_piece(&root, i as u64, 0, c, true).unwrap(),
+                Some(c.len() as u64)
+            );
+        }
+        assert_eq!(s.read_blob(&root).unwrap().unwrap(), data);
     }
 
     /// Review F3: a chunk piece longer than the object's chunks may be is
