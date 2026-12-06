@@ -258,19 +258,27 @@ impl JoinKit {
     /// The oids of everything the kit carries outside keys 7 and 9: what
     /// [`TrustSet::revocation_set_for`] takes as `carried`.
     pub fn carried(&self) -> Vec<Oid> {
-        let mut v: Vec<Oid> = self
+        self.carried_objects()
+            .into_iter()
+            .map(SignedObject::oid)
+            .collect()
+    }
+
+    /// Everything the kit carries outside keys 7 and 9: what
+    /// [`TrustSet::revocation_set_carrying`] takes as `carried`.
+    pub fn carried_objects(&self) -> Vec<&SignedObject> {
+        let mut v: Vec<&SignedObject> = self
             .charter_chain
             .iter()
             .chain([&self.node_cert])
             .chain(&self.endorsements)
             .chain(&self.operator_certs)
             .chain(&self.renewals)
-            .map(SignedObject::oid)
             .collect();
         for c in &self.contacts {
-            v.push(c.node_cert.oid());
-            v.push(c.node_keys.oid());
-            v.extend(c.peer_record.iter().map(SignedObject::oid));
+            v.push(&c.node_cert);
+            v.push(&c.node_keys);
+            v.extend(c.peer_record.iter());
         }
         v
     }
@@ -282,12 +290,28 @@ impl JoinKit {
     }
 
     /// Fills keys 7 and 9 from `trust` for what the rest of the kit
-    /// carries (§6.7, design v1.4 row 33 (c)). Fails, naming the subject,
-    /// when the groups the kit's own provenance relies on pass key 7's
-    /// bound alone.
+    /// carries, held by `trust` or not (§6.7, design v1.4 row 33 (c)).
+    /// Fails, naming the subject, when the groups the kit's own provenance
+    /// relies on pass key 7's bound alone; and with [`Error::TooLarge`],
+    /// leaving keys 7 and 9 as they were, when the whole kit would then
+    /// pass [`MAX_KIT_BYTES`], which no joiner reads. Call it once the
+    /// kit's other keys are set.
     pub fn fill_revocations(&mut self, trust: &TrustSet) -> Result<()> {
-        let set = trust.revocation_set_for(&self.carried())?;
+        let carried: Vec<SignedObject> = self.carried_objects().into_iter().cloned().collect();
+        let set = trust.revocation_set_carrying(&carried)?;
+        let old = (
+            std::mem::take(&mut self.revocations),
+            std::mem::take(&mut self.withheld),
+        );
         self.set_revocations(set);
+        let len = self.encode().len();
+        if len > MAX_KIT_BYTES {
+            (self.revocations, self.withheld) = old;
+            return Err(Error::TooLarge {
+                len,
+                limit: MAX_KIT_BYTES,
+            });
+        }
         Ok(())
     }
 
