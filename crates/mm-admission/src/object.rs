@@ -669,6 +669,7 @@ impl Body {
                 if c.threshold == 0 || c.threshold > c.stewards.len() as u64 {
                     return Err(Error::Malformed("charter threshold"));
                 }
+                crate::params::Params::check_charter(&c.params)?;
                 Self::Charter(c)
             }
             ObjectType::OperatorCert => {
