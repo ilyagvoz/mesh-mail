@@ -67,13 +67,28 @@ pub(crate) fn compress(data: &[u8]) -> Result<Option<Vec<u8>>, CryptoError> {
     Ok((z.len() < data.len()).then_some(z))
 }
 
-/// zstd decompression that refuses output over `max` bytes.
+/// The largest zstd window a decoder accepts for output of at most `max`
+/// bytes: the smallest power of two that holds `max`, but never under 2^23
+/// (8 MiB, the window the zstd format asks every decoder to support, so
+/// other encoders' frames still open) and never over 2^27 (zstd's own
+/// default limit). A frame header that asks for more is refused rather
+/// than allocated.
+pub(crate) fn window_log_for(max: usize) -> u32 {
+    let need = usize::BITS - max.saturating_sub(1).leading_zeros();
+    need.clamp(23, 27)
+}
+
+/// zstd decompression that refuses output over `max` bytes, with the
+/// window bounded by [`window_log_for`].
 pub(crate) fn decompress_bounded(z: &[u8], max: usize) -> Result<Vec<u8>, CryptoError> {
-    let decoder =
+    let mut decoder =
         zstd::stream::read::Decoder::new(z).map_err(|_| CryptoError::Invalid("zstd stream"))?;
+    decoder
+        .window_log_max(window_log_for(max))
+        .map_err(|_| CryptoError::Invalid("zstd stream"))?;
     let mut out = Vec::new();
     decoder
-        .take(max as u64 + 1)
+        .take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|_| CryptoError::Invalid("zstd stream"))?;
     if out.len() > max {
@@ -194,6 +209,30 @@ mod tests {
         assert!(decode_payload(&[2, 1, 2], 10).is_err());
         assert!(decode_payload(&[], 10).is_err());
         assert!(decode_payload(&[FLAG_ZSTD, 1, 2, 3], 10).is_err());
+        // The largest bound neither overflows nor panics.
+        assert_eq!(decompress_bounded(&p[1..], usize::MAX).unwrap(), text);
+    }
+
+    #[test]
+    fn zstd_windows_are_bounded() {
+        assert_eq!(window_log_for(0), 23);
+        assert_eq!(window_log_for(4096), 23);
+        assert_eq!(window_log_for(25 << 20), 25);
+        assert_eq!(window_log_for(32 << 20), 25);
+        assert_eq!(window_log_for((32 << 20) + 1), 26);
+        assert_eq!(window_log_for(usize::MAX), 27);
+        // A frame that asks for a 2^25 window is refused under a 1 MiB
+        // bound, not allocated, and opens under a 32 MiB one.
+        let data = vec![7u8; 1 << 16];
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        enc.window_log(25).unwrap();
+        std::io::Write::write_all(&mut enc, &data).unwrap();
+        let z = enc.finish().unwrap();
+        assert!(decompress_bounded(&z, 1 << 20).is_err());
+        assert_eq!(decompress_bounded(&z, 32 << 20).unwrap(), data);
+        // A level-3 frame of the same data opens.
+        let z3 = zstd::bulk::compress(&data, ZSTD_LEVEL).unwrap();
+        assert_eq!(decompress_bounded(&z3, 1 << 16).unwrap(), data);
     }
 
     #[test]

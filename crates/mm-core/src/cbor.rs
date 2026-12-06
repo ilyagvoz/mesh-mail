@@ -20,13 +20,32 @@
 //! - nesting deeper than [`MAX_DEPTH`] arrays and maps;
 //! - truncated input, and trailing bytes after the top-level item.
 //!
-//! Lengths are checked against the bytes left before anything is allocated,
-//! so a hostile length cannot make the decoder reserve memory.
+//! Memory follows the bytes actually read, never a length the input claims:
+//! lengths are checked against the bytes left, arrays and maps grow as their
+//! items arrive (a claimed count reserves at most [`PREALLOC_MAX`] slots),
+//! and one decode builds at most [`max_items`] arrays, maps and scalars. So
+//! a short input cannot make the decoder reserve, or fill, more memory than
+//! a small multiple of its limit.
 
 use std::fmt;
 
 /// Deepest nesting of arrays and maps the decoder accepts (design §3.1).
 pub const MAX_DEPTH: usize = 16;
+
+/// The most slots an array or map reserves before its items arrive.
+pub const PREALLOC_MAX: usize = 16;
+
+/// Bytes of the limit allowed per decoded item; see [`max_items`].
+pub const LIMIT_BYTES_PER_ITEM: usize = 32;
+
+/// The most items (scalars, strings, arrays, maps and map entries) one
+/// decode under `limit` builds: one per [`LIMIT_BYTES_PER_ITEM`] bytes of
+/// the limit, plus 1024. A decoded item takes about 32 bytes in memory, so
+/// the tree stays within a small multiple of the limit, however densely an
+/// input packs one-byte items.
+pub fn max_items(limit: usize) -> usize {
+    (limit / LIMIT_BYTES_PER_ITEM).saturating_add(1024)
+}
 
 /// A decoded CBOR data item, restricted to what the protocol allows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +296,8 @@ pub enum CborError {
     UnorderedKeys,
     /// Arrays and maps nested deeper than [`MAX_DEPTH`].
     TooDeep,
+    /// More items than [`max_items`] allows for the limit.
+    TooManyItems,
 }
 
 impl fmt::Display for CborError {
@@ -299,6 +320,7 @@ impl fmt::Display for CborError {
             Self::DuplicateKey => f.write_str("duplicate CBOR map key"),
             Self::UnorderedKeys => f.write_str("CBOR map keys are not in ascending order"),
             Self::TooDeep => write!(f, "CBOR nesting deeper than {MAX_DEPTH}"),
+            Self::TooManyItems => f.write_str("CBOR input has too many items for its limit"),
         }
     }
 }
@@ -381,7 +403,11 @@ pub fn decode(bytes: &[u8], limit: usize) -> Result<Value, CborError> {
             limit,
         });
     }
-    let mut d = Decoder { buf: bytes, pos: 0 };
+    let mut d = Decoder {
+        buf: bytes,
+        pos: 0,
+        items_left: max_items(limit),
+    };
     let value = d.item(0)?;
     if d.pos != bytes.len() {
         return Err(CborError::TrailingBytes);
@@ -392,6 +418,8 @@ pub fn decode(bytes: &[u8], limit: usize) -> Result<Value, CborError> {
 struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// Items this decode may still build.
+    items_left: usize,
 }
 
 impl Decoder<'_> {
@@ -468,7 +496,17 @@ impl Decoder<'_> {
         Ok(n)
     }
 
+    /// Counts one more item against the decode's budget.
+    fn count_item(&mut self) -> Result<(), CborError> {
+        self.items_left = self
+            .items_left
+            .checked_sub(1)
+            .ok_or(CborError::TooManyItems)?;
+        Ok(())
+    }
+
     fn item(&mut self, depth: usize) -> Result<Value, CborError> {
+        self.count_item()?;
         let initial = self.byte()?;
         let major = initial >> 5;
         let ai = initial & 0x1f;
@@ -493,7 +531,9 @@ impl Decoder<'_> {
                     return Err(CborError::TooDeep);
                 }
                 let n = self.length(ai, 1)?;
-                let mut items = Vec::with_capacity(n);
+                // Never size from the claimed count: it costs the sender
+                // one byte per level.
+                let mut items = Vec::with_capacity(n.min(PREALLOC_MAX));
                 for _ in 0..n {
                     items.push(self.item(depth + 1)?);
                 }
@@ -504,8 +544,9 @@ impl Decoder<'_> {
                     return Err(CborError::TooDeep);
                 }
                 let n = self.length(ai, 2)?;
-                let mut entries: Vec<(u64, Value)> = Vec::with_capacity(n);
+                let mut entries: Vec<(u64, Value)> = Vec::with_capacity(n.min(PREALLOC_MAX));
                 for _ in 0..n {
+                    self.count_item()?;
                     let key_initial = self.byte()?;
                     if key_initial >> 5 != MAJOR_UINT {
                         return Err(CborError::MapKeyNotUint);
@@ -677,6 +718,43 @@ mod tests {
         ] {
             assert_eq!(dec(bad), Err(CborError::Truncated), "{bad}");
         }
+    }
+
+    #[test]
+    fn nested_claimed_counts_are_refused() {
+        // The review's shape: 16 nested arrays, each claiming nearly all
+        // the bytes left, then a break byte. Each level used to reserve its
+        // claimed count before reading an element.
+        let n = 1usize << 20;
+        let mut buf = vec![];
+        for k in 0..16u32 {
+            buf.push(0x9a);
+            buf.extend_from_slice(&((n as u32) - 5 * (k + 1)).to_be_bytes());
+        }
+        buf.resize(n, 0xff);
+        assert_eq!(decode(&buf, n), Err(CborError::Indefinite));
+    }
+
+    #[test]
+    fn items_are_budgeted_by_the_limit() {
+        let limit = 1 << 16;
+        let budget = max_items(limit);
+        assert_eq!(budget, 2048 + 1024);
+        // An array counts as one item, its elements one each.
+        let array = |k: usize| encode(&Value::Array(vec![Value::Uint(0); k]));
+        assert!(decode(&array(budget - 1), limit).is_ok());
+        assert_eq!(decode(&array(budget), limit), Err(CborError::TooManyItems));
+        // Map entries count too.
+        let map = |k: usize| {
+            encode(&Value::Map(Map {
+                entries: (0..k as u64).map(|i| (i, Value::Null)).collect(),
+            }))
+        };
+        assert!(decode(&map((budget - 1) / 2), limit).is_ok());
+        assert_eq!(
+            decode(&map(budget / 2 + 1), limit),
+            Err(CborError::TooManyItems)
+        );
     }
 
     #[test]

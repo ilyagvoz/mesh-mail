@@ -68,8 +68,13 @@ pub enum Verdict {
     Stands(Blame),
     /// Shown as reported, pointing to nobody (code 3).
     Reported,
-    /// Breaks the pairing rules or names nothing in the file: listed, not
-    /// counted.
+    /// The file lacks a statement the table needs (a ReleaseReceipt, or
+    /// the certified open), so it shows neither that the rejection is false
+    /// nor whom it points to: shown with the reason, counted against
+    /// nobody.
+    Unsettled(&'static str),
+    /// Breaks the pairing rules, names nothing in the file, or is signed by
+    /// a device that was not valid at its time: listed, not counted.
     Malformed(&'static str),
 }
 
@@ -309,7 +314,10 @@ impl Report {
     }
 }
 
-/// Weighs one well-formed rejection (§11.5 table).
+/// Weighs one well-formed rejection (§11.5 table). A grant check that
+/// failed (a ReleaseReceipt in the file whose recomputed grant does not
+/// match) points to the home node; one that could not be made leaves the
+/// rejection [`Verdict::Unsettled`]: missing evidence blames nobody.
 pub fn weigh(
     code: u64,
     before_delivery: bool,
@@ -322,16 +330,12 @@ pub fn weigh(
     } else {
         RejectCode::KwDoesNotOpen
     });
-    let after = |extra: bool| {
-        if !reseal.passed() {
-            Verdict::Stands(Blame::Sender)
-        } else if !grants.passed() {
-            Verdict::Stands(Blame::HomeNode)
-        } else if extra {
-            Verdict::Refuted
-        } else {
-            Verdict::Stands(Blame::Sender)
-        }
+    let after = |extra: bool| match grants {
+        _ if !reseal.passed() => Verdict::Stands(Blame::Sender),
+        Check::Failed(_) => Verdict::Stands(Blame::HomeNode),
+        Check::NotChecked(why) => Verdict::Unsettled(why),
+        Check::Passed if extra => Verdict::Refuted,
+        Check::Passed => Verdict::Stands(Blame::Sender),
     };
     match effective {
         RejectCode::EntryInvalid => Verdict::Stands(Blame::Dispute),
@@ -361,7 +365,10 @@ struct Checker<'a> {
     limits: &'a Limits,
     users: Vec<UserIdentity>,
     devices: HashMap<Kid, (DeviceIdentity, usize)>,
-    bundles: HashMap<Oid, (MailboxId, Verified<KeyBundle>)>,
+    /// KeyBundles that verify under a UIK of some UserCert in the file,
+    /// with that UIK. Whether the UIK counts for a mailbox is decided per
+    /// AcceptReceipt, by [`Checker::uik_counts`].
+    bundles: HashMap<Oid, (Kid, Verified<KeyBundle>)>,
     problems: Vec<Problem>,
 }
 
@@ -391,6 +398,52 @@ impl Checker<'_> {
 
     fn user_for_uik(&self, uik: &Kid) -> Option<usize> {
         self.users.iter().position(|u| u.uik_kid() == *uik)
+    }
+
+    /// Whether `uik` counts for `mailbox` at `hlc`, the rule a device and
+    /// the verifier share (§11.4 check 5, §11.7, §12.7): a UserCert signed
+    /// by the accepting node `home` names it for the mailbox, and the
+    /// directory holds it current then (which covers the previous UIK
+    /// within its overlap). A UserCert from another node, or an old one,
+    /// does not make a UIK count.
+    fn uik_counts(&self, mailbox: &MailboxId, home: &NodeId, uik: &Kid, hlc: u64) -> bool {
+        self.users
+            .iter()
+            .any(|u| u.mailbox() == *mailbox && u.home == *home && u.uik_kid() == *uik)
+            && self.dir.uik_current(mailbox, uik, hlc)
+    }
+
+    /// The named KeyBundle, if it may be re-sealed to for `mailbox`: signed
+    /// by a UIK that counts for the mailbox at the envelope's time, with
+    /// neither that UIK nor the bundle's key revoked before it. Its
+    /// validity window is not required to cover that time, because a
+    /// sender may use the newest bundle it holds when none is current
+    /// (§11.3) and the devices may still hold its key.
+    fn bundle_for(
+        &self,
+        oid: &Oid,
+        mailbox: &MailboxId,
+        home: &NodeId,
+        hlc: u64,
+    ) -> Result<&Verified<KeyBundle>, Check> {
+        let Some((uik, kb)) = self.bundles.get(oid) else {
+            return Err(Check::NotChecked(
+                "the named KeyBundle is not in the file or does not verify",
+            ));
+        };
+        if !self.uik_counts(mailbox, home, uik, hlc) {
+            return Err(Check::Failed(
+                "the named KeyBundle is not signed by an identity key that the accepting node certified for this mailbox and that was current at the envelope's time",
+            ));
+        }
+        let mek_revoked = KemPublicKey::from_slice(&kb.body().mek_pk)
+            .is_ok_and(|k| self.dir.revoked_before(&k.kid(), hlc));
+        if self.dir.revoked_before(uik, hlc) || mek_revoked {
+            return Err(Check::Failed(
+                "the named KeyBundle or its identity key was revoked before the envelope's time",
+            ));
+        }
+        Ok(kb)
     }
 
     fn add_device(&mut self, obj: &SignedObject, user_hint: Option<usize>) {
@@ -427,8 +480,7 @@ impl Checker<'_> {
         };
         match trust::verify_key_bundle(obj, &self.users[ui], &self.mesh, self.limits) {
             Ok(b) => {
-                self.bundles
-                    .insert(obj.oid(), (self.users[ui].mailbox(), b));
+                self.bundles.insert(obj.oid(), (h.signer, b));
             }
             Err(e) => self.problem(Some(obj.oid()), format!("KeyBundle does not verify: {e}")),
         }
@@ -581,7 +633,7 @@ impl Checker<'_> {
 fn reseal(
     cek: Option<&[u8; 32]>,
     rs: Option<&[u8; 32]>,
-    bundle: Option<&(MailboxId, Verified<KeyBundle>)>,
+    bundle: Result<&Verified<KeyBundle>, Check>,
     certified_hint: Option<bool>,
     mesh: &MeshId,
     mailbox: &MailboxId,
@@ -597,19 +649,10 @@ fn reseal(
             None,
         );
     };
-    let Some((bundle_mailbox, kb)) = bundle else {
-        return (
-            Check::NotChecked("the named KeyBundle is not in the file or does not verify"),
-            None,
-        );
+    let kb = match bundle {
+        Ok(kb) => kb.body(),
+        Err(check) => return (check, None),
     };
-    if bundle_mailbox != mailbox {
-        return (
-            Check::Failed("the named KeyBundle is another mailbox's"),
-            None,
-        );
-    }
-    let kb = kb.body();
     if Suite::from_code(kb.suite).is_err() || kb.mek_pk.len() != Suite::One.kem_pk_len() {
         return (
             Check::NotChecked("the KeyBundle's suite is not usable in this build"),
@@ -637,21 +680,26 @@ fn reseal(
     )
 }
 
+/// The grant check for one step over every ReleaseReceipt the home node
+/// signed for it. It fails only on evidence: a ReleaseReceipt whose
+/// `grant_hash` is not the recomputed grant. With no ReleaseReceipt, or
+/// no grant to recompute, it is not checked. Two ReleaseReceipts for one
+/// step that disagree fail it, whatever their order in the file.
 fn grant_check(
     k: Option<&[u8; 32]>,
     which: Which,
     delivery: &DeliveryReceipt,
     device: &DeviceIdentity,
-    release: Option<&Verified<ReleaseReceipt>>,
+    releases: &[&Verified<ReleaseReceipt>],
     mesh: &MeshId,
 ) -> Check {
     let Some(k) = k else {
         return Check::NotChecked("the re-seal check did not pass");
     };
-    let Some(release) = release else {
-        return Check::Failed("no matching ReleaseReceipt in the file");
-    };
-    match grant::seal_grant(
+    if releases.is_empty() {
+        return Check::NotChecked("no matching ReleaseReceipt in the file");
+    }
+    let Ok(g) = grant::seal_grant(
         k,
         &delivery.nonce,
         which,
@@ -659,11 +707,28 @@ fn grant_check(
         &device.kem,
         mesh,
         &delivery.msg_id,
-    ) {
-        Ok(g) if eq32(&grant::grant_hash(&g), &release.body().grant_hash) => Check::Passed,
-        Ok(_) => Check::Failed("the recomputed grant does not match grant_hash"),
-        Err(_) => Check::Failed("the grant could not be recomputed"),
+    ) else {
+        return Check::NotChecked("the grant could not be recomputed from the device's KEM key");
+    };
+    let gh = grant::grant_hash(&g);
+    if releases.iter().all(|r| eq32(&gh, &r.body().grant_hash)) {
+        Check::Passed
+    } else {
+        Check::Failed(
+            "the home node signed a ReleaseReceipt whose grant_hash is not the recomputed grant",
+        )
     }
+}
+
+/// The grant result a rejection is weighed by: any failed step first (it
+/// is evidence against the home node), then any step not checked.
+fn combined_grants(k2: &Check, k3: Option<&Check>) -> Check {
+    let steps = || std::iter::once(k2).chain(k3);
+    steps()
+        .find(|c| matches!(c, Check::Failed(_)))
+        .or_else(|| steps().find(|c| matches!(c, Check::NotChecked(_))))
+        .cloned()
+        .unwrap_or(Check::Passed)
 }
 
 /// Checks an evidence file for one message.
@@ -781,8 +846,10 @@ pub fn verify(
 
     let st = c.statements(&bundle.statements, &msg_id);
 
-    // The signed Envelopes in the file, by id, with their times.
-    let mut envelope_hlcs: HashMap<Oid, u64> = HashMap::from([(envelope_oid, eh.hlc)]);
+    // The signed Envelopes in the file, by id, with their times and
+    // destinations.
+    let mut envelopes: HashMap<Oid, (u64, NodeId)> =
+        HashMap::from([(envelope_oid, (eh.hlc, env.dest))]);
     for e in &st.envelopes {
         let b = e.body();
         if e.header().signer != eh.signer
@@ -796,7 +863,7 @@ pub fn verify(
             );
             continue;
         }
-        envelope_hlcs.insert(e.oid(), e.header().hlc);
+        envelopes.insert(e.oid(), (e.header().hlc, b.dest));
     }
 
     // The sender's side.
@@ -837,7 +904,7 @@ pub fn verify(
         }
         // The device judges the sender at the AcceptReceipt's envelope time,
         // so that time must be the signed Envelope's own.
-        let Some(&envelope_hlc) = envelope_hlcs.get(&ab.eid) else {
+        let Some(&(envelope_hlc, dest)) = envelopes.get(&ab.eid) else {
             c.problem(
                 Some(a.oid()),
                 "AcceptReceipt names an Envelope that is not in the file",
@@ -848,6 +915,13 @@ pub fn verify(
             c.problem(
                 Some(a.oid()),
                 "AcceptReceipt's envelope time or origin differs from the signed Envelope",
+            );
+            continue;
+        }
+        if a.header().signer != dest {
+            c.problem(
+                Some(a.oid()),
+                "AcceptReceipt is not signed by its Envelope's destination",
             );
             continue;
         }
@@ -876,10 +950,14 @@ pub fn verify(
             );
         }
         let disclosed = bundle.wraps.iter().find(|w| w.mailbox == mailbox);
+        let named_bundle = match disclosed {
+            Some(w) => c.bundle_for(&w.key_bundle, &mailbox, &home, envelope_hlc),
+            None => Err(Check::NotChecked("no KeyBundle named for this mailbox")),
+        };
         let (reseal_check, passing) = reseal(
             bundle.cek.as_ref(),
             disclosed.map(|w| &w.rs),
-            disclosed.and_then(|w| c.bundles.get(&w.key_bundle)),
+            named_bundle,
             certified_hint,
             mesh,
             &mailbox,
@@ -893,22 +971,18 @@ pub fn verify(
             .unwrap_or(false);
         let addressed = match &sender_info {
             None => Check::NotChecked("content not verified"),
+            Some(_) if user_idx.is_none() => {
+                Check::NotChecked("no UserCert from the accepting node for this mailbox")
+            }
             Some(info) => {
-                let uiks: Vec<Kid> = c
-                    .users
-                    .iter()
-                    .filter(|u| u.mailbox() == mailbox)
-                    .map(|u| u.uik_kid())
-                    .collect();
-                if info
-                    .message
-                    .body()
-                    .all_recipients()
-                    .any(|r| r.mailbox == mailbox && uiks.contains(&r.uik))
-                {
+                if info.message.body().all_recipients().any(|r| {
+                    r.mailbox == mailbox && c.uik_counts(&mailbox, &home, &r.uik, envelope_hlc)
+                }) {
                     Check::Passed
                 } else {
-                    Check::Failed("the recipient is not in to, cc or bcc")
+                    Check::Failed(
+                        "no recipient in to, cc or bcc names this mailbox with an identity key current at the envelope's time",
+                    )
                 }
             }
         };
@@ -930,43 +1004,70 @@ pub fn verify(
                 );
                 continue;
             }
-            let release_for = |which: Which, pred: Oid| {
-                st.releases.iter().find(|r| {
-                    let rb = r.body();
-                    rb.which == which
-                        && rb.predecessor == pred
-                        && rb.mailbox == mailbox
-                        && rb.device == kid
-                        && eq32(&rb.wrap_hash, &ab.wrap_hash)
-                        && r.header().signer == home
-                })
+            // Every ReleaseReceipt the home node signed for a step.
+            let release_for = |which: Which, pred: Oid| -> Vec<&Verified<ReleaseReceipt>> {
+                st.releases
+                    .iter()
+                    .filter(|r| {
+                        let rb = r.body();
+                        rb.which == which
+                            && rb.predecessor == pred
+                            && rb.mailbox == mailbox
+                            && rb.device == kid
+                            && eq32(&rb.wrap_hash, &ab.wrap_hash)
+                            && r.header().signer == home
+                    })
+                    .collect()
             };
+            let earliest =
+                |rs: &[&Verified<ReleaseReceipt>]| rs.iter().map(|r| r.header().hlc).min();
             let release2 = release_for(Which::K2, d.oid());
             let grant = grant_check(
                 passing.as_ref().map(|(_, w)| &*w.k2),
                 Which::K2,
                 db,
                 &dev,
-                release2,
+                &release2,
                 mesh,
             );
+            let mut equivocal = release2.len() > 1
+                && release2
+                    .iter()
+                    .any(|r| r.body().grant_hash != release2[0].body().grant_hash);
             let (certified_grant, certified_open_at) = if certified {
                 let open = st.reads.iter().find(|r| {
                     r.header().signer == kid
                         && r.body().status == ReadStatus::CertifiedOpen
                         && r.body().delivery == Some(d.oid())
                 });
-                let release3 = open.and_then(|o| release_for(Which::K3, o.oid()));
+                let release3 = open.map_or_else(Vec::new, |o| release_for(Which::K3, o.oid()));
+                equivocal |= release3.len() > 1
+                    && release3
+                        .iter()
+                        .any(|r| r.body().grant_hash != release3[0].body().grant_hash);
                 let k3 = passing.as_ref().and_then(|(_, w)| w.k3.as_deref());
                 let check = match (k3, open) {
                     (Some(_), None) => Check::NotChecked("no certified open in the file"),
-                    _ => grant_check(k3, Which::K3, db, &dev, release3, mesh),
+                    _ => grant_check(k3, Which::K3, db, &dev, &release3, mesh),
                 };
-                (Some(check), release3.map(|r| r.header().hlc))
+                // The open time counts only once its grant checked.
+                let at = if check.passed() {
+                    earliest(&release3)
+                } else {
+                    None
+                };
+                (Some(check), at)
             } else {
                 (None, None)
             };
-            let attested = release2.map_or(d.header().hlc, |r| r.header().hlc);
+            if equivocal {
+                c.problem(
+                    Some(d.oid()),
+                    "the home node signed different ReleaseReceipts for one step",
+                );
+            }
+            let delivered_at = earliest(&release2);
+            let attested = delivered_at.unwrap_or(d.header().hlc);
             let signer_valid = trust::device_valid_at(&dev, &c.users[ui], attested, dir).is_ok();
             if !signer_valid {
                 c.problem(
@@ -1044,7 +1145,7 @@ pub fn verify(
             devices.push(DeviceReport {
                 device: kid,
                 delivery: d.oid(),
-                delivered_at: release2.map(|r| r.header().hlc),
+                delivered_at,
                 grant,
                 certified_grant,
                 certified_open_at,
@@ -1078,18 +1179,29 @@ pub fn verify(
                         && s.header().signer == home
                 })
                 .map(|s| s.header().hlc);
+            // The signer is judged at the home node's Stamp, or else at its
+            // own time.
+            let signer_valid = c.devices.get(&kid).is_some_and(|(dev, ui)| {
+                trust::device_valid_at(
+                    dev,
+                    &c.users[*ui],
+                    stamped_at.unwrap_or(r.header().hlc),
+                    dir,
+                )
+                .is_ok()
+            });
             let verdict = if !rb.is_well_formed() {
                 Verdict::Malformed("breaks the status-3 pairing rules")
+            } else if !signer_valid {
+                Verdict::Malformed("signed by a device that was not valid at that time")
             } else {
                 match rb.delivery {
                     Some(dl) => {
                         match devices.iter().find(|x| x.delivery == dl && x.device == kid) {
                             None => Verdict::Malformed("names a DeliveryReceipt not in the file"),
                             Some(dr) => {
-                                let grants = match &dr.certified_grant {
-                                    Some(g3) if !g3.passed() => g3.clone(),
-                                    _ => dr.grant.clone(),
-                                };
+                                let grants =
+                                    combined_grants(&dr.grant, dr.certified_grant.as_ref());
                                 weigh(code, false, &reseal_check, &grants, |stage| {
                                     content_fail.is_none_or(|f| (f as u8) > stage as u8)
                                         && (stage != RejectCode::NotAddressed || addressed.passed())

@@ -32,6 +32,7 @@ hex = "0.4.3"
 # An independent HPKE implementation, used only to cross-check ours.
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
 proptest = "1.12"
+stats_alloc = "0.1.10"
 
 [lints]
 workspace = true

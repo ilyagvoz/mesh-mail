@@ -23,7 +23,9 @@ use crate::wrap::{self, Secret32, eq32};
 pub struct DeviceContext {
     pub mesh: MeshId,
     pub mailbox: MailboxId,
-    /// The user's current UIK.
+    /// The user's current UIK. Whether a message is addressed to this
+    /// user is asked of the [`Directory`], which also knows the previous
+    /// UIK within its overlap.
     pub uik: Kid,
     /// This device's signing key id.
     pub device: Kid,
@@ -208,7 +210,10 @@ impl Opened {
 
 /// Decrypts and checks a message with its key halves (§11.4 decryption
 /// steps 1–5): `kw` (code 5), `key_commit` (6), the body (7), the sender
-/// (7, 8, 9), `from` (8) and that this user is a recipient (10).
+/// (7, 8, 9), `from` (8) and that this user is a recipient (10): some
+/// entry of `to`, `cc` or `bcc` names this mailbox with a UIK that was
+/// current for it at the envelope's time, the previous UIK within its
+/// overlap included (§12.7), the rule the evidence checker applies too.
 pub fn open_mail(
     ctx: &DeviceContext,
     entry: &IncomingMail,
@@ -247,7 +252,7 @@ pub fn open_mail(
     let m = sender.message.body();
     if !m
         .all_recipients()
-        .any(|r| r.uik == ctx.uik && r.mailbox == ctx.mailbox)
+        .any(|r| r.mailbox == ctx.mailbox && dir.uik_current(&ctx.mailbox, &r.uik, envelope_hlc))
     {
         return Err(RejectCode::NotAddressed);
     }

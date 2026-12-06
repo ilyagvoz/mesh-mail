@@ -9,6 +9,7 @@
 //! right).
 
 use mm_core::ids::{self, ChunkId, sha256};
+use mm_core::params::Limits;
 use mm_core::types::AttachmentRef;
 use zeroize::Zeroizing;
 
@@ -165,10 +166,20 @@ pub fn decrypt_chunk(
     )
 }
 
-/// Decrypts a whole attachment: the manifest checked once, every chunk
-/// checked, padding stripped, decompressed within the stated size, which
-/// must match exactly.
-pub fn decrypt(r: &AttachmentRef, chunks: &[Vec<u8>]) -> Result<Vec<u8>, CryptoError> {
+/// Decrypts a whole attachment: the stated size checked against
+/// `max_message_bytes` (which counts attachments, design §15) before any
+/// work, the manifest checked once, every chunk checked, padding stripped,
+/// decompressed within the stated size, which must match exactly. The
+/// stated size is the sender's word, so the design limit bounds it too.
+pub fn decrypt(
+    r: &AttachmentRef,
+    chunks: &[Vec<u8>],
+    limits: &Limits,
+) -> Result<Vec<u8>, CryptoError> {
+    let size = usize::try_from(r.size)
+        .ok()
+        .filter(|s| *s <= limits.max_message_bytes)
+        .ok_or(CryptoError::TooLarge("attachment"))?;
     let ids: Vec<ChunkId> = chunks.iter().map(|c| ids::chunk_id(c)).collect();
     let manifest = Manifest::verify(r, &ids)?;
     let mut padded = Zeroizing::new(Vec::new());
@@ -177,7 +188,6 @@ pub fn decrypt(r: &AttachmentRef, chunks: &[Vec<u8>]) -> Result<Vec<u8>, CryptoE
         padded.extend_from_slice(&decrypt_chunk(r, &manifest, i, ct)?);
     }
     let payload = pad::unpad(&padded)?;
-    let size = usize::try_from(r.size).map_err(|_| CryptoError::TooLarge("attachment"))?;
     let data = if r.compressed {
         body::decompress_bounded(payload, size)?
     } else {
@@ -217,6 +227,7 @@ mod tests {
     #[test]
     fn stream_round_trip_and_tampering() {
         let mut rng = SeededRng::from_u64(11);
+        let limits = Limits::default();
         let data: Vec<u8> = (0..150_000u32).map(|i| (i * 7 % 251) as u8).collect();
         let enc = encrypt(
             &mut rng,
@@ -228,28 +239,66 @@ mod tests {
         )
         .unwrap();
         assert!(enc.reference.count > 1);
-        assert_eq!(decrypt(&enc.reference, &enc.chunks).unwrap(), data);
+        assert_eq!(decrypt(&enc.reference, &enc.chunks, &limits).unwrap(), data);
         // Dropping the last chunk, swapping two, or flipping a bit fails.
         let mut short = enc.chunks.clone();
         short.pop();
-        assert!(decrypt(&enc.reference, &short).is_err());
+        assert!(decrypt(&enc.reference, &short, &limits).is_err());
         let mut swapped = enc.chunks.clone();
         swapped.swap(0, 1);
-        assert!(decrypt(&enc.reference, &swapped).is_err());
+        assert!(decrypt(&enc.reference, &swapped, &limits).is_err());
         let mut flipped = enc.chunks.clone();
         flipped[2][5] ^= 1;
-        assert!(decrypt(&enc.reference, &flipped).is_err());
+        assert!(decrypt(&enc.reference, &flipped, &limits).is_err());
         // Compression of text-like data.
         let text = vec![b'x'; 40_000];
         let enc = encrypt(&mut rng, "t.txt", "text/plain", &text, 16 * 1024, true).unwrap();
         assert!(enc.reference.compressed);
-        assert_eq!(decrypt(&enc.reference, &enc.chunks).unwrap(), text);
+        assert_eq!(decrypt(&enc.reference, &enc.chunks, &limits).unwrap(), text);
         assert!(encrypt(&mut rng, "x", "y", &text, 1000, false).is_err());
         // A reference with an unsupported chunk size is refused, not a panic.
         let mut bad = enc.reference.clone();
         for size in [u64::MAX, 0, 1000, 1 << 21] {
             bad.chunk_size = size;
-            assert!(decrypt(&bad, &enc.chunks).is_err(), "chunk size {size}");
+            assert!(
+                decrypt(&bad, &enc.chunks, &limits).is_err(),
+                "chunk size {size}"
+            );
         }
+    }
+
+    #[test]
+    fn stated_sizes_are_bounded_by_the_message_limit() {
+        let mut rng = SeededRng::from_u64(12);
+        let limits = Limits {
+            max_message_bytes: 64 * 1024,
+            ..Limits::default()
+        };
+        // 1 MiB of zeros compresses to a few hundred bytes.
+        let data = vec![0u8; 1 << 20];
+        let enc = encrypt(&mut rng, "z", "text/plain", &data, 16 * 1024, true).unwrap();
+        assert!(enc.reference.compressed);
+        assert!(enc.chunks.iter().map(Vec::len).sum::<usize>() < 8 * 1024);
+        // Its true size is over the limit: refused before any work.
+        assert_eq!(
+            decrypt(&enc.reference, &enc.chunks, &limits).unwrap_err(),
+            CryptoError::TooLarge("attachment")
+        );
+        // A size of u64::MAX is refused, not wrapped.
+        let mut lie = enc.reference.clone();
+        lie.size = u64::MAX;
+        assert!(decrypt(&lie, &enc.chunks, &limits).is_err());
+        // A size within the limit that understates the content stops the
+        // decompression at the stated size.
+        lie.size = 60 * 1024;
+        assert_eq!(
+            decrypt(&lie, &enc.chunks, &limits).unwrap_err(),
+            CryptoError::TooLarge("message")
+        );
+        // Under the default limit the same attachment opens.
+        assert_eq!(
+            decrypt(&enc.reference, &enc.chunks, &Limits::default()).unwrap(),
+            data
+        );
     }
 }
