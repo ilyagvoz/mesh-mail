@@ -525,7 +525,11 @@ impl HomeNode for FakeLink {
         let mb = st.mailboxes.get(&self.address).expect("checked in enter");
         let after = match request.state {
             None => mb.floor,
-            Some(s) if s.log_epoch != mb.epoch || s.seq < mb.floor => {
+            Some(s)
+                if s.log_epoch != mb.epoch
+                    || s.seq < mb.floor
+                    || s.seq > mb.floor + mb.log.len() as u64 =>
+            {
                 return Err(NodeError::CursorExpired);
             }
             Some(s) => s.seq,

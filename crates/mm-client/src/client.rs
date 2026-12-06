@@ -407,6 +407,16 @@ impl Client {
             return Err(ClientError::NotFound);
         };
         let msg_id = msg_id.as_deref().map(blob_id).transpose()?;
+        let opened: Option<Vec<u8>> = self.store.conn.query_row(
+            "SELECT opened FROM messages WHERE id = ?1",
+            [id.0],
+            |r| r.get(0),
+        )?;
+        let oid = opened
+            .as_deref()
+            .map(from_cbor::<OpenedMessage>)
+            .transpose()?
+            .map(|m| m.oid);
         let signature = match signature {
             Some(bytes) => from_cbor(&bytes)?,
             None => SignatureState::Unverified("not opened yet".into()),
@@ -438,6 +448,7 @@ impl Client {
         Ok(MessageDetail {
             id,
             msg_id,
+            oid,
             folder,
             from,
             to: split_lines(&to),

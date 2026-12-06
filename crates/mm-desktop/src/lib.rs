@@ -1,112 +1,863 @@
 //! The native Mesh Mail desktop app (Windows, macOS, Linux), built with iced
-//! on top of `mm-client`. Placeholder skeleton: one window that shows the
-//! local mailbox and can queue a test message offline.
+//! on top of `mm-client`.
+//!
+//! The app is a view over the client core: every list, message and status
+//! it shows comes from [`mm_client::Client`], which keeps the whole mailbox
+//! on this computer. Reading, writing and searching never wait for the
+//! network; sending queues in the outbox, and a background sync moves mail
+//! whenever the home node is reachable.
+//!
+//! All UI logic lives in [`App::update`], which the tests drive headlessly.
 
-use iced::widget::{button, column, text};
-use iced::{Element, Task};
-use mm_client::Client;
-use mm_core::{Address, Envelope, MessageId};
+pub mod demo;
+pub mod format;
+pub mod vault;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use iced::font::Weight;
+use iced::widget::{
+    button, checkbox, column, container, row, rule, scrollable, space, text, text_editor,
+    text_input,
+};
+use iced::{Element, Fill, Font, Subscription, Task, Theme};
+use mm_client::{
+    Client, Connectivity, DeliveryState, Draft, DraftId, Folder, LocalId, MessageDetail,
+    MessageSummary, Oid, OutboxState, SignatureState, SyncReport,
+};
 
 /// The window title.
 pub const TITLE: &str = "Mesh Mail";
 
-/// App state.
-#[derive(Debug)]
-pub struct App {
-    client: Client,
-    next_seq: u64,
-    status: String,
+/// How often the background sync runs.
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(5);
+
+const BOLD: Font = Font {
+    weight: Weight::Bold,
+    ..Font::DEFAULT
+};
+
+/// What the left column shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Inbox,
+    Sent,
+    Outbox,
+    Drafts,
 }
 
-/// Things the user can do.
+impl View {
+    fn folder(self) -> Option<Folder> {
+        match self {
+            Self::Inbox => Some(Folder::Inbox),
+            Self::Sent => Some(Folder::Sent),
+            Self::Outbox => Some(Folder::Outbox),
+            Self::Drafts => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Sent => "Sent",
+            Self::Outbox => "Outbox",
+            Self::Drafts => "Drafts",
+        }
+    }
+}
+
+/// How sync runs: on a background thread (the app), or inline so tests are
+/// deterministic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    Background,
+    Inline,
+}
+
+/// The result of a sync pass, as the UI receives it.
+pub type SyncOutcome = Result<SyncReport, String>;
+
+/// The message being written.
+#[derive(Debug)]
+pub struct Compose {
+    pub draft_id: Option<DraftId>,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: text_editor::Content,
+    pub read_receipt: bool,
+    pub in_reply_to: Option<Oid>,
+    pub error: Option<String>,
+}
+
+impl Compose {
+    fn blank() -> Self {
+        Self {
+            draft_id: None,
+            to: String::new(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: String::new(),
+            body: text_editor::Content::new(),
+            read_receipt: false,
+            in_reply_to: None,
+            error: None,
+        }
+    }
+
+    fn from_draft(d: &Draft) -> Self {
+        Self {
+            draft_id: d.id,
+            to: d.to.clone(),
+            cc: d.cc.clone(),
+            bcc: d.bcc.clone(),
+            subject: d.subject.clone(),
+            body: text_editor::Content::with_text(&d.body),
+            read_receipt: d.read_receipt,
+            in_reply_to: d.in_reply_to,
+            error: None,
+        }
+    }
+
+    /// The draft as typed. The editor always ends its text with a newline;
+    /// that one is not part of the message.
+    pub fn to_draft(&self) -> Draft {
+        let mut body = self.body.text();
+        if body.ends_with('\n') {
+            body.pop();
+        }
+        Draft {
+            id: self.draft_id,
+            to: self.to.clone(),
+            cc: self.cc.clone(),
+            bcc: self.bcc.clone(),
+            subject: self.subject.clone(),
+            body,
+            in_reply_to: self.in_reply_to,
+            read_receipt: self.read_receipt,
+            updated_ms: 0,
+        }
+    }
+}
+
+/// Things the user (or the sync timer) can do.
+#[derive(Clone, Debug)]
 pub enum Message {
-    QueueTestMessage,
+    ShowView(View),
+    Select(LocalId),
+    SearchChanged(String),
+    ClearSearch,
+    NewMessage,
+    Reply,
+    OpenDraft(DraftId),
+    ComposeTo(String),
+    ComposeCc(String),
+    ComposeBcc(String),
+    ComposeSubject(String),
+    ComposeBody(text_editor::Action),
+    ComposeReadReceipt(bool),
+    SaveDraft,
+    Send,
+    CloseCompose,
+    SetWorkOffline(bool),
+    SyncNow,
+    Tick,
+    Synced(SyncOutcome),
+}
+
+/// App state.
+pub struct App {
+    client: Arc<Mutex<Client>>,
+    mode: SyncMode,
+    address: String,
+    view: View,
+    search: String,
+    list: Vec<MessageSummary>,
+    drafts: Vec<Draft>,
+    selected: Option<LocalId>,
+    detail: Option<MessageDetail>,
+    compose: Option<Compose>,
+    unseen: usize,
+    waiting: usize,
+    connectivity: Connectivity,
+    work_offline: bool,
+    syncing: bool,
+    status: String,
+    notice: Option<String>,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("address", &self.address)
+            .field("view", &self.view)
+            .field("selected", &self.selected)
+            .field("connectivity", &self.connectivity)
+            .finish_non_exhaustive()
+    }
 }
 
 impl App {
-    pub fn new() -> (Self, Task<Message>) {
-        (Self::with_address(demo_address()), Task::none())
+    /// An app over `client`. `notice` is shown in a banner (for example,
+    /// that the database key is not in a keychain).
+    pub fn new(client: Client, mode: SyncMode, notice: Option<String>) -> Self {
+        let address = client.address().to_owned();
+        let mut app = Self {
+            client: Arc::new(Mutex::new(client)),
+            mode,
+            address,
+            view: View::Inbox,
+            search: String::new(),
+            list: Vec::new(),
+            drafts: Vec::new(),
+            selected: None,
+            detail: None,
+            compose: None,
+            unseen: 0,
+            waiting: 0,
+            connectivity: Connectivity::Unknown,
+            work_offline: false,
+            syncing: false,
+            status: "Your mailbox is on this computer.".to_owned(),
+            notice,
+        };
+        app.refresh();
+        app
     }
 
-    pub fn with_address(address: Address) -> Self {
-        Self {
-            client: Client::new(address),
-            next_seq: 0,
-            status: "Offline: messages wait in the outbox.".to_owned(),
+    fn client(&self) -> MutexGuard<'_, Client> {
+        // A panic inside a sync pass must not lock the user out of their
+        // local mailbox.
+        self.client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // ----- Read-only accessors (for tests) -------------------------------
+
+    pub fn view_shown(&self) -> View {
+        self.view
+    }
+    pub fn list(&self) -> &[MessageSummary] {
+        &self.list
+    }
+    pub fn drafts(&self) -> &[Draft] {
+        &self.drafts
+    }
+    pub fn detail(&self) -> Option<&MessageDetail> {
+        self.detail.as_ref()
+    }
+    pub fn compose(&self) -> Option<&Compose> {
+        self.compose.as_ref()
+    }
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+    pub fn connectivity(&self) -> &Connectivity {
+        &self.connectivity
+    }
+    pub fn counts(&self) -> (usize, usize) {
+        (self.unseen, self.waiting)
+    }
+
+    /// The online/offline indicator's words.
+    pub fn link_label(&self) -> &'static str {
+        match &self.connectivity {
+            Connectivity::Online { .. } => "Online",
+            Connectivity::Offline { .. } => "Offline",
+            Connectivity::WorkingOffline => "Working offline",
+            Connectivity::Unknown => "Connecting",
+        }
+    }
+
+    /// Reloads everything shown from the client.
+    fn refresh(&mut self) {
+        let result = (|| -> Result<(), mm_client::ClientError> {
+            let client = self.client();
+            let list = if self.search.trim().is_empty() {
+                match self.view.folder() {
+                    Some(folder) => client.list(folder)?,
+                    None => Vec::new(),
+                }
+            } else {
+                client.search(&self.search)?
+            };
+            let drafts = client.drafts()?;
+            let (unseen, waiting) = client.counts()?;
+            let detail = match self.selected {
+                Some(id) => client.message(id).ok(),
+                None => None,
+            };
+            let connectivity = client.connectivity().clone();
+            let work_offline = client.work_offline();
+            drop(client);
+            self.list = list;
+            self.drafts = drafts;
+            self.unseen = unseen;
+            self.waiting = waiting;
+            self.detail = detail;
+            self.connectivity = connectivity;
+            self.work_offline = work_offline;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.status = format!("Could not read the local mailbox: {e}");
+        }
+    }
+
+    /// Starts a sync pass (on a thread pool, or inline in tests).
+    fn start_sync(&mut self, now: bool) -> Task<Message> {
+        if self.syncing || self.work_offline {
+            return Task::none();
+        }
+        let run = move |client: &Mutex<Client>| -> SyncOutcome {
+            let mut c = client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = if now { c.sync_now() } else { c.sync() };
+            result.map_err(|e| e.to_string())
+        };
+        match self.mode {
+            SyncMode::Inline => {
+                let outcome = run(&self.client);
+                self.update(Message::Synced(outcome))
+            }
+            SyncMode::Background => {
+                self.syncing = true;
+                let client = Arc::clone(&self.client);
+                Task::perform(async move { run(&client) }, Message::Synced)
+            }
         }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let mut task = Task::none();
         match message {
-            Message::QueueTestMessage => {
-                self.next_seq += 1;
-                let mut id = [0u8; 32];
-                id[..8].copy_from_slice(&self.next_seq.to_le_bytes());
-                let envelope = Envelope {
-                    id: MessageId(id),
-                    from: self.client.address().clone(),
-                    to: vec![self.client.address().clone()],
-                    created_at_ms: 0,
-                    body: Vec::new(),
+            Message::ShowView(view) => {
+                self.view = view;
+                self.search.clear();
+                self.selected = None;
+            }
+            Message::Select(id) => {
+                self.selected = Some(id);
+                // Showing a message marks it seen and, if asked, queues a
+                // read receipt; both work offline.
+                let shown = self.client().open_message(id);
+                match shown {
+                    Ok(_) => task = self.start_sync(false),
+                    Err(e) => self.status = format!("Could not open the message: {e}"),
+                }
+            }
+            Message::SearchChanged(query) => self.search = query,
+            Message::ClearSearch => self.search.clear(),
+            Message::NewMessage => self.compose = Some(Compose::blank()),
+            Message::Reply => {
+                if let Some(d) = &self.detail {
+                    self.compose = Some(Compose {
+                        to: d.from.clone(),
+                        subject: format::reply_subject(&d.subject),
+                        body: text_editor::Content::with_text(&format::quote(
+                            &d.from, d.date_ms, &d.body,
+                        )),
+                        in_reply_to: d.oid,
+                        ..Compose::blank()
+                    });
+                }
+            }
+            Message::OpenDraft(id) => {
+                if let Some(d) = self.drafts.iter().find(|d| d.id == Some(id)) {
+                    self.compose = Some(Compose::from_draft(d));
+                }
+            }
+            Message::ComposeTo(v) => self.edit(|c| c.to = v),
+            Message::ComposeCc(v) => self.edit(|c| c.cc = v),
+            Message::ComposeBcc(v) => self.edit(|c| c.bcc = v),
+            Message::ComposeSubject(v) => self.edit(|c| c.subject = v),
+            Message::ComposeBody(action) => self.edit(|c| c.body.perform(action)),
+            Message::ComposeReadReceipt(on) => self.edit(|c| c.read_receipt = on),
+            Message::SaveDraft => {
+                if let Some(compose) = &self.compose {
+                    let draft = compose.to_draft();
+                    let saved = self.client().save_draft(&draft);
+                    match saved {
+                        Ok(id) => {
+                            self.edit(|c| c.draft_id = Some(id));
+                            self.status = "Draft saved on this computer.".into();
+                        }
+                        Err(e) => self.edit(|c| c.error = Some(e.to_string())),
+                    }
+                }
+            }
+            Message::Send => {
+                if let Some(compose) = &self.compose {
+                    let draft = compose.to_draft();
+                    let sent = self.client().send(&draft);
+                    match sent {
+                        Ok(id) => {
+                            self.compose = None;
+                            self.view = View::Outbox;
+                            self.search.clear();
+                            self.selected = Some(id);
+                            self.status = if self.connectivity.is_online() {
+                                "Sending…".into()
+                            } else {
+                                "Saved in the outbox. It goes out when your server is reachable."
+                                    .into()
+                            };
+                            task = self.start_sync(true);
+                        }
+                        Err(e) => self.edit(|c| c.error = Some(e.to_string())),
+                    }
+                }
+            }
+            Message::CloseCompose => self.compose = None,
+            Message::SetWorkOffline(offline) => {
+                self.client().set_work_offline(offline);
+                self.status = if offline {
+                    "Working offline: nothing is sent or fetched until you switch back.".into()
+                } else {
+                    "Back online: checking your server.".into()
                 };
-                self.status = match self.client.queue_outgoing(envelope) {
-                    Ok(true) => "Queued a test message.".to_owned(),
-                    Ok(false) => "That message is already in the outbox.".to_owned(),
-                    Err(err) => format!("Could not queue: {err}"),
-                };
+                self.work_offline = offline;
+                if !offline {
+                    task = self.start_sync(true);
+                }
+            }
+            Message::SyncNow => task = self.start_sync(true),
+            Message::Tick => task = self.start_sync(false),
+            Message::Synced(outcome) => {
+                self.syncing = false;
+                match outcome {
+                    Ok(report) => {
+                        if let Some(error) = report.error {
+                            self.status = format!("Offline: {error}");
+                        } else if report.attempted {
+                            let mut parts = Vec::new();
+                            if report.submitted > 0 {
+                                parts.push(format!("{} sent", report.submitted));
+                            }
+                            if report.opened > 0 {
+                                parts.push(format!("{} new", report.opened));
+                            }
+                            if !parts.is_empty() {
+                                self.status = format!("Synced: {}.", parts.join(", "));
+                            } else if self.status.starts_with("Offline")
+                                || self.status.starts_with("Back online")
+                                || self.status.starts_with("Sending")
+                            {
+                                self.status = "Up to date.".into();
+                            }
+                            if report.more {
+                                task = self.start_sync(true);
+                            }
+                        }
+                    }
+                    Err(e) => self.status = format!("Sync failed: {e}"),
+                }
             }
         }
-        Task::none()
+        self.refresh();
+        task
     }
 
+    fn edit(&mut self, f: impl FnOnce(&mut Compose)) {
+        if let Some(c) = &mut self.compose {
+            c.error = None;
+            f(c);
+        }
+    }
+
+    /// The background sync timer.
+    pub fn subscription(&self) -> Subscription<Message> {
+        match self.mode {
+            SyncMode::Background => Subscription::run(ticker),
+            SyncMode::Inline => Subscription::none(),
+        }
+    }
+
+    // ----- View ---------------------------------------------------------
+
     pub fn view(&self) -> Element<'_, Message> {
-        column![
-            text(TITLE).size(32),
-            text(format!("Signed in as {}", self.client.address())),
-            text(format!(
-                "Inbox: {}   Outbox: {}",
-                self.client.inbox_len(),
-                self.client.outbox_len()
-            )),
-            text(&self.status),
-            button("Queue test message").on_press(Message::QueueTestMessage),
+        let main = row![
+            self.sidebar(),
+            rule::vertical(1),
+            self.message_list(),
+            rule::vertical(1),
+            self.right_pane(),
         ]
-        .spacing(12)
-        .padding(24)
+        .height(Fill);
+        let mut page = column![self.top_bar(), rule::horizontal(1)];
+        if let Some(notice) = &self.notice {
+            page = page.push(
+                container(text(notice.as_str()).size(13))
+                    .padding([6, 12])
+                    .width(Fill)
+                    .style(container::warning),
+            );
+        }
+        page.push(main)
+            .push(rule::horizontal(1))
+            .push(container(text(self.status.as_str()).size(13)).padding([6, 12]))
+            .into()
+    }
+
+    fn top_bar(&self) -> Element<'_, Message> {
+        let badge_style: fn(&Theme) -> container::Style = match &self.connectivity {
+            Connectivity::Online { .. } => container::success,
+            Connectivity::Offline { .. } => container::danger,
+            Connectivity::WorkingOffline => container::warning,
+            Connectivity::Unknown => container::secondary,
+        };
+        let badge = container(text(self.link_label()).size(13).font(BOLD))
+            .padding([4, 10])
+            .style(badge_style);
+        let search = text_input("Search all mail on this computer", &self.search)
+            .on_input(Message::SearchChanged)
+            .padding(8)
+            .width(Fill);
+        let mut bar = row![text(TITLE).size(22).font(BOLD), search,]
+            .spacing(12)
+            .align_y(iced::Center);
+        if !self.search.is_empty() {
+            bar = bar.push(
+                button("Clear")
+                    .on_press(Message::ClearSearch)
+                    .style(button::text),
+            );
+        }
+        let sync = button("Sync now").style(button::secondary);
+        bar.push(badge)
+            .push(
+                checkbox(self.work_offline)
+                    .label("Work offline")
+                    .on_toggle(Message::SetWorkOffline),
+            )
+            .push(if self.work_offline {
+                sync
+            } else {
+                sync.on_press(Message::SyncNow)
+            })
+            .push(
+                button("Compose")
+                    .on_press(Message::NewMessage)
+                    .style(button::primary),
+            )
+            .padding([10, 12])
+            .into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Message> {
+        let entry = |view: View, count: usize| {
+            let label = if count > 0 {
+                format!("{}  ({count})", view.label())
+            } else {
+                view.label().to_owned()
+            };
+            let style = if self.view == view && self.search.is_empty() {
+                button::primary
+            } else {
+                button::text
+            };
+            button(text(label))
+                .on_press(Message::ShowView(view))
+                .style(style)
+                .width(Fill)
+        };
+        column![
+            entry(View::Inbox, self.unseen),
+            entry(View::Sent, 0),
+            entry(View::Outbox, self.waiting),
+            entry(View::Drafts, self.drafts.len()),
+            space::vertical(),
+            text("Signed in as").size(12),
+            text(self.address.as_str()).size(13).font(BOLD),
+        ]
+        .spacing(4)
+        .padding(10)
+        .width(170)
         .into()
     }
 
-    pub fn outbox_len(&self) -> usize {
-        self.client.outbox_len()
-    }
-}
-
-fn demo_address() -> Address {
-    Address::parse("me@local").expect("static address is valid")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queueing_fills_the_outbox() {
-        let mut app = App::with_address(demo_address());
-        assert_eq!(app.outbox_len(), 0);
-        let _ = app.update(Message::QueueTestMessage);
-        let _ = app.update(Message::QueueTestMessage);
-        assert_eq!(app.outbox_len(), 2);
-        assert_eq!(app.status, "Queued a test message.");
-        let _ = app.view();
-    }
-
-    #[test]
-    fn ids_stay_unique_past_256_messages() {
-        let mut app = App::with_address(demo_address());
-        for _ in 0..300 {
-            let _ = app.update(Message::QueueTestMessage);
+    fn message_list(&self) -> Element<'_, Message> {
+        let heading = if self.search.trim().is_empty() {
+            self.view.label().to_owned()
+        } else {
+            format!("Search: {} found", self.list.len())
+        };
+        let mut items = column![text(heading).size(16).font(BOLD)].spacing(6);
+        if self.view == View::Drafts && self.search.trim().is_empty() {
+            if self.drafts.is_empty() {
+                items = items.push(text("No drafts.").size(13));
+            }
+            for d in &self.drafts {
+                let title = if d.subject.is_empty() {
+                    "(no subject)"
+                } else {
+                    d.subject.as_str()
+                };
+                let to = if d.to.is_empty() {
+                    "(no recipient)"
+                } else {
+                    d.to.as_str()
+                };
+                if let Some(id) = d.id {
+                    items = items.push(
+                        button(column![text(title).font(BOLD), text(to).size(12)])
+                            .on_press(Message::OpenDraft(id))
+                            .style(button::subtle)
+                            .width(Fill),
+                    );
+                }
+            }
+        } else {
+            if self.list.is_empty() {
+                items = items.push(
+                    text(if self.search.trim().is_empty() {
+                        "Nothing here."
+                    } else {
+                        "No mail matches."
+                    })
+                    .size(13),
+                );
+            }
+            for m in &self.list {
+                items = items.push(self.list_row(m));
+            }
         }
-        assert_eq!(app.outbox_len(), 300);
+        container(scrollable(items.padding(10)).height(Fill))
+            .width(360)
+            .into()
     }
+
+    fn list_row<'a>(&'a self, m: &'a MessageSummary) -> Element<'a, Message> {
+        let who =
+            text(m.counterpart.as_str())
+                .size(14)
+                .font(if m.seen { Font::DEFAULT } else { BOLD });
+        let date = text(format::datetime(m.date_ms)).size(11);
+        let subject = if m.locked {
+            "(locked message)"
+        } else if m.subject.is_empty() {
+            "(no subject)"
+        } else {
+            m.subject.as_str()
+        };
+        let mut col = column![
+            row![who, space::horizontal(), date].spacing(6),
+            text(subject)
+                .size(13)
+                .font(if m.seen { Font::DEFAULT } else { BOLD }),
+        ]
+        .spacing(2);
+        if let Some(state) = &m.delivery {
+            col = col.push(state_text(state).size(11));
+        } else if !m.snippet.is_empty() {
+            col = col.push(text(m.snippet.as_str()).size(11));
+        }
+        if let SignatureState::Invalid(_) = m.signature {
+            col = col.push(text("Signature invalid").size(11).style(text::danger));
+        }
+        let style: fn(&Theme, button::Status) -> button::Style = if self.selected == Some(m.id) {
+            selected_row
+        } else {
+            button::subtle
+        };
+        button(col)
+            .on_press(Message::Select(m.id))
+            .style(style)
+            .width(Fill)
+            .into()
+    }
+
+    fn right_pane(&self) -> Element<'_, Message> {
+        let content: Element<'_, Message> = if let Some(compose) = &self.compose {
+            self.compose_form(compose)
+        } else if let Some(d) = &self.detail {
+            self.reader(d)
+        } else {
+            container(text("Select a message, or press Compose.").size(14))
+                .center(Fill)
+                .into()
+        };
+        container(content)
+            .width(Fill)
+            .height(Fill)
+            .padding(16)
+            .into()
+    }
+
+    fn reader<'a>(&'a self, d: &'a MessageDetail) -> Element<'a, Message> {
+        let mut header = column![
+            text(if d.subject.is_empty() {
+                "(no subject)"
+            } else {
+                d.subject.as_str()
+            })
+            .size(20)
+            .font(BOLD),
+            text(format!("From: {}", d.from)).size(13),
+        ]
+        .spacing(4);
+        if !d.to.is_empty() {
+            header = header.push(text(format!("To: {}", d.to.join(", "))).size(13));
+        }
+        if !d.cc.is_empty() {
+            header = header.push(text(format!("Cc: {}", d.cc.join(", "))).size(13));
+        }
+        header = header.push(text(format!("{} UTC", format::datetime(d.date_ms))).size(12));
+        // Mail this user sent is signed by this device when sealed; the
+        // signature line is about received mail.
+        if d.folder == Folder::Inbox {
+            let signature = match &d.signature {
+                SignatureState::Verified => {
+                    text("Sender's signature verified").style(text::success)
+                }
+                SignatureState::Unverified(why) => {
+                    text(format!("Signature not verified yet: {why}")).style(text::warning)
+                }
+                SignatureState::Invalid(why) => {
+                    text(format!("Signature invalid: {why}")).style(text::danger)
+                }
+            };
+            header = header.push(signature.size(13));
+        }
+        if d.folder == Folder::Inbox && d.read_receipt_requested {
+            header = header.push(
+                text(if d.read_receipt_sent {
+                    "The sender asked for a read receipt; it has been signed and queued."
+                } else {
+                    "The sender asked for a read receipt."
+                })
+                .size(12),
+            );
+        }
+        let mut page = column![header].spacing(12);
+        if let Some(outbox) = &d.outbox {
+            let line = match outbox {
+                OutboxState::AwaitingKeys { missing } => format!(
+                    "Waiting for the keys of {} (they are fetched when your server is reachable)",
+                    missing.join(", ")
+                ),
+                OutboxState::Sealed => {
+                    "Signed and encrypted; waiting on this computer for your server".into()
+                }
+                OutboxState::Submitted => "Taken by your server".into(),
+                OutboxState::Failed(why) => format!("Could not be sent: {why}"),
+            };
+            let mut receipts = column![text(line).size(13).font(BOLD)].spacing(2);
+            for r in &d.recipients {
+                receipts = receipts.push(
+                    row![
+                        text(r.address.as_str()).size(13).width(200),
+                        state_text(&r.state).size(13)
+                    ]
+                    .spacing(8),
+                );
+            }
+            page = page.push(
+                container(receipts)
+                    .padding(8)
+                    .style(container::bordered_box),
+            );
+        }
+        if let Some(why) = &d.locked_reason {
+            page = page.push(text(why.as_str()).style(text::warning));
+        } else {
+            page = page
+                .push(rule::horizontal(1))
+                .push(scrollable(text(d.body.as_str()).size(14)).height(Fill));
+        }
+        if d.folder == Folder::Inbox && d.locked_reason.is_none() {
+            page = page.push(
+                button("Reply")
+                    .on_press(Message::Reply)
+                    .style(button::primary),
+            );
+        }
+        page.into()
+    }
+
+    fn compose_form<'a>(&'a self, c: &'a Compose) -> Element<'a, Message> {
+        let field = |label: &'a str, value: &'a str, on: fn(String) -> Message| {
+            row![
+                text(label).size(13).width(60),
+                text_input("", value).on_input(on).padding(6).width(Fill),
+            ]
+            .spacing(8)
+            .align_y(iced::Center)
+        };
+        let mut form = column![
+            text(if c.draft_id.is_some() {
+                "Edit draft"
+            } else {
+                "New message"
+            })
+            .size(18)
+            .font(BOLD),
+            field("To", &c.to, Message::ComposeTo),
+            field("Cc", &c.cc, Message::ComposeCc),
+            field("Bcc", &c.bcc, Message::ComposeBcc),
+            field("Subject", &c.subject, Message::ComposeSubject),
+            text_editor(&c.body)
+                .on_action(Message::ComposeBody)
+                .placeholder("Write your message")
+                .height(Fill)
+                .padding(8),
+            checkbox(c.read_receipt)
+                .label("Ask for a read receipt")
+                .on_toggle(Message::ComposeReadReceipt),
+        ]
+        .spacing(8);
+        if let Some(error) = &c.error {
+            form = form.push(text(error.as_str()).style(text::danger).size(13));
+        }
+        form.push(
+            row![
+                button("Send").on_press(Message::Send).style(button::primary),
+                button("Save draft").on_press(Message::SaveDraft).style(button::secondary),
+                space::horizontal(),
+                button("Close").on_press(Message::CloseCompose).style(button::text),
+            ]
+            .spacing(8),
+        )
+        .push(
+            text("Sending works offline: the message waits in the Outbox until your server is reachable.")
+                .size(12),
+        )
+        .into()
+    }
+}
+
+/// A list row that is selected: the theme's soft primary colour.
+fn selected_row(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    button::Style {
+        background: Some(palette.primary.weak.color.into()),
+        text_color: palette.primary.weak.text,
+        ..button::subtle(theme, status)
+    }
+}
+
+fn state_text<'a>(state: &DeliveryState) -> iced::widget::Text<'a> {
+    let t = text(state.to_string());
+    match state {
+        DeliveryState::Read | DeliveryState::Delivered(_) => t.style(text::success),
+        DeliveryState::Failed(_) => t.style(text::danger),
+        DeliveryState::Waiting => t.style(text::warning),
+        DeliveryState::Sent | DeliveryState::Accepted => t.style(text::primary),
+    }
+}
+
+/// Emits [`Message::Tick`] every [`SYNC_INTERVAL`] from a plain thread, so
+/// no async runtime is needed.
+fn ticker() -> impl iced::futures::Stream<Item = Message> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    std::thread::spawn(move || {
+        while tx.unbounded_send(Message::Tick).is_ok() {
+            std::thread::sleep(SYNC_INTERVAL);
+        }
+    });
+    rx
 }

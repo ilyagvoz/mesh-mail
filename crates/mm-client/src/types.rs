@@ -166,6 +166,8 @@ pub struct MessageSummary {
 pub struct MessageDetail {
     pub id: LocalId,
     pub msg_id: Option<MessageId>,
+    /// The inner Message's `oid`, once opened (for replies).
+    pub oid: Option<Oid>,
     pub folder: Folder,
     pub from: String,
     pub to: Vec<String>,
