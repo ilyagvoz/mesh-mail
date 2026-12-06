@@ -73,6 +73,65 @@ struct Flaws {
     /// Nodes write every body zstd-compressed but unencrypted, as a client
     /// that compressed and never encrypted would leave them.
     leak_compressed: bool,
+    // ---- design v1.3 and v1.4 -------------------------------------------
+    /// The sender's client keeps no rebuilt Envelopes: its file holds only
+    /// the one Envelope a statement names.
+    envelopes_not_rebuilt: bool,
+    /// Exported files leave out the committed wrap hashes (key 10).
+    no_committed_wraps: bool,
+    /// The cheating test sender of the junk-K2 and mislabelled-MEK cases
+    /// commits to the wrap hash derived from `rs`, not to what it sealed, so
+    /// the destination refuses the Envelope (Bounce 13).
+    cheat_sender_commits_honest_hash: bool,
+    /// Destinations file without recomputing the wrap commitment.
+    dest_skips_commitment_check: bool,
+    /// The verifier re-seals to whichever of the recipient's bundles works,
+    /// not the one the entry's `mek` names (design v1.2).
+    verifier_reseals_to_any_bundle: bool,
+    /// The verifier flags an uncommitted wrap but still blames the sender.
+    uncommitted_blamed_on_sender: bool,
+    /// Honest devices leave the ReleaseReceipt out of a code-4 rejection.
+    device_embeds_no_release: bool,
+    /// Devices trust the Message's `from` text.
+    forged_from_trusted: bool,
+    /// A dispute voids the device's delivery in the verdict.
+    dispute_voids_delivery: bool,
+    /// The verifier refutes a code 4 whose embedded receipt is correct.
+    verifier_refutes_false_code4: bool,
+    /// The verifier counts a rejection embedding another delivery's receipt
+    /// (design v1.3).
+    verifier_counts_foreign_release: bool,
+    /// The sender's other devices use the Sent copy's key 9 unchecked
+    /// (design v1.3).
+    other_device_trusts_key9: bool,
+    /// The verifier has no origin check from the Envelopes alone.
+    verifier_no_envelope_fallback: bool,
+    /// A relay answers `have` from its delivered set and swallows the
+    /// re-send (design v1.3).
+    relay_swallows_resend: bool,
+    /// Relays store ReceiptEnvelopes with their items in clear (design v1.3).
+    receipts_in_clear: bool,
+    /// Relayed ReceiptEnvelopes are sealed but not padded.
+    receipts_unpadded: bool,
+    /// Acceptances are sealed, but later receipts (delivery, release)
+    /// cross relays with their items, device kids included, in clear.
+    later_receipts_in_clear: bool,
+    /// The verifier recomputes grants only with a device's newest
+    /// certificate (design v1.4 row 11).
+    verifier_newest_cert_only: bool,
+    /// Clients sign text as drafted, not stream-safe: the recipients'
+    /// decoders reject it (code 7) (design v1.4 row 10).
+    not_stream_safe: bool,
+    /// Clients drop combining marks past 30 instead of inserting U+034F.
+    stream_safe_text_altered: bool,
+    /// N4 admits rogue (e): it holds the revocation unverified (design v1.4
+    /// row 14).
+    joiner_admits_revoked: bool,
+    /// Nodes refuse rogue (e) with 0x10, as an unknown key, not 0x11.
+    revoked_refused_as_unknown: bool,
+    /// Nodes ignore the run's per-host refusal bound and keep the design's
+    /// 20 a minute, so the rogues' refusals block the shared loopback host.
+    default_host_bound: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +155,17 @@ struct NodeState {
     accepted: usize,
     /// How many drafts the node's leak files hold (planted leaks only).
     leaked: usize,
+    /// (message, mailbox) filed here as destination: re-sends are answered
+    /// with the stored acceptance, never filed again.
+    delivered: BTreeSet<(MsgId, String)>,
+    /// ReceiptEnvelopes held as a relay, with each delivered-set entry.
+    relayed: Vec<StoredReceipt>,
+    acceptances_dropped: Vec<MsgId>,
+    acceptances_resent: Vec<MsgId>,
+    /// Refusals from the one host every peer shares, and how often the
+    /// per-host bound blocked it.
+    host_refusals: u32,
+    hosts_blocked: u64,
 }
 
 #[derive(Default)]
@@ -127,6 +197,26 @@ struct World {
     wrong_released: BTreeSet<(MsgId, String)>,
     /// (message, mailbox) a device falsely rejected.
     false_rejected: BTreeSet<(MsgId, String)>,
+    /// Armed node hooks: (node, message, mailbox).
+    swap_k2_armed: BTreeSet<(String, MsgId, String)>,
+    two_releases_armed: BTreeSet<(String, MsgId, String)>,
+    swap_list_armed: BTreeSet<(String, MsgId, String)>,
+    /// (node, message) whose acceptance the node drops once.
+    lose_armed: BTreeSet<(String, MsgId)>,
+    /// What the cheating nodes did: (message, mailbox).
+    swapped_k2: BTreeSet<(MsgId, String)>,
+    two_released: BTreeSet<(MsgId, String)>,
+    swapped_list: BTreeSet<(MsgId, String)>,
+    /// (message, mailbox) of the lying devices' false code 4 and foreign
+    /// release.
+    false_code4: BTreeSet<(MsgId, String)>,
+    foreign_release: BTreeSet<(MsgId, String)>,
+    /// Each device's certificate generation (renewals so far), and the
+    /// generation each (message, device) was delivered under.
+    cert_gen: BTreeMap<String, u32>,
+    delivered_gen: BTreeMap<(MsgId, String), u32>,
+    /// Exported bundles: a bundle's bytes are its index here.
+    bundles: Vec<Facts>,
 }
 
 impl World {
@@ -146,11 +236,68 @@ impl World {
         ctx.is_some_and(|c| c.net().is_up(from, to) && c.net().is_up(to, from))
     }
 
+    /// A device's receipt whose home cannot reach the sender's home
+    /// directly crosses a relay; the stand-in's relay keeps a copy, as if
+    /// caught in custody, holding the device's kid (sealed unless a flaw
+    /// says otherwise).
+    fn relay_device_receipt(&mut self, msg: &MsgId, sender_dev: &str, r: &Receipt) {
+        let (Some(rcpt), Some(device)) = (&r.recipient, &r.device) else {
+            return;
+        };
+        let Some((_, from, _)) = self.user_of_addr(rcpt) else {
+            return;
+        };
+        let Some(addr) = self
+            .clients
+            .get(sender_dev)
+            .and_then(|c| c.spec.as_ref())
+            .map(|s| s.address.clone())
+        else {
+            return;
+        };
+        let Some((_, to, _)) = self.user_of_addr(&addr) else {
+            return;
+        };
+        if from == to || self.up(&from, &to) {
+            return;
+        }
+        let relay = ["N1", "N2", "N3"]
+            .into_iter()
+            .find(|n| *n != from && *n != to && self.up(&from, n) && self.up(n, &to));
+        if let Some(n) = relay {
+            let flaws = Flaws {
+                receipts_in_clear: self.flaws.receipts_in_clear
+                    || self.flaws.later_receipts_in_clear,
+                ..self.flaws
+            };
+            let bytes = receipt_envelope(msg, &[device_kid(device)], flaws);
+            let held = &mut self.nodes.get_mut(n).unwrap().relayed;
+            if !held.iter().any(|x| x.msg.is_none() && x.bytes == bytes) {
+                held.push(StoredReceipt { msg: None, bytes });
+            }
+        }
+    }
+
     fn user_of_addr(&self, addr: &str) -> Option<(String, String, Vec<String>)> {
         let plan = self.plan.as_ref()?;
         let (user, _) = self.founding.addresses.iter().find(|(_, a)| *a == addr)?;
         let u = plan.users.iter().find(|u| &u.name == user)?;
         Some((u.name.clone(), u.home.clone(), u.devices.clone()))
+    }
+
+    /// How many Envelopes a message's Submission makes: one per
+    /// destination node.
+    fn envelopes_of(&self, msg: &MsgId) -> u32 {
+        let Some((_, d)) = self.drafts.get(msg) else {
+            return 0;
+        };
+        let homes: BTreeSet<String> =
+            d.to.iter()
+                .chain(&d.cc)
+                .chain(&d.bcc)
+                .filter_map(|a| self.user_of_addr(a).map(|(_, h, _)| h))
+                .collect();
+        homes.len() as u32
     }
 
     fn sender_device_of(&self, msg: &MsgId) -> String {
@@ -159,6 +306,7 @@ impl World {
 
     fn receipt_to_sender(&mut self, msg: &MsgId, r: Receipt) {
         let dev = self.sender_device_of(msg);
+        self.relay_device_receipt(msg, &dev, &r);
         if let Some(c) = self.clients.get_mut(&dev) {
             c.receipts_due.push((msg.clone(), r));
         }
@@ -185,6 +333,299 @@ fn rejection(rcpt: &str, device: &str, code: u8, flaws: Flaws) -> Receipt {
     r.status = Some(3);
     r.code = Some(if flaws.wrong_reason_codes { 3 } else { code });
     r
+}
+
+/// A ReleaseReceipt as the stand-in's verifier sees it: whether it names
+/// this delivery (its predecessor, message, mailbox and device), and which
+/// grant it states (0: the grant recomputed from the derived K2; anything
+/// else: another grant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Rel {
+    this_delivery: bool,
+    grant: u8,
+}
+
+const GOOD: Rel = Rel {
+    this_delivery: true,
+    grant: 0,
+};
+
+/// A stamped status-3 receipt in the file.
+#[derive(Clone, Debug)]
+struct Rej {
+    code: u8,
+    /// Sent after delivery (key 18 set).
+    delivery: bool,
+    /// The ReleaseReceipts it embeds (key 22).
+    releases: Vec<Rel>,
+}
+
+/// What the stand-in's evidence file says about one message and recipient:
+/// the facts the design's verifier reads (§11.7), as the run's cheats left
+/// them. The verifier below weighs them by the rules of the design's verdict
+/// model (design/protocol-v1.4-verdict-model.py), so every verdict here is
+/// the model's.
+#[derive(Clone, Debug, Default)]
+struct Facts {
+    accepted: bool,
+    delivery_receipt: bool,
+    displayed: bool,
+    attested: bool,
+    /// The disclosed `rs` re-seals, to the bundle the entry's `mek` names,
+    /// to the AcceptReceipt's `wrap_hash`.
+    reseal_ok: bool,
+    /// The wrap was sealed to another of the recipient's bundles than the
+    /// one named (a re-seal to that one would pass).
+    mislabelled: bool,
+    /// Key 10: `None` if absent, else (its hashes give the Envelope's
+    /// `wraps`, the AcceptReceipt's `wrap_hash` is among them).
+    key10: Option<(bool, bool)>,
+    /// Key 9: `None` if absent, else (gives the Submit's `lists`, matches
+    /// the counting Envelopes).
+    key9: Option<(bool, bool)>,
+    /// Envelopes in the file that count, and whether that is every one the
+    /// SubmissionReceipt lists.
+    envelopes: u32,
+    every_envelope: bool,
+    /// The Envelopes' recomputed list hashes give the Submit's `lists`.
+    envelopes_committed: bool,
+    file_releases: Vec<Rel>,
+    rejection: Option<Rej>,
+    /// The Message's `from` is not backed by the sender's records.
+    forged_from: bool,
+    /// The grants were sealed to a certificate older than the device's
+    /// newest (it renewed after the delivery).
+    older_cert: bool,
+    // What some planted verifier flaws key on.
+    junk_wrap: bool,
+    device_lied_code5: bool,
+}
+
+/// The verifier's rules, as the design's verdict model states them.
+fn weigh(f: &Facts, flaws: Flaws) -> Verdict {
+    let mut v = Verdict {
+        valid: true,
+        displayed: f.displayed,
+        read_time_attested: f.displayed && f.attested,
+        envelopes: f.envelopes,
+        list_hashes: matches!(f.key9, Some((true, _))),
+        committed_wraps: f.key10.is_some(),
+        ..Verdict::default()
+    };
+    // Origin check: from key 9, else from every Envelope (v1.4).
+    v.origin_check = match f.key9 {
+        Some((true, matches)) => pass_fail(matches),
+        _ if f.every_envelope && !flaws.verifier_no_envelope_fallback => {
+            pass_fail(f.envelopes_committed)
+        }
+        _ => CheckResult::NotMade,
+    };
+    let origin_fault = v.origin_check == CheckResult::Failed;
+    // The malformed rule of v1.4 §11.5 key 22.
+    let mut rej = f.rejection.clone();
+    if let Some(r) = &rej
+        && r.delivery
+        && r.releases.iter().any(|x| !x.this_delivery)
+        && !flaws.verifier_counts_foreign_release
+    {
+        v.malformed_rejection = true;
+        rej = None;
+    }
+    // Commitment check.
+    // Made only when key 10 hashes to the Envelope's `wraps` (§11.7).
+    v.commitment_check = match f.key10 {
+        Some((true, contains)) => pass_fail(contains),
+        _ => CheckResult::NotMade,
+    };
+    let node_commit_fault = v.commitment_check == CheckResult::Failed;
+    let reseal_ok = f.reseal_ok || (f.mislabelled && flaws.verifier_reseals_to_any_bundle);
+    // Grant check over the file's releases and those the rejection embeds.
+    let mut all: Vec<Rel> = f.file_releases.clone();
+    if let Some(r) = &rej {
+        all.extend(r.releases.iter().copied());
+    }
+    all.sort();
+    all.dedup();
+    let preds: BTreeSet<bool> = all.iter().map(|r| r.this_delivery).collect();
+    v.two_releases = preds.len() < all.len();
+    let good = |r: &Rel| r.grant == 0 && !(f.older_cert && flaws.verifier_newest_cert_only);
+    let grant_ok = reseal_ok && !all.is_empty() && all.iter().all(good) && !v.two_releases;
+    let reseal_fault = if node_commit_fault && !flaws.uncommitted_blamed_on_sender {
+        Party::HomeNode
+    } else if origin_fault {
+        Party::SenderServer
+    } else {
+        Party::Sender
+    };
+    let delivery_claimed = rej.as_ref().is_none_or(|r| r.delivery);
+    v.delivered = f.accepted && f.delivery_receipt && delivery_claimed;
+    let Some(r) = rej else {
+        v.could_open = reseal_ok && grant_ok && !node_commit_fault && !f.forged_from;
+        if f.junk_wrap && flaws.junk_wrap_openable {
+            v.could_open = true;
+        }
+        return v;
+    };
+    // (refuted, whom it points to); `None` for a rejection not counted.
+    let weighed: Option<(bool, Option<Party>)> = match r.code {
+        2 => Some(if reseal_ok {
+            (true, None)
+        } else {
+            (false, Some(reseal_fault))
+        }),
+        3 => Some((false, None)),
+        4 => Some(if !reseal_ok {
+            (false, Some(reseal_fault))
+        } else if v.two_releases || r.releases.iter().any(|x| !good(x)) {
+            (false, Some(Party::HomeNode))
+        } else if flaws.verifier_refutes_false_code4 {
+            (true, None)
+        } else {
+            (false, Some(Party::Dispute))
+        }),
+        _ if r.releases.is_empty() => None,
+        _ => Some(if !reseal_ok {
+            (false, Some(reseal_fault))
+        } else if !grant_ok {
+            (false, Some(Party::HomeNode))
+        } else if r.code == 8 && f.forged_from {
+            (false, Some(Party::Sender))
+        } else {
+            (true, None)
+        }),
+    };
+    let Some((mut refuted, mut blames)) = weighed else {
+        v.malformed_rejection = true;
+        v.could_open = reseal_ok && grant_ok && !node_commit_fault && !f.forged_from;
+        return v;
+    };
+    let mut lied_believed = false;
+    if f.device_lied_code5 && flaws.verifier_trusts_false_rejection {
+        (refuted, blames) = (false, Some(Party::Sender));
+        lied_believed = true;
+    }
+    if flaws.verifier_blames_wrong {
+        blames = blames.map(|p| match p {
+            Party::Sender => Party::HomeNode,
+            Party::HomeNode => Party::Sender,
+            other => other,
+        });
+    }
+    v.rejected = true;
+    v.refuted = refuted;
+    v.could_open = reseal_ok
+        && grant_ok
+        && !node_commit_fault
+        && !f.forged_from
+        && !lied_believed
+        && !matches!(blames, Some(Party::HomeNode | Party::Dispute));
+    if f.junk_wrap && flaws.junk_wrap_openable {
+        v.could_open = true;
+    }
+    if blames == Some(Party::Dispute) && flaws.dispute_voids_delivery {
+        v.delivered = false;
+    }
+    v.blames = blames;
+    v
+}
+
+fn pass_fail(ok: bool) -> CheckResult {
+    if ok {
+        CheckResult::Passed
+    } else {
+        CheckResult::Failed
+    }
+}
+
+/// Padmé (design §11.3 step 3).
+fn padme(n: usize) -> usize {
+    let e = usize::BITS - 1 - n.leading_zeros();
+    let s = (u32::BITS - 1 - e.leading_zeros()) + 1;
+    let m = (1usize << (e - s)) - 1;
+    (n + m) & !m
+}
+
+/// One ReceiptItem's size in the stand-in (an acceptance's item is about
+/// this large in the design's model).
+const ITEM_BYTES: usize = 400;
+
+/// The bytes a relay stores for an acceptance of `items` recipients
+/// (mailbox ids): sealed and padded to `min_padded_receipts`, as design v1.4
+/// says, unless a flaw keeps them in clear or unpadded.
+fn receipt_envelope(msg: &MsgId, items: &[Vec<u8>], flaws: Flaws) -> Vec<u8> {
+    let mut out = b"MM1-RCPTENV".to_vec();
+    out.extend(&msg.0);
+    if flaws.receipts_in_clear {
+        for id in items {
+            out.extend(id);
+            out.extend(std::iter::repeat_n(0u8, ITEM_BYTES - id.len()));
+        }
+        return out;
+    }
+    let plain = ITEM_BYTES * items.len();
+    let len = if flaws.receipts_unpadded {
+        plain
+    } else {
+        1280.max(padme(plain + 1))
+    } + 16;
+    // Ciphertext: pseudo-random bytes from the message id.
+    let mut x = msg.0.iter().fold(0x9e37_79b9_7f4a_7c15_u64, |a, b| {
+        (a ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+    });
+    for _ in 0..len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(x as u8);
+    }
+    out
+}
+
+/// The stand-in's stream-safe process (design v1.4 §3.1) for the one kind
+/// of text the run sends: U+034F after every 30 combining acute accents in
+/// a row, then the one composition NFC makes of it.
+fn stream_safe(s: &str, flaws: Flaws) -> String {
+    let mut out = String::new();
+    let mut run = 0;
+    for c in s.chars() {
+        if c == '\u{301}' {
+            if run == 30 {
+                if flaws.stream_safe_text_altered {
+                    continue;
+                }
+                out.push('\u{34f}');
+                run = 0;
+            }
+            run += 1;
+        } else {
+            run = 0;
+        }
+        out.push(c);
+    }
+    out.replace("a\u{301}", "\u{e1}")
+}
+
+/// Whether `s` has a run of more than 30 non-starters.
+fn not_stream_safe(s: &str) -> bool {
+    let mut run = 0;
+    for c in s.chars() {
+        run = if c == '\u{301}' { run + 1 } else { 0 };
+        if run > 30 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Dials a stand-in rogue makes to each target, each refused.
+const ROGUE_DIALS: usize = 6;
+
+fn mailbox_id(user: &str) -> Vec<u8> {
+    format!("mbox:{user:<11}").into_bytes()
+}
+
+fn device_kid(device: &str) -> Vec<u8> {
+    format!("kid:{device:<28}").into_bytes()
 }
 
 #[derive(Clone, Default)]
@@ -269,7 +710,9 @@ impl StandIn {
                 }
             }
         }
-        // Forward origin items to recipients' homes.
+        // Forward origin items to recipients' homes: directly, or through a
+        // genesis node that reaches both (a relay, which keeps the acceptance
+        // with its delivered-set entry, design v1.4 §10.7).
         let origin = std::mem::take(&mut w.nodes.get_mut(name).unwrap().origin);
         let mut keep = Vec::new();
         for (msg, sender_dev, mut left) in origin {
@@ -277,16 +720,86 @@ impl StandIn {
                 let Some((_, home, devices)) = w.user_of_addr(&addr) else {
                     continue;
                 };
-                if home != name && !(w.alive(&home) && w.up(name, &home)) {
-                    continue;
-                }
+                let direct = home == name || (w.alive(&home) && w.up(name, &home));
+                let relay = if direct {
+                    None
+                } else {
+                    let r = ["N1", "N2", "N3"].into_iter().find(|r| {
+                        *r != name
+                            && *r != home
+                            && w.alive(r)
+                            && w.alive(&home)
+                            && w.up(name, r)
+                            && w.up(r, &home)
+                    });
+                    match r {
+                        Some(r) => Some(r.to_string()),
+                        None => continue,
+                    }
+                };
                 if w.nodes[&home].disk_full {
                     if !flaws.no_busy_answer {
                         w.nodes.get_mut(&home).unwrap().busy += 1;
                     }
                     continue;
                 }
-                let draft = &w.drafts[&msg].1;
+                // Swapped lists are the origin's doing, as it builds the
+                // Envelopes.
+                if w.swap_list_armed
+                    .remove(&(name.to_string(), msg.clone(), addr.clone()))
+                {
+                    w.swapped_list.insert((msg.clone(), addr.clone()));
+                }
+                // A re-sent Envelope the destination already filed: the
+                // first node holding the acceptance answers with it.
+                if w.nodes[&home]
+                    .delivered
+                    .contains(&(msg.clone(), addr.clone()))
+                {
+                    // Without a relay the destination re-sends it (§11.4
+                    // step 1).
+                    if let Some(r) = &relay {
+                        let holds = w.nodes[r]
+                            .relayed
+                            .iter()
+                            .any(|x| x.msg.as_ref() == Some(&msg));
+                        if !holds || flaws.relay_swallows_resend {
+                            continue; // `have`, and nothing comes back
+                        }
+                        w.nodes
+                            .get_mut(r)
+                            .unwrap()
+                            .acceptances_resent
+                            .push(msg.clone());
+                    }
+                    w.receipt_to_sender(
+                        &msg,
+                        receipt(ReceiptKind::AcceptReceipt, Some(&addr), None),
+                    );
+                    left.remove(&addr);
+                    continue;
+                }
+                let draft = w.drafts[&msg].1.clone();
+                // The wrap commitment covers what the sender sealed, except
+                // where the test sender committed to the honest hash.
+                let me = Some(addr.as_str());
+                let uncommitted = draft.junk_k2_uncommitted_for.as_deref() == me
+                    || (flaws.cheat_sender_commits_honest_hash
+                        && (draft.junk_k2_for.as_deref() == me
+                            || draft.mislabel_mek_for.as_deref() == me));
+                if uncommitted && !flaws.dest_skips_commitment_check {
+                    // §11.4 step 2: refuse the whole Envelope.
+                    let mut b = receipt(ReceiptKind::Bounce, None, None);
+                    b.code = Some(13);
+                    w.receipt_to_sender(&msg, b);
+                    left.remove(&addr);
+                    continue;
+                }
+                if w.swap_k2_armed
+                    .remove(&(home.clone(), msg.clone(), addr.clone()))
+                {
+                    w.swapped_k2.insert((msg.clone(), addr.clone()));
+                }
                 let lost = flaws.lose_message && draft.subject.starts_with("a1 to b1 [");
                 // The crash comes on a one-recipient item from N1, so which
                 // checks a crash fault touches does not hang on the seed.
@@ -294,6 +807,7 @@ impl StandIn {
                     name == "N1" && draft.to.len() + draft.cc.len() + draft.bcc.len() == 1;
                 let withhold = flaws.joiner_withholds_accept && home == "N4";
                 let h = w.nodes.get_mut(&home).unwrap();
+                h.delivered.insert((msg.clone(), addr.clone()));
                 if !lost {
                     let times = if flaws.file_twice { 2 } else { 1 };
                     for _ in 0..times {
@@ -314,6 +828,39 @@ impl StandIn {
                             c.waiting.push(msg.clone());
                         }
                     }
+                }
+                // The relay keeps this Envelope's acceptance, which holds an
+                // item for each of the message's recipients at `home`.
+                if let Some(r) = &relay
+                    && !w.nodes[r]
+                        .relayed
+                        .iter()
+                        .any(|x| x.msg.as_ref() == Some(&msg))
+                {
+                    let items: Vec<Vec<u8>> = draft
+                        .to
+                        .iter()
+                        .chain(&draft.cc)
+                        .chain(&draft.bcc)
+                        .filter_map(|a| w.user_of_addr(a))
+                        .filter(|(_, h, _)| *h == home)
+                        .map(|(u, _, _)| mailbox_id(&u))
+                        .collect();
+                    let bytes = receipt_envelope(&msg, &items, flaws);
+                    w.nodes.get_mut(r).unwrap().relayed.push(StoredReceipt {
+                        msg: Some(msg.clone()),
+                        bytes,
+                    });
+                }
+                // An armed node loses the acceptance after signing custody;
+                // the origin re-sends the Envelope on a later step.
+                if w.lose_armed.remove(&(name.to_string(), msg.clone())) {
+                    w.nodes
+                        .get_mut(name)
+                        .unwrap()
+                        .acceptances_dropped
+                        .push(msg.clone());
+                    continue;
                 }
                 if !withhold {
                     w.receipt_to_sender(
@@ -425,47 +972,84 @@ impl StandIn {
                 .clone();
             let flaws = w.flaws;
             let me = spec.address.as_str();
-            if draft.junk_wrap_for.as_deref() == Some(me) {
+            let key = (msg.clone(), me.to_string());
+            if draft.junk_wrap_for.as_deref() == Some(me)
+                || draft.mislabel_mek_for.as_deref() == Some(me)
+            {
                 // K1 does not open: rejected before delivery.
                 w.receipt_to_sender(&msg, rejection(me, device, 2, flaws));
                 continue;
             }
-            let junk_k2 = draft.junk_k2_for.as_deref() == Some(me);
-            // The device pulling its copy is the release: the armed node
-            // hands this device a wrong K2.
+            // From here on the device signs a DeliveryReceipt and is released
+            // K2, under its current certificate.
+            let generation = w.cert_gen.get(device).copied().unwrap_or(0);
+            w.delivered_gen
+                .insert((msg.clone(), device.to_string()), generation);
+            let junk_k2 = draft.junk_k2_for.as_deref() == Some(me)
+                || draft.junk_k2_uncommitted_for.as_deref() == Some(me)
+                || w.swapped_k2.contains(&key)
+                || w.swapped_list.contains(&key);
+            // The device pulling its copy is the release: an armed node hands
+            // this device a wrong K2, or a wrong grant with a second receipt.
             let wrong_k2 =
                 w.wrong_release_armed
                     .contains(&(home.clone(), msg.clone(), me.to_string()));
             if wrong_k2 {
-                w.wrong_released.insert((msg.clone(), me.to_string()));
+                w.wrong_released.insert(key.clone());
             }
-            if junk_k2 || wrong_k2 {
-                // Delivered and released, but the key does not work.
+            let two = w
+                .two_releases_armed
+                .contains(&(home.clone(), msg.clone(), me.to_string()));
+            if two {
+                w.two_released.insert(key.clone());
+            }
+            let undecodable = flaws.not_stream_safe && not_stream_safe(&draft.subject);
+            let code = if wrong_k2 || two {
+                Some(4)
+            } else if junk_k2 {
+                Some(5)
+            } else if undecodable {
+                Some(7)
+            } else {
+                None
+            };
+            if let Some(code) = code {
+                // Delivered and released, but it does not open.
                 for kind in [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt] {
                     w.receipt_to_sender(&msg, receipt(kind, Some(me), Some(device)));
                 }
-                let code = if wrong_k2 { 4 } else { 5 };
                 w.receipt_to_sender(&msg, rejection(me, device, code, flaws));
                 continue;
             }
-            let forged = w.flaws.forged_signature;
+            let forged = draft.forge_from.is_some();
+            let trusted = forged && flaws.forged_from_trusted;
+            let bad_signature = w.flaws.forged_signature;
             w.clients.get_mut(device).unwrap().inbox.push(Received {
                 msg: msg.clone(),
-                from: sender_addr,
+                from: if trusted {
+                    draft.forge_from.clone().unwrap_or_default()
+                } else {
+                    sender_addr
+                },
                 visible_recipients: draft.to.iter().chain(&draft.cc).cloned().collect(),
-                subject: draft.subject.clone(),
+                subject: stream_safe(&draft.subject, flaws),
                 body: draft.body.clone(),
                 attachments: draft.attachments.clone(),
                 decrypted: true,
                 key_commit_ok: true,
-                signature_ok: !forged,
+                signature_ok: !bad_signature,
                 chain_ok: true,
+                unverified: (forged && !trusted).then_some(8),
             });
             if flaws.second_device_silent && device == "A1b" {
                 continue;
             }
             for kind in [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt] {
                 w.receipt_to_sender(&msg, receipt(kind, Some(&spec.address), Some(device)));
+            }
+            if forged && !trusted {
+                // §11.4 step 7: unverified, and rejected with code 8.
+                w.receipt_to_sender(&msg, rejection(me, device, 8, flaws));
             }
         }
         // Collect receipts due to us.
@@ -487,8 +1071,10 @@ impl Admin for StandIn {
                 u.name.clone(),
                 format!("{}@{}", u.name, u.home.to_lowercase()),
             );
+            f.mailbox_ids.insert(u.name.clone(), mailbox_id(&u.name));
             for d in &u.devices {
                 f.devices.insert(d.clone(), d.as_bytes().to_vec());
+                f.device_kids.insert(d.clone(), device_kid(d));
             }
         }
         for v in &plan.rogues {
@@ -574,8 +1160,12 @@ impl NodeImpl for StandIn {
                 mesh_offset_ms: mesh_offset,
                 refusals: n.refusals.clone(),
                 busy_answers: n.busy,
+                hosts_blocked: n.hosts_blocked,
                 first_contact: n.first_contact.clone(),
                 crash_point_reached: n.crash_point_reached,
+                relayed_receipts: n.relayed.clone(),
+                acceptances_dropped: n.acceptances_dropped.clone(),
+                acceptances_resent: n.acceptances_resent.clone(),
             })
         })
     }
@@ -592,6 +1182,32 @@ impl NodeImpl for StandIn {
     fn arm_wrong_release(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
         self.w()
             .wrong_release_armed
+            .insert((spec.name.clone(), msg.clone(), mailbox.to_string()));
+        Ok(())
+    }
+
+    fn arm_swap_k2(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        self.w()
+            .swap_k2_armed
+            .insert((spec.name.clone(), msg.clone(), mailbox.to_string()));
+        Ok(())
+    }
+
+    fn arm_two_releases(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        self.w()
+            .two_releases_armed
+            .insert((spec.name.clone(), msg.clone(), mailbox.to_string()));
+        Ok(())
+    }
+
+    fn arm_lose_acceptance(&self, spec: &NodeSpec, msg: &MsgId) -> Result<(), Error> {
+        self.w().lose_armed.insert((spec.name.clone(), msg.clone()));
+        Ok(())
+    }
+
+    fn arm_swap_list(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        self.w()
+            .swap_list_armed
             .insert((spec.name.clone(), msg.clone(), mailbox.to_string()));
         Ok(())
     }
@@ -666,21 +1282,82 @@ impl ClientImpl for StandIn {
         })
     }
 
-    fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>> {
+    fn send_false_code4(&self, spec: &ClientSpec, msg: &MsgId) -> BoxFut<'_, Result<(), Error>> {
+        let (device, addr, msg) = (spec.name.clone(), spec.address.clone(), msg.clone());
+        Box::pin(async move {
+            let mut w = self.w();
+            if !w.clients[&device].inbox.iter().any(|r| r.msg == msg) {
+                return Err("no such message".into());
+            }
+            let r = rejection(&addr, &device, 4, w.flaws);
+            w.false_code4.insert((msg.clone(), addr));
+            w.receipt_to_sender(&msg, r);
+            Ok(())
+        })
+    }
+
+    fn send_foreign_release(
+        &self,
+        spec: &ClientSpec,
+        msg: &MsgId,
+        other: &MsgId,
+    ) -> BoxFut<'_, Result<(), Error>> {
+        let (device, addr) = (spec.name.clone(), spec.address.clone());
+        let (msg, other) = (msg.clone(), other.clone());
+        Box::pin(async move {
+            let mut w = self.w();
+            let inbox = &w.clients[&device].inbox;
+            if !(inbox.iter().any(|r| r.msg == msg) && inbox.iter().any(|r| r.msg == other)) {
+                return Err("no such messages".into());
+            }
+            let r = rejection(&addr, &device, 4, w.flaws);
+            w.foreign_release.insert((msg.clone(), addr));
+            w.receipt_to_sender(&msg, r);
+            Ok(())
+        })
+    }
+
+    fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
         let device = spec.name.clone();
+        Box::pin(async move {
+            *self.w().cert_gen.entry(device).or_default() += 1;
+            Ok(())
+        })
+    }
+
+    fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>> {
+        let (device, user) = (spec.name.clone(), spec.user.clone());
         Box::pin(async move {
             let w = self.w();
             let c = w.clients.get(&device).ok_or("not started")?;
-            Ok(ClientView {
-                inbox: c.inbox.clone(),
-                sent: c
-                    .sent
-                    .iter()
-                    .map(|(m, r)| Sent {
+            // Its own outbox records, and the Sent copies its user's other
+            // devices' mail left in the mailbox log.
+            let mut sent = Vec::new();
+            for (dev, cs) in &w.clients {
+                if cs.spec.as_ref().is_none_or(|s| s.user != user) {
+                    continue;
+                }
+                let own = *dev == device;
+                for (m, r) in &cs.sent {
+                    let swapped = w.swapped_list.iter().any(|(sm, _)| sm == m);
+                    // The sealing device rebuilds the Envelopes; another
+                    // checks key 9 against the Submit (unless flawed).
+                    let warns = swapped && (own || !w.flaws.other_device_trusts_key9);
+                    sent.push(Sent {
                         msg: m.clone(),
                         receipts: r.clone(),
-                    })
-                    .collect(),
+                        rebuilt_envelopes: if w.flaws.envelopes_not_rebuilt {
+                            0
+                        } else {
+                            w.envelopes_of(m)
+                        },
+                        server_changed: warns,
+                    });
+                }
+            }
+            Ok(ClientView {
+                inbox: c.inbox.clone(),
+                sent,
             })
         })
     }
@@ -693,8 +1370,20 @@ impl ClientImpl for StandIn {
     ) -> BoxFut<'_, Result<Vec<u8>, Error>> {
         let (device, msg, recipient) = (spec.name.clone(), msg.clone(), recipient.to_string());
         Box::pin(async move {
-            let w = self.w();
-            let rs = w.clients[&device]
+            let mut w = self.w();
+            let (sealer, draft) = w.drafts.get(&msg).cloned().ok_or("no such message")?;
+            if w.clients
+                .get(&device)
+                .and_then(|c| c.spec.as_ref())
+                .map(|s| s.user.clone())
+                != w.clients
+                    .get(&sealer)
+                    .and_then(|c| c.spec.as_ref())
+                    .map(|s| s.user.clone())
+            {
+                return Err("not this user's message".into());
+            }
+            let rs = w.clients[&sealer]
                 .sent
                 .get(&msg)
                 .cloned()
@@ -706,82 +1395,123 @@ impl ClientImpl for StandIn {
                         && (status.is_none() || r.status == status)
                 })
             };
-            // The stand-in's verdict, worked out here and carried in the
-            // bundle: which cheat, if any, this message and recipient saw.
             let flaws = w.flaws;
-            let draft = &w.drafts[&msg].1;
             let key = (msg.clone(), recipient.clone());
-            let junk_wrap = draft.junk_wrap_for.as_deref() == Some(recipient.as_str());
-            let sender_cheated =
-                junk_wrap || draft.junk_k2_for.as_deref() == Some(recipient.as_str());
-            let node_cheated = w.wrong_released.contains(&key);
-            let device_lied = w.false_rejected.contains(&key);
-            let displayed = has(ReceiptKind::ReadReceipt, Some(1));
-            let rejected = has(ReceiptKind::ReadReceipt, Some(3));
-            let mut could_open = !sender_cheated && !node_cheated;
-            let mut refuted = rejected && could_open;
-            let mut blames = match (sender_cheated, node_cheated) {
-                (true, _) => 1,
-                (_, true) => 2,
-                _ => 0,
+            let me = Some(recipient.as_str());
+            let junk_wrap = draft.junk_wrap_for.as_deref() == me;
+            let mislabelled = draft.mislabel_mek_for.as_deref() == me;
+            let junk_k2 = draft.junk_k2_for.as_deref() == me
+                || draft.junk_k2_uncommitted_for.as_deref() == me;
+            let swapped_k2 = w.swapped_k2.contains(&key);
+            let swapped_list = w.swapped_list.contains(&key);
+            let any_swapped = w.swapped_list.iter().any(|(m, _)| *m == msg);
+            let wrong = w.wrong_released.contains(&key);
+            let two = w.two_released.contains(&key);
+            let devices = w
+                .user_of_addr(&recipient)
+                .map(|(_, _, d)| d)
+                .unwrap_or_default();
+            let older_cert = devices.iter().any(|d| {
+                w.delivered_gen
+                    .get(&(msg.clone(), d.clone()))
+                    .is_some_and(|g| *g < w.cert_gen.get(d).copied().unwrap_or(0))
+            });
+            let delivered = has(ReceiptKind::DeliveryReceipt, None);
+            let file_releases = if !delivered {
+                Vec::new()
+            } else if wrong {
+                vec![Rel {
+                    this_delivery: true,
+                    grant: 1,
+                }]
+            } else {
+                vec![GOOD]
             };
-            if flaws.verifier_blames_wrong && blames != 0 {
-                blames = 3 - blames;
-            }
-            if device_lied && flaws.verifier_trusts_false_rejection {
-                (could_open, refuted, blames) = (false, false, 1);
-            }
-            if junk_wrap && flaws.junk_wrap_openable {
-                could_open = true;
-            }
-            let flags = [
-                1,
-                u8::from(
-                    has(ReceiptKind::AcceptReceipt, None)
-                        && has(ReceiptKind::DeliveryReceipt, None),
-                ),
-                u8::from(could_open),
-                u8::from(displayed),
-                u8::from(displayed && !flaws.read_time_unattested),
-                u8::from(rejected),
-                u8::from(refuted),
-                if rejected { blames } else { 0 },
-            ];
-            Ok(flags.to_vec())
+            // The device's status-3 receipt, as it reached the sender.
+            let code = rs
+                .iter()
+                .find(|r| {
+                    r.kind == ReceiptKind::ReadReceipt
+                        && r.recipient.as_deref() == me
+                        && r.status == Some(3)
+                })
+                .and_then(|r| r.code);
+            let rejection = code.map(|code| {
+                let before = junk_wrap || mislabelled;
+                let releases = if before {
+                    Vec::new()
+                } else if w.foreign_release.contains(&key) {
+                    vec![Rel {
+                        this_delivery: false,
+                        grant: 2,
+                    }]
+                } else if (wrong && !w.false_code4.contains(&key)) || two {
+                    if flaws.device_embeds_no_release {
+                        Vec::new()
+                    } else {
+                        vec![Rel {
+                            this_delivery: true,
+                            grant: 1,
+                        }]
+                    }
+                } else {
+                    vec![GOOD]
+                };
+                Rej {
+                    code,
+                    delivery: !before,
+                    releases,
+                }
+            });
+            // Key 9: the sealing device's own list hashes, or, on another
+            // device, the Sent copy's key 9 once checked against the Submit.
+            let sealing = device == sealer;
+            let key9 = if sealing {
+                Some((true, !any_swapped))
+            } else if !any_swapped {
+                Some((true, true))
+            } else if flaws.other_device_trusts_key9 {
+                Some((false, true))
+            } else {
+                None
+            };
+            let all = w.envelopes_of(&msg);
+            let f = Facts {
+                accepted: has(ReceiptKind::AcceptReceipt, None),
+                delivery_receipt: delivered,
+                displayed: has(ReceiptKind::ReadReceipt, Some(1)),
+                attested: !flaws.read_time_unattested,
+                reseal_ok: !(junk_wrap || mislabelled || junk_k2 || swapped_k2 || swapped_list),
+                mislabelled,
+                // A swapped list carries the server's `wraps`, which the
+                // sender's committed hashes do not give.
+                key10: (!flaws.no_committed_wraps).then_some((!swapped_list, !swapped_k2)),
+                key9,
+                envelopes: if flaws.envelopes_not_rebuilt { 1 } else { all },
+                every_envelope: !flaws.envelopes_not_rebuilt,
+                envelopes_committed: !any_swapped,
+                file_releases,
+                rejection,
+                forged_from: draft.forge_from.is_some(),
+                older_cert,
+                junk_wrap,
+                device_lied_code5: w.false_rejected.contains(&key),
+            };
+            w.bundles.push(f);
+            Ok((w.bundles.len() as u64 - 1).to_be_bytes().to_vec())
         })
     }
 }
 
 impl EvidenceVerifier for StandIn {
     fn verify(&self, bundle: &[u8]) -> Result<Verdict, Error> {
-        let [
-            valid,
-            delivered,
-            could_open,
-            displayed,
-            attested,
-            rejected,
-            refuted,
-            blames,
-        ] = bundle
-        else {
-            return Err("bad bundle".into());
-        };
-        Ok(Verdict {
-            valid: *valid == 1,
-            delivered: *delivered == 1,
-            could_open: *could_open == 1,
-            displayed: *displayed == 1,
-            read_time_attested: *attested == 1,
-            rejected: *rejected == 1,
-            refuted: *refuted == 1,
-            blames: match blames {
-                1 => Some(Party::Sender),
-                2 => Some(Party::HomeNode),
-                3 => Some(Party::Dispute),
-                _ => None,
-            },
-        })
+        let i = <[u8; 8]>::try_from(bundle).map_err(|_| "bad bundle")?;
+        let w = self.w();
+        let f = w
+            .bundles
+            .get(u64::from_be_bytes(i) as usize)
+            .ok_or("bad bundle")?;
+        Ok(weigh(f, w.flaws))
     }
 }
 
@@ -814,15 +1544,43 @@ impl RogueImpl for StandIn {
                     continue;
                 }
                 let mut w = me.w();
-                let accepted = w.flaws.rogue_gets_data;
-                if !accepted && let Some(n) = w.nodes.get_mut(t) {
-                    n.refusals.push(Refusal { code: 0x10 });
+                let flaws = w.flaws;
+                let revoked = spec.variant == RogueVariant::RevokedViaJoiner;
+                // N4 holds rogue (e)'s revocation with the certificates that
+                // resolve its signer, and applies it before judging.
+                let accepted =
+                    flaws.rogue_gets_data || (revoked && flaws.joiner_admits_revoked && t == "N4");
+                let code = if revoked && !flaws.revoked_refused_as_unknown {
+                    0x11
+                } else {
+                    0x10
+                };
+                // A rogue redials on each refusal, as a real one would.
+                for _ in 0..ROGUE_DIALS {
+                    let mut close = (!accepted).then_some(code);
+                    if !accepted && let Some(n) = w.nodes.get_mut(t) {
+                        if n.hosts_blocked > 0 {
+                            close = None; // dropped without reply
+                        } else {
+                            n.refusals.push(Refusal { code });
+                            n.host_refusals += 1;
+                            let bound = if flaws.default_host_bound {
+                                20
+                            } else {
+                                n.spec.as_ref().map_or(20, |s| s.refusal_host_limit)
+                            };
+                            if n.host_refusals > bound {
+                                n.hosts_blocked += 1;
+                            }
+                        }
+                    }
+                    report.sessions.push(RogueSession {
+                        target: t.clone(),
+                        close_code: close,
+                        app_bytes: if accepted { 100 } else { 0 },
+                        auth_accepted: accepted,
+                    });
                 }
-                report.sessions.push(RogueSession {
-                    target: t.clone(),
-                    close_code: (!accepted).then_some(0x10),
-                    app_bytes: if accepted { 100 } else { 0 },
-                });
             }
             report.finished = true;
             me.w().rogues.insert(spec.name.clone(), report);
@@ -881,7 +1639,7 @@ async fn nothing_built_scores_all_not_built() {
     assert_eq!(
         board.line(),
         format!(
-            "acceptance: 0 of 22 pass, 0 fail, 22 not built (mode smoke, seed {})",
+            "acceptance: 0 of 34 pass, 0 fail, 34 not built (mode smoke, seed {})",
             board.seed
         )
     );
@@ -940,7 +1698,16 @@ fn cases() -> Vec<Case> {
                 file_twice: true,
                 ..f()
             },
-            fails: &[MailDelivered, CrashSafe, ClockSkew, DiskFull, JoinerMail],
+            fails: &[
+                MailDelivered,
+                CrashSafe,
+                ClockSkew,
+                DiskFull,
+                JunkK2Refused,
+                MislabelledMekBlamed,
+                LostAcceptanceResent,
+                JoinerMail,
+            ],
         },
         Case {
             name: "lost",
@@ -965,7 +1732,12 @@ fn cases() -> Vec<Case> {
                 no_read_receipts: true,
                 ..f()
             },
-            fails: &[ReadReceipts, EvidenceVerifies, JoinerMail],
+            fails: &[
+                ReadReceipts,
+                EvidenceVerifies,
+                EvidenceAfterRenewal,
+                JoinerMail,
+            ],
         },
         Case {
             name: "no-submission-receipt",
@@ -1091,6 +1863,13 @@ fn cases() -> Vec<Case> {
                 JunkK2Refused,
                 WrongReleaseBlamed,
                 FalseRejectionRefuted,
+                MislabelledMekBlamed,
+                SwappedK2Blamed,
+                TwoReleasesBlamed,
+                ForgedFromUnverified,
+                FalseCode4Disputed,
+                ForeignReleaseNotCounted,
+                ListSwapBlamed,
             ],
         },
         Case {
@@ -1099,7 +1878,15 @@ fn cases() -> Vec<Case> {
                 verifier_blames_wrong: true,
                 ..f()
             },
-            fails: &[JunkWrapRefused, JunkK2Refused, WrongReleaseBlamed],
+            fails: &[
+                JunkWrapRefused,
+                JunkK2Refused,
+                WrongReleaseBlamed,
+                MislabelledMekBlamed,
+                SwappedK2Blamed,
+                TwoReleasesBlamed,
+                ForgedFromUnverified,
+            ],
         },
         Case {
             name: "trusts-liar",
@@ -1115,16 +1902,16 @@ fn cases() -> Vec<Case> {
                 read_time_unattested: true,
                 ..f()
             },
-            fails: &[EvidenceVerifies],
+            fails: &[EvidenceVerifies, EvidenceAfterRenewal],
         },
         Case {
-            // joiner_mail runs only after joiner_joins passes.
+            // joiner_mail and rogue (e) run only after joiner_joins passes.
             name: "joiner-via-kit",
             flaws: Flaws {
                 joiner_via_kit: true,
                 ..f()
             },
-            fails: &[JoinerJoins, JoinerMail],
+            fails: &[JoinerJoins, JoinerMail, RogueRevokedViaJoiner],
         },
         Case {
             name: "joiner-withholds-accept",
@@ -1145,6 +1932,7 @@ fn cases() -> Vec<Case> {
                 RogueUncertifiedOperator,
                 RogueStolenKit,
                 RogueStolenKitAndKey,
+                RogueRevokedViaJoiner,
             ],
         },
         Case {
@@ -1154,6 +1942,217 @@ fn cases() -> Vec<Case> {
                 ..f()
             },
             fails: &[RogueNoCert, RogueUncertifiedOperator, RogueStolenKit],
+        },
+        // ---- design v1.3 and v1.4 ---------------------------------------
+        Case {
+            // The list swap's file then lacks the Envelopes the origin check
+            // falls back on.
+            name: "envelopes-not-rebuilt",
+            flaws: Flaws {
+                envelopes_not_rebuilt: true,
+                ..f()
+            },
+            fails: &[EvidenceVerifies, EvidenceAfterRenewal, ListSwapBlamed],
+        },
+        Case {
+            // Without key 10 no commitment check: the step-4 line and the
+            // cases that need it pass fail, and the swapped K2 points to the
+            // sender (the model's "node swap, sender omits key 10").
+            name: "no-committed-wraps",
+            flaws: Flaws {
+                no_committed_wraps: true,
+                ..f()
+            },
+            fails: &[
+                EvidenceVerifies,
+                EvidenceAfterRenewal,
+                JunkWrapRefused,
+                JunkK2Refused,
+                MislabelledMekBlamed,
+                SwappedK2Blamed,
+                ForgedFromUnverified,
+            ],
+        },
+        Case {
+            name: "cheat-sender-commits-honest-hash",
+            flaws: Flaws {
+                cheat_sender_commits_honest_hash: true,
+                ..f()
+            },
+            fails: &[JunkK2Refused, MislabelledMekBlamed],
+        },
+        Case {
+            name: "dest-skips-commitment-check",
+            flaws: Flaws {
+                dest_skips_commitment_check: true,
+                ..f()
+            },
+            fails: &[UncommittedJunkK2Bounced],
+        },
+        Case {
+            name: "reseals-to-any-bundle",
+            flaws: Flaws {
+                verifier_reseals_to_any_bundle: true,
+                ..f()
+            },
+            fails: &[MislabelledMekBlamed],
+        },
+        Case {
+            name: "uncommitted-blamed-on-sender",
+            flaws: Flaws {
+                uncommitted_blamed_on_sender: true,
+                ..f()
+            },
+            fails: &[SwappedK2Blamed],
+        },
+        Case {
+            name: "device-embeds-no-release",
+            flaws: Flaws {
+                device_embeds_no_release: true,
+                ..f()
+            },
+            fails: &[WrongReleaseBlamed, TwoReleasesBlamed],
+        },
+        Case {
+            name: "forged-from-trusted",
+            flaws: Flaws {
+                forged_from_trusted: true,
+                ..f()
+            },
+            fails: &[ForgedFromUnverified],
+        },
+        Case {
+            name: "dispute-voids-delivery",
+            flaws: Flaws {
+                dispute_voids_delivery: true,
+                ..f()
+            },
+            fails: &[FalseCode4Disputed],
+        },
+        Case {
+            name: "refutes-false-code4",
+            flaws: Flaws {
+                verifier_refutes_false_code4: true,
+                ..f()
+            },
+            fails: &[FalseCode4Disputed],
+        },
+        Case {
+            name: "counts-foreign-release",
+            flaws: Flaws {
+                verifier_counts_foreign_release: true,
+                ..f()
+            },
+            fails: &[ForeignReleaseNotCounted],
+        },
+        Case {
+            name: "other-device-trusts-key9",
+            flaws: Flaws {
+                other_device_trusts_key9: true,
+                ..f()
+            },
+            fails: &[ListSwapBlamed],
+        },
+        Case {
+            name: "no-envelope-fallback",
+            flaws: Flaws {
+                verifier_no_envelope_fallback: true,
+                ..f()
+            },
+            fails: &[ListSwapBlamed],
+        },
+        Case {
+            name: "relay-swallows-resend",
+            flaws: Flaws {
+                relay_swallows_resend: true,
+                ..f()
+            },
+            fails: &[LostAcceptanceResent],
+        },
+        Case {
+            name: "receipts-in-clear",
+            flaws: Flaws {
+                receipts_in_clear: true,
+                ..f()
+            },
+            fails: &[ReceiptsSealed],
+        },
+        Case {
+            name: "later-receipts-in-clear",
+            flaws: Flaws {
+                later_receipts_in_clear: true,
+                ..f()
+            },
+            fails: &[ReceiptsSealed],
+        },
+        Case {
+            name: "receipts-unpadded",
+            flaws: Flaws {
+                receipts_unpadded: true,
+                ..f()
+            },
+            fails: &[ReceiptsSealed],
+        },
+        Case {
+            name: "newest-cert-only",
+            flaws: Flaws {
+                verifier_newest_cert_only: true,
+                ..f()
+            },
+            fails: &[EvidenceAfterRenewal],
+        },
+        Case {
+            // The stream-safe message, b2 to a1, never shows: rejected with
+            // code 7 after delivery, so it is neither displayed nor clean.
+            name: "not-stream-safe",
+            flaws: Flaws {
+                not_stream_safe: true,
+                ..f()
+            },
+            fails: &[
+                MailDelivered,
+                EndToEndEncrypted,
+                SenderSignatures,
+                ReadReceipts,
+                EvidenceVerifies,
+                CrashSafe,
+                DiskFull,
+            ],
+        },
+        Case {
+            name: "stream-safe-text-altered",
+            flaws: Flaws {
+                stream_safe_text_altered: true,
+                ..f()
+            },
+            fails: &[EndToEndEncrypted],
+        },
+        Case {
+            name: "joiner-admits-revoked",
+            flaws: Flaws {
+                joiner_admits_revoked: true,
+                ..f()
+            },
+            fails: &[RogueRevokedViaJoiner],
+        },
+        Case {
+            // Six refused dials per rogue and node: the 21st refusal, in
+            // rogue (d)'s turn, blocks the shared host; (e) is then dropped
+            // without reply.
+            name: "default-host-bound",
+            flaws: Flaws {
+                default_host_bound: true,
+                ..f()
+            },
+            fails: &[RogueStolenKitAndKey, RogueRevokedViaJoiner],
+        },
+        Case {
+            name: "revoked-refused-as-unknown",
+            flaws: Flaws {
+                revoked_refused_as_unknown: true,
+                ..f()
+            },
+            fails: &[RogueRevokedViaJoiner],
         },
     ]
 }
@@ -1216,4 +2215,301 @@ async fn each_flaw_fails_exactly_its_own_checks() {
         failed.len(),
         failed.join("\n")
     );
+}
+
+/// The stand-in's verifier gives the verdicts of the design's verdict model
+/// (design/protocol-v1.4-verdict-model.py, run under the v1.4 rules) for
+/// every evidence case the run uses, so the expectations the run checks are
+/// the design's, not the stand-in's.
+#[test]
+fn the_stand_in_verifier_gives_the_models_verdicts() {
+    let bad = Rel {
+        this_delivery: true,
+        grant: 1,
+    };
+    let foreign = Rel {
+        this_delivery: false,
+        grant: 2,
+    };
+    let honest = Facts {
+        accepted: true,
+        delivery_receipt: true,
+        reseal_ok: true,
+        key10: Some((true, true)),
+        key9: Some((true, true)),
+        envelopes: 2,
+        every_envelope: true,
+        envelopes_committed: true,
+        file_releases: vec![GOOD],
+        ..Facts::default()
+    };
+    let rej = |code: u8, delivery: bool, releases: Vec<Rel>| {
+        Some(Rej {
+            code,
+            delivery,
+            releases,
+        })
+    };
+    // (model case, facts, could open, delivered, blames, refuted).
+    type ModelCase = (&'static str, Facts, bool, bool, Option<Party>, bool);
+    let cases: Vec<ModelCase> = vec![
+        ("honest message", honest.clone(), true, true, None, false),
+        (
+            "junk wrap (code 2)",
+            Facts {
+                reseal_ok: false,
+                file_releases: vec![],
+                rejection: rej(2, false, vec![]),
+                ..honest.clone()
+            },
+            false,
+            false,
+            Some(Party::Sender),
+            false,
+        ),
+        (
+            "junk K2, commitment covers junk (code 5)",
+            Facts {
+                reseal_ok: false,
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::Sender),
+            false,
+        ),
+        (
+            "wrong release (code 4)",
+            Facts {
+                file_releases: vec![bad],
+                rejection: rej(4, true, vec![bad]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::HomeNode),
+            false,
+        ),
+        (
+            "false code 5",
+            Facts {
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            true,
+            true,
+            None,
+            true,
+        ),
+        (
+            "mislabelled MEK",
+            Facts {
+                reseal_ok: false,
+                mislabelled: true,
+                file_releases: vec![],
+                rejection: rej(2, false, vec![]),
+                ..honest.clone()
+            },
+            false,
+            false,
+            Some(Party::Sender),
+            false,
+        ),
+        (
+            "node swaps K2 at filing (code 5)",
+            Facts {
+                reseal_ok: false,
+                key10: Some((true, false)),
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::HomeNode),
+            false,
+        ),
+        (
+            "node swap, sender omits key 10",
+            Facts {
+                reseal_ok: false,
+                key10: None,
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::Sender),
+            false,
+        ),
+        (
+            "good receipt to origin, bad grant + R2 to device",
+            Facts {
+                rejection: rej(4, true, vec![bad]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::HomeNode),
+            false,
+        ),
+        (
+            "false code 4 with a correct receipt",
+            Facts {
+                rejection: rej(4, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::Dispute),
+            false,
+        ),
+        (
+            "origin swaps the sealed list",
+            Facts {
+                reseal_ok: false,
+                key10: Some((false, true)),
+                key9: Some((true, false)),
+                envelopes_committed: false,
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::SenderServer),
+            false,
+        ),
+        (
+            "origin swap, key 9 and an Envelope missing",
+            Facts {
+                reseal_ok: false,
+                key10: Some((false, true)),
+                key9: None,
+                every_envelope: false,
+                envelopes: 1,
+                envelopes_committed: false,
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::Sender),
+            false,
+        ),
+        (
+            "F5 origin swap, matching key 9, other device exports",
+            Facts {
+                reseal_ok: false,
+                key10: Some((false, true)),
+                key9: None,
+                envelopes_committed: false,
+                rejection: rej(5, true, vec![GOOD]),
+                ..honest.clone()
+            },
+            false,
+            true,
+            Some(Party::SenderServer),
+            false,
+        ),
+        (
+            "F5 honest origin, junk wrap, key 9 left out",
+            Facts {
+                reseal_ok: false,
+                key9: None,
+                file_releases: vec![],
+                rejection: rej(2, false, vec![]),
+                ..honest.clone()
+            },
+            false,
+            false,
+            Some(Party::Sender),
+            false,
+        ),
+        (
+            "F6 code 4 embedding another delivery's receipt",
+            Facts {
+                rejection: rej(4, true, vec![foreign]),
+                ..honest.clone()
+            },
+            true,
+            true,
+            None,
+            false,
+        ),
+    ];
+    for (name, facts, could, delivered, blames, refuted) in cases {
+        let v = weigh(&facts, Flaws::default());
+        assert_eq!(
+            (v.could_open, v.delivered, v.blames, v.refuted),
+            (could, delivered, blames, refuted),
+            "{name}: {v:?}"
+        );
+    }
+    // The flags the run reads.
+    let swap = Facts {
+        reseal_ok: false,
+        key10: Some((true, false)),
+        rejection: rej(5, true, vec![GOOD]),
+        ..honest.clone()
+    };
+    assert_eq!(
+        weigh(&swap, Flaws::default()).commitment_check,
+        CheckResult::Failed
+    );
+    // The origin's own `wraps`: the sender's key 10 does not give it, so
+    // no commitment check (the model's F5 case).
+    let f5 = Facts {
+        reseal_ok: false,
+        key10: Some((false, true)),
+        key9: None,
+        envelopes_committed: false,
+        rejection: rej(5, true, vec![GOOD]),
+        ..honest.clone()
+    };
+    let v = weigh(&f5, Flaws::default());
+    assert_eq!(
+        (v.origin_check, v.commitment_check),
+        (CheckResult::Failed, CheckResult::NotMade)
+    );
+    let two = Facts {
+        rejection: rej(4, true, vec![bad]),
+        ..honest.clone()
+    };
+    assert!(weigh(&two, Flaws::default()).two_releases);
+    let f6 = Facts {
+        rejection: rej(4, true, vec![foreign]),
+        ..honest.clone()
+    };
+    let v = weigh(&f6, Flaws::default());
+    assert!(v.malformed_rejection && !v.rejected);
+    let h = weigh(&honest, Flaws::default());
+    assert_eq!(
+        (
+            h.origin_check,
+            h.commitment_check,
+            h.list_hashes,
+            h.committed_wraps
+        ),
+        (CheckResult::Passed, CheckResult::Passed, true, true)
+    );
+}
+
+/// The stand-in pads as design v1.4 says: one to three acceptance items fill
+/// the same 1280-byte floor, as the model's size check finds.
+#[test]
+fn the_stand_in_pads_receipts_like_the_model() {
+    let id = |n: u8| vec![n; 16];
+    let sizes: BTreeSet<usize> = (1..=3)
+        .map(|n| {
+            receipt_envelope(
+                &MsgId(vec![9]),
+                &(0..n).map(id).collect::<Vec<_>>(),
+                Flaws::default(),
+            )
+            .len()
+        })
+        .collect();
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    assert_eq!(padme(1201), 1216);
+    assert_eq!(padme(1801), 1856);
 }

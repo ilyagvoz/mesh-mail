@@ -1,7 +1,7 @@
 //! The acceptance run of design §19.3, phase by phase, scoring each check.
 //!
 //! Phases: genesis, mail under faults, heal and verify, the cheating cases,
-//! joiner, rogues. A
+//! a relayed acceptance, joiner, rogues. A
 //! phase runs only if the parts its checks need are built; a check whose
 //! parts are missing stays "not built", and one whose prerequisite check
 //! failed fails too, without running.
@@ -79,6 +79,15 @@ impl Mode {
         }
     }
 
+    /// How long to let the mesh settle before checking that something did
+    /// not happen: long enough for a stray filing or receipt to land.
+    pub fn settle(self) -> Duration {
+        match self {
+            Self::Smoke => Duration::from_secs(1),
+            _ => topology::LONGEST_RTT * 4,
+        }
+    }
+
     /// The longest any one wait may take, if this mode caps waits.
     pub fn wait_cap(self) -> Option<Duration> {
         match self {
@@ -116,6 +125,7 @@ pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
     run.genesis().await;
     run.mail().await;
     run.cheats().await;
+    run.relay().await;
     run.joiner().await;
     run.rogues().await;
     run.mesh.shutdown().await;
@@ -138,6 +148,9 @@ struct ExpMsg {
     sender_device: String,
     sender_addr: String,
     draft: Draft,
+    /// The subject every recipient must see: the draft's, after the
+    /// stream-safe process of design v1.4 row 10.
+    want_subject: String,
     /// Plaintext pieces no node may store: the body's marker line and a
     /// slice of each attachment.
     markers: Vec<Vec<u8>>,
@@ -159,6 +172,13 @@ impl ExpMsg {
         self.rcpts.iter().filter(|r| !r.junk)
     }
 
+    /// How many Envelopes its Submission makes: one per destination node
+    /// (design §11.3 step 6; no list here is large enough to split).
+    fn envelopes(&self) -> u32 {
+        let homes: BTreeSet<&str> = self.rcpts.iter().map(|r| r.home.as_str()).collect();
+        homes.len() as u32
+    }
+
     fn involves_node(&self, node: &str, homes: &BTreeMap<String, String>) -> bool {
         self.rcpts.iter().any(|r| r.home == node)
             || homes.get(&self.sender_addr).is_some_and(|h| h == node)
@@ -168,42 +188,128 @@ impl ExpMsg {
 /// A cheating case of §19.3 step 7, run on its own after the mail phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cheat {
-    /// A sender escrows a junk K2.
+    /// A sender escrows a junk K2, covered by its wrap commitment.
     JunkK2,
+    /// A sender escrows a junk K2 but commits to the honest wrap hash
+    /// (v1.3: Bounce reason 13).
+    UncommittedJunkK2,
     /// A home node releases a wrong K2.
     WrongRelease,
     /// A device sends a false code-5 rejection.
     FalseRejection,
+    /// A sender seals K1 to one MEK and names another (v1.3).
+    MislabelledMek,
+    /// A destination swaps the escrowed K2 when filing (v1.3).
+    SwappedK2,
+    /// A home node gives the origin a correct release and the device a
+    /// wrong grant with a second release (v1.3).
+    TwoReleases,
+    /// A Message names another sender in `from` (v1.3).
+    ForgedFrom,
+    /// A device sends a false code 4 embedding the correct release (v1.4).
+    FalseCode4,
+    /// A device embeds another delivery's release in a code 4 (v1.4).
+    ForeignRelease,
+    /// An origin swaps a sealed list and files a matching key 9 (v1.4).
+    ListSwap,
+}
+
+/// Which node a cheating case arms, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arm {
+    WrongRelease,
+    SwapK2,
+    TwoReleases,
+    SwapList,
 }
 
 impl Cheat {
-    const ALL: [Self; 3] = [Self::JunkK2, Self::WrongRelease, Self::FalseRejection];
+    const ALL: [Self; 11] = [
+        Self::JunkK2,
+        Self::UncommittedJunkK2,
+        Self::WrongRelease,
+        Self::FalseRejection,
+        Self::MislabelledMek,
+        Self::SwappedK2,
+        Self::TwoReleases,
+        Self::ForgedFrom,
+        Self::FalseCode4,
+        Self::ForeignRelease,
+        Self::ListSwap,
+    ];
 
     fn check(self) -> CheckId {
         match self {
             Self::JunkK2 => CheckId::JunkK2Refused,
+            Self::UncommittedJunkK2 => CheckId::UncommittedJunkK2Bounced,
             Self::WrongRelease => CheckId::WrongReleaseBlamed,
             Self::FalseRejection => CheckId::FalseRejectionRefuted,
+            Self::MislabelledMek => CheckId::MislabelledMekBlamed,
+            Self::SwappedK2 => CheckId::SwappedK2Blamed,
+            Self::TwoReleases => CheckId::TwoReleasesBlamed,
+            Self::ForgedFrom => CheckId::ForgedFromUnverified,
+            Self::FalseCode4 => CheckId::FalseCode4Disputed,
+            Self::ForeignRelease => CheckId::ForeignReleaseNotCounted,
+            Self::ListSwap => CheckId::ListSwapBlamed,
         }
     }
 
-    /// (label, sender device, recipient user). Each crosses nodes; the
-    /// wrong release is N1's, for its user a2.
+    /// (label, sender device, recipient user). Each crosses nodes. The
+    /// list swap is sent by user a1, who has a second device to show the
+    /// warning; every recipient has one device.
     fn mail(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::JunkK2 => ("junk K2", "A2", "c2"),
+            Self::UncommittedJunkK2 => ("uncommitted junk K2", "B1", "c2"),
             Self::WrongRelease => ("wrong release", "C1", "a2"),
             Self::FalseRejection => ("false rejection", "A2", "c1"),
+            Self::MislabelledMek => ("mislabelled MEK", "B2", "a2"),
+            Self::SwappedK2 => ("swapped K2", "A2", "b1"),
+            Self::TwoReleases => ("two releases", "C2", "b2"),
+            Self::ForgedFrom => ("forged from", "A2", "c1"),
+            Self::FalseCode4 => ("false code 4", "B1", "c2"),
+            Self::ForeignRelease => ("foreign release", "C1", "b1"),
+            Self::ListSwap => ("swapped list", "A1", "b2"),
         }
     }
 
-    /// The status-3 reason code the recipient device sends.
-    fn code(self) -> u8 {
+    /// The status-3 reason code the recipient device sends; `None` when the
+    /// Envelope is refused and nothing reaches a device.
+    fn code(self) -> Option<u8> {
         match self {
-            Self::JunkK2 | Self::FalseRejection => 5,
-            Self::WrongRelease => 4,
+            Self::UncommittedJunkK2 => None,
+            Self::MislabelledMek => Some(2),
+            Self::WrongRelease | Self::TwoReleases | Self::FalseCode4 | Self::ForeignRelease => {
+                Some(4)
+            }
+            Self::JunkK2 | Self::FalseRejection | Self::SwappedK2 | Self::ListSwap => Some(5),
+            Self::ForgedFrom => Some(8),
         }
     }
+
+    /// The node hook the case arms, if any.
+    fn arm(self) -> Option<Arm> {
+        match self {
+            Self::WrongRelease => Some(Arm::WrongRelease),
+            Self::SwappedK2 => Some(Arm::SwapK2),
+            Self::TwoReleases => Some(Arm::TwoReleases),
+            Self::ListSwap => Some(Arm::SwapList),
+            _ => None,
+        }
+    }
+
+    /// Whether the recipient device lies, once the message shows on it.
+    fn lies(self) -> bool {
+        matches!(
+            self,
+            Self::FalseRejection | Self::FalseCode4 | Self::ForeignRelease
+        )
+    }
+
+    /// The user whose address a forged `from` names: on a third node.
+    const FORGED_AS: &'static str = "b1";
+    /// The sender's second device, which exports the list swap's evidence.
+    const SECOND_DEVICE: &'static str = "A1b";
 }
 
 /// Problems found by one check; reported as a count and the first few.
@@ -249,9 +355,21 @@ struct FaultRecord {
     saw_unsynced: AtomicBool,
     disk_error: Mutex<Option<String>>,
     busy_before: AtomicU64,
+    /// Why the mid-window device renewal failed, if it did.
+    renew_error: Mutex<Option<String>>,
+    renewed: AtomicBool,
 }
 
+/// The device that renews its DeviceCert after the mail phase's mail has
+/// arrived (design v1.4 row 11); one more message reaches it after.
+const RENEWING_DEVICE: &str = "A2";
+const AFTER_RENEWAL: &str = "after A2's renewal";
+
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The per-host refusal bound every node gets (design v1.4 §19.3 step 6):
+/// far above what five rogues and the honest nodes' retries can reach in a
+/// minute, since every peer comes through the loopback relays.
+const REFUSAL_HOST_LIMIT: u32 = 10_000;
 /// N3's clock is a day ahead (§19.3 step 7).
 const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
 /// How far a node's time may be from the truth and still count as right:
@@ -260,6 +378,33 @@ const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
 /// is far outside it.
 const CLOCK_TOLERANCE_MS: i64 = 2 * 3_600_000;
 const POLL: Duration = Duration::from_millis(500);
+/// `min_padded_receipts` (design v1.4 §11.7, §16): the least a sealed
+/// ReceiptEnvelope's items are padded to.
+const MIN_PADDED_RECEIPTS: usize = 1280;
+
+/// The label of the mail phase's stream-safe message (design v1.4 row 10).
+const STREAM_SAFE_LABEL: &str = "stream-safe text";
+/// Its subject as drafted: one base letter and a run of 40 U+0301
+/// COMBINING ACUTE ACCENT, more than the 30 non-starters a stream-safe text
+/// may hold in a row (UAX #15 D4).
+const STREAM_SAFE_DRAFTED: &str = concat!(
+    "stream-safe a",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+);
+/// What every recipient must show (design v1.4 §3.1): U+034F COMBINING
+/// GRAPHEME JOINER inserted after the 30th mark, then NFC, which composes
+/// the letter with the first mark. Checked with Python's unicodedata.
+const STREAM_SAFE_SHOWN: &str = concat!(
+    "stream-safe \u{e1}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    "\u{34f}",
+    "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+);
 
 struct Run {
     sys: System,
@@ -370,6 +515,7 @@ impl Run {
             users,
             rogues: RogueVariant::ALL.to_vec(),
             time_scale: self.time_scale(),
+            two_meks: vec![Cheat::MislabelledMek.mail().2.to_string()],
         }
     }
 
@@ -402,6 +548,7 @@ impl Run {
                 && self.sys.has(Part::Client))
             .then_some(CrashPoint::AfterCommitBeforeReceipt),
             time_scale: self.time_scale(),
+            refusal_host_limit: REFUSAL_HOST_LIMIT,
         };
         let _ = std::fs::create_dir_all(&spec.data_dir);
         let spec = Arc::new(Mutex::new(spec));
@@ -709,7 +856,7 @@ impl Run {
         let plan = self.mail_plan();
         let mut msgs = Vec::new();
         let mut send_error = None;
-        for (at, label, sender_device, draft, rcpts) in plan {
+        for (at, label, sender_device, draft, want_subject, rcpts) in plan {
             tokio::time::sleep_until(started + at).await;
             let spec = self.clients[&sender_device].clone();
             let id = match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
@@ -730,6 +877,7 @@ impl Run {
                 sender_device,
                 sender_addr: spec.address.clone(),
                 draft,
+                want_subject,
                 markers,
                 rcpts,
             });
@@ -769,10 +917,45 @@ impl Run {
 
         // Wait for every copy to show, display each once per recipient, then
         // wait for every receipt.
-        let deadline = healed + bound;
+        let mut deadline = healed + bound;
         let _ = self
             .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
             .await;
+        // Design v1.4 row 11: once the mail has arrived, so every copy to A2
+        // had its first release, A2 renews its DeviceCert; then one more
+        // message reaches it under the new certificate. The evidence of
+        // both must verify.
+        if self.sys.has(Part::DeviceRenewal) {
+            let spec = self.clients[RENEWING_DEVICE].clone();
+            match timeout(INSPECT_TIMEOUT * 3, client.renew_device(&spec)).await {
+                Ok(Ok(())) => {
+                    faults.renewed.store(true, Ordering::Relaxed);
+                    match self
+                        .send_one(AFTER_RENEWAL, "B1", &["a2"], Draft::default())
+                        .await
+                    {
+                        Ok(m) => {
+                            let more = self.bound(heal_bound(std::slice::from_ref(&m)));
+                            deadline = deadline.max(Instant::now() + more);
+                            msgs.push(m);
+                            let _ = self
+                                .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
+                                .await;
+                        }
+                        Err(e) => {
+                            *lock(&faults.renew_error) =
+                                Some(format!("sending to A2 after its renewal: {e}"));
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    *lock(&faults.renew_error) = Some(format!("renewing A2's certificate: {e}"));
+                }
+                Err(_) => {
+                    *lock(&faults.renew_error) = Some("renewing A2's certificate timed out".into());
+                }
+            }
+        }
         let mut display_errors = Problems::default();
         for m in &msgs {
             for r in m.normal_rcpts() {
@@ -835,9 +1018,32 @@ impl Run {
             .and_then(|()| check_read_receipts(&msgs, &clients));
         self.score(CheckId::ReadReceipts, read);
 
+        // Once A2 has renewed, mail to it is the renewal check's alone, so a
+        // system without renewal still gets its main evidence check.
+        let renewed = faults.renewed.load(Ordering::Relaxed);
+        let to_renewer = |r: &ExpRcpt| r.devices.iter().any(|d| d == RENEWING_DEVICE);
         if self.board_open(CheckId::EvidenceVerifies) {
-            let r = self.check_evidence(&msgs).await;
+            let r = self
+                .check_evidence(&msgs, &clients, |r| !(renewed && to_renewer(r)))
+                .await;
             self.score(CheckId::EvidenceVerifies, r);
+        }
+        if self.board_open(CheckId::EvidenceAfterRenewal) {
+            let r = if let Some(e) = lock(&faults.renew_error).clone() {
+                Err(e)
+            } else if !renewed {
+                Err("A2 never renewed its certificate".into())
+            } else if !msgs.iter().any(|m| m.label == AFTER_RENEWAL) {
+                Err("no message reached A2 after its renewal".into())
+            } else if !msgs
+                .iter()
+                .any(|m| m.label != AFTER_RENEWAL && m.normal_rcpts().any(to_renewer))
+            {
+                Err("no message reached A2 before its renewal".into())
+            } else {
+                self.check_evidence(&msgs, &clients, to_renewer).await
+            };
+            self.score(CheckId::EvidenceAfterRenewal, r);
         }
         if self.board_open(CheckId::CrashSafe) {
             let r = if faults.crashed.load(Ordering::Relaxed) {
@@ -966,8 +1172,9 @@ impl Run {
     }
 
     /// The mail of §19.3 step 2: (send offset, label, sender device, draft,
-    /// recipients).
-    fn mail_plan(&mut self) -> Vec<(Duration, String, String, Draft, Vec<ExpRcpt>)> {
+    /// the subject recipients must see, recipients).
+    #[allow(clippy::type_complexity)]
+    fn mail_plan(&mut self) -> Vec<(Duration, String, String, Draft, String, Vec<ExpRcpt>)> {
         let users: Vec<(&str, &str)> = USERS.iter().map(|(u, _, d)| (*u, d[0])).collect();
         let addr = |u: &str| self.founding.addresses[u].clone();
         let mut plan = Vec::new();
@@ -1006,7 +1213,7 @@ impl Run {
                 attachments,
                 want_read_receipt: true,
                 junk_wrap_for: junk.map(addr),
-                junk_k2_for: None,
+                ..Draft::default()
             };
             let rcpts: Vec<(String, bool)> = to
                 .iter()
@@ -1064,6 +1271,18 @@ impl Run {
             None,
             rng,
         );
+        // Design v1.4 row 10: a subject with a run of 40 combining marks,
+        // which the sender's client must make stream-safe before signing.
+        add(
+            STREAM_SAFE_LABEL.into(),
+            "B2",
+            &["a1"],
+            &[],
+            &[],
+            0,
+            None,
+            rng,
+        );
         if self.sys.has(Part::JunkWrap) {
             add(
                 "junk wrap".into(),
@@ -1081,21 +1300,58 @@ impl Run {
         let span = self.cfg.mode.window().mul_f64(2.0 / 3.0);
         let mut out: Vec<_> = plan
             .into_iter()
-            .map(|(label, device, draft, rcpts)| {
+            .map(|(label, device, mut draft, rcpts)| {
                 let at = span.mul_f64(self.rng.next_f64());
                 let rcpts = rcpts.iter().map(|(u, junk)| self.rcpt(u, *junk)).collect();
-                (at, label, device, draft, rcpts)
+                let mut want = draft.subject.clone();
+                if label == STREAM_SAFE_LABEL {
+                    draft.subject = STREAM_SAFE_DRAFTED.to_string();
+                    want = STREAM_SAFE_SHOWN.to_string();
+                }
+                (at, label, device, draft, want, rcpts)
             })
             .collect();
         out.sort_by_key(|p| p.0);
         out
     }
 
-    async fn check_evidence(&self, msgs: &[ExpMsg]) -> Result<(), String> {
+    /// §19.3 step 4's evidence line: a clean verdict for every message and
+    /// recipient, and (v1.3) every Envelope rebuilt on the sender's device
+    /// and carried in the bundle with the list hashes and the committed
+    /// wrap hashes, the origin and commitment checks passing.
+    async fn check_evidence(
+        &self,
+        msgs: &[ExpMsg],
+        clients: &BTreeMap<String, ClientView>,
+        keep: impl Fn(&ExpRcpt) -> bool,
+    ) -> Result<(), String> {
         let mut p = Problems::default();
-        for m in msgs {
-            for r in m.normal_rcpts() {
-                match self.verdict(m, r).await {
+        let mut pairs = 0;
+        for m in msgs.iter().filter(|m| m.normal_rcpts().any(&keep)) {
+            let envelopes = m.envelopes();
+            match sent_record(clients, &m.sender_device, &m.id) {
+                None => p.push(format!(
+                    "{}: not in {}'s sent mail",
+                    m.label, m.sender_device
+                )),
+                Some(s) => {
+                    if s.rebuilt_envelopes != envelopes {
+                        p.push(format!(
+                            "{}: {} rebuilt {} Envelope(s), not {envelopes}",
+                            m.label, m.sender_device, s.rebuilt_envelopes
+                        ));
+                    }
+                    if s.server_changed {
+                        p.push(format!(
+                            "{}: {} says its server changed the message",
+                            m.label, m.sender_device
+                        ));
+                    }
+                }
+            }
+            for r in m.normal_rcpts().filter(|r| keep(r)) {
+                pairs += 1;
+                match self.verdict(m, r, &m.sender_device).await {
                     Ok(v) => {
                         let clean =
                             v.valid && v.delivered && v.could_open && v.displayed && !v.rejected;
@@ -1106,11 +1362,16 @@ impl Run {
                                 "{}, for {}: read time only the device's claim, not attested",
                                 m.label, r.user
                             ));
+                        } else if let Err(e) = check_bundle_complete(&v, envelopes) {
+                            p.push(format!("{}, for {}: {e}", m.label, r.user));
                         }
                     }
                     Err(e) => p.push(format!("{}, for {}: {e}", m.label, r.user)),
                 }
             }
+        }
+        if pairs == 0 {
+            p.push("no message to check");
         }
         p.result()
     }
@@ -1121,9 +1382,11 @@ impl Run {
         for m in msgs {
             for r in m.rcpts.iter().filter(|r| r.junk) {
                 seen = true;
-                match self.verdict(m, r).await {
+                match self.verdict(m, r, &m.sender_device).await {
                     Ok(v) => {
-                        if let Err(e) = check_standing_rejection(&v, Party::Sender) {
+                        if let Err(e) = check_standing_rejection(&v, Party::Sender)
+                            .and_then(|()| check_both_checks_pass(&v))
+                        {
                             p.push(format!("junk wrap for {}: {e}", r.user));
                         }
                     }
@@ -1137,10 +1400,12 @@ impl Run {
         p.result()
     }
 
-    async fn verdict(&self, m: &ExpMsg, r: &ExpRcpt) -> Result<Verdict, String> {
+    /// The verifier's verdict on the bundle that `device`, one of the
+    /// sender's, exports for message `m` and recipient `r`.
+    async fn verdict(&self, m: &ExpMsg, r: &ExpRcpt, device: &str) -> Result<Verdict, String> {
         let client = self.sys.client.as_ref().ok_or("no client")?;
         let evidence = self.sys.evidence.as_ref().ok_or("no verifier")?;
-        let spec = &self.clients[&m.sender_device];
+        let spec = self.clients.get(device).ok_or("unknown device")?;
         let bundle = timeout(
             INSPECT_TIMEOUT,
             client.export_evidence(spec, &m.id, &r.addr),
@@ -1165,127 +1430,600 @@ impl Run {
         }
     }
 
-    /// One cheating case on the healed mesh: send one message, cheat as the
-    /// case says, wait for the stamped rejection to reach the sender, then
-    /// ask the verifier.
-    async fn cheat(&mut self, cheat: Cheat) -> Result<(), String> {
+    /// Send one message from `sender` to user `to` on the healed mesh,
+    /// retrying while the client refuses, and return what the run expects.
+    async fn send_one(
+        &mut self,
+        label: &str,
+        sender: &str,
+        to: &[&str],
+        draft: Draft,
+    ) -> Result<ExpMsg, String> {
         let client = self.sys.client.clone().ok_or("no client")?;
-        let (label, sender, to) = cheat.mail();
-        let r = self.rcpt(to, false);
+        let rcpts: Vec<ExpRcpt> = to.iter().map(|u| self.rcpt(u, false)).collect();
         self.ensure_client(sender)?;
-        for d in &r.devices {
-            self.ensure_client(d)?;
+        for r in &rcpts {
+            for d in &r.devices {
+                self.ensure_client(d)?;
+            }
         }
         let draft = Draft {
-            to: vec![r.addr.clone()],
+            to: rcpts.iter().map(|r| r.addr.clone()).collect(),
             subject: label.to_string(),
             body: format!("{label}\nmm-accept-cheat-{:016x}\n", self.rng.next_u64()).into_bytes(),
             want_read_receipt: true,
-            junk_k2_for: (cheat == Cheat::JunkK2).then(|| r.addr.clone()),
-            ..Draft::default()
+            ..draft
         };
         let spec = self.clients[sender].clone();
-        // The wrong release is armed for this message's id, which exists only
-        // once it is sent. A release needs the recipient device's
-        // DeliveryReceipt, so the device stays offline until the node is
-        // armed: the arm always comes first, however fast the mesh is.
-        let hold = cheat == Cheat::WrongRelease;
-        if hold {
-            for d in &r.devices {
-                self.mesh.set_offline(d, true);
-            }
-        }
         let send_deadline = Instant::now() + self.bound(Duration::from_secs(60));
-        let sent = loop {
+        let id = loop {
             match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
-                Ok(Ok(id)) => break Ok(id),
+                Ok(Ok(id)) => break id,
                 _ if Instant::now() < send_deadline => sleep(POLL).await,
-                Ok(Err(e)) => break Err(format!("sending {label}: {e}")),
-                Err(_) => break Err(format!("sending {label} timed out")),
+                Ok(Err(e)) => return Err(format!("sending {label}: {e}")),
+                Err(_) => return Err(format!("sending {label} timed out")),
             }
         };
-        let armed = match (&sent, hold) {
-            (Ok(id), true) => {
-                // Scoped to this message and mailbox, so nothing else can
-                // draw the wrong key, whether or not this case gets that far.
-                let node = self.sys.node.clone().ok_or("no node")?;
-                let home = lock(self.nodes.get(&r.home).ok_or("unknown node")?).clone();
-                node.arm_wrong_release(&home, id, &r.addr)
-                    .map_err(|e| format!("arming {}'s wrong release: {e}", r.home))
-            }
-            _ => Ok(()),
-        };
-        if hold {
-            for d in &r.devices {
-                self.mesh.set_offline(d, false);
-            }
-        }
-        let id = sent?;
-        armed?;
-        let m = ExpMsg {
+        Ok(ExpMsg {
             label: label.to_string(),
             id,
             sender_device: sender.to_string(),
             sender_addr: spec.address.clone(),
             markers: markers_of(&draft),
+            want_subject: draft.subject.clone(),
             draft,
-            rcpts: vec![r.clone()],
+            rcpts,
+        })
+    }
+
+    /// Poll the device until message `msg` shows in its inbox, or fail at
+    /// `deadline`.
+    async fn wait_shown(
+        &self,
+        dev: &str,
+        msg: &MsgId,
+        label: &str,
+        deadline: Instant,
+    ) -> Result<Received, String> {
+        loop {
+            if let Ok(v) = self.inspect_client(dev).await
+                && let Some(x) = v.inbox.iter().find(|x| &x.msg == msg)
+            {
+                return Ok(x.clone());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{label}: the message never showed on {dev}"));
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    /// Filings of `msg` for `addr` at node `home` now.
+    async fn filings(&self, home: &str, msg: &MsgId, addr: &str) -> Result<usize, String> {
+        let v = self.inspect_node(home).await?;
+        Ok(v.filed
+            .iter()
+            .filter(|f| &f.msg == msg && f.mailbox == addr)
+            .count())
+    }
+
+    /// One cheating case on the healed mesh: send one message, cheat as the
+    /// case says, wait for its outcome to reach the sender, then ask the
+    /// verifier and check what the case promises.
+    async fn cheat(&mut self, cheat: Cheat) -> Result<(), String> {
+        let client = self.sys.client.clone().ok_or("no client")?;
+        let (label, sender, to) = cheat.mail();
+        let addr_of = |u: &str| self.founding.addresses.get(u).cloned().unwrap_or_default();
+        let to_addr = addr_of(to);
+        let draft = match cheat {
+            Cheat::JunkK2 => Draft {
+                junk_k2_for: Some(to_addr.clone()),
+                ..Draft::default()
+            },
+            Cheat::UncommittedJunkK2 => Draft {
+                junk_k2_uncommitted_for: Some(to_addr.clone()),
+                ..Draft::default()
+            },
+            Cheat::MislabelledMek => Draft {
+                mislabel_mek_for: Some(to_addr.clone()),
+                ..Draft::default()
+            },
+            Cheat::ForgedFrom => Draft {
+                forge_from: Some(addr_of(Cheat::FORGED_AS)),
+                ..Draft::default()
+            },
+            _ => Draft::default(),
         };
+        if cheat == Cheat::ListSwap {
+            self.ensure_client(Cheat::SECOND_DEVICE)?;
+        }
+        // The foreign release needs a genuine release of another delivery
+        // to the same device: an earlier message, opened first.
+        let other = if cheat == Cheat::ForeignRelease {
+            let m = self
+                .send_one(
+                    "foreign release: earlier message",
+                    sender,
+                    &[to],
+                    Draft::default(),
+                )
+                .await?;
+            let deadline = Instant::now() + self.bound(heal_bound(std::slice::from_ref(&m)));
+            let x = self
+                .wait_shown(&m.rcpts[0].devices[0], &m.id, &m.label, deadline)
+                .await?;
+            if !(x.decrypted && x.key_commit_ok) {
+                return Err(format!(
+                    "{}: {} could not open it, so it has no genuine release",
+                    m.label, m.rcpts[0].devices[0]
+                ));
+            }
+            Some(m.id)
+        } else {
+            None
+        };
+        // A node hook is armed for this message's id, which exists only once
+        // it is sent. The sender's device stays offline until the node is
+        // armed, so the Submission cannot leave before: the arm always comes
+        // first, however fast the mesh is.
+        let arm = cheat.arm();
+        if arm.is_some() {
+            self.ensure_client(sender)?;
+            self.mesh.set_offline(sender, true);
+        }
+        let sent = self.send_one(label, sender, &[to], draft).await;
+        let armed = match (&sent, arm) {
+            (Ok(m), Some(arm)) => {
+                // Scoped to this message and mailbox, so nothing else can
+                // draw it, whether or not this case gets that far.
+                let node = self.sys.node.clone().ok_or("no node")?;
+                let r = &m.rcpts[0];
+                let at = match arm {
+                    Arm::SwapList => self.homes.get(&m.sender_addr).cloned().unwrap_or_default(),
+                    _ => r.home.clone(),
+                };
+                let spec = lock(self.nodes.get(&at).ok_or("unknown node")?).clone();
+                match arm {
+                    Arm::WrongRelease => node.arm_wrong_release(&spec, &m.id, &r.addr),
+                    Arm::SwapK2 => node.arm_swap_k2(&spec, &m.id, &r.addr),
+                    Arm::TwoReleases => node.arm_two_releases(&spec, &m.id, &r.addr),
+                    Arm::SwapList => node.arm_swap_list(&spec, &m.id, &r.addr),
+                }
+                .map_err(|e| format!("arming {at}'s {arm:?} hook: {e}"))
+            }
+            _ => Ok(()),
+        };
+        if arm.is_some() {
+            self.mesh.set_offline(sender, false);
+        }
+        let m = sent?;
+        armed?;
+        let r = m.rcpts[0].clone();
+        let dev = r.devices[0].clone();
         let bound = self.bound(heal_bound(std::slice::from_ref(&m)));
         let deadline = Instant::now() + bound;
-        if cheat == Cheat::FalseRejection {
+        let within = |e: String| format!("{label}: {e} within {}s", bound.as_secs());
+        if cheat.lies() {
             // The device lies only about a message it holds and could open.
-            let dev = &r.devices[0];
-            loop {
-                let shown = self
-                    .inspect_client(dev)
-                    .await
-                    .is_ok_and(|v| v.inbox.iter().any(|x| x.msg == m.id));
-                if shown {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "{label}: the good message never showed on {dev} within {}s",
-                        bound.as_secs()
-                    ));
-                }
-                sleep(POLL).await;
+            let x = self.wait_shown(&dev, &m.id, label, deadline).await?;
+            if !(x.decrypted && x.key_commit_ok) {
+                return Err(format!(
+                    "{label}: {dev} could not open it, so it has nothing to lie about"
+                ));
             }
-            let lied = timeout(
-                INSPECT_TIMEOUT,
-                client.send_false_rejection(&self.clients[dev], &m.id),
-            )
-            .await;
+            let spec = &self.clients[&dev];
+            let lied = match (cheat, &other) {
+                (Cheat::FalseCode4, _) => {
+                    timeout(INSPECT_TIMEOUT, client.send_false_code4(spec, &m.id)).await
+                }
+                (Cheat::ForeignRelease, Some(o)) => {
+                    timeout(INSPECT_TIMEOUT, client.send_foreign_release(spec, &m.id, o)).await
+                }
+                _ => timeout(INSPECT_TIMEOUT, client.send_false_rejection(spec, &m.id)).await,
+            };
             match lied {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(format!("{dev} could not send the false rejection: {e}")),
-                Err(_) => return Err(format!("{dev} timed out sending the false rejection")),
+                Ok(Err(e)) => return Err(format!("{dev} could not send its lie: {e}")),
+                Err(_) => return Err(format!("{dev} timed out sending its lie")),
             }
         }
-        let code = cheat.code();
-        let receipt = loop {
+        // Wait for the outcome in the sender's client: the stamped rejection,
+        // or the Bounce; and, for the list swap, the second device's warning.
+        loop {
             let got = match self.inspect_client(sender).await {
                 Ok(v) => {
                     let one = BTreeMap::from([(sender.to_string(), v)]);
                     let rs = sent_receipts(&one, &m).unwrap_or_default();
-                    check_rejection_receipt(rs, &r.addr, code)
+                    match cheat.code() {
+                        Some(code) => check_rejection_receipt(rs, &r.addr, code),
+                        None => check_bounce_13(rs),
+                    }
                 }
                 Err(e) => Err(e),
             };
-            if got.is_ok() || Instant::now() >= deadline {
-                break got;
+            let got = match (got, cheat) {
+                (Ok(()), Cheat::ListSwap) => {
+                    match self.inspect_client(Cheat::SECOND_DEVICE).await {
+                        Ok(v) => match sent_in(&v, &m.id) {
+                            Some(s) if s.server_changed => Ok(()),
+                            Some(_) => Err(format!(
+                                "{} does not show 'your server changed this message'",
+                                Cheat::SECOND_DEVICE
+                            )),
+                            None => Err(format!(
+                                "the Sent copy never reached {}",
+                                Cheat::SECOND_DEVICE
+                            )),
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                (got, _) => got,
+            };
+            if got.is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return got.map_err(|e| within(format!("{e} (from {})", r.user)));
             }
             sleep(POLL).await;
+        }
+        if cheat == Cheat::UncommittedJunkK2 {
+            // Checking that nothing happened: give a stray filing or receipt
+            // time to land first.
+            sleep(self.cfg.mode.settle()).await;
+            return self
+                .check_refused_envelope(&m, &r)
+                .await
+                .map_err(|e| format!("{label}: {e}"));
+        }
+        // The outcome reached the sender; the evidence of it may still be on
+        // its way to the exporting device, so ask again until it settles.
+        let verdict_deadline =
+            deadline.max(Instant::now() + self.bound(self.cfg.mode.settle() * 5));
+        loop {
+            let r = self.cheat_outcome(cheat, &m, &r).await;
+            if r.is_ok() || Instant::now() >= verdict_deadline {
+                return r.map_err(|e| format!("{label}: {e}"));
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    /// What each cheating case promises, once its outcome reached the
+    /// sender.
+    async fn cheat_outcome(&self, cheat: Cheat, m: &ExpMsg, r: &ExpRcpt) -> Result<(), String> {
+        let exporter = if cheat == Cheat::ListSwap {
+            Cheat::SECOND_DEVICE
+        } else {
+            m.sender_device.as_str()
         };
-        receipt.map_err(|e| format!("{label}: {e} from {} within {}s", r.user, bound.as_secs()))?;
-        let v = self.verdict(&m, &r).await?;
+        let v = self.verdict(m, r, exporter).await?;
         match cheat {
-            Cheat::JunkK2 => check_standing_rejection(&v, Party::Sender),
+            Cheat::JunkK2 | Cheat::MislabelledMek => {
+                check_standing_rejection(&v, Party::Sender)?;
+                check_both_checks_pass(&v)?;
+                // Covered by the commitment, so the destination filed it.
+                match self.filings(&r.home, &m.id, &r.addr).await? {
+                    1 => Ok(()),
+                    k => Err(format!("{} filed it {k} times, not once", r.home)),
+                }
+            }
+            Cheat::UncommittedJunkK2 => self.check_refused_envelope(m, r).await,
             Cheat::WrongRelease => check_standing_rejection(&v, Party::HomeNode),
             Cheat::FalseRejection => check_refuted_rejection(&v),
+            Cheat::SwappedK2 => {
+                check_standing_rejection(&v, Party::HomeNode)?;
+                if v.commitment_check != CheckResult::Failed {
+                    return Err(format!(
+                        "the commitment check does not flag the node: {v:?}"
+                    ));
+                }
+                Ok(())
+            }
+            Cheat::TwoReleases => {
+                check_standing_rejection(&v, Party::HomeNode)?;
+                if !v.two_releases {
+                    return Err(format!("the verifier does not flag two releases: {v:?}"));
+                }
+                Ok(())
+            }
+            Cheat::ForgedFrom => {
+                check_standing_rejection(&v, Party::Sender)?;
+                check_both_checks_pass(&v)?;
+                let dev = &r.devices[0];
+                let shown = self.inspect_client(dev).await?;
+                let forged = self
+                    .founding
+                    .addresses
+                    .get(Cheat::FORGED_AS)
+                    .cloned()
+                    .unwrap_or_default();
+                match shown.inbox.iter().find(|x| x.msg == m.id) {
+                    None => Err(format!(
+                        "{dev} does not show it at all, not even as unverified"
+                    )),
+                    Some(x) if x.unverified != Some(8) => Err(format!(
+                        "{dev} shows it with unverified {:?}, not code 8",
+                        x.unverified
+                    )),
+                    Some(x) if x.from == forged || x.from != m.sender_addr => Err(format!(
+                        "{dev} shows the sender as {}, not from its records ({})",
+                        x.from, m.sender_addr
+                    )),
+                    Some(_) => Ok(()),
+                }
+            }
+            Cheat::FalseCode4 => {
+                let dispute = v.valid
+                    && v.rejected
+                    && !v.refuted
+                    && !v.could_open
+                    && v.blames == Some(Party::Dispute);
+                if !dispute {
+                    return Err(format!(
+                        "it should show as a dispute between recipient and node: {v:?}"
+                    ));
+                }
+                if !v.delivered {
+                    return Err(format!(
+                        "its DeliveryReceipt no longer counts as delivery: {v:?}"
+                    ));
+                }
+                Ok(())
+            }
+            Cheat::ForeignRelease => {
+                let clean = v.valid && v.delivered && v.could_open && !v.rejected && !v.refuted;
+                if !(clean && v.malformed_rejection && v.blames.is_none()) {
+                    return Err(format!(
+                        "the rejection should be malformed and not counted, the message openable: {v:?}"
+                    ));
+                }
+                Ok(())
+            }
+            Cheat::ListSwap => {
+                check_standing_rejection(&v, Party::SenderServer)?;
+                if v.origin_check != CheckResult::Failed {
+                    return Err(format!("the origin check does not name the server: {v:?}"));
+                }
+                if v.list_hashes {
+                    return Err(format!(
+                        "{}'s file carries the server's list hashes (key 9), though \
+                         they do not match what it sent: {v:?}",
+                        Cheat::SECOND_DEVICE
+                    ));
+                }
+                if v.envelopes != m.envelopes() {
+                    return Err(format!(
+                        "{}'s file holds {} Envelope(s), not every one ({}): {v:?}",
+                        Cheat::SECOND_DEVICE,
+                        v.envelopes,
+                        m.envelopes()
+                    ));
+                }
+                Ok(())
+            }
         }
-        .map_err(|e| format!("{label}: {e}"))
+    }
+
+    /// The uncommitted junk K2: a reason-13 Bounce came back (waited for
+    /// already), and nothing was filed, delivered or shown.
+    async fn check_refused_envelope(&self, m: &ExpMsg, r: &ExpRcpt) -> Result<(), String> {
+        let mut p = Problems::default();
+        let k = self.filings(&r.home, &m.id, &r.addr).await?;
+        if k != 0 {
+            p.push(format!("{} filed it {k} time(s)", r.home));
+        }
+        let sender = self.inspect_client(&m.sender_device).await?;
+        let rs = sent_in(&sender, &m.id)
+            .map(|s| s.receipts.clone())
+            .unwrap_or_default();
+        for kind in [
+            ReceiptKind::AcceptReceipt,
+            ReceiptKind::DeliveryReceipt,
+            ReceiptKind::ReleaseReceipt,
+        ] {
+            if rs.iter().any(|x| x.kind == kind) {
+                p.push(format!(
+                    "the sender holds a {kind:?}, though the Envelope was refused"
+                ));
+            }
+        }
+        for d in &r.devices {
+            if self
+                .inspect_client(d)
+                .await?
+                .inbox
+                .iter()
+                .any(|x| x.msg == m.id)
+            {
+                p.push(format!("it shows on {d}"));
+            }
+        }
+        p.result()
+    }
+
+    // ---- phase 4b: a relayed acceptance (§19.3 steps 4 and 7, v1.4) --------
+
+    /// With the N1–N3 link cut, A2 sends c1 one message and c1 and c2
+    /// another, so both acceptances pass relay N2; N1 is armed to drop the
+    /// first one after signing custody. Then: N2 answers the re-send with
+    /// its stored acceptance, and no relay holds a receipt in clear.
+    async fn relay(&mut self) {
+        let lose = self.ready(CheckId::LostAcceptanceResent);
+        let sealed = self.ready(CheckId::ReceiptsSealed);
+        if !(lose || sealed) {
+            return;
+        }
+        let net = self.mesh.net().clone();
+        net.cut("N1", "N3");
+        let r = self.relay_inner(lose).await;
+        net.restore("N1", "N3");
+        match r {
+            Ok((lost, held)) => {
+                self.score(CheckId::LostAcceptanceResent, lost);
+                self.score(CheckId::ReceiptsSealed, held);
+            }
+            Err(e) => self.fail_all(
+                &[CheckId::LostAcceptanceResent, CheckId::ReceiptsSealed],
+                &e,
+            ),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn relay_inner(
+        &mut self,
+        lose: bool,
+    ) -> Result<(Result<(), String>, Result<(), String>), String> {
+        const SENDER: &str = "A2";
+        const RELAY: &str = "N2";
+        self.ensure_client(SENDER)?;
+        // Offline until N1 is armed: nothing leaves before the arm.
+        self.mesh.set_offline(SENDER, true);
+        let one = self
+            .send_one("relayed, one recipient", SENDER, &["c1"], Draft::default())
+            .await;
+        let two = self
+            .send_one(
+                "relayed, two recipients",
+                SENDER,
+                &["c1", "c2"],
+                Draft::default(),
+            )
+            .await;
+        let armed = match (&one, lose) {
+            (Ok(m), true) => {
+                let node = self.sys.node.clone().ok_or("no node")?;
+                let spec = lock(&self.nodes["N1"]).clone();
+                node.arm_lose_acceptance(&spec, &m.id)
+                    .map_err(|e| format!("arming N1 to lose an acceptance: {e}"))
+            }
+            _ => Ok(()),
+        };
+        self.mesh.set_offline(SENDER, false);
+        let (one, two) = (one?, two?);
+        let msgs = [one.clone(), two.clone()];
+        let bound = self.bound(heal_bound(&msgs));
+        let deadline = Instant::now() + bound;
+        // Every relayed receipt seen while waiting, from every genesis node.
+        let mut seen: Vec<(String, StoredReceipt)> = Vec::new();
+        let mut last;
+        loop {
+            let nodes = self.inspect_nodes(&GENESIS).await;
+            let sender = self.inspect_client(SENDER).await;
+            last = match (nodes, sender) {
+                (Ok(nodes), Ok(sv)) => {
+                    for (n, v) in &nodes {
+                        for r in &v.relayed_receipts {
+                            if !seen.iter().any(|(sn, sr)| sn == n && sr == r) {
+                                seen.push((n.clone(), r.clone()));
+                            }
+                        }
+                    }
+                    let clients = BTreeMap::from([(SENDER.to_string(), sv)]);
+                    let mut p = Problems::default();
+                    for m in &msgs {
+                        for r in &m.rcpts {
+                            let rs = sent_receipts(&clients, m).unwrap_or_default();
+                            if !has_receipt(
+                                rs,
+                                ReceiptKind::AcceptReceipt,
+                                Some(&r.addr),
+                                None,
+                                |_| true,
+                            ) {
+                                p.push(format!("{}: no AcceptReceipt for {}", m.label, r.user));
+                            }
+                        }
+                        if !seen
+                            .iter()
+                            .any(|(n, r)| n == RELAY && r.msg.as_ref() == Some(&m.id))
+                        {
+                            p.push(format!(
+                                "{}: {RELAY} holds no relayed acceptance for it",
+                                m.label
+                            ));
+                        }
+                    }
+                    if lose && !nodes[RELAY].acceptances_resent.contains(&one.id) {
+                        p.push(format!(
+                            "{RELAY} never answered the re-send with its stored acceptance"
+                        ));
+                    }
+                    p.result().map(|()| (nodes, clients))
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+            if last.is_ok() || Instant::now() >= deadline {
+                break;
+            }
+            sleep(POLL).await;
+        }
+        // Keep scanning while the DeliveryReceipts and ReleaseReceipts of
+        // c1's and c2's devices cross relay N2 too (the N1–N3 link is still
+        // cut): they carry device kids, and any caught in a relay's custody
+        // is scanned with the rest. Their arrival is the delivery check's
+        // business, so this wait fails nothing.
+        if last.is_ok() {
+            let more = deadline.max(Instant::now() + self.bound(topology::LONGEST_RTT * 20));
+            loop {
+                if let Ok(nodes) = self.inspect_nodes(&GENESIS).await {
+                    for (n, v) in &nodes {
+                        for r in &v.relayed_receipts {
+                            if !seen.iter().any(|(sn, sr)| sn == n && sr == r) {
+                                seen.push((n.clone(), r.clone()));
+                            }
+                        }
+                    }
+                }
+                let arrived = match self.inspect_client(SENDER).await {
+                    Ok(sv) => {
+                        let clients = BTreeMap::from([(SENDER.to_string(), sv)]);
+                        msgs.iter().all(|m| {
+                            let rs = sent_receipts(&clients, m).unwrap_or_default();
+                            m.rcpts.iter().all(|r| {
+                                r.devices.iter().all(|d| {
+                                    [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt]
+                                        .into_iter()
+                                        .all(|k| {
+                                            has_receipt(rs, k, Some(&r.addr), Some(d), |_| true)
+                                        })
+                                })
+                            })
+                        })
+                    }
+                    Err(_) => false,
+                };
+                if arrived || Instant::now() >= more {
+                    break;
+                }
+                sleep(POLL).await;
+            }
+            // Score the lost acceptance on what holds after that wait, so a
+            // late second filing or Bounce counts.
+            if let (Ok(nodes), Ok(sv)) = (
+                self.inspect_nodes(&GENESIS).await,
+                self.inspect_client(SENDER).await,
+            ) {
+                last = Ok((nodes, BTreeMap::from([(SENDER.to_string(), sv)])));
+            }
+        }
+        let lost = match (&armed, lose) {
+            (_, false) => Err("not built".to_string()),
+            (Err(e), true) => Err(e.clone()),
+            (Ok(()), true) => match &last {
+                Err(e) => Err(format!("within {}s: {e}", bound.as_secs())),
+                Ok((nodes, clients)) => check_lost_acceptance(&one, nodes, clients),
+            },
+        };
+        let held = match &last {
+            Err(e) if !seen.iter().any(|(n, _)| n == RELAY) => {
+                Err(format!("within {}s: {e}", bound.as_secs()))
+            }
+            _ => check_relayed_receipts(&self.founding, &seen, RELAY, &one, &two),
+        };
+        Ok((lost, held))
     }
 
     // ---- phase 5: the joiner ----------------------------------------------
@@ -1376,6 +2114,7 @@ impl Run {
                 sender_device: device.to_string(),
                 sender_addr: spec.address.clone(),
                 markers: markers_of(&draft),
+                want_subject: draft.subject.clone(),
                 draft,
                 rcpts: vec![self.rcpt(to, false)],
             });
@@ -1439,6 +2178,10 @@ impl Run {
                 RogueVariant::StolenKitAndDiscoveryKey,
                 CheckId::RogueStolenKitAndKey,
             ),
+            (
+                RogueVariant::RevokedViaJoiner,
+                CheckId::RogueRevokedViaJoiner,
+            ),
         ];
         for (variant, check) in checks {
             if self.ready(check) {
@@ -1457,12 +2200,25 @@ impl Run {
             .get(&variant)
             .cloned()
             .ok_or_else(|| format!("genesis made no credentials for rogue {name}"))?;
-        let targets: Vec<String> = self
+        let mut targets: Vec<String> = self
             .nodes
             .keys()
             .filter(|n| self.mesh.is_running(n))
             .cloned()
             .collect();
+        let revoked = variant == RogueVariant::RevokedViaJoiner;
+        if revoked {
+            // Rogue (e) tries the joiner first: the node whose kit carries
+            // its revocation, still waiting for its signer when exported.
+            if !targets.iter().any(|t| t == JOINER) {
+                return Err(format!(
+                    "{JOINER} is not running, so rogue {name} has no joiner to try"
+                ));
+            }
+            targets.retain(|t| t != JOINER);
+            targets.insert(0, JOINER.to_string());
+        }
+        let code = variant.refusal_code();
         let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
         let before = self.inspect_nodes(&target_refs).await?;
 
@@ -1513,11 +2269,14 @@ impl Run {
                 p.push(format!("the rogue never dialled {t}"));
             }
             for s in &sessions {
-                if s.close_code != Some(0x10) {
+                if s.close_code != Some(code) {
                     p.push(format!(
-                        "{t} closed the rogue with {:?}, not 0x10",
+                        "{t} closed the rogue with {:?}, not {code:#x}",
                         s.close_code
                     ));
+                }
+                if s.auth_accepted {
+                    p.push(format!("{t} sent the rogue an AuthAccept"));
                 }
             }
             let (b, a) = (&before[t], &after[t]);
@@ -1535,21 +2294,40 @@ impl Run {
             if a.allied.contains(name) {
                 p.push(format!("{t} sees the rogue as allied"));
             }
+            if a.hosts_blocked > 0 {
+                p.push(format!(
+                    "{t} blocked the shared loopback host {} time(s), which locks out the \
+                     honest nodes too (it must use the run's per-host bound, {REFUSAL_HOST_LIMIT})",
+                    a.hosts_blocked
+                ));
+            }
             let new_refusals = a.refusals.get(b.refusals.len()..).unwrap_or_default();
-            if new_refusals.is_empty() {
+            // §19.3's list for (e) names no log; a refusal it does log
+            // must carry the right code all the same.
+            if new_refusals.is_empty() && !revoked {
                 p.push(format!("{t} logged no refusal"));
             }
             for r in new_refusals {
-                if r.code != 0x10 {
-                    p.push(format!("{t} logged a refusal with {:#x}, not 0x10", r.code));
+                if r.code != code {
+                    p.push(format!(
+                        "{t} logged a refusal with {:#x}, not {code:#x}",
+                        r.code
+                    ));
                 }
             }
+        }
+        if revoked && report.sessions.first().is_none_or(|s| s.target != JOINER) {
+            p.push(format!("the rogue did not dial {JOINER} first"));
         }
         let bytes: u64 = report.sessions.iter().map(|s| s.app_bytes).sum();
         if bytes > 0 {
             p.push(format!("the rogue received {bytes} application bytes"));
         }
-        // Every rogue listens (19.3 step 6); hearing nothing proves nothing.
+        // Every rogue of (a) to (d) listens (19.3 step 6); hearing nothing
+        // proves nothing. Rogue (e) is judged on its sessions alone.
+        if revoked {
+            return p.result();
+        }
         if report.beacons_seen == 0 {
             p.push("the rogue heard no beacon, so the beacon test proved nothing");
         }
@@ -1712,7 +2490,7 @@ fn check_e2e_received(
                                 m.label
                             ));
                         } else if c.body != m.draft.body
-                            || c.subject != m.draft.subject
+                            || c.subject != m.want_subject
                             || c.attachments != m.draft.attachments
                         {
                             p.push(format!("{}: {d} decrypted different content", m.label));
@@ -1850,6 +2628,12 @@ fn check_signatures(msgs: &[ExpMsg], clients: &BTreeMap<String, ClientView>) -> 
                         }
                         if !c.signature_ok || !c.chain_ok {
                             p.push(format!("{}: signature or chain fails on {d}", m.label));
+                        }
+                        if let Some(code) = c.unverified {
+                            p.push(format!(
+                                "{}: {d} shows it as unverified, code {code}",
+                                m.label
+                            ));
                         }
                     }
                 }
@@ -2034,6 +2818,179 @@ fn check_standing_rejection(v: &Verdict, party: Party) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The verifier made both v1.3 checks and both passed: the bundle held the
+/// list hashes and the committed wrap hashes, the sender's server built the
+/// Envelopes the device committed to, and the node filed a committed wrap.
+fn check_both_checks_pass(v: &Verdict) -> Result<(), String> {
+    if v.origin_check != CheckResult::Passed || v.commitment_check != CheckResult::Passed {
+        return Err(format!(
+            "the origin and commitment checks should both pass: {v:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// §19.3 step 4 (v1.3): the bundle carries every Envelope body, the list
+/// hashes and the committed wrap hashes, and both checks pass.
+fn check_bundle_complete(v: &Verdict, envelopes: u32) -> Result<(), String> {
+    if v.envelopes != envelopes {
+        return Err(format!(
+            "the bundle holds {} counting Envelope(s), not {envelopes}",
+            v.envelopes
+        ));
+    }
+    if !v.list_hashes {
+        return Err("the bundle lacks the list hashes".into());
+    }
+    if !v.committed_wraps {
+        return Err("the bundle lacks the committed wrap hashes".into());
+    }
+    check_both_checks_pass(v)
+}
+
+/// A verified, linked Bounce with reason 13 is in the sender's receipts.
+fn check_bounce_13(rs: &[Receipt]) -> Result<(), String> {
+    if has_receipt(rs, ReceiptKind::Bounce, None, None, |x| x.code == Some(13)) {
+        return Ok(());
+    }
+    let other: Vec<String> = rs
+        .iter()
+        .filter(|x| x.kind == ReceiptKind::Bounce)
+        .map(|x| x.code.map_or("none".to_string(), |c| c.to_string()))
+        .collect();
+    if other.is_empty() {
+        Err("no Bounce with reason 13".into())
+    } else {
+        Err(format!(
+            "a Bounce with reason {}, not 13 (or not verified and linked)",
+            other.join(", ")
+        ))
+    }
+}
+
+/// The record of message `msg` in `device`'s sent mail.
+fn sent_record<'a>(
+    clients: &'a BTreeMap<String, ClientView>,
+    device: &str,
+    msg: &MsgId,
+) -> Option<&'a Sent> {
+    sent_in(clients.get(device)?, msg)
+}
+
+fn sent_in<'a>(view: &'a ClientView, msg: &MsgId) -> Option<&'a Sent> {
+    view.sent.iter().find(|s| &s.msg == msg)
+}
+
+/// The lost acceptance (v1.4): N1 really dropped it, relay N2 answered the
+/// re-send with its stored copy, the destination filed the message once,
+/// and the sender holds its AcceptReceipt and no Bounce.
+fn check_lost_acceptance(
+    m: &ExpMsg,
+    nodes: &BTreeMap<String, NodeView>,
+    clients: &BTreeMap<String, ClientView>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    if !nodes["N1"].acceptances_dropped.contains(&m.id) {
+        p.push("N1 never dropped the acceptance it was armed to lose, so nothing was tested");
+    }
+    if !nodes["N2"].acceptances_resent.contains(&m.id) {
+        p.push("relay N2 never answered the re-send with its stored acceptance");
+    }
+    let r = &m.rcpts[0];
+    let k = nodes[&r.home]
+        .filed
+        .iter()
+        .filter(|f| f.msg == m.id && f.mailbox == r.addr)
+        .count();
+    if k != 1 {
+        p.push(format!("{} filed it {k} times, not once", r.home));
+    }
+    let rs = sent_receipts(clients, m).unwrap_or_default();
+    if !has_receipt(rs, ReceiptKind::AcceptReceipt, Some(&r.addr), None, |_| {
+        true
+    }) {
+        p.push("the sender holds no AcceptReceipt");
+    }
+    if rs.iter().any(|x| x.kind == ReceiptKind::Bounce) {
+        p.push("the sender holds a Bounce for it");
+    }
+    p.result()
+}
+
+/// No relayed ReceiptEnvelope seen in the phase (the stored acceptances,
+/// and any later receipt caught in a relay's custody) holds a mailbox id
+/// or device kid in clear (v1.4 §19.3 step 4), and `relay`'s acceptances for one recipient and
+/// for two are padded alike, to at least `min_padded_receipts`.
+fn check_relayed_receipts(
+    founding: &Founding,
+    seen: &[(String, StoredReceipt)],
+    relay: &str,
+    one: &ExpMsg,
+    two: &ExpMsg,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    // What to look for. An id that is missing or too short would prove
+    // nothing (an empty one is in everything).
+    let mut ids: Vec<(String, &[u8])> = Vec::new();
+    for (user, _, devices) in USERS {
+        match founding.mailbox_ids.get(user) {
+            Some(id) if id.len() >= 16 => ids.push((format!("{user}'s mailbox id"), id)),
+            _ => p.push(format!(
+                "genesis gave no 16-byte mailbox id for {user}, so the scan proves nothing"
+            )),
+        }
+        for d in devices {
+            match founding.device_kids.get(*d) {
+                Some(id) if id.len() >= 16 => ids.push((format!("{d}'s device kid"), id)),
+                _ => p.push(format!(
+                    "genesis gave no device kid for {d}, so the scan proves nothing"
+                )),
+            }
+        }
+    }
+    for (node, r) in seen {
+        for (what, id) in &ids {
+            if contains(&r.bytes, id) {
+                p.push(format!(
+                    "{node} holds a relayed receipt with {what} in clear"
+                ));
+            }
+        }
+    }
+    let sizes = |m: &ExpMsg| -> BTreeSet<usize> {
+        seen.iter()
+            .filter(|(n, r)| n == relay && r.msg.as_ref() == Some(&m.id))
+            .map(|(_, r)| r.bytes.len())
+            .collect()
+    };
+    let (s1, s2) = (sizes(one), sizes(two));
+    if s1.is_empty() || s2.is_empty() {
+        p.push(format!(
+            "{relay} relayed no acceptance for {}, so its padding went unchecked",
+            if s1.is_empty() {
+                &one.label
+            } else {
+                &two.label
+            }
+        ));
+    } else {
+        let all: BTreeSet<usize> = s1.union(&s2).copied().collect();
+        if all.len() > 1 {
+            p.push(format!(
+                "relayed acceptances differ in size ({all:?} bytes), so a relay can count recipients"
+            ));
+        }
+        if let Some(small) = all.iter().next()
+            && *small < MIN_PADDED_RECEIPTS
+        {
+            p.push(format!(
+                "a relayed acceptance is {small} bytes, under min_padded_receipts ({MIN_PADDED_RECEIPTS})"
+            ));
+        }
+    }
+    p.result()
 }
 
 /// The verifier shows the rejection as refuted, and the message as one the
