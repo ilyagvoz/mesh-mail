@@ -46,8 +46,9 @@ pub enum Part {
     /// Feature: nodes send and read LAN beacons on a [`LanPort`] and join in
     /// joiner mode (design §7.2, §7.6, §6.7).
     Beacons,
-    /// Feature: a node honours [`NodeSpec::clock_offset`] and reports its
-    /// time state in [`NodeView::time`] (design §13).
+    /// Feature: a node honours [`NodeSpec::clock_offset_ms`] and reports its
+    /// time state, its HLC and its mesh-time offset in [`NodeView::time`],
+    /// [`NodeView::hlc_ms`] and [`NodeView::mesh_offset_ms`] (design §13).
     ClockSkew,
     /// Feature: a node implements [`NodeImpl::set_disk_full`] and counts busy
     /// answers in [`NodeView::busy_answers`].
@@ -319,6 +320,23 @@ pub struct NodeView {
     /// twice.
     pub filed: Vec<Filing>,
     pub time: TimeStatus,
+    /// The physical part of the node's hybrid logical clock (design §13.1):
+    /// milliseconds since the Unix epoch. `None` if it keeps no HLC yet.
+    ///
+    /// The run compares it with the harness's own clock: a node a day-ahead
+    /// peer dragged forward shows here, since an HLC never goes back.
+    pub hlc_ms: Option<u64>,
+    /// The mesh offset of design §13.2: what the node's time samples say to
+    /// add to its own system clock (which includes
+    /// [`NodeSpec::clock_offset_ms`]) to get mesh time, as Marzullo's
+    /// algorithm gives it, before any slewing. `None` until it has a sample.
+    ///
+    /// N3, a day ahead, should find about minus one day here; a node that
+    /// never samples mesh time has `None`, and fails the clock check. N1
+    /// and N2 must stay near zero: the run expects a node not to adopt (or
+    /// step to) an offset that only one far-off source, or a one-against-one
+    /// tie, supports. Design §13.2 does not yet say so in words.
+    pub mesh_offset_ms: Option<i64>,
     /// Refusals in its log, in order.
     pub refusals: Vec<Refusal>,
     /// Times it answered "busy" because its disk was full.
@@ -328,10 +346,35 @@ pub struct NodeView {
 }
 
 /// Runs and observes nodes.
+///
+/// # Dialling peers in test mode
+///
+/// In the harness each node sees every other at a relay address, and that
+/// address differs for each node looking: `ctx.peer("N2", proto)` on N1 is
+/// not the address N3 uses for N2. So a signed PeerRecord (design §7.1)
+/// cannot carry a dialable address in a run, and an adapter must not try to
+/// sign relay addresses into one. Instead, in test mode:
+///
+/// - The adapter knows each node's id (its NodeCert key) from the kits it
+///   made in [`Admin::found`], and keeps a map from node id to harness name
+///   (`"N1"`, …, the joiner and the rogues included).
+/// - mm-net takes an optional dial resolver, called with a peer's node id
+///   whenever it would dial an address learned from a PeerRecord, gossip or
+///   a join kit's contact list. The adapter installs one that answers
+///   `ctx.peer(name, proto)` for that node id, and nothing for an unknown
+///   id. Outside test mode no resolver is installed, and the addresses in
+///   PeerRecords are dialled as signed.
+/// - PeerRecords are still built, signed and replicated as the design says;
+///   only the dial step is redirected. The wire format does not change.
+/// - Stale kit contacts (the joiner's [`NodePlan::stale_contacts`]) must
+///   stay unreachable: the resolver answers nothing for them, so the joiner
+///   has to find the mesh by beacon. A beacon's source address comes from
+///   [`LanPort`] and is dialled as it is, without the resolver.
 pub trait NodeImpl: Send + Sync {
     /// Run the node until the harness aborts it. Called again on each
-    /// restart. The node reaches peers only through `ctx` (relay addresses)
-    /// and, for discovery, `spec.lan`.
+    /// restart. The node reaches peers only through `ctx` (relay addresses,
+    /// through a dial resolver as described above) and, for discovery,
+    /// `spec.lan`.
     fn run(&self, ctx: NodeCtx, spec: NodeSpec) -> BoxFut<'static, ()>;
 
     /// What the node holds now. May fail while it is stopped.
@@ -343,12 +386,18 @@ pub trait NodeImpl: Send + Sync {
         Err("disk-full control not built".into())
     }
 
-    /// Test hook ([`Part::WrongRelease`]): the next K2 this node releases
-    /// for `mailbox` (a mail address) is a wrong one, as a cheating home node
-    /// would hand over (design §19.3 step 7). The recipient device must
-    /// reject the message with code 4.
-    fn arm_wrong_release(&self, spec: &NodeSpec, mailbox: &str) -> Result<(), Error> {
-        let _ = (spec, mailbox);
+    /// Test hook ([`Part::WrongRelease`]): when this node releases K2 for
+    /// message `msg` to a device of `mailbox` (a mail address), it hands
+    /// over a wrong one, as a cheating home node would (design §19.3 step
+    /// 7). The recipient device must reject the message with code 4.
+    ///
+    /// The hook is scoped to that one message and mailbox: every other
+    /// release stays honest, so an arm the case never used cannot spill
+    /// into later mail. The run calls it as soon as the sender's client has
+    /// returned the message id, which is before the message can reach the
+    /// release step.
+    fn arm_wrong_release(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let _ = (spec, msg, mailbox);
         Err("wrong-release hook not built".into())
     }
 }
