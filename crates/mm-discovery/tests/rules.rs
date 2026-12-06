@@ -219,7 +219,7 @@ async fn old_epoch_beacons_are_not_heard_and_the_one_before_is() {
 async fn a_joiner_with_a_stale_key_tries_each_contact_once_at_an_unverified_beacon() {
     let mut p = fast_params();
     p.stale_gap = std::time::Duration::ZERO;
-    let s = setup(true, None, p);
+    let s = setup(true, None, p.clone());
     let mut rng = SeededRng::new(3);
     let newer = DiscKey {
         epoch: 2,
@@ -241,18 +241,37 @@ async fn a_joiner_with_a_stale_key_tries_each_contact_once_at_an_unverified_beac
         "one attempt per kit contact, at the beacon's address, then none"
     );
     assert!(s.dialer.beacon_dials().is_empty());
-    // A beacon at our own epoch that fails its tag is no staleness: nothing.
-    let s2 = setup(true, None, fast_params());
-    let bad = DiscKey {
+    // A beacon at our own epoch that fails its tag may come from the key
+    // that won an equal-epoch race (§7.3): the contacts are tried there too.
+    let s2 = setup(true, None, p.clone());
+    let same_epoch = DiscKey {
         epoch: 1,
         key: [8; 32],
     };
-    s2.disc.on_datagram(
+    for _ in 0..20 {
+        s2.disc.on_datagram(
+            from("10.0.0.2:51000"),
+            &beacon::build(&same_epoch, 0, at, &s2.n2, &mut rng),
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *s2.dialer.probes.lock().unwrap(),
+        contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
+        "a beacon at our epoch that we cannot verify is tried like a newer one"
+    );
+    // An older epoch is no news of a newer key: nothing.
+    let s3 = setup(true, None, p);
+    let older = DiscKey {
+        epoch: 0,
+        key: [9; 32],
+    };
+    s3.disc.on_datagram(
         from("10.0.0.2:51000"),
-        &beacon::build(&bad, 0, at, &s2.n2, &mut rng),
+        &beacon::build(&older, 0, at, &s3.n2, &mut rng),
     );
     tokio::task::yield_now().await;
-    assert!(s2.dialer.probes.lock().unwrap().is_empty());
+    assert!(s3.dialer.probes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

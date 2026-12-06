@@ -7,12 +7,21 @@
 //! node, see [`crate::glue`]), hears and sends beacons through a
 //! [`Lan`], and is told of each authenticated session with
 //! [`Discovery::on_session`].
+//!
+//! Lock order. Discovery shares the node's trust set (an `RwLock`) with
+//! the authenticator, and std's `RwLock` lets no new reader in while a
+//! writer waits, so one order holds everywhere the two meet: the trust
+//! set first, then discovery's `state`, never the other way round. No
+//! code here asks for the trust set while it holds `state`: what needs
+//! both reads the trust set first ([`Discovery::lock_with_trust`]) and
+//! passes the guard down. [`Discovery::hello`], which the authenticator
+//! calls during a handshake, takes no lock at all.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use mm_admission::NodeId;
@@ -192,6 +201,10 @@ pub struct Discovery {
     clock: Clock,
     state: Mutex<State>,
     counters: Counters,
+    /// The newest epoch held, plus one (0: no key), kept beside `state` so
+    /// that the Hello needs no lock. Written under `state` whenever the
+    /// ring changes.
+    epoch_plus_one: Arc<AtomicU64>,
     /// Set by the first `start`; a later call does nothing.
     started: AtomicBool,
     dialer: OnceLock<Arc<dyn Dialer>>,
@@ -248,6 +261,7 @@ impl Discovery {
                 next_review: review,
             }),
             counters: Counters::default(),
+            epoch_plus_one: Arc::new(AtomicU64::new(0)),
             started: AtomicBool::new(false),
             dialer: OnceLock::new(),
             resolver: OnceLock::new(),
@@ -258,16 +272,41 @@ impl Discovery {
         // What is already held when the node starts is no news: only
         // revocations learned later start a rotation.
         {
-            let mut st = d.lock();
-            d.refresh_allied(&mut st, true);
-            st.revocations = d.count_revocations();
+            let (trust, mut st) = d.lock_with_trust();
+            d.refresh_allied(&trust, &mut st, true);
+            st.revocations = count_revocations(&trust);
             st.revocations_at_len = st.trust_len;
+            d.note_epoch(&st);
         }
         d
     }
 
+    /// Discovery's own state alone. Never ask for the trust set while
+    /// holding it: use [`Self::lock_with_trust`] instead.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The trust set, then discovery's state: the one order in which the
+    /// two are ever held together (see the module's "Lock order").
+    fn lock_with_trust(&self) -> (RwLockReadGuard<'_, TrustSet>, MutexGuard<'_, State>) {
+        let trust = self.trust.read().unwrap_or_else(PoisonError::into_inner);
+        let st = self.lock();
+        (trust, st)
+    }
+
+    /// Mirrors the ring's epoch for the lock-free Hello. Call under
+    /// `state` after every change to the ring.
+    fn note_epoch(&self, st: &State) {
+        let e = st.ring.as_ref().map_or(0, |r| u64::from(r.epoch()) + 1);
+        self.epoch_plus_one.store(e, Ordering::Release);
+    }
+
+    fn held_epoch(&self) -> Option<u32> {
+        match self.epoch_plus_one.load(Ordering::Acquire) {
+            0 => None,
+            e => u32::try_from(e - 1).ok(),
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -319,8 +358,7 @@ impl Discovery {
             return;
         };
         let targets: Vec<(NodeId, String, SocketAddr)> = {
-            let trust = self.trust.read().unwrap_or_else(PoisonError::into_inner);
-            let st = self.lock();
+            let (trust, st) = self.lock_with_trust();
             self.config
                 .contacts
                 .iter()
@@ -377,7 +415,7 @@ impl Discovery {
 
     /// The newest discovery-key epoch held (0: none).
     pub fn epoch(&self) -> u32 {
-        self.lock().ring.as_ref().map_or(0, KeyRing::epoch)
+        self.held_epoch().unwrap_or(0)
     }
 
     /// The newest discovery key held.
@@ -386,10 +424,11 @@ impl Discovery {
     }
 
     /// This node's Hello entries (§8.4): key 7, its newest epoch. Give it
-    /// to the authenticator ([`crate::glue::hello_source`]).
+    /// to the authenticator ([`crate::glue::hello_source`]). Takes no
+    /// lock, so the authenticator may call it in any state.
     pub fn hello(&self) -> mm_admission::cbor::Value {
-        match self.lock().ring.as_ref() {
-            Some(r) => mm_admission::cbor::Value::map([wire::hello_entry(r.epoch())]),
+        match self.held_epoch() {
+            Some(e) => mm_admission::cbor::Value::map([wire::hello_entry(e)]),
             None => mm_admission::cbor::Value::Map(Vec::new()),
         }
     }
@@ -431,25 +470,10 @@ impl Discovery {
 
     // ----- trust -----
 
-    fn count_revocations(&self) -> usize {
-        self.trust
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .objects()
-            .iter()
-            .filter(|o| {
-                matches!(
-                    o.object_type(),
-                    ObjectType::Revocation | ObjectType::SuspensionVote
-                )
-            })
-            .count()
-    }
-
     /// Rebuilds the hint list when the trust set changed, or when it is
     /// older than `allied_refresh` (validity windows move with time).
-    fn refresh_allied(&self, st: &mut State, force: bool) -> bool {
-        let trust = self.trust.read().unwrap_or_else(PoisonError::into_inner);
+    /// `trust` is the guard taken before `st` ([`Self::lock_with_trust`]).
+    fn refresh_allied(&self, trust: &TrustSet, st: &mut State, force: bool) -> bool {
         let len = trust.len();
         let stale = st
             .allied_at
@@ -510,8 +534,9 @@ impl Discovery {
             return;
         };
         let now_ms = self.now_ms();
-        let mut st = self.lock();
-        self.refresh_allied(&mut st, false);
+        let (trust, mut st) = self.lock_with_trust();
+        self.refresh_allied(&trust, &mut st, false);
+        drop(trust);
         let keys = st
             .ring
             .as_ref()
@@ -519,9 +544,13 @@ impl Discovery {
             .unwrap_or_default();
         if beacon::tag_verifies(datagram, from.ip(), &keys).is_none() {
             // §7.6: a joiner whose key is stale may try its kit contacts
-            // at the address of a beacon it cannot verify.
+            // at the address of a beacon it cannot verify. A beacon at our
+            // own epoch counts too: a kit exported in one half of a split
+            // mesh can hold that epoch with the key that lost (§7.3 keeps
+            // the greater hash), and stating any epoch costs a sender
+            // nothing, so the bound gives no protection either way.
             let ours = st.ring.as_ref().map_or(0, KeyRing::epoch);
-            if !st.joined && stated > ours {
+            if !st.joined && stated >= ours {
                 // Only the port changes: a link-local sender keeps its
                 // interface scope.
                 let mut addr = from;
@@ -651,12 +680,24 @@ impl Discovery {
         }
     }
 
+    /// Hands `key` to the peer of `s` (op 13). A call that gets no answer
+    /// (it timed out, or its stream failed) is sent again while the
+    /// session lives and `key`'s epoch is still the newest held: a newer
+    /// key is spread on its own.
     fn send_key(&self, s: Session, key: DiscKey) {
         add(&self.counters.keys_sent);
         let req = wire::key_request(&key);
-        let timeout = self.config.params.request_timeout;
+        let p = &self.config.params;
+        let (timeout, backoff) = (p.request_timeout, Backoff::of(p));
+        let held = self.epoch_plus_one.clone();
+        let sent = u64::from(key.epoch) + 1;
         self.go(async move {
-            let _ = s.call(&req, prio::AUTH, timeout).await;
+            let call = || {
+                let (s, req) = (s.clone(), req.clone());
+                async move { s.call(&req, prio::AUTH, timeout).await.is_ok() }
+            };
+            let moot = || s.is_closed() || held.load(Ordering::Acquire) != sent;
+            send_until_answered(call, moot, backoff).await;
         });
     }
 
@@ -698,13 +739,15 @@ impl Discovery {
         // since then is spread to every live session, that one included.
         let adopted = {
             let mut st = self.lock();
-            match st.ring.as_mut() {
+            let adopted = match st.ring.as_mut() {
                 None => {
                     st.ring = Some(KeyRing::new(offered, now));
                     true
                 }
                 Some(r) => r.offer(offered, now) == Offer::Adopted,
-            }
+            };
+            self.note_epoch(&st);
+            adopted
         };
         if adopted {
             add(&self.counters.keys_adopted);
@@ -720,16 +763,13 @@ impl Discovery {
         let now_ms = self.now_ms();
         let params = &self.config.params;
         let (rotate, review) = {
-            let mut st = self.lock();
-            self.refresh_allied(&mut st, false);
-            let len = self
-                .trust
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .len();
-            if len != st.revocations_at_len {
+            let (trust, mut st) = self.lock_with_trust();
+            self.refresh_allied(&trust, &mut st, false);
+            let len = trust.len();
+            let counted = (len != st.revocations_at_len).then(|| count_revocations(&trust));
+            drop(trust);
+            if let Some(n) = counted {
                 st.revocations_at_len = len;
-                let n = self.count_revocations();
                 if n > st.revocations {
                     // §7.3: a revoked node must stop recognising beacons.
                     let st = &mut *st;
@@ -747,6 +787,7 @@ impl Discovery {
             if rotate && let Some(r) = st.ring.as_mut() {
                 let k = r.rotate(&mut OsRng, now_ms);
                 tracing::info!(me = %self.config.me, epoch = k.epoch, "rotated the discovery key");
+                self.note_epoch(st);
             }
             let review = Instant::now() >= st.next_review;
             if review {
@@ -772,8 +813,7 @@ impl Discovery {
         };
         let connected: HashSet<NodeId> = dialer.connected().into_iter().collect();
         let (cands, addrs) = {
-            let trust = self.trust.read().unwrap_or_else(PoisonError::into_inner);
-            let st = self.lock();
+            let (trust, st) = self.lock_with_trust();
             let mut addrs: HashMap<NodeId, (String, SocketAddr)> = HashMap::new();
             let resolver = self.resolver.get();
             for a in &st.allied {
@@ -820,6 +860,59 @@ impl Discovery {
     }
 }
 
+/// How an unanswered op-13 call is sent again.
+#[derive(Clone, Copy, Debug)]
+struct Backoff {
+    first: Duration,
+    max: Duration,
+    sends: usize,
+}
+
+impl Backoff {
+    fn of(p: &DiscoveryParams) -> Self {
+        Self {
+            first: p.key_resend,
+            max: p.key_resend_max,
+            sends: p.key_sends.max(1),
+        }
+    }
+}
+
+/// Calls until one is answered, `moot` says the call no longer matters,
+/// or `b.sends` calls were made. Returns the calls made.
+async fn send_until_answered<C, F>(mut call: C, moot: impl Fn() -> bool, b: Backoff) -> usize
+where
+    C: FnMut() -> F,
+    F: std::future::Future<Output = bool>,
+{
+    let mut wait = b.first;
+    for n in 1..=b.sends {
+        if call().await || n == b.sends {
+            return n;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(b.max);
+        if moot() {
+            return n;
+        }
+    }
+    0
+}
+
+/// Revocations and suspension votes held.
+fn count_revocations(trust: &TrustSet) -> usize {
+    trust
+        .objects()
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.object_type(),
+                ObjectType::Revocation | ObjectType::SuspensionVote
+            )
+        })
+        .count()
+}
+
 fn jittered(d: Duration) -> Duration {
     let mut b = [0u8; 8];
     mm_admission::rng::Rng::fill(&mut OsRng, &mut b);
@@ -850,5 +943,52 @@ async fn beacon_loop(d: Arc<Discovery>, lan: Arc<dyn Lan>) {
 async fn listen_loop(d: Arc<Discovery>, lan: Arc<dyn Lan>) {
     while let Some((from, datagram)) = lan.recv().await {
         d.on_datagram(from, &datagram);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn quick(sends: usize) -> Backoff {
+        Backoff {
+            first: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+            sends,
+        }
+    }
+
+    /// Calls answered from the `answer_at`th on (1-based; 0: never).
+    async fn run(answer_at: usize, moot_after: Option<usize>, sends: usize) -> (usize, usize) {
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move { answer_at != 0 && n >= answer_at }
+        };
+        let moot = || moot_after.is_some_and(|m| calls.load(Ordering::SeqCst) >= m);
+        let made = send_until_answered(call, moot, quick(sends)).await;
+        (made, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn an_answered_key_is_sent_once() {
+        assert_eq!(run(1, None, 6).await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_key_whose_call_timed_out_is_sent_again_until_answered() {
+        assert_eq!(run(3, None, 6).await, (3, 3));
+    }
+
+    #[tokio::test]
+    async fn resending_stops_at_the_bound() {
+        assert_eq!(run(0, None, 4).await, (4, 4));
+    }
+
+    #[tokio::test]
+    async fn resending_stops_once_the_session_closed_or_a_newer_key_went_out() {
+        assert_eq!(run(0, Some(2), 6).await, (2, 2));
     }
 }

@@ -41,7 +41,10 @@ use crate::trust::{ClockState, TrustSet};
 /// This node's clock: milliseconds since the epoch, and how far to trust it.
 pub type Clock = Arc<dyn Fn() -> (u64, ClockState) + Send + Sync>;
 
-/// Builds this node's Hello (§8.4) for each handshake.
+/// Builds this node's Hello (§8.4) for each handshake. The authenticator
+/// calls it while it holds none of its own locks, the trust set's
+/// included, so a source may lock what it needs; it must not lock the
+/// trust set itself.
 pub type HelloSource = Arc<dyn Fn() -> Value + Send + Sync>;
 
 /// Most peers whose last Hello is remembered; past it the map starts over
@@ -69,6 +72,10 @@ pub struct AlliedAuthenticator {
     creds: RwLock<OwnCreds>,
     /// Peers known to hold this node's current NodeCert: dialled in mode 1.
     holds_cert: Mutex<HashSet<PeerId>>,
+    /// The live trust set. Lock order: nothing else of the node's is
+    /// asked for while it is held (the Hello is built before it is
+    /// taken), and anything that shares it, such as discovery, takes it
+    /// before its own locks, never after.
     trust: Arc<RwLock<TrustSet>>,
     clock: Clock,
     /// This node's Hello; an empty map until set.
@@ -255,6 +262,10 @@ impl AlliedAuthenticator {
     ) -> Result<Admitted, AuthError> {
         let init = read_raw_frame(recv, MAX_AUTH_FRAME).await?;
         let (tau, clock) = (self.clock)();
+        // The Hello is built before the trust set is locked: its source
+        // may take locks of its own (discovery's), and none of them may
+        // be asked for while the trust set is held.
+        let hello = self.hello();
         let trust = self.trust.read().unwrap_or_else(PoisonError::into_inner);
         let judged = Responder {
             identity: &self.identity,
@@ -262,7 +273,7 @@ impl AlliedAuthenticator {
             trust: &trust,
             tau_ms: tau,
             clock,
-            hello: self.hello(),
+            hello,
         }
         .respond(&init, e_i, e_r, &mut OsRng);
         drop(trust);

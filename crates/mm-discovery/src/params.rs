@@ -56,6 +56,12 @@ pub struct DiscoveryParams {
     pub tick: Duration,
     /// Timeout of an op-13 call.
     pub request_timeout: Duration,
+    /// Wait before an op-13 call that got no answer is sent again on the
+    /// same session; it doubles each time, up to `key_resend_max`.
+    pub key_resend: Duration,
+    pub key_resend_max: Duration,
+    /// Op-13 calls on one session for one key, the first included.
+    pub key_sends: usize,
 }
 
 impl Default for DiscoveryParams {
@@ -81,6 +87,9 @@ impl Default for DiscoveryParams {
             review_interval: Duration::from_secs(300),
             tick: Duration::from_secs(1),
             request_timeout: Duration::from_secs(60),
+            key_resend: Duration::from_secs(5),
+            key_resend_max: Duration::from_secs(300),
+            key_sends: 6,
         }
     }
 }

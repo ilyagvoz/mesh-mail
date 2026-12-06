@@ -317,3 +317,43 @@ async fn a_joiner_with_a_stale_key_gets_in_by_trying_its_contacts_and_is_handed_
     .await;
     net.shutdown().await;
 }
+
+/// A joiner whose kit key has the mesh's epoch but another key (exported
+/// in one half of a split mesh, say): it can verify no beacon, and none
+/// states a newer epoch, yet it tries its contacts at a beacon's address
+/// (§7.6: "beacons it cannot verify"), joins, and ends on one key with N2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_with_the_mesh_epoch_but_another_key_tries_its_contacts_and_joins() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(57, LinkProfile::perfect());
+    genesis(&net).await;
+    let current = net.running("N2").unwrap().disc.current_key().unwrap();
+    let other = DiscKey {
+        epoch: current.epoch,
+        key: [0x5a; 32],
+    };
+    net.add_founded(
+        "N4",
+        Opts {
+            key: Some(Some(other)),
+            ..Opts::joiner()
+        },
+    );
+    let j = net.started("N4").await;
+    net.wait(secs(20), "N4 to join through N2", || net.joined("N4", "N2"))
+        .await;
+    let first = j.disc.first_contact().unwrap();
+    assert_eq!(
+        (first.peer, first.via),
+        (net.id("N2"), ContactSource::Beacon)
+    );
+    let st = j.disc.stats();
+    assert!(st.stale_attempts > 0, "{st:?}");
+    // The two keys meet in the session: both keep the greater.
+    let n2 = net.running("N2").unwrap();
+    net.wait(secs(10), "N4 and N2 on one key", || {
+        j.disc.current_key().is_some() && j.disc.current_key() == n2.disc.current_key()
+    })
+    .await;
+    net.shutdown().await;
+}
