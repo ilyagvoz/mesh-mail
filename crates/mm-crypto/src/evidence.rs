@@ -947,12 +947,18 @@ struct GrantCtx<'a> {
     home: NodeId,
     /// The delivery's attested time (row 18).
     attested: u64,
+    /// With no which-2 ReleaseReceipt of the delivery in the file (whatever
+    /// its date) or in its device's rejections: the span its first release
+    /// lies in, from the AcceptReceipt's `hlc` to the earliest which-3
+    /// receipt's (design v1.4 row 32).
+    undated: Option<(u64, u64)>,
     /// The certificates every ReleaseReceipt of the delivery carries, the
     /// file's and those its device's rejections embed, which 2 and 3.
     carried: BTreeSet<Oid>,
 }
 
 const CERTS_DIFFER: &str = "releases of one delivery carry different certificates";
+const UNDATED: &str = "the which-2 ReleaseReceipt that dates the first release is not in the file";
 
 impl Checker<'_> {
     /// Adds the DeviceCert a ReleaseReceipt carries (key 23) to the file's
@@ -982,7 +988,10 @@ impl Checker<'_> {
     /// before then), or a `grant_hash` that is not the grant's to it. With
     /// no ReleaseReceipt, no derived key, or no UserCert in the file naming
     /// the certificate's UIK, it is not checked: a missing statement never
-    /// counts against its signer (§11.5). A pass names the certificate.
+    /// counts against its signer (§11.5). With no which-2 receipt for the
+    /// delivery (row 32), a certificate that fails a test of time at the
+    /// DeliveryReceipt fails only when the node's own span rules it out, and
+    /// a matching grant to it is not checked. A pass names the certificate.
     fn grant_check(
         &self,
         k: Option<&[u8; 32]>,
@@ -1047,11 +1056,26 @@ impl Checker<'_> {
             Some(_) => {}
         }
         let valid = self.valid_certs(&g.device, &g.mailbox, &g.home, g.attested);
-        let Some(cert) = valid.into_iter().find(|d| d.cert.oid() == oid) else {
-            return (
-                Check::Failed("the release carries a certificate not valid for this device"),
-                None,
-            );
+        let mut undated = false;
+        let cert = match valid.into_iter().find(|d| d.cert.oid() == oid) {
+            Some(cert) => cert,
+            // Design v1.4 row 32: with no which-2 receipt, the
+            // DeliveryReceipt's time is not the first release's; a
+            // certificate the span does not rule out is not checked.
+            None => match g.undated.and_then(|span| self.undated_cert(g, &oid, span)) {
+                Some(cert) => {
+                    undated = true;
+                    cert
+                }
+                None => {
+                    return (
+                        Check::Failed(
+                            "the release carries a certificate not valid for this device",
+                        ),
+                        None,
+                    );
+                }
+            },
         };
         let Some(kem) = cert.kem.as_ref() else {
             return (
@@ -1072,7 +1096,11 @@ impl Checker<'_> {
         };
         let gh = grant::grant_hash(&grant);
         if releases.iter().all(|r| eq32(&gh, &r.body().grant_hash)) {
-            (Check::Passed, Some(oid))
+            if undated {
+                (Check::NotChecked(UNDATED), None)
+            } else {
+                (Check::Passed, Some(oid))
+            }
         } else {
             (
                 Check::Failed(
@@ -1081,6 +1109,52 @@ impl Checker<'_> {
                 None,
             )
         }
+    }
+}
+
+impl Checker<'_> {
+    /// Design v1.4 row 32. The carried certificate when the node's own
+    /// statements leave room for it at the first release: it is this
+    /// device's, for this mailbox under a UserCert from this home node, and
+    /// some time in `[from, to]` (the AcceptReceipt's `hlc` to the earliest
+    /// which-3 receipt's: the node's HLC only grows, it files before it
+    /// releases and K3 follows K2) is inside its window widened by the
+    /// tolerance, its UIK counts for the mailbox at some time in the span,
+    /// and neither key was revoked before `from`. `None` when the span
+    /// rules it out, or the node dated a release before its own acceptance.
+    fn undated_cert(
+        &self,
+        g: &GrantCtx<'_>,
+        oid: &Oid,
+        (from, to): (u64, u64),
+    ) -> Option<&DeviceIdentity> {
+        if to < from {
+            return None;
+        }
+        let (lo, hi) = (trust::hlc_ms(from), trust::hlc_ms(to));
+        self.devices.get(&g.device)?.iter().find_map(|(d, ui)| {
+            let user = &self.users[*ui];
+            let b = d.cert.body();
+            let in_span = match self.dir.cert_tolerance_ms() {
+                Some(tol) => {
+                    hi.saturating_add(tol) >= b.not_before && lo <= b.not_after.saturating_add(tol)
+                }
+                // Unsynced: `not_after` is not enforced (§13.3), as in
+                // `trust::device_valid_at`; only a `not_before` after the
+                // span rules the certificate out.
+                None => hi >= b.not_before,
+            };
+            (d.cert.oid() == *oid
+                && d.mailbox() == g.mailbox
+                && user.home == g.home
+                && in_span
+                && self
+                    .dir
+                    .uik_current_within(&g.home, &g.mailbox, &user.uik_kid(), from, to)
+                && !self.dir.revoked_before(&d.kid(), from)
+                && !self.dir.revoked_before(&user.uik_kid(), from))
+            .then_some(d)
+        })
     }
 }
 
@@ -1781,6 +1855,27 @@ pub fn verify(
             });
         }
 
+        // The file's which-2 ReleaseReceipts that its home node signed but
+        // dated outside its allied window. They do not count as the file's
+        // statements (they give no time, row 18), but each is still that
+        // node's word that a first release was made, as an embedded one is:
+        // a delivery one of them names is dated by its DeliveryReceipt, never
+        // by the span of row 32 (§11.7, design v1.4 row 32).
+        let home_key = c.dir.allied_node_key(&home, a.header().hlc);
+        let unwindowed2: Vec<Verified<ReleaseReceipt>> = bundle
+            .statements
+            .iter()
+            .filter(|o| o.t() == ObjectType::ReleaseReceipt)
+            .filter_map(|o| {
+                let k = home_key.as_ref()?;
+                sig::verify::<ReleaseReceipt>(o, k, mesh, limits).ok()
+            })
+            .filter(|r| {
+                r.body().which == Which::K2
+                    && c.dir.allied_node_key(&home, r.header().hlc).is_none()
+            })
+            .collect();
+
         // Deliveries.
         let mut devices = Vec::new();
         // Keyed by (delivery, device): a rejection is weighed only with
@@ -1869,12 +1964,29 @@ pub fn verify(
             };
             release3.sort_by_key(|r| r.oid());
             release3.dedup_by_key(|r| r.oid());
+            // Row 32: no which-2 receipt at all, in the file (whatever its
+            // date) or embedded, leaves only a span for the first release,
+            // closed by the node's own statements.
+            let no_which2 = release2.is_empty()
+                && !unwindowed2
+                    .iter()
+                    .any(|r| matches(r, Which::K2) && r.body().predecessor == d.oid());
+            let undated = if no_which2 {
+                release3
+                    .iter()
+                    .map(|r| r.header().hlc)
+                    .min()
+                    .map(|u| (a.header().hlc, u))
+            } else {
+                None
+            };
             let gctx = GrantCtx {
                 delivery: db,
                 device: kid,
                 mailbox,
                 home,
                 attested,
+                undated,
                 carried: release2
                     .iter()
                     .chain(&release3)
