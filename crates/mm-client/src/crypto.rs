@@ -45,6 +45,22 @@ pub struct Rejection {
     pub detail: String,
 }
 
+/// Why an incoming message was not accepted or opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IncomingError {
+    /// The message itself is bad: reject it, and send the signed receipt.
+    Rejected(Rejection),
+    /// A local fault (for example the device counter could not be stored).
+    /// Nothing was signed; the client tries again later.
+    Local(CryptoError),
+}
+
+impl From<CryptoError> for IncomingError {
+    fn from(e: CryptoError) -> Self {
+        Self::Local(e)
+    }
+}
+
 /// Whether a message's sender signature checked out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignatureState {
@@ -98,10 +114,16 @@ pub struct SealedBlob {
 pub struct OpenedMessage {
     /// The inner Message statement's `oid`.
     pub oid: Oid,
+    /// The Message's `uid` (key 16): the same in every Bcc variant of one
+    /// message, so a sender's devices can group them.
+    pub uid: [u8; 16],
     pub from: String,
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub bcc: Vec<String>,
+    /// Every recipient named in `to`, `cc` and `bcc`, with the mailbox id
+    /// from its UserRef (§11.1), so receipts can be matched to addresses.
+    pub mailboxes: Vec<(String, MailboxId)>,
     pub subject: String,
     /// The `text/plain` part.
     pub body: String,
@@ -167,32 +189,39 @@ pub trait MailCrypto: Send {
 
     /// The device-side checks before delivery (§11.4): the entry verifies,
     /// K1 opens. On success returns this device's signed DeliveryReceipt;
-    /// otherwise a [`Rejection`] with a code from 1–3.
+    /// otherwise [`IncomingError::Rejected`] with a code from 1–3. A local
+    /// fault (no counter value, no key store) is [`IncomingError::Local`],
+    /// never a rejection.
     fn check_incoming(
         &self,
         mail: &IncomingMail,
         counter: &mut dyn DeviceCounter,
-    ) -> Result<Vec<u8>, Rejection>;
+    ) -> Result<Vec<u8>, IncomingError>;
 
     /// Opens a message once the home node granted its key (§11.4), and
-    /// checks the sender's signature and certificates. A failed check
-    /// after delivery is a [`Rejection`] with a code from 4–10.
+    /// checks the sender's signature and certificates. `delivery_receipt`
+    /// is the one [`check_incoming`](Self::check_incoming) returned for this
+    /// mail: the grant must answer its nonce (code 4 otherwise). A failed check
+    /// after delivery is [`IncomingError::Rejected`] with a code from 4–10.
     fn open_incoming(
         &self,
         mail: &IncomingMail,
         grant: &[u8],
+        delivery_receipt: &[u8],
         counter: &mut dyn DeviceCounter,
-    ) -> Result<OpenedMessage, Rejection>;
+    ) -> Result<OpenedMessage, IncomingError>;
 
     /// Opens the self copy of a message this user sent (§11.3 step 7).
     fn open_sent_copy(&self, copy: &SentCopy) -> Result<OpenedMessage, CryptoError>;
 
     /// Signs a status-1 ReadReceipt for a displayed message and seals it
-    /// for the sender (§11.5). `mail` is the entry the message came in.
+    /// for the sender (§11.5). `mail` is the entry the message came in;
+    /// `delivery_receipt` is this device's, whose oid the receipt names.
     fn read_receipt(
         &self,
         mail: &IncomingMail,
         opened: &OpenedMessage,
+        delivery_receipt: &[u8],
         counter: &mut dyn DeviceCounter,
     ) -> Result<OutgoingReceipt, CryptoError>;
 

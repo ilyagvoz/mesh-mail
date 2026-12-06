@@ -343,3 +343,47 @@ fn shot(app: &App, path: &std::path::Path) {
     // `matches_image` writes the file when none exists.
     assert!(snapshot.matches_image(path).unwrap());
 }
+
+#[test]
+fn an_unfinished_message_is_kept_when_another_is_started() {
+    let rig = Rig::new();
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    compose(&mut app, "ada@north", "Half written", "I was saying");
+    let _ = app.update(Message::NewMessage);
+    assert_eq!(app.compose().map(|c| c.subject.as_str()), Some(""));
+    assert_eq!(app.drafts().len(), 1);
+    assert_eq!(app.drafts()[0].subject, "Half written");
+    assert!(app.status().contains("saved in Drafts"), "{}", app.status());
+    // An empty compose window is simply closed, not kept.
+    let _ = app.update(Message::NewMessage);
+    assert_eq!(app.drafts().len(), 1);
+}
+
+#[test]
+fn the_window_and_the_sync_pass_use_separate_connections() {
+    let rig = Rig::new();
+    rig.node.deliver_from(
+        "ben@south",
+        &[ME],
+        "Hello",
+        "via the sync connection",
+        false,
+    );
+    let vault = MemoryVault::default();
+    let mut app = App::with_sync_client(
+        rig.client(&vault),
+        rig.client(&vault),
+        SyncMode::Inline,
+        None,
+    );
+    assert!(app.list().is_empty());
+    let _ = app.update(Message::SyncNow);
+    assert_eq!(app.list().len(), 1, "the window sees what the sync wrote");
+    assert!(app.connectivity().is_online());
+    compose(&mut app, "ben@south", "Re: Hello", "got it");
+    let _ = app.update(Message::Send);
+    assert_eq!(rig.node.calls(mm_client::testing::Op::Submit), 1);
+    let _ = app.update(Message::ShowView(View::Sent));
+    assert_eq!(app.list().len(), 1);
+}

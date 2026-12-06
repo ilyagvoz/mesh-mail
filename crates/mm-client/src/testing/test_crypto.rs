@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use super::wire::{self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, device_kid};
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    CryptoError, DeviceCounter, MailCrypto, OpenedMessage, Rejection, SealedBlob, SealedVariant,
-    SignatureState, StatementInfo, StatementKind,
+    CryptoError, DeviceCounter, IncomingError, MailCrypto, OpenedMessage, Rejection, SealedBlob,
+    SealedVariant, SignatureState, StatementInfo, StatementKind,
 };
 use crate::node::{DirectoryRecord, IncomingMail, OutgoingReceipt, SentCopy};
 use crate::store::{from_cbor, to_cbor};
@@ -61,8 +61,11 @@ impl TestCrypto {
         code: u8,
         detail: &str,
         counter: &mut dyn DeviceCounter,
-    ) -> Rejection {
-        let dseq = counter.next_dseq().unwrap_or(0);
+    ) -> IncomingError {
+        let dseq = match counter.next_dseq() {
+            Ok(n) => n,
+            Err(e) => return IncomingError::Local(e),
+        };
         let receipt = Statement::sign(
             &self.address,
             StatementKind::Rejected { code },
@@ -72,22 +75,30 @@ impl TestCrypto {
             self.clock.now_ms(),
             dseq,
         );
-        Rejection {
+        IncomingError::Rejected(Rejection {
             code,
             receipt,
             detail: detail.to_owned(),
-        }
+        })
     }
 }
 
 fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
     let m = sealed.decode()?;
+    let mailboxes =
+        m.to.iter()
+            .chain(&m.cc)
+            .chain(&m.bcc)
+            .map(|a| (a.clone(), MailboxId(wire::mailbox_of(a))))
+            .collect();
     Some(OpenedMessage {
         oid: Oid(sealed.oid()),
+        uid: m.uid,
         from: m.from,
         to: m.to,
         cc: m.cc,
         bcc: m.bcc,
+        mailboxes,
         subject: m.subject,
         body: m.body,
         date_ms: m.date_ms,
@@ -132,6 +143,7 @@ impl MailCrypto for TestCrypto {
                 plans.push((vec![b.clone()], vec![b.clone()]));
             }
         }
+        let uid = self.salt();
         let mut out = Vec::new();
         for (recipients, bcc) in plans {
             let msg = Msg {
@@ -145,6 +157,7 @@ impl MailCrypto for TestCrypto {
                 in_reply_to: message.in_reply_to.map(|o| o.0),
                 read_receipt: message.read_receipt,
                 salt: self.salt(),
+                uid,
             };
             let sealed = Sealed::new(&msg, Self::dseq(counter)?);
             let msg_id = sealed.msg_id();
@@ -184,7 +197,7 @@ impl MailCrypto for TestCrypto {
         &self,
         mail: &IncomingMail,
         counter: &mut dyn DeviceCounter,
-    ) -> Result<Vec<u8>, Rejection> {
+    ) -> Result<Vec<u8>, IncomingError> {
         let Ok(entry) = from_cbor::<Entry>(&mail.entry) else {
             return Err(self.reject(mail, None, 1, "the entry is malformed", counter));
         };
@@ -206,10 +219,7 @@ impl MailCrypto for TestCrypto {
                 counter,
             ));
         }
-        let dseq = match counter.next_dseq() {
-            Ok(n) => n,
-            Err(e) => return Err(self.reject(mail, Some(&entry), 3, &e.0, counter)),
-        };
+        let dseq = counter.next_dseq()?;
         Ok(Statement::sign(
             &self.address,
             StatementKind::Delivery,
@@ -225,8 +235,9 @@ impl MailCrypto for TestCrypto {
         &self,
         mail: &IncomingMail,
         grant: &[u8],
+        _delivery_receipt: &[u8],
         counter: &mut dyn DeviceCounter,
-    ) -> Result<OpenedMessage, Rejection> {
+    ) -> Result<OpenedMessage, IncomingError> {
         let entry: Entry = from_cbor(&mail.entry)
             .map_err(|_| self.reject(mail, None, 7, "the entry is malformed", counter))?;
         let grant: Grant = from_cbor(grant).map_err(|_| {
@@ -280,6 +291,7 @@ impl MailCrypto for TestCrypto {
         &self,
         mail: &IncomingMail,
         _opened: &OpenedMessage,
+        _delivery_receipt: &[u8],
         counter: &mut dyn DeviceCounter,
     ) -> Result<OutgoingReceipt, CryptoError> {
         let entry: Entry = from_cbor(&mail.entry).map_err(|e| CryptoError(e.to_string()))?;

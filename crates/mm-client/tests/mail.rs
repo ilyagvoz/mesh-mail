@@ -255,8 +255,16 @@ fn a_database_cannot_be_opened_as_another_account_or_with_another_key() {
     let err = mm_client::Client::open(&alice.path, "bob@south", alice.vault.as_ref(), parts())
         .unwrap_err();
     assert!(err.to_string().contains("belongs to alice@north"), "{err}");
-    // A fresh vault means a different key: refused by SQLCipher.
+    // A vault without the key: no new key is made for an old database.
     let other = mm_client::MemoryVault::default();
-    let err = mm_client::Client::open(&alice.path, "bob@south", &other, parts()).unwrap_err();
+    let err = mm_client::Client::open(&alice.path, "alice@north", &other, parts()).unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
+    assert!(other.load("alice@north").unwrap().is_none());
+    // A different key: refused by SQLCipher.
+    let mut rng = mm_client::testing::SeededRng::new(9);
+    other
+        .store("alice@north", &mm_client::DbKey::generate(&mut rng))
+        .unwrap();
+    let err = mm_client::Client::open(&alice.path, "alice@north", &other, parts()).unwrap_err();
     assert!(err.to_string().contains("wrong key"), "{err}");
 }

@@ -43,6 +43,12 @@ pub enum Fault {
     LoseReply,
     /// The node answers busy with a retry-after.
     Busy { retry_after_ms: u64 },
+    /// The node refuses with this status.
+    Refuse { code: u16 },
+    /// The node answers status 9: a recipient's keys changed (Submit).
+    StaleKeys,
+    /// No fault: lets one call through, so a later fault hits a later call.
+    Pass,
 }
 
 #[derive(Debug)]
@@ -253,6 +259,9 @@ impl FakeNode {
             in_reply_to: None,
             read_receipt,
             salt: wire::sha(&[subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
+                .try_into()
+                .expect("16 bytes"),
+            uid: wire::sha(&[b"uid", subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
                 .try_into()
                 .expect("16 bytes"),
         };
@@ -498,6 +507,13 @@ impl FakeLink {
             Some(Fault::Busy { retry_after_ms }) => Err(NodeError::RetryAfter {
                 ms: retry_after_ms,
                 status: 11,
+            }),
+            Some(Fault::Refuse { code }) => Err(NodeError::Status {
+                code,
+                detail: "refused (injected)".into(),
+            }),
+            Some(Fault::StaleKeys) => Err(NodeError::StaleKeys {
+                records: Vec::new(),
             }),
             other => Ok((st, other)),
         }

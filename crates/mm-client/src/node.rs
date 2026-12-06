@@ -136,7 +136,12 @@ pub enum NodeError {
     CursorExpired,
     /// Status 4 or 11: try again after this long.
     RetryAfter { ms: u64, status: u16 },
-    /// Any other status (§8.5). The request should not be repeated as is.
+    /// Status 9 on Submit: a recipient's keys changed since sealing. The
+    /// body carries their current directory records.
+    StaleKeys { records: Vec<DirectoryRecord> },
+    /// Any other status (§8.5). The client treats codes that cannot pass
+    /// on retry (1–3, 6–8, 13, 16–19, 21, 22) as final for the item, and
+    /// retries the rest (14, 15, 20, unknown codes) on that item's own wait.
     Status { code: u16, detail: String },
 }
 
@@ -155,6 +160,7 @@ impl fmt::Display for NodeError {
             Self::RetryAfter { ms, status } => {
                 write!(f, "the server is busy (status {status}); retry in {ms} ms")
             }
+            Self::StaleKeys { .. } => f.write_str("a recipient's keys changed (status 9)"),
             Self::Status { code, detail } => {
                 write!(f, "the server refused (status {code}): {detail}")
             }

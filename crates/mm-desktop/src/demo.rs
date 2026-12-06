@@ -51,6 +51,16 @@ pub fn demo_node() -> FakeNode {
 pub fn open_demo(data_dir: &Path, vault: &dyn KeyVault) -> Result<(Client, FakeNode), ClientError> {
     std::fs::create_dir_all(data_dir).map_err(|e| ClientError::Store(e.to_string()))?;
     let node = demo_node();
+    let client = open_client(data_dir, vault, &node)?;
+    Ok((client, node))
+}
+
+/// Opens another connection to the demo mailbox (for the sync pass).
+pub fn open_client(
+    data_dir: &Path,
+    vault: &dyn KeyVault,
+    node: &FakeNode,
+) -> Result<Client, ClientError> {
     let parts = ClientParts {
         node: Box::new(node.link(ME)),
         crypto: Box::new(TestCrypto::new(ME, Box::new(SystemClock), Box::new(OsRng))),
@@ -58,8 +68,7 @@ pub fn open_demo(data_dir: &Path, vault: &dyn KeyVault) -> Result<(Client, FakeN
         rng: Box::new(OsRng),
         params: Params::default(),
     };
-    let client = Client::open(&data_dir.join("demo-mailbox.db"), ME, vault, parts)?;
-    Ok((client, node))
+    Client::open(&data_dir.join("demo-mailbox.db"), ME, vault, parts)
 }
 
 /// Where the app keeps its files: the platform's per-user data folder.

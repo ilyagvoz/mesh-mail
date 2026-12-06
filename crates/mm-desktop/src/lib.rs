@@ -78,6 +78,14 @@ pub enum SyncMode {
 /// The result of a sync pass, as the UI receives it.
 pub type SyncOutcome = Result<SyncReport, String>;
 
+/// What a finished sync pass hands back to the UI.
+#[derive(Clone, Debug)]
+pub struct SyncDone {
+    pub outcome: SyncOutcome,
+    /// The link state the pass left behind.
+    pub connectivity: Connectivity,
+}
+
 /// The message being written.
 #[derive(Debug)]
 pub struct Compose {
@@ -164,12 +172,13 @@ pub enum Message {
     SetWorkOffline(bool),
     SyncNow,
     Tick,
-    Synced(SyncOutcome),
+    Synced(SyncDone),
 }
 
 /// App state.
 pub struct App {
     client: Arc<Mutex<Client>>,
+    sync_client: Arc<Mutex<Client>>,
     mode: SyncMode,
     address: String,
     view: View,
@@ -184,6 +193,8 @@ pub struct App {
     connectivity: Connectivity,
     work_offline: bool,
     syncing: bool,
+    /// A sync the user asked for while one was running: `Some(now)`.
+    sync_again: Option<bool>,
     status: String,
     notice: Option<String>,
 }
@@ -200,12 +211,44 @@ impl std::fmt::Debug for App {
 }
 
 impl App {
-    /// An app over `client`. `notice` is shown in a banner (for example,
-    /// that the database key is not in a keychain).
+    /// An app over `client`, which also syncs. `notice` is shown in a
+    /// banner (for example, that the database key is not in a keychain).
+    /// Suits [`SyncMode::Inline`]; in the background, use
+    /// [`with_sync_client`](Self::with_sync_client) so the window never
+    /// waits on the network.
     pub fn new(client: Client, mode: SyncMode, notice: Option<String>) -> Self {
-        let address = client.address().to_owned();
+        let client = Arc::new(Mutex::new(client));
+        Self::build(Arc::clone(&client), client, mode, notice)
+    }
+
+    /// An app whose window reads and writes through `client` while a second
+    /// connection to the same mailbox, `sync_client`, talks to the server.
+    /// A sync pass holds only `sync_client`, so typing, reading and sending
+    /// never wait for the network; the database serialises the two.
+    pub fn with_sync_client(
+        client: Client,
+        sync_client: Client,
+        mode: SyncMode,
+        notice: Option<String>,
+    ) -> Self {
+        Self::build(
+            Arc::new(Mutex::new(client)),
+            Arc::new(Mutex::new(sync_client)),
+            mode,
+            notice,
+        )
+    }
+
+    fn build(
+        client: Arc<Mutex<Client>>,
+        sync_client: Arc<Mutex<Client>>,
+        mode: SyncMode,
+        notice: Option<String>,
+    ) -> Self {
+        let address = lock(&client).address().to_owned();
         let mut app = Self {
-            client: Arc::new(Mutex::new(client)),
+            client,
+            sync_client,
             mode,
             address,
             view: View::Inbox,
@@ -220,6 +263,7 @@ impl App {
             connectivity: Connectivity::Unknown,
             work_offline: false,
             syncing: false,
+            sync_again: None,
             status: "Your mailbox is on this computer.".to_owned(),
             notice,
         };
@@ -228,11 +272,7 @@ impl App {
     }
 
     fn client(&self) -> MutexGuard<'_, Client> {
-        // A panic inside a sync pass must not lock the user out of their
-        // local mailbox.
-        self.client
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.client)
     }
 
     // ----- Read-only accessors (for tests) -------------------------------
@@ -290,16 +330,12 @@ impl App {
                 Some(id) => client.message(id).ok(),
                 None => None,
             };
-            let connectivity = client.connectivity().clone();
-            let work_offline = client.work_offline();
             drop(client);
             self.list = list;
             self.drafts = drafts;
             self.unseen = unseen;
             self.waiting = waiting;
             self.detail = detail;
-            self.connectivity = connectivity;
-            self.work_offline = work_offline;
             Ok(())
         })();
         if let Err(e) = result {
@@ -309,27 +345,66 @@ impl App {
 
     /// Starts a sync pass (on a thread pool, or inline in tests).
     fn start_sync(&mut self, now: bool) -> Task<Message> {
-        if self.syncing || self.work_offline {
+        if self.work_offline {
             return Task::none();
         }
-        let run = move |client: &Mutex<Client>| -> SyncOutcome {
-            let mut c = client
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let result = if now { c.sync_now() } else { c.sync() };
-            result.map_err(|e| e.to_string())
+        if self.syncing {
+            // Not dropped: it runs as soon as the current pass ends.
+            self.sync_again = Some(self.sync_again.unwrap_or(false) || now);
+            return Task::none();
+        }
+        let run = move |client: &Mutex<Client>| -> SyncDone {
+            // A panic in a pass becomes an error, so the app never stays
+            // "syncing" for good.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut c = lock(client);
+                let result = if now { c.sync_now() } else { c.sync() };
+                (result.map_err(|e| e.to_string()), c.connectivity().clone())
+            }));
+            match ran {
+                Ok((outcome, connectivity)) => SyncDone {
+                    outcome,
+                    connectivity,
+                },
+                Err(_) => SyncDone {
+                    outcome: Err("the sync stopped unexpectedly; it will try again".into()),
+                    connectivity: Connectivity::Unknown,
+                },
+            }
         };
         match self.mode {
             SyncMode::Inline => {
-                let outcome = run(&self.client);
-                self.update(Message::Synced(outcome))
+                let done = run(&self.sync_client);
+                self.update(Message::Synced(done))
             }
             SyncMode::Background => {
                 self.syncing = true;
-                let client = Arc::clone(&self.client);
+                let client = Arc::clone(&self.sync_client);
                 Task::perform(async move { run(&client) }, Message::Synced)
             }
         }
+    }
+
+    /// Saves the message being written as a draft before something else
+    /// takes its place, so nothing typed is lost.
+    fn keep_compose(&mut self) {
+        let Some(compose) = &self.compose else {
+            return;
+        };
+        let draft = compose.to_draft();
+        let empty = draft.to.trim().is_empty()
+            && draft.cc.trim().is_empty()
+            && draft.bcc.trim().is_empty()
+            && draft.subject.trim().is_empty()
+            && draft.body.trim().is_empty();
+        if empty {
+            return;
+        }
+        let saved = self.client().save_draft(&draft);
+        self.status = match saved {
+            Ok(_) => "Your unfinished message was saved in Drafts.".into(),
+            Err(e) => format!("Could not save your unfinished message: {e}"),
+        };
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -352,8 +427,12 @@ impl App {
             }
             Message::SearchChanged(query) => self.search = query,
             Message::ClearSearch => self.search.clear(),
-            Message::NewMessage => self.compose = Some(Compose::blank()),
+            Message::NewMessage => {
+                self.keep_compose();
+                self.compose = Some(Compose::blank());
+            }
             Message::Reply => {
+                self.keep_compose();
                 if let Some(d) = &self.detail {
                     self.compose = Some(Compose {
                         to: d.from.clone(),
@@ -367,6 +446,9 @@ impl App {
                 }
             }
             Message::OpenDraft(id) => {
+                self.keep_compose();
+                let drafts = self.client().drafts().unwrap_or_default();
+                self.drafts = drafts;
                 if let Some(d) = self.drafts.iter().find(|d| d.id == Some(id)) {
                     self.compose = Some(Compose::from_draft(d));
                 }
@@ -414,7 +496,13 @@ impl App {
             }
             Message::CloseCompose => self.compose = None,
             Message::SetWorkOffline(offline) => {
+                // A pass already under way finishes; no new one starts.
                 self.client().set_work_offline(offline);
+                self.connectivity = if offline {
+                    Connectivity::WorkingOffline
+                } else {
+                    Connectivity::Unknown
+                };
                 self.status = if offline {
                     "Working offline: nothing is sent or fetched until you switch back.".into()
                 } else {
@@ -427,8 +515,14 @@ impl App {
             }
             Message::SyncNow => task = self.start_sync(true),
             Message::Tick => task = self.start_sync(false),
-            Message::Synced(outcome) => {
+            Message::Synced(SyncDone {
+                outcome,
+                connectivity,
+            }) => {
                 self.syncing = false;
+                if !self.work_offline {
+                    self.connectivity = connectivity;
+                }
                 match outcome {
                     Ok(report) => {
                         if let Some(error) = report.error {
@@ -455,6 +549,11 @@ impl App {
                         }
                     }
                     Err(e) => self.status = format!("Sync failed: {e}"),
+                }
+                if !self.syncing
+                    && let Some(now) = self.sync_again.take()
+                {
+                    task = self.start_sync(now);
                 }
             }
         }
@@ -860,4 +959,12 @@ fn ticker() -> impl iced::futures::Stream<Item = Message> {
         }
     });
     rx
+}
+
+/// Locks a client. A panic inside a sync pass must not lock the user out
+/// of their local mailbox, so a poisoned lock is taken over.
+fn lock(client: &Mutex<Client>) -> MutexGuard<'_, Client> {
+    client
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

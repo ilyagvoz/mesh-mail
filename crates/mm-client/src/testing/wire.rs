@@ -45,6 +45,8 @@ pub(crate) struct Msg {
     pub in_reply_to: Option<[u8; 32]>,
     pub read_receipt: bool,
     pub salt: [u8; 16],
+    /// The same in every Bcc variant of one message.
+    pub uid: [u8; 16],
 }
 
 /// A "sealed" message: the plaintext and the sender's fake signature.

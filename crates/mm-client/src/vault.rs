@@ -72,7 +72,9 @@ pub trait KeyVault: Send + Sync {
         }
         let key = DbKey::generate(rng);
         self.store(account, &key)?;
-        Ok(key)
+        // Return what the vault now holds: if another process stored a key
+        // at the same moment, both then use the same one.
+        Ok(self.load(account)?.unwrap_or(key))
     }
 }
 
@@ -130,6 +132,15 @@ impl FileVault {
             })
             .collect();
         self.dir.join(format!("{safe}.dbkey"))
+    }
+
+    /// Deletes a stored key file, if there is one.
+    pub fn remove(&self, account: &str) -> Result<(), VaultError> {
+        match fs::remove_file(self.path(account)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(VaultError(e.to_string())),
+        }
     }
 }
 

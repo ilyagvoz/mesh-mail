@@ -25,7 +25,9 @@ CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 -- is outgoing until the home node signs for every variant, then sent.
 CREATE TABLE messages (
     id INTEGER PRIMARY KEY,
-    msg_id BLOB UNIQUE,
+    msg_id BLOB,
+    -- The message's uid (shared by its Bcc variants), from the opened copy.
+    uid BLOB,
     folder TEXT NOT NULL CHECK (folder IN ('inbox', 'sent')),
     state TEXT NOT NULL,
     outbox_id INTEGER UNIQUE,
@@ -45,6 +47,9 @@ CREATE TABLE messages (
     opened BLOB,
     delivery_receipt BLOB
 );
+-- A message sent to oneself is both in sent and in inbox, under one msg_id.
+CREATE UNIQUE INDEX messages_by_msg_id ON messages (msg_id, folder);
+CREATE INDEX messages_by_uid ON messages (uid);
 CREATE INDEX messages_by_folder ON messages (folder, date_ms);
 CREATE INDEX messages_by_state ON messages (state);
 
@@ -90,6 +95,9 @@ CREATE TABLE submissions (
     state TEXT NOT NULL,
     receipt BLOB,
     attempts INTEGER NOT NULL DEFAULT 0,
+    -- Per-variant retry wait after a refusal that may pass (§8.7).
+    failures INTEGER NOT NULL DEFAULT 0,
+    next_ms INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
 );
 CREATE INDEX submissions_by_outbox ON submissions (outbox_id);
@@ -127,12 +135,15 @@ CREATE TABLE directory (
 );
 
 -- Log entries this version does not process (or could not verify yet),
--- kept so a later version can.
+-- kept so a later version can. A resync starts a new log epoch, whose
+-- sequence numbers start again.
 CREATE TABLE raw_entries (
-    seq INTEGER PRIMARY KEY,
+    log_epoch BLOB NOT NULL,
+    seq INTEGER NOT NULL,
     kind INTEGER NOT NULL,
     body BLOB NOT NULL,
-    note TEXT
+    note TEXT,
+    PRIMARY KEY (log_epoch, seq)
 );
 ";
 
@@ -180,6 +191,9 @@ impl Store {
     fn init(conn: Connection, key: &DbKey) -> Result<Self, ClientError> {
         // The key must be the first statement on the connection.
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))?;
+        // The app and its sync pass use two connections: a writer waits for
+        // the other's transaction rather than failing.
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         // Touching the schema checks the key: SQLCipher fails here with
         // "file is not a database" if it is wrong.
         let check: Result<i64, _> =
@@ -276,16 +290,30 @@ impl DeviceCounter for StoreCounter<'_> {
                 "device counter used inside a transaction".into(),
             ));
         }
-        let value: i64 = self
-            .conn
-            .query_row(
-                "INSERT INTO counters (name, value) VALUES ('dseq', 1)
-                 ON CONFLICT (name) DO UPDATE SET value = value + 1
-                 RETURNING value",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| CryptoError(format!("cannot store the device counter: {e}")))?;
+        let fail =
+            |e: rusqlite::Error| CryptoError(format!("cannot store the device counter: {e}"));
+        // An explicit transaction, so a failed commit is reported rather
+        // than lost when the statement is dropped: the number is only
+        // handed out once it is on disk.
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(fail)?;
+        let value = self.conn.query_row(
+            "INSERT INTO counters (name, value) VALUES ('dseq', 1)
+             ON CONFLICT (name) DO UPDATE SET value = value + 1
+             RETURNING value",
+            [],
+            |r| r.get::<_, i64>(0),
+        );
+        let value = match value {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(fail(e));
+            }
+        };
+        if let Err(e) = self.conn.execute_batch("COMMIT") {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(fail(e));
+        }
         u64::try_from(value).map_err(|_| CryptoError("device counter out of range".into()))
     }
 }

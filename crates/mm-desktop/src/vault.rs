@@ -29,6 +29,20 @@ impl DesktopVault {
         self.keychain
     }
 
+    /// Copies a file-kept key into the keychain, reads it back, and only
+    /// then deletes the file. Any failure leaves the file in place.
+    fn move_to_keychain(&self, account: &str, key: &DbKey) {
+        let Ok(entry) = Self::entry(account) else {
+            return;
+        };
+        if entry.set_secret(&key.0).is_err() {
+            return;
+        }
+        if entry.get_secret().is_ok_and(|b| b.as_slice() == key.0) {
+            let _ = self.file.remove(account);
+        }
+    }
+
     fn entry(account: &str) -> Result<keyring::Entry, VaultError> {
         keyring::Entry::new(SERVICE, account).map_err(|e| VaultError(e.to_string()))
     }
@@ -50,8 +64,14 @@ impl KeyVault for DesktopVault {
             }
         }
         // A key kept in a file while no keychain was running still opens the
-        // database once a keychain appears.
-        self.file.load(account)
+        // database once a keychain appears, and moves into it.
+        let key = self.file.load(account)?;
+        if self.keychain
+            && let Some(key) = &key
+        {
+            self.move_to_keychain(account, key);
+        }
+        Ok(key)
     }
 
     fn store(&self, account: &str, key: &DbKey) -> Result<(), VaultError> {
