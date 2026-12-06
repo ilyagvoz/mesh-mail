@@ -191,6 +191,7 @@ impl Store {
     }
 
     fn init(conn: Connection, key: &DbKey) -> Result<Self, ClientError> {
+        sqlcipher_ready()?;
         // The key must be the first statement on the connection.
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))?;
         // The app and its sync pass use two connections: a writer waits for
@@ -275,6 +276,46 @@ impl Store {
     pub(crate) fn counter(&self) -> StoreCounter<'_> {
         StoreCounter { conn: &self.conn }
     }
+}
+
+/// How long [`sqlcipher_ready`] waits for another thread's start-up of
+/// SQLCipher before it gives up.
+const SQLCIPHER_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until SQLCipher can take a key in this process.
+///
+/// SQLite marks itself initialised before it runs SQLCipher's own start-up
+/// (`sqlcipher_extra_init`: its heap, crypto provider and random state), and
+/// it runs that outside its init lock. So when two threads open their first
+/// connections at once, one can return from SQLite's start-up and send
+/// `PRAGMA key` while the other is still starting SQLCipher. SQLCipher then
+/// refuses the key ("An error occurred with PRAGMA key or rekey"), and the
+/// app would report a good key as wrong. A failed key also leaves that
+/// connection read-only, so a retry has to use a new connection.
+///
+/// The first caller probes with a throwaway in-memory connection until a key
+/// takes; every other caller waits here for that result. The probe retries,
+/// rather than trusting its own open, because SQLite may have been started
+/// first by a connection opened elsewhere in the process.
+fn sqlcipher_ready() -> Result<(), ClientError> {
+    static READY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    READY
+        .get_or_init(|| {
+            let started = std::time::Instant::now();
+            loop {
+                let probe = Connection::open_in_memory()
+                    .and_then(|c| c.execute_batch("PRAGMA key = 'start-up probe';"));
+                match probe {
+                    Ok(()) => return Ok(()),
+                    Err(e) if started.elapsed() >= SQLCIPHER_START_LIMIT => {
+                        return Err(format!("SQLCipher did not start: {e}"));
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+        })
+        .clone()
+        .map_err(ClientError::Store)
 }
 
 /// Hands out `dseq` values, each committed before it is returned.
@@ -381,6 +422,31 @@ mod tests {
         assert_eq!(back.as_deref(), Some("a very recognisable secret phrase"));
         drop(store);
         remove_db(&path);
+    }
+
+    /// Stores opened at once on many threads all take their keys.
+    /// SQLCipher starts up once per process, so the start-up race is only
+    /// live when this happens to be the first test of a run to open a
+    /// store; `tests/first_open.rs` runs the same check as the first opens
+    /// of a fresh process every time.
+    #[test]
+    fn stores_opened_at_once_on_many_threads_all_take_their_keys() {
+        let threads = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let key = DbKey::generate(&mut SeededRng::new(100 + t as u64));
+                    barrier.wait();
+                    let store = Store::open_in_memory(&key).map_err(|e| e.to_string())?;
+                    Store::meta_set(&store.conn, "probe", &t).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
     }
 
     pub(crate) fn remove_db(path: &Path) {
