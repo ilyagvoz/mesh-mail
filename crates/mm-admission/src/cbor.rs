@@ -521,6 +521,35 @@ impl<'a> Fields<'a> {
 mod tests {
     use super::*;
 
+    /// `head_len` is what `head` writes, at every edge between two head
+    /// sizes (design v1.4 row 33 (c): key 7's bound counts its own head).
+    #[test]
+    fn head_len_matches_head_at_every_edge() {
+        for n in [
+            0,
+            23,
+            24,
+            25,
+            0xff,
+            0x100,
+            0xffff,
+            0x1_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            u64::MAX,
+        ] {
+            for major in [0, 2, 4, 5] {
+                let mut out = Vec::new();
+                head(&mut out, major, n);
+                assert_eq!(head_len(n), out.len(), "n = {n}, major {major}");
+            }
+        }
+        // An array of 24 items takes a two-byte head before its first item.
+        let items = vec![Value::Uint(0); 24];
+        assert_eq!(encode(&Value::Array(items)).len(), head_len(24) + 24);
+        assert_eq!(head_len(24), 2);
+    }
+
     fn rt(v: &Value) {
         let b = encode(v);
         assert_eq!(&decode(&b, 1 << 20).unwrap(), v);

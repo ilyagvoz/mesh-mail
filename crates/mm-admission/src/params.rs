@@ -58,6 +58,13 @@ impl Default for Params {
 /// The window over which `suspend_quota` counts (§6.8).
 pub const SUSPEND_QUOTA_WINDOW: u64 = 30 * DAY;
 
+/// The most `quota_window` may be (§16.1 parameter 3, design v1.4 row 33
+/// (e)). A Charter with more is invalid, and the root's tool refuses to sign
+/// one. The keep rule (§9.1) keeps an endorsement as a quota link by this
+/// fixed bound, which reads no Charter, so a Charter that reaches a node
+/// after it pruned finds every link its quota needs.
+pub const MAX_QUOTA_WINDOW: u64 = 90 * DAY;
+
 impl Params {
     /// Reads the Charter's `params` map. Unknown numbers are ignored; a
     /// known number with a value that is not an unsigned integer, or a
@@ -86,6 +93,22 @@ impl Params {
         p
     }
 
+    /// Whether a Charter's `params` map keeps the bounds design §16.1 sets
+    /// on it: `quota_window`, when set as a number, is at most
+    /// [`MAX_QUOTA_WINDOW`] (row 33 (e)). A Charter that breaks one is
+    /// invalid: parsing refuses it, and so does the root's tool before it
+    /// signs.
+    pub fn check_charter(entries: &[(u64, Value)]) -> crate::error::Result<()> {
+        for (k, v) in entries {
+            if *k == 3 && v.as_u64().is_some_and(|n| n > MAX_QUOTA_WINDOW) {
+                return Err(crate::error::Error::Invalid(
+                    "quota_window over 90 days (design §16.1)",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The test Charter's values (design §16.1 "Test" column) for the
     /// parameters this layer reads.
     pub fn test_charter_entries() -> Vec<(u64, Value)> {
@@ -109,5 +132,13 @@ mod tests {
         assert_eq!(p.quota_window, 30 * DAY);
         let p = Params::from_charter(&[(1, Value::Uint(0)), (1000, Value::Uint(9))]);
         assert_eq!(p.admission_quorum, 3);
+    }
+
+    #[test]
+    fn quota_window_is_at_most_90_days() {
+        assert!(Params::check_charter(&[(3, Value::Uint(MAX_QUOTA_WINDOW))]).is_ok());
+        assert!(Params::check_charter(&[(3, Value::Uint(MAX_QUOTA_WINDOW + 1))]).is_err());
+        assert!(Params::check_charter(&[(2, Value::Uint(u64::MAX))]).is_ok());
+        assert!(Params::check_charter(&Params::test_charter_entries()).is_ok());
     }
 }
