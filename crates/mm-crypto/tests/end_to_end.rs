@@ -131,7 +131,6 @@ fn self_copy_recovers_the_secrets() {
     let dests = w.destinations();
     let own = mm_crypto::seal::OwnMailbox {
         mailbox: w.users[A].mailbox,
-        mek_epoch: 1,
         mek: w.users[A].mek.public(),
     };
     let mesh = w.mesh;
@@ -147,6 +146,8 @@ fn self_copy_recovers_the_secrets() {
         &limits,
     )
     .unwrap();
+    // Submission key 5 names the self copy's MEK by key id (v1.4 row 8).
+    assert_eq!(sealed.self_copy.mek, w.users[A].mek.kid());
     let got = mm_crypto::seal::open_self_copy(
         &w.users[A].mek.secret,
         &mesh,
@@ -242,7 +243,14 @@ fn junk_escrowed_k2_rejection_stands_and_forged_evidence_fails() {
         .open_mail(&filed, B, 0, &delivered, &k2, None)
         .unwrap_err();
     assert_eq!(code, RejectCode::KwDoesNotOpen);
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code as u64,
+        vec![g.release.clone()],
+    );
 
     // The sender's "evidence": every statement, its honest rs and the CEK.
     let statements = vec![
@@ -272,8 +280,8 @@ fn junk_escrowed_k2_rejection_stands_and_forged_evidence_fails() {
     assert!(!report.could_open(&w.users[B].mailbox, &kid_of(&w.users[B].devices[0])));
 }
 
-/// §19.3: the home node releases a wrong K2. Code 4; the rejection stands
-/// against the node.
+/// §19.3: the home node releases a wrong K2. Code 4, embedding the
+/// ReleaseReceipt that came with it; the rejection stands against the node.
 #[test]
 fn wrong_k2_from_the_node_rejection_stands_against_the_node() {
     let mut w = world();
@@ -302,7 +310,15 @@ fn wrong_k2_from_the_node_rejection_stands_against_the_node() {
         )
         .unwrap_err();
     assert_eq!(code, RejectCode::GrantMismatch);
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+    // The device embeds the ReleaseReceipt that came with the grant (key 22).
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code as u64,
+        vec![g.release.clone()],
+    );
     let statements = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
@@ -320,7 +336,8 @@ fn wrong_k2_from_the_node_rejection_stands_against_the_node() {
 
 /// The right K2 in a grant that is not the deterministic one: the device
 /// would decrypt, but the grant check would fail and void the evidence.
-/// The device catches it (code 4), and the rejection points to the node.
+/// The device catches it (code 4) and embeds the ReleaseReceipt, whose
+/// grant hash the derived key does not recompute: it points to the node.
 #[test]
 fn right_key_in_a_non_deterministic_grant_is_caught_by_the_device() {
     let mut w = world();
@@ -356,7 +373,15 @@ fn right_key_in_a_non_deterministic_grant_is_caught_by_the_device() {
         )
         .unwrap_err();
     assert_eq!(code, RejectCode::GrantMismatch);
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+    // The device embeds the ReleaseReceipt that came with the grant (key 22).
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code as u64,
+        vec![g.release.clone()],
+    );
     let statements = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
@@ -370,8 +395,11 @@ fn right_key_in_a_non_deterministic_grant_is_caught_by_the_device() {
 }
 
 /// §19.3: a device sends a false code-5 rejection for a good message. It is
-/// shown as refuted. False codes 2, 4, 6–10 are refuted the same way;
-/// code 1 is a dispute and code 3 is reported.
+/// shown as refuted, as are false codes 6–10 and an unknown code after
+/// delivery, each embedding the right ReleaseReceipt. A false code 4 with
+/// the right receipt is a dispute between the recipient and its node, never
+/// refuted (design v1.4 row 3): its delivery still stands, but "could open"
+/// is not shown.
 #[test]
 fn false_rejections_of_a_good_message_are_refuted() {
     let mut w = world();
@@ -399,65 +427,99 @@ fn false_rejections_of_a_good_message_are_refuted() {
         )
         .unwrap();
     w.open_mail(&filed, B, 0, &delivered, &k2, None).unwrap();
-    let mut statements = vec![
+    let base = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
         g.release.clone(),
     ];
     let d = Some(delivered.delivery.oid());
-    for (code, delivery) in [
-        (1, None),
-        (2, None),
-        (3, None),
-        (4, d),
-        (5, d),
-        (6, d),
-        (7, d),
-        (8, d),
-        (9, d),
-        (10, d),
-        (42, d),
-        (43, None),
-    ] {
-        let (rej, stamp) = w.reject(&filed, B, 0, delivery, code);
+    let mut statements = base.clone();
+    for code in [5, 6, 7, 8, 9, 10, 42] {
+        let (rej, stamp) = w.reject_with(&filed, B, 0, d, code, vec![g.release.clone()]);
         statements.extend([rej, stamp]);
     }
-    // Malformed: code 5 with no delivery, code 2 with one, code 0.
-    for (code, delivery) in [(5, None), (2, d), (0, d)] {
+    // Malformed: code 5 with no delivery, code 2 with one, code 0, code 5
+    // without its which-2 ReleaseReceipt.
+    for (code, delivery) in [(5, None), (2, d), (0, d), (5, d)] {
         statements.push(w.reject(&filed, B, 0, delivery, code).0);
     }
-    let report = check(&w, &w.evidence(A, &sent, &[B], statements, vec![]));
+    let report = check(&w, &w.evidence(A, &sent, &[B], statements.clone(), vec![]));
     let r = report.recipient(&w.users[B].mailbox).unwrap();
     assert!(r.devices[0].could_open);
-    let verdict = |code: u64, before: bool| {
+    let verdict = |r: &evidence::RecipientReport, code: u64| {
         r.rejections
             .iter()
-            .find(|x| {
-                x.code == code
-                    && !matches!(x.verdict, Verdict::Malformed(_))
-                    && (before == (code <= 3 || code == 43))
-            })
+            .find(|x| x.code == code && !matches!(x.verdict, Verdict::Malformed(_)))
             .map(|x| x.verdict.clone())
             .unwrap()
     };
-    assert_eq!(verdict(1, true), Verdict::Stands(Blame::Dispute));
-    assert_eq!(verdict(2, true), Verdict::Refuted);
-    assert_eq!(verdict(3, true), Verdict::Reported);
-    for code in [4, 5, 6, 7, 8, 9, 10, 42] {
-        assert_eq!(verdict(code, false), Verdict::Refuted, "code {code}");
+    for code in [5, 6, 7, 8, 9, 10, 42] {
+        assert_eq!(verdict(r, code), Verdict::Refuted, "code {code}");
     }
-    assert_eq!(
-        verdict(43, true),
-        Verdict::Refuted,
-        "unknown code before delivery weighs like code 2"
-    );
     assert_eq!(
         r.rejections
             .iter()
             .filter(|x| matches!(x.verdict, Verdict::Malformed(_)))
             .count(),
-        3
+        4
     );
+
+    // A false code 4 with the right receipt: a dispute.
+    let (rej, stamp) = w.reject_with(&filed, B, 0, d, 4, vec![g.release.clone()]);
+    statements.extend([rej, stamp]);
+    let report = check(&w, &w.evidence(A, &sent, &[B], statements, vec![]));
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    assert_eq!(verdict(r, 4), Verdict::Stands(Blame::Dispute));
+    assert!(!r.devices[0].could_open);
+    assert!(r.devices[0].delivered_at.is_some());
+}
+
+/// Codes 1–3 come before any DeliveryReceipt. Weighed when the device
+/// signed none: code 1 is a dispute, a false code 2 is refuted, code 3 is
+/// reported, and an unknown code before delivery weighs like code 2. A
+/// code 1–3 rejection by a device that also signed a DeliveryReceipt for
+/// the message is contradicted by its own signature, and is not counted
+/// (design v1.3 §11.7; it used to stand).
+#[test]
+fn rejections_before_delivery() {
+    let mut w = world();
+    let sm = w.compose(A, &[B], "good", read_req());
+    let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+    let filed = w.file(&sent, B);
+    let mut statements = vec![filed.entry.accept.clone()];
+    for code in [1, 2, 3, 43] {
+        let (rej, stamp) = w.reject(&filed, B, 0, None, code);
+        statements.extend([rej, stamp]);
+    }
+    let report = check(&w, &w.evidence(A, &sent, &[B], statements.clone(), vec![]));
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    let verdict = |r: &evidence::RecipientReport, code: u64| {
+        r.rejections
+            .iter()
+            .find(|x| x.code == code)
+            .map(|x| x.verdict.clone())
+            .unwrap()
+    };
+    assert_eq!(verdict(r, 1), Verdict::Stands(Blame::Dispute));
+    assert_eq!(verdict(r, 2), Verdict::Refuted);
+    assert_eq!(verdict(r, 3), Verdict::Reported);
+    assert_eq!(
+        verdict(r, 43),
+        Verdict::Refuted,
+        "unknown code before delivery weighs like code 2"
+    );
+
+    // The same device then delivers: its earlier codes 1–3 are not counted.
+    let delivered = w.deliver(&filed, B, 0).unwrap();
+    statements.push(delivered.delivery.object().clone());
+    let report = check(&w, &w.evidence(A, &sent, &[B], statements, vec![]));
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    for code in [1, 2, 3] {
+        assert!(
+            matches!(verdict(r, code), Verdict::Malformed(_)),
+            "code {code}"
+        );
+    }
 }
 
 /// Code 10: the sender sealed to B a message addressed to C only.
@@ -491,7 +553,14 @@ fn message_not_addressed_to_the_recipient() {
         .open_mail(&filed, B, 0, &delivered, &k2, None)
         .unwrap_err();
     assert_eq!(code, RejectCode::NotAddressed);
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code as u64,
+        vec![g.release.clone()],
+    );
     let statements = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
@@ -746,13 +815,17 @@ fn chain_edits_are_detected() {
         Content::Failed(RejectCode::KeyCommitMismatch)
     );
     assert!(!report.could_open(&mb, &dev));
-    // A forged Envelope is refused outright.
+    // An edited Envelope body is not the one the origin listed: nothing
+    // counts, and the file proves nothing.
+    let mut bundle = w.evidence(A, &sent, &[B], good.clone(), vec![]);
+    let last = bundle.envelopes[0].len() - 1;
+    bundle.envelopes[0][last] ^= 1;
+    assert!(evidence::verify(&bundle, &w.mesh, &w.dir, &w.limits).is_err());
+    // So is a SubmissionReceipt whose signature is forged.
     let mut bundle = w.evidence(A, &sent, &[B], good, vec![]);
-    bundle.envelope = mm_core::object::SignedObject::from_parts(
-        bundle.envelope.t(),
-        bundle.envelope.body().to_vec(),
-        [0; 64],
-    );
+    let sr = &bundle.statements[1];
+    bundle.statements[1] =
+        mm_core::object::SignedObject::from_parts(sr.t(), sr.body().to_vec(), [0; 64]);
     assert!(evidence::verify(&bundle, &w.mesh, &w.dir, &w.limits).is_err());
 }
 
@@ -764,17 +837,18 @@ fn device_checks_before_delivery() {
     let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
     let filed = w.file(&sent, B);
     let ctx = w.device_ctx(B, 0);
-    let mek = &w.users[B].mek.secret;
-    // No MEK for the epoch: code 3.
+    let mek = &w.users[B].held();
+    // No mailbox key at all: code 3.
     assert_eq!(
-        mm_crypto::open::check_entry(&ctx, &filed.entry, None).unwrap_err(),
+        mm_crypto::open::check_entry(&ctx, &filed.entry, &[]).unwrap_err(),
         RejectCode::MekNotHeld
     );
-    // Another user's MEK: code 2.
-    let other = &w.users[C].mek.secret;
+    // Other keys, but not the one the entry's `mek` names: code 3 (the key
+    // id picks the key, so code 2 means the named key does not open K1).
+    let other = w.users[C].held();
     assert_eq!(
-        mm_crypto::open::check_entry(&ctx, &filed.entry, Some(other)).unwrap_err(),
-        RejectCode::K1DoesNotOpen
+        mm_crypto::open::check_entry(&ctx, &filed.entry, &other).unwrap_err(),
+        RejectCode::MekNotHeld
     );
     // Entry edits: code 1.
     type Edit = Box<dyn Fn(&mut mm_core::types::IncomingMail)>;
@@ -785,19 +859,21 @@ fn device_checks_before_delivery() {
         Box::new(|e| e.h3 = Some([0; 32])),
         Box::new(|e| e.k3_required = true),
         Box::new(|e| e.enc1[0] ^= 1),
+        // The MEK label is bound into the wrap hash.
+        Box::new(|e| e.mek.0[0] ^= 1),
     ];
     for edit in edits {
         let mut e = filed.entry.clone();
         edit(&mut e);
         assert_eq!(
-            mm_crypto::open::check_entry(&ctx, &e, Some(mek)).unwrap_err(),
+            mm_crypto::open::check_entry(&ctx, &e, mek).unwrap_err(),
             RejectCode::EntryInvalid
         );
     }
     // Another mailbox's device: code 1.
     let ctx_c = w.device_ctx(C, 0);
     assert_eq!(
-        mm_crypto::open::check_entry(&ctx_c, &filed.entry, Some(mek)).unwrap_err(),
+        mm_crypto::open::check_entry(&ctx_c, &filed.entry, mek).unwrap_err(),
         RejectCode::EntryInvalid
     );
 }

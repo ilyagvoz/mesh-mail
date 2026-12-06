@@ -1,16 +1,19 @@
-//! Sealing and submission on the sender's device (design v1.2 §11.3).
+//! Sealing and submission on the sender's device (design v1.4 §11.3).
 //!
 //! [`seal_message`] runs steps 2–7 for one signed Message: body, per-
 //! recipient wraps from a fresh wrap seed, recipient lists sealed to each
-//! destination node (split when one would exceed `max_rcpts_sealed`), and
-//! the self copy. [`submit_for`] and [`submission`] build steps 9–10. The
-//! pieces are public so that tests, and the fault-injecting test senders of
-//! §19.3, can build a message step by step.
+//! destination node (split when one would exceed `max_rcpts_sealed`), each
+//! with its wrap commitment, and the self copy. [`submit_for`] and
+//! [`submission`] build steps 9–10. [`rebuild_envelopes`] and
+//! [`check_sent_dests`] are the device's side of "Rebuilding the
+//! Envelopes". The pieces are public so that tests, and the fault-injecting
+//! test senders of §19.3, can build a message step by step.
 
 use std::collections::BTreeMap;
 
 use mm_core::MessageId;
 use mm_core::cbor;
+use mm_core::ids::Eid;
 use mm_core::ids::{self, Kid, MailboxId, MeshId, NodeId};
 use mm_core::object::SignedObject;
 use mm_core::params::Limits;
@@ -26,6 +29,7 @@ use crate::error::CryptoError;
 use crate::hpke;
 use crate::info;
 use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::node;
 use crate::pad;
 use crate::rng::SecureRng;
 use crate::suite::Suite;
@@ -38,8 +42,8 @@ pub struct Recipient {
     pub uik: Kid,
     /// The recipient's home node.
     pub home: NodeId,
-    /// The KeyBundle epoch and its MEK public key.
-    pub mek_epoch: u64,
+    /// The MEK public key of the KeyBundle chosen in §11.1 step 3. The
+    /// entry names it by key id (`mek`).
     pub mek: KemPublicKey,
 }
 
@@ -51,11 +55,11 @@ pub struct Destination {
     pub release_pk: KemPublicKey,
 }
 
-/// The sender's own mailbox and current MEK, for the self copy.
+/// The sender's own mailbox and current MEK, for the self copy (named by
+/// key id in Submission key 5, design v1.4 row 8).
 #[derive(Clone, Debug)]
 pub struct OwnMailbox {
     pub mailbox: MailboxId,
-    pub mek_epoch: u64,
     pub mek: KemPublicKey,
 }
 
@@ -92,16 +96,35 @@ impl SenderSecrets {
 pub struct SealedMessage {
     pub body: SealedBody,
     /// One entry per sealed recipient list; a destination may have several.
+    /// Each carries its wrap commitment and sorted wrap hashes.
     pub dests: Vec<SubmissionDest>,
     pub self_copy: SelfCopy,
     /// Every recipient mailbox, for `rcpt_count` and `rcpt_digest`.
     pub mailboxes: Vec<MailboxId>,
+    /// Each recipient's wrap hash, computed as its destination will (§11.3
+    /// step 5): the client keeps these with the outbox record and checks
+    /// each returning AcceptReceipt against them.
+    pub wrap_hashes: Vec<(NodeId, MailboxId, [u8; 32])>,
     pub secrets: SenderSecrets,
 }
 
 impl SealedMessage {
     pub fn msg_id(&self) -> MessageId {
         self.body.msg_id
+    }
+
+    /// Every sealed list's hash `lh_j`, in the order of Submission key 4
+    /// (evidence key 9).
+    pub fn list_hashes(&self) -> Result<Vec<[u8; 32]>, CryptoError> {
+        self.dests.iter().map(wrap::dest_list_hash).collect()
+    }
+
+    /// The wrap hash the sealing device computed for `(home, mailbox)`.
+    pub fn wrap_hash_for(&self, home: &NodeId, mailbox: &MailboxId) -> Option<[u8; 32]> {
+        self.wrap_hashes
+            .iter()
+            .find(|(n, m, _)| n == home && m == mailbox)
+            .map(|(_, _, h)| *h)
     }
 }
 
@@ -119,7 +142,7 @@ pub fn recipient_entry(
     Ok(RecipientEntry {
         mailbox: r.mailbox,
         uik: r.uik,
-        mek_epoch: r.mek_epoch,
+        mek: w.mek,
         enc1: w.enc1.clone(),
         ct1: w.ct1.clone(),
         kw: w.kw,
@@ -128,7 +151,8 @@ pub fn recipient_entry(
     })
 }
 
-/// Pads and seals one recipient list to a destination (§11.3 step 6).
+/// Pads and seals one recipient list to a destination (§11.3 step 6). The
+/// CBOR tree and encoding that held the escrowed key halves are wiped.
 pub fn seal_recipient_list(
     rng: &mut impl SecureRng,
     mesh: &MeshId,
@@ -137,10 +161,38 @@ pub fn seal_recipient_list(
     entries: &[RecipientEntry],
     limits: &Limits,
 ) -> Result<Sealed, CryptoError> {
-    let list = Zeroizing::new(cbor::encode(&recipient_list_value(entries)));
+    let mut value = recipient_list_value(entries);
+    let list = Zeroizing::new(cbor::encode(&value));
+    value.wipe();
     let padded = Zeroizing::new(pad::pad_padme(&list, limits.min_padded_body));
     let info = info::rcpts(mesh, &dest.node, msg_id, dest.release_epoch)?;
     hpke::seal(rng, &dest.release_pk, &info, b"", &padded)
+}
+
+/// One Submission destination entry: the sealed list with its sorted wrap
+/// hashes and wrap commitment (§11.3 step 6).
+pub fn submission_dest(
+    rng: &mut impl SecureRng,
+    mesh: &MeshId,
+    dest: &Destination,
+    msg_id: &MessageId,
+    entries: &[RecipientEntry],
+    limits: &Limits,
+) -> Result<SubmissionDest, CryptoError> {
+    let mut wrap_hashes = entries
+        .iter()
+        .map(|e| node::file_entry(e).map(|f| f.wrap_hash))
+        .collect::<Result<Vec<_>, _>>()?;
+    wrap_hashes.sort_unstable();
+    let sealed = seal_recipient_list(rng, mesh, dest, msg_id, entries, limits)?;
+    Ok(SubmissionDest {
+        node: dest.node,
+        release_epoch: dest.release_epoch,
+        suite: Suite::One.code(),
+        rcpts_sealed: sealed,
+        wraps: wrap::wraps_commitment(&wrap_hashes),
+        wrap_hashes,
+    })
 }
 
 /// Seals a destination's recipients as one list, or as several when one
@@ -152,9 +204,9 @@ pub fn seal_recipient_lists(
     msg_id: &MessageId,
     entries: &[RecipientEntry],
     limits: &Limits,
-) -> Result<Vec<Sealed>, CryptoError> {
-    let sealed = seal_recipient_list(rng, mesh, dest, msg_id, entries, limits)?;
-    if sealed.len() <= limits.max_rcpts_sealed {
+) -> Result<Vec<SubmissionDest>, CryptoError> {
+    let sealed = submission_dest(rng, mesh, dest, msg_id, entries, limits)?;
+    if sealed.rcpts_sealed.len() <= limits.max_rcpts_sealed {
         return Ok(vec![sealed]);
     }
     if entries.len() < 2 {
@@ -179,7 +231,7 @@ pub fn seal_self_copy(
     pt[..32].copy_from_slice(secrets.cek.as_ref());
     pt[32..].copy_from_slice(secrets.wrap_seed.as_ref());
     Ok(SelfCopy {
-        mek_epoch: own.mek_epoch,
+        mek: own.mek.kid(),
         sealed: hpke::seal(
             rng,
             &own.mek,
@@ -238,6 +290,7 @@ pub fn seal_message(
     let msg_id = body.msg_id;
 
     let mut by_dest: BTreeMap<NodeId, Vec<RecipientEntry>> = BTreeMap::new();
+    let mut wrap_hashes = Vec::with_capacity(recipients.len());
     for r in recipients {
         let entry = recipient_entry(
             &secrets.wrap_seed,
@@ -247,6 +300,7 @@ pub fn seal_message(
             &msg_id,
             r,
         )?;
+        wrap_hashes.push((r.home, r.mailbox, node::file_entry(&entry)?.wrap_hash));
         by_dest.entry(r.home).or_default().push(entry);
     }
     let mut out = Vec::new();
@@ -257,14 +311,16 @@ pub fn seal_message(
             .ok_or(CryptoError::Invalid(
                 "no release key for a recipient's home node",
             ))?;
-        for sealed in seal_recipient_lists(rng, mesh, dest, &msg_id, entries, limits)? {
-            out.push(SubmissionDest {
-                node: dest.node,
-                release_epoch: dest.release_epoch,
-                suite: Suite::One.code(),
-                rcpts_sealed: sealed,
-            });
-        }
+        out.extend(seal_recipient_lists(
+            rng, mesh, dest, &msg_id, entries, limits,
+        )?);
+    }
+    // §11.3 step 9: at most max_submit_refs sealed lists and attachments;
+    // the client asks the user to split a larger message.
+    if out.len() > limits.max_submit_refs {
+        return Err(CryptoError::TooLarge(
+            "more sealed lists than max_submit_refs (split the message)",
+        ));
     }
     let self_copy = seal_self_copy(rng, mesh, own, &msg_id, &secrets)?;
     Ok(SealedMessage {
@@ -272,31 +328,46 @@ pub fn seal_message(
         dests: out,
         self_copy,
         mailboxes,
+        wrap_hashes,
         secrets,
     })
 }
 
-/// The Submit body for a sealed message (§11.3 step 9).
+/// The Submit body for a sealed message (§11.3 step 9): `dests` names one
+/// node per sealed list, in the order of Submission key 4 (a destination
+/// whose list was split appears once per list), and `lists` commits to
+/// every list. Refused over `max_submit_refs` lists and attachments
+/// together, or over `max_message_bytes`.
 pub fn submit_for(
     sealed: &SealedMessage,
     attachments: &[AttachmentInfo],
     prio: u8,
     ttl: u64,
-) -> Submit {
-    let mut dests: Vec<NodeId> = sealed.dests.iter().map(|d| d.node).collect();
-    dests.dedup();
-    let size =
-        sealed.body.sealed_body.len() as u64 + attachments.iter().map(|a| a.total).sum::<u64>();
-    Submit {
+    limits: &Limits,
+) -> Result<Submit, CryptoError> {
+    if sealed.dests.len() + attachments.len() > limits.max_submit_refs {
+        return Err(CryptoError::TooLarge(
+            "more sealed lists and attachments than max_submit_refs (split the message)",
+        ));
+    }
+    let size = attachments
+        .iter()
+        .try_fold(sealed.body.sealed_body.len() as u64, |sum, a| {
+            sum.checked_add(a.total)
+        })
+        .filter(|s| *s <= limits.max_message_bytes as u64)
+        .ok_or(CryptoError::TooLarge("message over max_message_bytes"))?;
+    Ok(Submit {
         msg_id: sealed.msg_id(),
-        dests,
+        dests: sealed.dests.iter().map(|d| d.node).collect(),
         rcpt_count: sealed.mailboxes.len() as u64,
         rcpt_digest: ids::rcpt_digest(&sealed.mailboxes),
         size,
         attachments: attachments.iter().map(|a| a.root).collect(),
         prio,
         ttl,
-    }
+        lists: wrap::lists_hash(&sealed.list_hashes()?),
+    })
 }
 
 /// The Submission payload (§11.3 step 10), with inline destinations. A body
@@ -326,4 +397,87 @@ pub fn submission(
         prio,
         ttl,
     })
+}
+
+/// "Rebuilding the Envelopes, on the sender's device" (§11.3): each
+/// Envelope body, byte for byte, from the Submission's parts, the origin's
+/// node id and the SubmissionReceipt's `envelope_hlc`, checked against the
+/// receipt's `eids` in order. On a mismatch (or a count that differs) the
+/// client shows "your server changed this message" and keeps the receipt,
+/// which proves it. The rebuilt bodies are what evidence key 4 carries.
+#[allow(clippy::too_many_arguments)]
+pub fn rebuild_envelopes(
+    mesh: &MeshId,
+    submit: &Submit,
+    origin: &NodeId,
+    envelope_hlc: u64,
+    body_salt: &[u8; 32],
+    key_commit: &[u8; 32],
+    sealed_body: &[u8],
+    dests: &[SubmissionDest],
+    attachments: &[AttachmentInfo],
+    eids: &[Eid],
+) -> Result<Vec<Vec<u8>>, CryptoError> {
+    let bodies = node::envelope_bodies(
+        mesh,
+        origin,
+        envelope_hlc,
+        submit,
+        body_salt,
+        key_commit,
+        sealed_body,
+        dests,
+        attachments,
+    )?;
+    if bodies.len() != eids.len() || bodies.iter().zip(eids).any(|(b, e)| ids::oid(32, b) != *e) {
+        return Err(CryptoError::Mismatch(
+            "your server changed this message: a rebuilt Envelope is not the one it signed for",
+        ));
+    }
+    Ok(bodies)
+}
+
+/// The check the sender's other devices make before they use Sent-copy key
+/// 9, which the origin writes and nobody signs (§11.3, design v1.4 row 5):
+/// its node ids in order are Submit key 17, each entry's `wraps`
+/// recomputes from its `wrap_hashes`, and its list hashes give Submit key
+/// 24. Returns the list hashes (evidence key 9). On a mismatch the device
+/// shows "your server changed this message", and its evidence carries every
+/// rebuilt Envelope and no key 9.
+pub fn check_sent_dests(
+    submit: &Submit,
+    dests: &[SubmissionDest],
+) -> Result<Vec<[u8; 32]>, CryptoError> {
+    let changed = CryptoError::Mismatch("your server changed this message (Sent copy key 9)");
+    if dests.len() != submit.dests.len()
+        || dests.iter().zip(&submit.dests).any(|(d, n)| d.node != *n)
+        || dests
+            .iter()
+            .any(|d| !wrap::eq32(&wrap::wraps_commitment(&d.wrap_hashes), &d.wraps))
+    {
+        return Err(changed);
+    }
+    let lhs = dests
+        .iter()
+        .map(wrap::dest_list_hash)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !wrap::eq32(&wrap::lists_hash(&lhs), &submit.lists) {
+        return Err(changed);
+    }
+    Ok(lhs)
+}
+
+/// Whether a returning AcceptReceipt carries the wrap hash this device
+/// computed for the recipient and the SubmissionReceipt's `envelope_hlc`
+/// (§11.7: "their server filed a different copy" otherwise).
+pub fn accept_matches(
+    sealed: &SealedMessage,
+    home: &NodeId,
+    accept: &mm_core::types::AcceptReceipt,
+    envelope_hlc: u64,
+) -> bool {
+    sealed
+        .wrap_hash_for(home, &accept.mailbox)
+        .is_some_and(|h| wrap::eq32(&h, &accept.wrap_hash))
+        && accept.envelope_hlc == envelope_hlc
 }

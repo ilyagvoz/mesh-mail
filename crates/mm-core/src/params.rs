@@ -119,7 +119,14 @@ pub const PARAMS: &[Param] = &[
     p(43, "custody_batch_delay", Unit::Millis, 2 * SECOND, None),
     p(44, "max_rcpts_sealed", Unit::Bytes, 4 * KIB, None),
     p(45, "bundle_key_retention", Unit::Millis, 365 * DAY, None),
+    p(46, "min_padded_receipts", Unit::Bytes, 1280, None),
+    p(47, "max_submit_refs", Unit::Count, 320, None),
 ];
+
+/// The largest any single protocol item may be: the smallest `max_frame`
+/// (16 KiB) less 1 KiB (design §0 decision 13). A Charter cannot raise
+/// `max_object_bytes` or `max_envelope_bytes` above it.
+pub const MAX_ITEM_BYTES: usize = 15 * 1024;
 
 /// The registry entry for `number`, if it is a known parameter.
 pub fn param(number: u64) -> Option<&'static Param> {
@@ -180,6 +187,10 @@ pub struct Limits {
     pub max_rcpts_sealed: usize,
     /// Largest decrypted message (24).
     pub max_message_bytes: usize,
+    /// Smallest padded item list of a ReceiptEnvelope (46, design v1.4).
+    pub min_padded_receipts: usize,
+    /// Most sealed recipient lists plus attachments in one message (47).
+    pub max_submit_refs: usize,
 }
 
 impl Default for Limits {
@@ -192,6 +203,8 @@ impl Default for Limits {
             min_padded_body: 1024,
             max_rcpts_sealed: 4 * 1024,
             max_message_bytes: 25 * 1024 * 1024,
+            min_padded_receipts: 1280,
+            max_submit_refs: 320,
         }
     }
 }
@@ -213,14 +226,30 @@ impl Limits {
             max_object_bytes: get(36)?,
             max_envelope_bytes: get(37)?,
             max_rcpts_sealed: get(44)?,
+            min_padded_receipts: get(46)?,
+            max_submit_refs: get(47)?,
         };
-        // The design's own invariant (§0 decision 13): no item outgrows an
-        // Envelope, and an Envelope holds its inline body.
+        // The design's own invariant (§0 decision 13): no item is larger
+        // than the smallest frame less 1 KiB, no part outgrows an Envelope,
+        // and an Envelope holds its inline body.
+        if limits.max_object_bytes > MAX_ITEM_BYTES {
+            return Err(ParamError::Unusable(36));
+        }
+        if limits.max_envelope_bytes > MAX_ITEM_BYTES {
+            return Err(ParamError::Unusable(37));
+        }
         if limits.inline_body_max >= limits.max_envelope_bytes {
             return Err(ParamError::Unusable(25));
         }
+        // The smallest padded body, with its tag, must fit inline.
+        if limits.min_padded_body + 16 > limits.inline_body_max {
+            return Err(ParamError::Unusable(26));
+        }
         if limits.max_rcpts_sealed >= limits.max_envelope_bytes {
             return Err(ParamError::Unusable(44));
+        }
+        if limits.min_padded_receipts >= limits.max_envelope_bytes {
+            return Err(ParamError::Unusable(46));
         }
         Ok(limits)
     }
@@ -239,7 +268,7 @@ mod tests {
 
     #[test]
     fn registry_is_complete_and_ordered() {
-        assert_eq!(PARAMS.len(), 45);
+        assert_eq!(PARAMS.len(), 47);
         for (i, p) in PARAMS.iter().enumerate() {
             assert_eq!(p.number, i as u64 + 1, "{}", p.name);
         }
@@ -254,6 +283,8 @@ mod tests {
         assert_eq!(Limits::default().max_envelope_bytes, 14_336);
         assert_eq!(Limits::default().inline_body_max, 8_192);
         assert_eq!(Limits::default().max_rcpts_sealed, 4_096);
+        assert_eq!(Limits::default().min_padded_receipts, 1_280);
+        assert_eq!(Limits::default().max_submit_refs, 320);
     }
 
     #[test]
@@ -287,5 +318,29 @@ mod tests {
             Err(ParamError::Unusable(25))
         );
         assert_eq!(value_of(&Map::new(), 99), Err(ParamError::Unknown(99)));
+    }
+
+    /// Review finding: a Charter could set item sizes past the frame
+    /// budget of §0 decision 13, or a minimum body that never fits inline.
+    #[test]
+    fn size_parameters_have_upper_bounds() {
+        for (n, v) in [
+            (36u64, 16_384u64),
+            (37, 15_361),
+            (26, 8_177),
+            (46, 14_336),
+            (47, 0),
+        ] {
+            let mut b = MapBuilder::new();
+            b.put(n, v);
+            assert_eq!(
+                Limits::from_params(&b.build()),
+                Err(ParamError::Unusable(n)),
+                "parameter {n} = {v}"
+            );
+        }
+        let mut b = MapBuilder::new();
+        b.put(36, 15_360u64).put(37, 15_360u64);
+        assert!(Limits::from_params(&b.build()).is_ok());
     }
 }

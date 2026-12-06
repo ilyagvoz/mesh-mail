@@ -115,6 +115,28 @@ impl fmt::Debug for MailboxId {
 pub enum KeyAlg {
     Ed25519 = 0x01,
     X25519 = 0x02,
+    /// An X-Wing public key (suite 2, design v1.4 §3.4).
+    XWing = 0x03,
+}
+
+impl KeyAlg {
+    /// The algorithm of a KEM public key of crypto suite `suite`: X25519 in
+    /// suite 1, X-Wing in suite 2 (§3.4, §11.3 `mek`).
+    pub fn of_kem_suite(suite: u64) -> Option<Self> {
+        match suite {
+            1 => Some(Self::X25519),
+            2 => Some(Self::XWing),
+            _ => None,
+        }
+    }
+
+    /// The length of a public key of this algorithm.
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::Ed25519 | Self::X25519 => 32,
+            Self::XWing => 1216,
+        }
+    }
 }
 
 /// The key id of a public key.

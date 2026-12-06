@@ -1,25 +1,38 @@
-//! The evidence checker (design v1.2 §11.5 weighing table, §11.7).
+//! The evidence checker (design v1.4 §11.5 weighing table, §11.7).
 //!
-//! [`verify`] takes one message's evidence file and reports, from signed
-//! data only: who sent it and when the origin attested it; for each
-//! recipient mailbox, the AcceptReceipt, the *re-seal check* (the disclosed
-//! `rs` and CEK recompute the wrap and the escrowed-key hashes to the
-//! AcceptReceipt's `wrap_hash`); for each device, the delivery, the *grant
-//! check* (the derived K2, and K3 for a certified open, recompute the
-//! ReleaseReceipt's `grant_hash`), whether the device *could open* the
-//! message (re-seal, grant and content checks all pass), and the read time
-//! (attested only with a disclosed capsule key); and every status-3
-//! rejection, weighed by its code.
+//! [`verify`] takes one message's evidence file (format version 2) and
+//! reports, from signed data only:
 //!
-//! Signers are judged through the [`Directory`] seam; certificates for the
-//! recipients' UserCerts, DeviceCerts and KeyBundles come from the file.
+//! - who sent it and when the origin attested it (the Submit and the
+//!   SubmissionReceipt that names it);
+//! - which Envelope bodies count: each in evidence key 4 whose `oid` the
+//!   origin listed in a SubmissionReceipt for the file's Submit, with the
+//!   receipt's signer and `envelope_hlc`;
+//! - the *origin check* (key 9, or failing that every Envelope, against the
+//!   Submit's `lists`), naming the sender's server when it swapped a list;
+//! - for each AcceptReceipt that counts, the *commitment check* (key 10),
+//!   naming the recipient's node when it filed a wrap the sender did not
+//!   commit to, and the *re-seal check* (the disclosed `rs` and CEK
+//!   recompute the wrap and the escrowed-key hashes to its `wrap_hash`);
+//! - for each device, the delivery, the *grant check* (the derived K2, and
+//!   K3 for a certified open, recompute every ReleaseReceipt's `grant_hash`,
+//!   those in the file and those a rejection embeds), whether the device
+//!   *could open* the message, and the read time;
+//! - every status-3 rejection, weighed by its code;
+//! - conflicting statements of one node (two AcceptReceipts or two
+//!   ReleaseReceipts for one step, a release and an abort for one row, a
+//!   Bounce that contradicts an acceptance), flagged as its misbehaviour.
+//!
+//! No verdict depends on the order of statements in the file. Signers are
+//! judged through the [`Directory`] seam; certificates for the recipients'
+//! UserCerts, DeviceCerts and KeyBundles come from the file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use mm_core::MessageId;
-use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid, base32};
-use mm_core::object::{Body, ObjectType, SignedObject};
+use mm_core::ids::{self, Eid, Kid, MailboxId, MeshId, NodeId, Oid, base32};
+use mm_core::object::{Body, ObjectType, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::{
     AcceptReceipt, Bounce, DeliveryReceipt, Envelope, EvidenceBundle, KeyBundle, ReadReceipt,
@@ -49,14 +62,22 @@ impl Check {
     pub fn passed(&self) -> bool {
         matches!(self, Self::Passed)
     }
+
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
 }
 
 /// Whom a rejection that stands points to (§11.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blame {
     Sender,
+    /// The sender's server: the origin check showed that an Envelope's
+    /// sealed list is not the one the sender's device committed to.
+    SenderServer,
     HomeNode,
-    /// A dispute between the recipient and its home node (code 1).
+    /// A dispute between the recipient and its home node (code 1, and a
+    /// code 4 whose embedded release is right or absent).
     Dispute,
 }
 
@@ -68,14 +89,28 @@ pub enum Verdict {
     Stands(Blame),
     /// Shown as reported, pointing to nobody (code 3).
     Reported,
-    /// The file lacks a statement the table needs (a ReleaseReceipt, or
-    /// the certified open), so it shows neither that the rejection is false
-    /// nor whom it points to: shown with the reason, counted against
-    /// nobody.
+    /// The file lacks a statement signed by someone other than the sender
+    /// that the checks need (the device's DeliveryReceipt, a ReleaseReceipt,
+    /// a certificate valid at the delivery): shown as a dispute between the
+    /// parties it could point to, never as refuted and never as standing
+    /// against a party whose statement is simply absent (§11.5).
     Unsettled(&'static str),
-    /// Breaks the pairing rules, names nothing in the file, or is signed by
-    /// a device that was not valid at its time: listed, not counted.
+    /// Breaks the rules for a status-3 receipt, or is not counted (signed by
+    /// a device not valid at its time, or a code 1–3 its own DeliveryReceipt
+    /// contradicts): listed, not counted.
     Malformed(&'static str),
+}
+
+impl Verdict {
+    /// Whether this rejection keeps the verifier from saying its device
+    /// could open the message: it stands against the recipient's node or
+    /// is in dispute (§11.7 "Could open").
+    pub fn blocks_could_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Stands(Blame::HomeNode | Blame::Dispute) | Self::Unsettled(_)
+        )
+    }
 }
 
 /// One status-3 receipt in the file.
@@ -110,31 +145,43 @@ pub enum ReadTime {
 pub struct DeviceReport {
     pub device: Kid,
     pub delivery: Oid,
-    /// The ReleaseReceipt's time (attested by the home node).
+    /// The first which-2 ReleaseReceipt's time (attested by the home node).
     pub delivered_at: Option<u64>,
     /// The K2 grant check.
     pub grant: Check,
     /// The K3 grant check, for a certified message.
     pub certified_grant: Option<Check>,
-    /// When the device opened a certified message (its status-2 receipt,
-    /// attested by the which-3 ReleaseReceipt).
+    /// When the device opened a certified message: the first which-3
+    /// ReleaseReceipt's time, counted only when the K3 grant checked and
+    /// the device was valid at that time.
     pub certified_open_at: Option<u64>,
-    /// The device was valid at the attested time.
+    /// The device was valid at the delivery.
     pub signer_valid: bool,
     pub could_open: bool,
     pub read: Option<ReadTime>,
 }
 
-/// One recipient mailbox.
+/// One AcceptReceipt that counts, for one recipient mailbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipientReport {
     pub mailbox: MailboxId,
     pub home: NodeId,
     pub accept: Oid,
+    /// The Envelope it answers.
+    pub eid: Eid,
     pub accepted_at: u64,
+    /// The origin check for this Envelope.
+    pub origin: Check,
+    /// The commitment check: the wrap hash is in the sender's committed
+    /// list for this Envelope.
+    pub commitment: Check,
     pub reseal: Check,
-    /// The recipient's UIK is in `to`, `cc` or `bcc`.
+    /// The recipient is named in `to`, `cc` or `bcc`.
     pub addressed: Check,
+    /// The node signed conflicting statements for this mailbox (two
+    /// AcceptReceipts, or a Bounce that contradicts its acceptance or
+    /// release); then no device is said to be able to open.
+    pub node_conflict: bool,
     pub devices: Vec<DeviceReport>,
     pub rejections: Vec<Rejection>,
 }
@@ -147,6 +194,9 @@ pub struct SenderReport {
     pub submit_hlc: u64,
     /// The origin node and the SubmissionReceipt's time.
     pub accepted_by: Option<(NodeId, u64)>,
+    /// The device was valid at the SubmissionReceipt's time (or at its own,
+    /// without one).
+    pub signer_valid: bool,
 }
 
 /// The content checks with the disclosed CEK.
@@ -164,7 +214,19 @@ pub enum Content {
     Failed(RejectCode),
 }
 
-/// Something in the file that did not verify or link.
+/// One Bounce in the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BounceReport {
+    pub eid: Eid,
+    pub mailbox: Option<MailboxId>,
+    pub reason: u64,
+    pub signer: NodeId,
+    /// It contradicts an acceptance or a release the same node signed.
+    pub contradicted: bool,
+}
+
+/// Something in the file that did not verify or link, or a node's
+/// conflicting statements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     pub oid: Option<Oid>,
@@ -175,43 +237,56 @@ pub struct Problem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub msg_id: MessageId,
-    pub envelope: Oid,
+    /// The Envelopes that count, in the order of their SubmissionReceipt.
+    pub envelopes: Vec<Oid>,
+    /// The origin node: the signer of the counting Envelopes.
     pub origin: NodeId,
+    /// The earliest counting Envelope's `hlc`.
     pub envelope_hlc: u64,
     pub content: Content,
     pub sender: Option<SenderReport>,
+    /// Sorted by mailbox, home node and AcceptReceipt.
     pub recipients: Vec<RecipientReport>,
-    /// (mailbox, reason, signer) of each Bounce.
-    pub bounces: Vec<(Option<MailboxId>, u64, NodeId)>,
+    pub bounces: Vec<BounceReport>,
     pub problems: Vec<Problem>,
 }
 
 impl Report {
+    /// The first report for `mailbox` (on any node).
     pub fn recipient(&self, mailbox: &MailboxId) -> Option<&RecipientReport> {
         self.recipients.iter().find(|r| r.mailbox == *mailbox)
     }
 
+    /// Every report for `mailbox`: one per AcceptReceipt that counts, and
+    /// mailbox ids are unique only per node.
+    pub fn recipients_for<'a>(
+        &'a self,
+        mailbox: &'a MailboxId,
+    ) -> impl Iterator<Item = &'a RecipientReport> + 'a {
+        self.recipients
+            .iter()
+            .filter(move |r| r.mailbox == *mailbox)
+    }
+
     /// Whether the file shows that `device` of `mailbox` could open the
-    /// message.
+    /// message. Two conflicting AcceptReceipts make every report for the
+    /// mailbox say no.
     pub fn could_open(&self, mailbox: &MailboxId, device: &Kid) -> bool {
-        self.recipient(mailbox).is_some_and(|r| {
+        self.recipients_for(mailbox).any(|r| {
             r.devices
                 .iter()
                 .any(|d| d.device == *device && d.could_open)
         })
     }
 
-    /// The verdicts of `device`'s rejections.
+    /// The verdicts of `device`'s rejections, over every report for
+    /// `mailbox`.
     pub fn verdicts(&self, mailbox: &MailboxId, device: &Kid) -> Vec<Verdict> {
-        self.recipient(mailbox)
-            .map(|r| {
-                r.rejections
-                    .iter()
-                    .filter(|x| x.device == *device)
-                    .map(|x| x.verdict.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.recipients_for(mailbox)
+            .flat_map(|r| r.rejections.iter())
+            .filter(|x| x.device == *device)
+            .map(|x| x.verdict.clone())
+            .collect()
     }
 
     /// A plain statement of what the file proves (§11.7).
@@ -314,39 +389,79 @@ impl Report {
     }
 }
 
-/// Weighs one well-formed rejection (§11.5 table). A grant check that
-/// failed (a ReleaseReceipt in the file whose recomputed grant does not
-/// match) points to the home node; one that could not be made leaves the
-/// rejection [`Verdict::Unsettled`]: missing evidence blames nobody.
-pub fn weigh(
-    code: u64,
-    before_delivery: bool,
-    reseal: &Check,
-    grants: &Check,
-    content_ok_through: impl Fn(RejectCode) -> bool,
-) -> Verdict {
+/// What a rejection is weighed against (§11.5 table).
+#[derive(Clone, Debug)]
+pub struct Evidence {
+    /// The re-seal check.
+    pub reseal: Check,
+    /// Whom a failed re-seal check points to: the recipient's node when the
+    /// commitment check failed, the sender's server when the origin check
+    /// failed, else the sender.
+    pub reseal_blame: Blame,
+    /// The grant check over every ReleaseReceipt for the delivery, in the
+    /// file and embedded by the device's rejections, K3 included for a
+    /// certified message.
+    pub grants: Check,
+    /// For code 4: an embedded ReleaseReceipt no valid KEM key of the device
+    /// recomputes, or two different ReleaseReceipts for one step.
+    pub node_proven_wrong: bool,
+    /// The verifier's own content checks, for codes 6–10.
+    pub stages: ContentStages,
+}
+
+/// The first content stage that failed, if any, and the addressing check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentStages {
+    /// `None` when every check passed; the CEK not disclosed counts as a
+    /// failure at code 6, since only the sender holds it.
+    pub first_failure: Option<RejectCode>,
+    pub addressed: bool,
+}
+
+/// Whether the verifier's own checks pass through `stage` (§11.5 codes
+/// 6–10): no content check up to it failed, and for code 10 the recipient
+/// is addressed.
+pub fn content_through(stages: &ContentStages, stage: RejectCode) -> bool {
+    stages
+        .first_failure
+        .is_none_or(|f| (f as u8) > (stage as u8))
+        && (stage != RejectCode::NotAddressed || stages.addressed)
+}
+
+/// Weighs one well-formed, counted rejection (§11.5 table, design v1.4).
+pub fn weigh(code: u64, before_delivery: bool, e: &Evidence) -> Verdict {
     let effective = RejectCode::from_code(code).unwrap_or(if before_delivery {
         RejectCode::K1DoesNotOpen
     } else {
         RejectCode::KwDoesNotOpen
     });
-    let after = |extra: bool| match grants {
-        _ if !reseal.passed() => Verdict::Stands(Blame::Sender),
-        Check::Failed(_) => Verdict::Stands(Blame::HomeNode),
-        Check::NotChecked(why) => Verdict::Unsettled(why),
-        Check::Passed if extra => Verdict::Refuted,
-        Check::Passed => Verdict::Stands(Blame::Sender),
-    };
+    let reseal_fault = Verdict::Stands(e.reseal_blame);
     match effective {
         RejectCode::EntryInvalid => Verdict::Stands(Blame::Dispute),
-        RejectCode::K1DoesNotOpen if reseal.passed() => Verdict::Refuted,
-        RejectCode::K1DoesNotOpen => Verdict::Stands(Blame::Sender),
         RejectCode::MekNotHeld => Verdict::Reported,
-        RejectCode::GrantMismatch | RejectCode::KwDoesNotOpen => after(true),
-        c => after(content_ok_through(c)),
+        RejectCode::K1DoesNotOpen if e.reseal.passed() => Verdict::Refuted,
+        RejectCode::K1DoesNotOpen => reseal_fault,
+        // Code 4 is never refuted: the device may have been given bytes
+        // that do not match a correct receipt.
+        RejectCode::GrantMismatch if !e.reseal.passed() => reseal_fault,
+        RejectCode::GrantMismatch if e.node_proven_wrong => Verdict::Stands(Blame::HomeNode),
+        RejectCode::GrantMismatch => Verdict::Stands(Blame::Dispute),
+        stage => {
+            if !e.reseal.passed() {
+                return reseal_fault;
+            }
+            match &e.grants {
+                Check::Failed(_) => Verdict::Stands(Blame::HomeNode),
+                Check::NotChecked(why) => Verdict::Unsettled(why),
+                Check::Passed if stage == RejectCode::KwDoesNotOpen => Verdict::Refuted,
+                Check::Passed if content_through(&e.stages, stage) => Verdict::Refuted,
+                Check::Passed => Verdict::Stands(Blame::Sender),
+            }
+        }
     }
 }
 
+#[derive(Default)]
 struct Statements {
     submits: Vec<Verified<Submit>>,
     sreceipts: Vec<Verified<SubmissionReceipt>>,
@@ -356,7 +471,36 @@ struct Statements {
     reads: Vec<Verified<ReadReceipt>>,
     stamps: Vec<Verified<Stamp>>,
     bounces: Vec<Verified<Bounce>>,
-    envelopes: Vec<Verified<Envelope>>,
+}
+
+/// One counting Envelope.
+struct CountedEnvelope {
+    oid: Oid,
+    body: Envelope,
+    signer: NodeId,
+    hlc: u64,
+    /// Index of its (Submit, SubmissionReceipt) pair and its position in
+    /// the receipt's `eids`.
+    pair: usize,
+    pos: usize,
+}
+
+/// A Submit and the SubmissionReceipt that names it.
+struct Pair<'a> {
+    submit: &'a Verified<Submit>,
+    receipt: &'a Verified<SubmissionReceipt>,
+}
+
+/// A status-3 receipt with its structural checks done.
+struct RejectionCandidate<'a> {
+    read: &'a Verified<ReadReceipt>,
+    device: Kid,
+    code: u64,
+    stamped_at: Option<u64>,
+    /// `Err` when it is not counted.
+    counted: Result<(), &'static str>,
+    /// Its embedded ReleaseReceipts that count for this delivery.
+    releases: Vec<Verified<ReleaseReceipt>>,
 }
 
 struct Checker<'a> {
@@ -379,10 +523,13 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn problem(&mut self, oid: Option<Oid>, what: impl Into<String>) {
-        self.problems.push(Problem {
+        let p = Problem {
             oid,
             what: what.into(),
-        });
+        };
+        if !self.problems.contains(&p) {
+            self.problems.push(p);
+        }
     }
 
     fn add_user(&mut self, obj: &SignedObject) -> Option<usize> {
@@ -401,29 +548,24 @@ impl Checker<'_> {
         }
     }
 
-    fn user_for_uik(&self, uik: &Kid) -> Option<usize> {
-        self.users.iter().position(|u| u.uik_kid() == *uik)
-    }
-
-    /// Whether `uik` counts for `mailbox` at `hlc`, the rule a device and
-    /// the verifier share (§11.4 check 5, §11.7, §12.7): a UserCert signed
-    /// by the accepting node `home` names it for the mailbox, and the
-    /// directory holds it current then (which covers the previous UIK
-    /// within its overlap). A UserCert from another node, or an old one,
-    /// does not make a UIK count.
+    /// Whether `uik` counts for `mailbox` of home node `home` at `hlc`, the
+    /// rule a device and the verifier share (§11.4 check 5, §11.7, §12.7):
+    /// a UserCert signed by `home` names it for the mailbox, and the
+    /// directory holds it current then for (home, mailbox), which covers
+    /// the previous UIK within its overlap.
     fn uik_counts(&self, mailbox: &MailboxId, home: &NodeId, uik: &Kid, hlc: u64) -> bool {
         self.users
             .iter()
             .any(|u| u.mailbox() == *mailbox && u.home == *home && u.uik_kid() == *uik)
-            && self.dir.uik_current(mailbox, uik, hlc)
+            && self.dir.uik_current(home, mailbox, uik, hlc)
     }
 
-    /// The named KeyBundle, if it may be re-sealed to for `mailbox`: signed
-    /// by a UIK that counts for the mailbox at the envelope's time, with
-    /// neither that UIK nor the bundle's key revoked before it. Its
+    /// The named KeyBundle, if it may be re-sealed to for (home, mailbox):
+    /// signed by a UIK that counts for the mailbox at the envelope's time,
+    /// with neither that UIK nor the bundle's key revoked before it. Its
     /// validity window is not required to cover that time, because a
     /// sender may use the newest bundle it holds when none is current
-    /// (§11.3) and the devices may still hold its key.
+    /// (§11.1) and the devices may still hold its key.
     fn bundle_for(
         &self,
         oid: &Oid,
@@ -474,7 +616,10 @@ impl Checker<'_> {
             match trust::verify_device_cert(obj, &self.users[ui], &self.mesh, self.limits) {
                 Ok(d) => {
                     let certs = self.devices.entry(d.kid()).or_default();
-                    if !certs.iter().any(|(x, _)| x.cert.oid() == d.cert.oid()) {
+                    if !certs
+                        .iter()
+                        .any(|(x, u)| x.cert.oid() == d.cert.oid() && *u == ui)
+                    {
                         certs.push((d, ui));
                     }
                     return;
@@ -487,11 +632,10 @@ impl Checker<'_> {
         }
     }
 
-    /// The device's certificates for `mailbox` that make it valid at
+    /// The device's certificates for (home, mailbox) that make it valid at
     /// `hlc` (§11.5, §12.7): each is valid then, under a UIK that counts
-    /// for the mailbox then (a UserCert from the accepting node `home`
-    /// names it and the directory holds it current), with neither the
-    /// device key nor the UIK revoked before then.
+    /// for the mailbox then, with neither the device key nor the UIK
+    /// revoked before then.
     fn valid_certs(
         &self,
         kid: &Kid,
@@ -505,6 +649,7 @@ impl Checker<'_> {
                 .filter(|(d, ui)| {
                     let user = &self.users[*ui];
                     d.mailbox() == *mailbox
+                        && user.home == *home
                         && self.uik_counts(mailbox, home, &user.uik_kid(), hlc)
                         && trust::device_valid_at(d, user, hlc, self.dir).is_ok()
                 })
@@ -513,8 +658,6 @@ impl Checker<'_> {
         })
     }
 
-    /// Whether any of the device's certificates is valid for `mailbox` at
-    /// `hlc`, as [`Checker::valid_certs`] judges them.
     fn device_valid(&self, kid: &Kid, mailbox: &MailboxId, home: &NodeId, hlc: u64) -> bool {
         !self.valid_certs(kid, mailbox, home, hlc).is_empty()
     }
@@ -528,11 +671,14 @@ impl Checker<'_> {
             .map(|(d, _)| &d.key)
     }
 
-    /// Whether the device holds a certificate for `mailbox`.
-    fn device_of(&self, kid: &Kid, mailbox: &MailboxId) -> bool {
-        self.devices
-            .get(kid)
-            .is_some_and(|certs| certs.iter().any(|(d, _)| d.mailbox() == *mailbox))
+    /// Whether the device holds a certificate for `mailbox` under a
+    /// UserCert from `home`.
+    fn device_of(&self, kid: &Kid, home: &NodeId, mailbox: &MailboxId) -> bool {
+        self.devices.get(kid).is_some_and(|certs| {
+            certs
+                .iter()
+                .any(|(d, ui)| d.mailbox() == *mailbox && self.users[*ui].home == *home)
+        })
     }
 
     fn add_bundle(&mut self, obj: &SignedObject) {
@@ -540,14 +686,17 @@ impl Checker<'_> {
             self.problem(Some(obj.oid()), "KeyBundle is malformed");
             return;
         };
-        let Some(ui) = self.user_for_uik(&h.signer) else {
+        let users: Vec<usize> = (0..self.users.len())
+            .filter(|&i| self.users[i].uik_kid() == h.signer)
+            .collect();
+        if users.is_empty() {
             self.problem(
                 Some(obj.oid()),
                 "KeyBundle signed by a UIK with no UserCert in the file",
             );
             return;
-        };
-        match trust::verify_key_bundle(obj, &self.users[ui], &self.mesh, self.limits) {
+        }
+        match trust::verify_key_bundle(obj, &self.users[users[0]], &self.mesh, self.limits) {
             Ok(b) => {
                 self.bundles.insert(obj.oid(), (h.signer, b));
             }
@@ -556,7 +705,10 @@ impl Checker<'_> {
     }
 
     fn node_signed<B: Body>(&mut self, obj: &SignedObject) -> Option<Verified<B>> {
-        let h = obj.header(self.limits).ok()?;
+        let Ok(h) = obj.header(self.limits) else {
+            self.problem(Some(obj.oid()), format!("{:?} is malformed", obj.t()));
+            return None;
+        };
         let Some(key) = self.dir.allied_node_key(&h.signer, h.hlc) else {
             self.problem(
                 Some(obj.oid()),
@@ -577,7 +729,10 @@ impl Checker<'_> {
     }
 
     fn device_signed<B: Body>(&mut self, obj: &SignedObject) -> Option<Verified<B>> {
-        let h = obj.header(self.limits).ok()?;
+        let Ok(h) = obj.header(self.limits) else {
+            self.problem(Some(obj.oid()), format!("{:?} is malformed", obj.t()));
+            return None;
+        };
         let Some(key) = self.device_key(&h.signer) else {
             self.problem(
                 Some(obj.oid()),
@@ -600,104 +755,93 @@ impl Checker<'_> {
         }
     }
 
-    fn statements(&mut self, objs: &[SignedObject], msg_id: &MessageId) -> Statements {
-        let mut s = Statements {
-            submits: vec![],
-            sreceipts: vec![],
-            accepts: vec![],
-            deliveries: vec![],
-            releases: vec![],
-            reads: vec![],
-            stamps: vec![],
-            bounces: vec![],
-            envelopes: vec![],
-        };
-        let mut seen = HashSet::new();
-        for obj in objs {
-            if !seen.insert(obj.oid()) {
-                continue;
-            }
-            let ok = match obj.t() {
-                ObjectType::Submit => self.device_signed::<Submit>(obj).map(|v| {
-                    let ok = v.body().msg_id == *msg_id;
-                    s.submits.push(v);
-                    ok
-                }),
+    /// Every statement that verifies, de-duplicated by `oid` and sorted by
+    /// it, so that nothing below depends on the file's order.
+    fn statements(&mut self, objs: &[SignedObject]) -> Statements {
+        let mut s = Statements::default();
+        let mut sorted: Vec<&SignedObject> = objs.iter().collect();
+        sorted.sort_by_key(|o| o.oid());
+        sorted.dedup_by_key(|o| o.oid());
+        for obj in sorted {
+            match obj.t() {
+                ObjectType::Submit => {
+                    if let Some(v) = self.device_signed(obj) {
+                        s.submits.push(v);
+                    }
+                }
                 ObjectType::SubmissionReceipt => {
-                    self.node_signed::<SubmissionReceipt>(obj).map(|v| {
-                        let ok = v.body().msg_id == *msg_id;
+                    if let Some(v) = self.node_signed(obj) {
                         s.sreceipts.push(v);
-                        ok
-                    })
+                    }
                 }
-                ObjectType::AcceptReceipt => self.node_signed::<AcceptReceipt>(obj).map(|v| {
-                    let ok = v.body().msg_id == *msg_id;
-                    s.accepts.push(v);
-                    ok
-                }),
+                ObjectType::AcceptReceipt => {
+                    if let Some(v) = self.node_signed(obj) {
+                        s.accepts.push(v);
+                    }
+                }
                 ObjectType::DeliveryReceipt => {
-                    self.device_signed::<DeliveryReceipt>(obj).map(|v| {
-                        let ok = v.body().msg_id == *msg_id;
+                    if let Some(v) = self.device_signed(obj) {
                         s.deliveries.push(v);
-                        ok
-                    })
+                    }
                 }
-                ObjectType::ReleaseReceipt => self.node_signed::<ReleaseReceipt>(obj).map(|v| {
-                    let ok = v.body().msg_id == *msg_id;
-                    s.releases.push(v);
-                    ok
-                }),
-                ObjectType::ReadReceipt => self.device_signed::<ReadReceipt>(obj).map(|v| {
-                    let ok = v.body().msg_id == *msg_id;
-                    s.reads.push(v);
-                    ok
-                }),
-                ObjectType::Stamp => self.node_signed::<Stamp>(obj).map(|v| {
-                    let ok = v.body().msg_id.is_none_or(|m| m == *msg_id);
-                    s.stamps.push(v);
-                    ok
-                }),
-                ObjectType::Bounce => self.node_signed::<Bounce>(obj).map(|v| {
-                    let ok = v.body().msg_id == *msg_id;
-                    s.bounces.push(v);
-                    ok
-                }),
-                // The Envelopes to other destinations of the same message.
-                ObjectType::Envelope => self.node_signed::<Envelope>(obj).map(|v| {
-                    let ok = v.body().msg_id == *msg_id;
-                    s.envelopes.push(v);
-                    ok
-                }),
-                other => {
-                    self.problem(
-                        Some(obj.oid()),
-                        format!("unexpected statement type {other:?}"),
-                    );
-                    Some(true)
+                ObjectType::ReleaseReceipt => {
+                    if let Some(v) = self.node_signed(obj) {
+                        s.releases.push(v);
+                    }
                 }
-            };
-            if ok == Some(false) {
-                self.problem(Some(obj.oid()), "statement is for another message");
+                ObjectType::ReadReceipt => {
+                    if let Some(v) = self.device_signed(obj) {
+                        s.reads.push(v);
+                    }
+                }
+                ObjectType::Stamp => {
+                    if let Some(v) = self.node_signed(obj) {
+                        s.stamps.push(v);
+                    }
+                }
+                ObjectType::Bounce => {
+                    if let Some(v) = self.node_signed(obj) {
+                        s.bounces.push(v);
+                    }
+                }
+                other => self.problem(
+                    Some(obj.oid()),
+                    format!("unexpected statement type {other:?} (Envelopes go in key 4)"),
+                ),
             }
         }
-        // Drop statements for other messages.
-        s.submits.retain(|v| v.body().msg_id == *msg_id);
-        s.sreceipts.retain(|v| v.body().msg_id == *msg_id);
-        s.accepts.retain(|v| v.body().msg_id == *msg_id);
-        s.deliveries.retain(|v| v.body().msg_id == *msg_id);
-        s.releases.retain(|v| v.body().msg_id == *msg_id);
-        s.reads.retain(|v| v.body().msg_id == *msg_id);
-        s.bounces.retain(|v| v.body().msg_id == *msg_id);
-        s.envelopes.retain(|v| v.body().msg_id == *msg_id);
         s
     }
 }
 
-/// The re-seal check for one mailbox: the passing wrap, if any.
+/// The message the file is about: the `msg_id` of its Submits, or of its
+/// SubmissionReceipts when it holds no Submit. A file whose Submits (or
+/// receipts) name more than one message proves nothing.
+fn file_msg_id(st: &Statements) -> Result<MessageId, CryptoError> {
+    let from_submits: BTreeSet<MessageId> = st.submits.iter().map(|v| v.body().msg_id).collect();
+    let ids = if from_submits.is_empty() {
+        st.sreceipts.iter().map(|v| v.body().msg_id).collect()
+    } else {
+        from_submits
+    };
+    let mut it = ids.into_iter();
+    match (it.next(), it.next()) {
+        (Some(m), None) => Ok(m),
+        (None, _) => Err(CryptoError::Invalid(
+            "the file holds no Submit or SubmissionReceipt that verifies",
+        )),
+        (Some(_), Some(_)) => Err(CryptoError::Invalid(
+            "the file's Submits name more than one message",
+        )),
+    }
+}
+
+/// The re-seal check for one mailbox against one named bundle: the passing
+/// wrap, if any.
 #[allow(clippy::too_many_arguments)]
 fn reseal(
     cek: Option<&[u8; 32]>,
-    rs: Option<&[u8; 32]>,
+    rs: &[u8; 32],
     bundle: Result<&Verified<KeyBundle>, Check>,
     certified_hint: Option<bool>,
     mesh: &MeshId,
@@ -707,12 +851,6 @@ fn reseal(
 ) -> (Check, Option<(bool, Wrap)>) {
     let Some(cek) = cek else {
         return (Check::NotChecked("no CEK disclosed"), None);
-    };
-    let Some(rs) = rs else {
-        return (
-            Check::NotChecked("no wrap secret disclosed for this mailbox"),
-            None,
-        );
     };
     let kb = match bundle {
         Ok(kb) => kb.body(),
@@ -745,14 +883,13 @@ fn reseal(
     )
 }
 
-/// The grant check for one step over every ReleaseReceipt the home node
-/// signed for it, against the KEM keys of the device's certificates that
-/// were valid at the delivery (`certs`). It passes when one of those keys
+/// The grant check for one step over the ReleaseReceipts for it, against
+/// the KEM keys of the device's certificates valid at the delivery
+/// (`certs`; design v1.4 row 11). It passes when one of those keys
 /// recomputes the `grant_hash` of every such ReleaseReceipt, and fails
-/// only on evidence: a ReleaseReceipt that no valid KEM key recomputes, or
-/// two for one step that disagree, whatever their order in the file. With
-/// no ReleaseReceipt, no valid certificate, or no grant to recompute, it
-/// is not checked.
+/// only on evidence: a ReleaseReceipt no valid KEM key recomputes, or two
+/// for one step that disagree. With no ReleaseReceipt, no valid
+/// certificate, or no grant to recompute, it is not checked.
 fn grant_check(
     k: Option<&[u8; 32]>,
     which: Which,
@@ -768,18 +905,22 @@ fn grant_check(
     if releases.is_empty() {
         return Check::NotChecked("no matching ReleaseReceipt in the file");
     }
+    if equivocates(releases) {
+        return Check::Failed("the home node signed two different ReleaseReceipts for one step");
+    }
     if certs.is_empty() {
         return Check::NotChecked("no certificate of the device was valid at the delivery");
     }
     let grants: Vec<[u8; 32]> = certs
         .iter()
-        .filter_map(|d| {
+        .filter_map(|d| d.kem.as_ref())
+        .filter_map(|kem| {
             grant::seal_grant(
                 k,
                 &delivery.nonce,
                 which,
                 device,
-                &d.kem,
+                kem,
                 mesh,
                 &delivery.msg_id,
             )
@@ -802,15 +943,104 @@ fn grant_check(
     }
 }
 
+/// Two ReleaseReceipts for the same predecessor and `which` with different
+/// grant hashes (§11.7).
+fn equivocates(releases: &[&Verified<ReleaseReceipt>]) -> bool {
+    let mut seen: HashMap<(Oid, u8), [u8; 32]> = HashMap::new();
+    releases.iter().any(|r| {
+        let b = r.body();
+        let gh = *seen
+            .entry((b.predecessor, b.which as u8))
+            .or_insert(b.grant_hash);
+        gh != b.grant_hash
+    })
+}
+
 /// The grant result a rejection is weighed by: any failed step first (it
 /// is evidence against the home node), then any step not checked.
 fn combined_grants(k2: &Check, k3: Option<&Check>) -> Check {
     let steps = || std::iter::once(k2).chain(k3);
     steps()
-        .find(|c| matches!(c, Check::Failed(_)))
+        .find(|c| c.failed())
         .or_else(|| steps().find(|c| matches!(c, Check::NotChecked(_))))
         .cloned()
         .unwrap_or(Check::Passed)
+}
+
+fn content_of(fault: SenderFault) -> RejectCode {
+    match fault {
+        SenderFault::Format => RejectCode::BodyInvalid,
+        SenderFault::Certificates => RejectCode::SenderCertInvalid,
+        SenderFault::Signature => RejectCode::BadSignature,
+    }
+}
+
+/// The origin check for one (Submit, SubmissionReceipt) pair (§11.7): the
+/// result, and the counting Envelopes whose sealed list the sender's device
+/// did not commit to.
+fn origin_check(
+    submit: &Submit,
+    eids: &[Eid],
+    envs: &[&CountedEnvelope],
+    key9: Option<&[[u8; 32]]>,
+) -> (Check, HashSet<Oid>) {
+    let lh = |e: &CountedEnvelope| wrap::envelope_list_hash(&e.body).ok();
+    if let Some(k9) = key9.filter(|k| eq32(&wrap::lists_hash(k), &submit.lists)) {
+        let faulted: HashSet<Oid> = envs
+            .iter()
+            .filter(|e| lh(e).is_none_or(|h| k9.get(e.pos).is_none_or(|k| !eq32(k, &h))))
+            .map(|e| e.oid)
+            .collect();
+        let check = if faulted.is_empty() {
+            Check::Passed
+        } else {
+            Check::Failed(
+                "the sender's server put in a sealed list or commitment that the sender's device did not submit",
+            )
+        };
+        return (check, faulted);
+    }
+    let mut by_pos: BTreeMap<usize, &CountedEnvelope> = BTreeMap::new();
+    for e in envs {
+        by_pos.insert(e.pos, e);
+    }
+    if !eids.is_empty() && (0..eids.len()).all(|j| by_pos.contains_key(&j)) {
+        let lhs: Option<Vec<[u8; 32]>> = by_pos.values().map(|e| lh(e)).collect();
+        if lhs.is_some_and(|l| eq32(&wrap::lists_hash(&l), &submit.lists)) {
+            return (Check::Passed, HashSet::new());
+        }
+        return (
+            Check::Failed("the origin signed for Envelopes the sender's device never committed to"),
+            envs.iter().map(|e| e.oid).collect(),
+        );
+    }
+    (
+        Check::NotChecked(
+            "neither a key 9 that gives the Submit's lists nor every Envelope of the submission is in the file",
+        ),
+        HashSet::new(),
+    )
+}
+
+/// The commitment check for one AcceptReceipt (§11.7): with a list for its
+/// `eid` that is sorted and hashes to the Envelope's `wraps`, the wrap
+/// hash must be in it.
+fn commitment_check(
+    bundle: &EvidenceBundle,
+    eid: &Eid,
+    wraps: &[u8; 32],
+    wrap_hash: &[u8; 32],
+) -> Check {
+    let good = bundle.committed.iter().find(|c| {
+        c.eid == *eid
+            && wrap::is_sorted_strictly(&c.wrap_hashes)
+            && eq32(&wrap::wraps_commitment(&c.wrap_hashes), wraps)
+    });
+    match good {
+        None => Check::NotChecked("no committed list for this Envelope that hashes to its wraps"),
+        Some(c) if c.wrap_hashes.iter().any(|h| eq32(h, wrap_hash)) => Check::Passed,
+        Some(_) => Check::Failed("the recipient's node filed a wrap the sender did not commit to"),
+    }
 }
 
 /// Checks an evidence file for one message.
@@ -830,45 +1060,169 @@ pub fn verify(
         problems: vec![],
     };
 
-    // The Envelope, signed by the origin node, fixes msg_id and the body.
-    let env_obj = &bundle.envelope;
-    let eh = env_obj.header(limits)?;
-    let origin_key = dir
-        .allied_node_key(&eh.signer, eh.hlc)
-        .ok_or(CryptoError::Invalid(
-            "the Envelope's signer is not an allied node",
-        ))?;
-    let envelope = sig::verify::<Envelope>(env_obj, &origin_key, mesh, limits)?;
-    let env = envelope.body();
-    let msg_id = env.msg_id;
-    let envelope_oid = envelope.oid();
-
     // Certificates: UserCerts first, then what they certify.
-    for obj in bundle
-        .certificates
-        .iter()
-        .filter(|o| o.t() == ObjectType::UserCert)
-    {
+    let mut certs: Vec<&SignedObject> = bundle.certificates.iter().collect();
+    certs.sort_by_key(|o| o.oid());
+    for obj in certs.iter().filter(|o| o.t() == ObjectType::UserCert) {
         c.add_user(obj);
     }
-    for obj in bundle
-        .certificates
-        .iter()
-        .filter(|o| o.t() == ObjectType::DeviceCert)
-    {
+    for obj in certs.iter().filter(|o| o.t() == ObjectType::DeviceCert) {
         c.add_device(obj, None);
     }
-    for obj in bundle
-        .certificates
-        .iter()
-        .filter(|o| o.t() == ObjectType::KeyBundle)
-    {
-        c.add_bundle(obj);
+
+    let mut st = c.statements(&bundle.statements);
+    let msg_id = file_msg_id(&st)?;
+    let other = |m: &MessageId| *m != msg_id;
+    let mut foreign: Vec<Oid> = vec![];
+    macro_rules! keep_msg {
+        ($v:expr, $get:expr) => {
+            $v.retain(|x| {
+                let keep = !other(&$get(x));
+                if !keep {
+                    foreign.push(x.oid());
+                }
+                keep
+            })
+        };
+    }
+    keep_msg!(st.submits, |x: &Verified<Submit>| x.body().msg_id);
+    keep_msg!(st.sreceipts, |x: &Verified<SubmissionReceipt>| x
+        .body()
+        .msg_id);
+    keep_msg!(st.accepts, |x: &Verified<AcceptReceipt>| x.body().msg_id);
+    keep_msg!(st.deliveries, |x: &Verified<DeliveryReceipt>| x
+        .body()
+        .msg_id);
+    keep_msg!(st.releases, |x: &Verified<ReleaseReceipt>| x.body().msg_id);
+    keep_msg!(st.reads, |x: &Verified<ReadReceipt>| x.body().msg_id);
+    keep_msg!(st.bounces, |x: &Verified<Bounce>| x.body().msg_id);
+    st.stamps.retain(|x| {
+        let keep = x.body().msg_id.is_none_or(|m| m == msg_id);
+        if !keep {
+            foreign.push(x.oid());
+        }
+        keep
+    });
+    for oid in foreign {
+        c.problem(Some(oid), "statement is for another message");
     }
 
-    // Content, with the disclosed CEK.
+    // The sender's side: every Submit with a SubmissionReceipt that names
+    // it, for its device, from the node that then signs its Envelopes.
+    let mut pairs: Vec<Pair<'_>> = vec![];
+    for sr in &st.sreceipts {
+        let b = sr.body();
+        match st.submits.iter().find(|s| {
+            s.oid() == b.submit && s.header().signer == b.device && s.body().msg_id == b.msg_id
+        }) {
+            Some(submit) => pairs.push(Pair {
+                submit,
+                receipt: sr,
+            }),
+            None => c.problem(
+                Some(sr.oid()),
+                "SubmissionReceipt names no Submit of its device in the file",
+            ),
+        }
+    }
+    let distinct_submits: BTreeSet<Oid> = st.submits.iter().map(|s| s.oid()).collect();
+    if distinct_submits.len() > 1 {
+        c.problem(
+            None,
+            "the file holds two different Submits for this message",
+        );
+    }
+
+    // Envelope bodies (key 4): each counts only through a SubmissionReceipt
+    // that lists it, signed by the body's signer, at its envelope_hlc.
+    let mut counted: Vec<CountedEnvelope> = vec![];
+    for raw in bundle.envelope_bodies(limits)? {
+        let oid = ids::oid(ObjectType::Envelope.code(), &raw);
+        if counted.iter().any(|e| e.oid == oid) {
+            continue;
+        }
+        let Ok(stmt) = Statement::<Envelope>::decode(&raw, limits) else {
+            c.problem(Some(oid), "an Envelope body in key 4 is malformed");
+            continue;
+        };
+        let place = pairs.iter().enumerate().find_map(|(i, p)| {
+            let rb = p.receipt.body();
+            (p.receipt.header().signer == stmt.header.signer
+                && rb.envelope_hlc == stmt.header.hlc
+                && stmt.header.mesh == *mesh
+                && stmt.body.msg_id == msg_id)
+                .then(|| rb.eids.iter().position(|e| *e == oid).map(|j| (i, j)))
+                .flatten()
+        });
+        match place {
+            Some((pair, pos)) => counted.push(CountedEnvelope {
+                oid,
+                signer: stmt.header.signer,
+                hlc: stmt.header.hlc,
+                body: stmt.body,
+                pair,
+                pos,
+            }),
+            None => c.problem(
+                Some(oid),
+                "an Envelope body counts only if a SubmissionReceipt for the file's Submit lists it, signed by its signer at its hlc",
+            ),
+        }
+    }
+    counted.sort_by_key(|e| (e.hlc, e.pair, e.pos));
+    let Some(first) = counted.first() else {
+        return Err(CryptoError::Invalid(
+            "no Envelope in the file counts (key 4 and the SubmissionReceipt)",
+        ));
+    };
+    let (origin, envelope_hlc) = (first.signer, first.hlc);
+    let (body_salt, key_commit, env_body) = (
+        first.body.body_salt,
+        first.body.key_commit,
+        first.body.body.clone(),
+    );
+    if counted.iter().any(|e| {
+        e.body.body_salt != body_salt || e.body.key_commit != key_commit || e.body.body != env_body
+    }) {
+        c.problem(None, "the counting Envelopes carry different bodies");
+    }
+
+    // The origin check, per submission.
+    let key9 = bundle.list_hashes.as_deref();
+    let mut origin_fault: HashMap<Oid, Check> = HashMap::new();
+    for (i, p) in pairs.iter().enumerate() {
+        let envs: Vec<&CountedEnvelope> = counted.iter().filter(|e| e.pair == i).collect();
+        if envs.is_empty() {
+            continue;
+        }
+        if key9.is_some_and(|k| !eq32(&wrap::lists_hash(k), &p.submit.body().lists)) {
+            c.problem(
+                Some(p.submit.oid()),
+                "evidence key 9 does not give the Submit's lists",
+            );
+        }
+        let (check, faulted) = origin_check(p.submit.body(), &p.receipt.body().eids, &envs, key9);
+        if let Check::Failed(why) = &check {
+            c.problem(Some(p.receipt.oid()), *why);
+        }
+        for e in envs {
+            origin_fault.insert(
+                e.oid,
+                if faulted.contains(&e.oid) {
+                    check.clone()
+                } else if check.failed() {
+                    Check::Passed
+                } else {
+                    check.clone()
+                },
+            );
+        }
+    }
+
+    // Content, with the disclosed CEK, judged at the earliest counting
+    // Envelope's time; per AcceptReceipt again at its own Envelope's time.
     let sealed_body: &[u8] = if bundle.sealed_body.is_empty() {
-        &env.body
+        &env_body
     } else {
         &bundle.sealed_body
     };
@@ -877,7 +1231,7 @@ pub fn verify(
     let content = match &bundle.cek {
         None => Content::NotDisclosed,
         Some(_)
-            if crate::node::check_msg_id(&env.body_salt, &env.key_commit, sealed_body, &msg_id)
+            if crate::node::check_msg_id(&body_salt, &key_commit, sealed_body, &msg_id)
                 .is_err() =>
         {
             c.problem(
@@ -886,18 +1240,14 @@ pub fn verify(
             );
             Content::Failed(RejectCode::BodyInvalid)
         }
-        Some(cek) => {
-            match body::open_body(cek, &env.body_salt, &env.key_commit, sealed_body, limits) {
-                Err(BodyError::KeyCommit) => Content::Failed(RejectCode::KeyCommitMismatch),
-                Err(BodyError::Content(_)) => Content::Failed(RejectCode::BodyInvalid),
-                Ok(sm) => match trust::verify_sender(&sm, mesh, eh.hlc, dir, limits)
-                    .inspect(|_| opened = Some(sm.clone()))
-                {
-                    Err(SenderFault::Format) => Content::Failed(RejectCode::BodyInvalid),
-                    Err(SenderFault::Certificates) => {
-                        Content::Failed(RejectCode::SenderCertInvalid)
-                    }
-                    Err(SenderFault::Signature) => Content::Failed(RejectCode::BadSignature),
+        Some(cek) => match body::open_body(cek, &body_salt, &key_commit, sealed_body, limits) {
+            Err(BodyError::KeyCommit) => Content::Failed(RejectCode::KeyCommitMismatch),
+            Err(BodyError::Content(_)) => Content::Failed(RejectCode::BodyInvalid),
+            Ok(sm) => {
+                let res = trust::verify_sender(&sm, mesh, envelope_hlc, dir, limits);
+                opened = Some(sm);
+                match res {
+                    Err(f) => Content::Failed(content_of(f)),
                     Ok(info) => {
                         let m = info.message.body();
                         let content = Content::Verified {
@@ -912,59 +1262,50 @@ pub fn verify(
                         sender_info = Some(info);
                         content
                     }
-                },
+                }
             }
-        }
+        },
     };
-    let content_fail = match &content {
-        Content::Verified { .. } => None,
-        Content::NotDisclosed => Some(RejectCode::KeyCommitMismatch),
-        Content::Failed(code) => Some(*code),
-    };
+    // The opened Message's certificates are in; now the bundles.
+    for obj in certs.iter().filter(|o| o.t() == ObjectType::KeyBundle) {
+        c.add_bundle(obj);
+    }
     let certified_hint = match &content {
         Content::Verified { certified, .. } => Some(*certified),
         _ => None,
     };
 
-    let st = c.statements(&bundle.statements, &msg_id);
-
-    // The signed Envelopes in the file, by id, with their times and
-    // destinations.
-    let mut envelopes: HashMap<Oid, (u64, NodeId)> =
-        HashMap::from([(envelope_oid, (eh.hlc, env.dest))]);
-    for e in &st.envelopes {
-        let b = e.body();
-        if e.header().signer != eh.signer
-            || b.body_salt != env.body_salt
-            || b.key_commit != env.key_commit
-            || b.body != env.body
-        {
-            c.problem(
-                Some(e.oid()),
-                "an Envelope differs from the file's Envelope for this message",
-            );
-            continue;
-        }
-        envelopes.insert(e.oid(), (e.header().hlc, b.dest));
-    }
-
-    // The sender's side.
-    let mut eids: HashSet<Oid> = HashSet::from([envelope_oid]);
-    let sender = st.submits.first().map(|submit| {
-        let sr = st
-            .sreceipts
-            .iter()
-            .find(|r| r.body().submit == submit.oid() && r.body().device == submit.header().signer);
-        if let Some(sr) = sr {
-            eids.extend(sr.body().eids.iter().copied());
-        }
-        SenderReport {
-            device: submit.header().signer,
-            submit: submit.oid(),
-            submit_hlc: submit.header().hlc,
-            accepted_by: sr.map(|r| (r.header().signer, r.header().hlc)),
-        }
-    });
+    // The sender report: the earliest attested submission.
+    let sender = pairs
+        .iter()
+        .min_by_key(|p| (p.receipt.header().hlc, p.receipt.oid()))
+        .map(|p| {
+            let kid = p.submit.header().signer;
+            let at = p.receipt.header().hlc;
+            let mailbox = p.receipt.body().sender_mailbox;
+            let signer_valid = c.devices.get(&kid).is_some_and(|certs| {
+                certs.iter().any(|(d, ui)| {
+                    let u = &c.users[*ui];
+                    d.mailbox() == mailbox && c.device_valid(&kid, &mailbox, &u.home, at)
+                })
+            });
+            SenderReport {
+                device: kid,
+                submit: p.submit.oid(),
+                submit_hlc: p.submit.header().hlc,
+                accepted_by: Some((p.receipt.header().signer, at)),
+                signer_valid,
+            }
+        })
+        .or_else(|| {
+            st.submits.first().map(|s| SenderReport {
+                device: s.header().signer,
+                submit: s.oid(),
+                submit_hlc: s.header().hlc,
+                accepted_by: None,
+                signer_valid: false,
+            })
+        });
     if let (Some(s), Some(info)) = (&sender, &sender_info)
         && s.device != info.device.kid()
     {
@@ -973,110 +1314,307 @@ pub fn verify(
             "the Submit is signed by another device than the Message",
         );
     }
+    if let Some(s) = &sender
+        && !s.signer_valid
+    {
+        c.problem(
+            Some(s.submit),
+            "the Submit's device was not valid at the SubmissionReceipt's time",
+        );
+    }
 
-    let mut recipients = Vec::new();
+    // AcceptReceipts that count: each names a counting Envelope, is signed
+    // by its dest, and states its origin and hlc.
+    let mut accepts: Vec<(&Verified<AcceptReceipt>, &CountedEnvelope)> = vec![];
     for a in &st.accepts {
         let ab = a.body();
-        if !eids.contains(&ab.eid) {
+        let Some(env) = counted.iter().find(|e| e.oid == ab.eid) else {
             c.problem(
                 Some(a.oid()),
-                "AcceptReceipt names an Envelope of another submission",
-            );
-            continue;
-        }
-        // The device judges the sender at the AcceptReceipt's envelope time,
-        // so that time must be the signed Envelope's own.
-        let Some(&(envelope_hlc, dest)) = envelopes.get(&ab.eid) else {
-            c.problem(
-                Some(a.oid()),
-                "AcceptReceipt names an Envelope that is not in the file",
+                "AcceptReceipt names no Envelope that counts in this file",
             );
             continue;
         };
-        if ab.envelope_hlc != envelope_hlc || ab.origin != eh.signer {
+        if ab.envelope_hlc != env.hlc || ab.origin != env.signer {
             c.problem(
                 Some(a.oid()),
                 "AcceptReceipt's envelope time or origin differs from the signed Envelope",
             );
             continue;
         }
-        if a.header().signer != dest {
+        if a.header().signer != env.body.dest {
             c.problem(
                 Some(a.oid()),
                 "AcceptReceipt is not signed by its Envelope's destination",
             );
             continue;
         }
-        // The sender checks at this Envelope's time.
-        let content_fail = match &opened {
-            Some(sm) if envelope_hlc != eh.hlc => {
-                match trust::verify_sender(sm, mesh, envelope_hlc, dir, limits) {
-                    Ok(_) => None,
-                    Err(SenderFault::Format) => Some(RejectCode::BodyInvalid),
-                    Err(SenderFault::Certificates) => Some(RejectCode::SenderCertInvalid),
-                    Err(SenderFault::Signature) => Some(RejectCode::BadSignature),
+        accepts.push((a, env));
+    }
+    accepts.sort_by_key(|(a, _)| (a.body().mailbox, a.header().signer, a.oid()));
+    // Two different AcceptReceipts from one node for one mailbox.
+    let mut conflict: HashSet<(NodeId, MailboxId)> = HashSet::new();
+    for w in accepts.windows(2) {
+        let (x, y) = (w[0].0, w[1].0);
+        if x.body().mailbox == y.body().mailbox && x.header().signer == y.header().signer {
+            conflict.insert((x.header().signer, x.body().mailbox));
+            c.problem(
+                Some(y.oid()),
+                "the node signed two different AcceptReceipts for one mailbox and message",
+            );
+        }
+    }
+
+    // Bounces, linked to the acceptances and releases they contradict.
+    let mut bounces = vec![];
+    for b in &st.bounces {
+        let bb = b.body();
+        let signer = b.header().signer;
+        let contradicted = match (bb.reason, bb.mailbox) {
+            // Not collected: the escrow row was aborted.
+            (7, Some(m)) => st
+                .releases
+                .iter()
+                .any(|r| r.header().signer == signer && r.body().mailbox == m),
+            // The whole Envelope was refused.
+            (3 | 8 | 13, None) => accepts
+                .iter()
+                .any(|(a, _)| a.header().signer == signer && a.body().eid == bb.eid),
+            // One entry was refused at filing.
+            (2..=6 | 8 | 12, Some(m)) => accepts.iter().any(|(a, _)| {
+                a.header().signer == signer && a.body().eid == bb.eid && a.body().mailbox == m
+            }),
+            _ => false,
+        };
+        if contradicted {
+            c.problem(
+                Some(b.oid()),
+                "the node signed a Bounce that contradicts its own acceptance or release",
+            );
+            match bb.mailbox {
+                Some(m) => {
+                    conflict.insert((signer, m));
+                }
+                None => {
+                    for (a, _) in accepts
+                        .iter()
+                        .filter(|(a, _)| a.header().signer == signer && a.body().eid == bb.eid)
+                    {
+                        conflict.insert((signer, a.body().mailbox));
+                    }
                 }
             }
-            _ => content_fail,
-        };
+        }
+        bounces.push(BounceReport {
+            eid: bb.eid,
+            mailbox: bb.mailbox,
+            reason: bb.reason,
+            signer,
+            contradicted,
+        });
+    }
+    bounces.sort_by_key(|b| (b.eid, b.mailbox, b.reason, b.signer));
+
+    let mut recipients = Vec::new();
+    for &(a, env) in &accepts {
+        let ab = a.body();
         let mailbox = ab.mailbox;
         let home = a.header().signer;
-        let user_idx = c
+        let ehlc = env.hlc;
+        let node_conflict = conflict.contains(&(home, mailbox));
+
+        // Content at this Envelope's time.
+        let content_fail = match (&opened, &content) {
+            (Some(sm), _) if ehlc != envelope_hlc => {
+                trust::verify_sender(sm, mesh, ehlc, dir, limits)
+                    .err()
+                    .map(content_of)
+            }
+            (_, Content::Verified { .. }) => None,
+            (_, Content::NotDisclosed) => Some(RejectCode::KeyCommitMismatch),
+            (_, Content::Failed(code)) => Some(*code),
+        };
+        if !c
             .users
             .iter()
-            .position(|u| u.mailbox() == mailbox && u.home == home);
-        if user_idx.is_none() {
+            .any(|u| u.mailbox() == mailbox && u.home == home)
+        {
             c.problem(
                 Some(a.oid()),
                 "no UserCert from the accepting node for this mailbox",
             );
         }
-        let disclosed = bundle.wraps.iter().find(|w| w.mailbox == mailbox);
-        let named_bundle = match disclosed {
-            Some(w) => c.bundle_for(&w.key_bundle, &mailbox, &home, envelope_hlc),
-            None => Err(Check::NotChecked("no KeyBundle named for this mailbox")),
+
+        let origin_check = origin_fault
+            .get(&env.oid)
+            .cloned()
+            .unwrap_or(Check::NotChecked("no submission for this Envelope"));
+        let commitment = commitment_check(bundle, &env.oid, &env.body.wraps, &ab.wrap_hash);
+        if commitment.failed() {
+            c.problem(
+                Some(a.oid()),
+                "the recipient's node filed a wrap the sender did not commit to",
+            );
+        }
+        let reseal_blame = if commitment.failed() {
+            Blame::HomeNode
+        } else if origin_check.failed() {
+            Blame::SenderServer
+        } else {
+            Blame::Sender
         };
-        let (reseal_check, passing) = reseal(
-            bundle.cek.as_ref(),
-            disclosed.map(|w| &w.rs),
-            named_bundle,
-            certified_hint,
-            mesh,
-            &mailbox,
-            &msg_id,
-            &ab.wrap_hash,
-        );
-        let certified = passing
-            .as_ref()
-            .map(|(cert, _)| *cert)
-            .or(certified_hint)
-            .unwrap_or(false);
+
+        // The re-seal check: any disclosed wrap secret for this mailbox
+        // whose named bundle counts for (home, mailbox).
+        let mut disclosed: Vec<_> = bundle
+            .wraps
+            .iter()
+            .filter(|w| w.mailbox == mailbox)
+            .collect();
+        disclosed.sort_by_key(|w| (w.key_bundle, w.rs));
+        let mut reseal_check = Check::NotChecked("no wrap secret disclosed for this mailbox");
+        let mut passing = None;
+        for w in disclosed {
+            let named = c.bundle_for(&w.key_bundle, &mailbox, &home, ehlc);
+            let (check, pass) = reseal(
+                bundle.cek.as_ref(),
+                &w.rs,
+                named,
+                certified_hint,
+                mesh,
+                &mailbox,
+                &msg_id,
+                &ab.wrap_hash,
+            );
+            if check.passed() {
+                reseal_check = check;
+                passing = pass;
+                break;
+            }
+            if check.failed() || !reseal_check.failed() {
+                reseal_check = check;
+            }
+        }
+        let certified_known = passing.as_ref().map(|(cert, _)| *cert).or(certified_hint);
+        let certified = certified_known.unwrap_or(false);
         let addressed = match &sender_info {
             None => Check::NotChecked("content not verified"),
-            Some(_) if user_idx.is_none() => {
-                Check::NotChecked("no UserCert from the accepting node for this mailbox")
-            }
             Some(info) => {
                 if info.message.body().all_recipients().any(|r| {
-                    r.mailbox == mailbox && c.uik_counts(&mailbox, &home, &r.uik, envelope_hlc)
+                    r.mailbox == mailbox
+                        && r.node == home
+                        && c.uik_counts(&mailbox, &home, &r.uik, ehlc)
                 }) {
                     Check::Passed
                 } else {
                     Check::Failed(
-                        "no recipient in to, cc or bcc names this mailbox with an identity key current at the envelope's time",
+                        "no recipient in to, cc or bcc names this node, mailbox and an identity key that counts at the envelope's time",
                     )
                 }
             }
         };
+        let stages = ContentStages {
+            first_failure: content_fail,
+            addressed: addressed.passed(),
+        };
 
+        // Status-3 receipts by this mailbox's devices that name this
+        // AcceptReceipt, with their structural checks.
+        let mut candidates: Vec<RejectionCandidate<'_>> = vec![];
+        for r in st
+            .reads
+            .iter()
+            .filter(|r| r.body().status == ReadStatus::Rejected && r.body().accept == Some(a.oid()))
+        {
+            let kid = r.header().signer;
+            if !c.device_of(&kid, &home, &mailbox) {
+                continue;
+            }
+            let rb = r.body();
+            let code = rb.reason.unwrap_or(0);
+            let digest = receipt::digest(&r.object().to_bytes());
+            let stamped_at = st
+                .stamps
+                .iter()
+                .filter(|s| {
+                    let sb = s.body();
+                    sb.kind == StampKind::Receipt
+                        && sb.digest == digest
+                        && sb.msg_id == Some(msg_id)
+                        && sb.mailbox == mailbox
+                        && s.header().signer == home
+                })
+                .map(|s| s.header().hlc)
+                .min();
+            let mut releases = vec![];
+            let counted = (|| {
+                rb.well_formed(limits)?;
+                for obj in rb.releases.iter().flatten() {
+                    let rel = c
+                        .dir
+                        .allied_node_key(&home, obj.header(limits).map_or(0, |h| h.hlc))
+                        .and_then(|k| sig::verify::<ReleaseReceipt>(obj, &k, mesh, limits).ok())
+                        .ok_or("embeds a ReleaseReceipt its home node did not sign")?;
+                    let b = rel.body();
+                    if b.mailbox != mailbox || b.device != kid || b.msg_id != msg_id {
+                        return Err(
+                            "embeds a ReleaseReceipt of another message, mailbox or device",
+                        );
+                    }
+                    if b.which == Which::K3 {
+                        // Counts for blame only with its status-2 receipt
+                        // in the file, by this device, naming key 18.
+                        let open_ok = st.reads.iter().any(|o| {
+                            o.oid() == b.predecessor
+                                && o.header().signer == kid
+                                && o.body().status == ReadStatus::CertifiedOpen
+                                && o.body().delivery == rb.delivery
+                        });
+                        if !open_ok {
+                            continue;
+                        }
+                    }
+                    releases.push(rel);
+                }
+                let known = RejectCode::from_code(code);
+                if certified_known == Some(true)
+                    && known.is_some_and(|k| (k as u8) >= RejectCode::KwDoesNotOpen as u8)
+                    && !rb
+                        .release_bodies(limits)
+                        .is_ok_and(|v| v.iter().any(|x| x.which == Which::K3))
+                {
+                    return Err("lacks the which-3 ReleaseReceipt a certified message needs");
+                }
+                if !c.device_valid(&kid, &mailbox, &home, stamped_at.unwrap_or(r.header().hlc)) {
+                    return Err("signed by a device that was not valid at that time");
+                }
+                if known.is_some_and(RejectCode::before_delivery)
+                    && st.deliveries.iter().any(|d| d.header().signer == kid)
+                {
+                    return Err("a code 1-3 rejection by a device that signed a DeliveryReceipt");
+                }
+                Ok(())
+            })();
+            candidates.push(RejectionCandidate {
+                read: r,
+                device: kid,
+                code,
+                stamped_at,
+                counted,
+                releases,
+            });
+        }
+
+        // Deliveries.
         let mut devices = Vec::new();
+        let mut grant_by_delivery: HashMap<Oid, (Check, bool)> = HashMap::new();
         for d in st.deliveries.iter().filter(|d| d.body().accept == a.oid()) {
             let db = d.body();
             let kid = d.header().signer;
             if !c.devices.contains_key(&kid) {
                 continue;
             }
-            if !c.device_of(&kid, &mailbox)
+            if !c.device_of(&kid, &home, &mailbox)
                 || db.mailbox != mailbox
                 || !eq32(&db.wrap_hash, &ab.wrap_hash)
             {
@@ -1086,66 +1624,106 @@ pub fn verify(
                 );
                 continue;
             }
-            // Every ReleaseReceipt the home node signed for a step.
-            let release_for = |which: Which, pred: Oid| -> Vec<&Verified<ReleaseReceipt>> {
-                st.releases
-                    .iter()
-                    .filter(|r| {
-                        let rb = r.body();
-                        rb.which == which
-                            && rb.predecessor == pred
-                            && rb.mailbox == mailbox
-                            && rb.device == kid
-                            && eq32(&rb.wrap_hash, &ab.wrap_hash)
-                            && r.header().signer == home
-                    })
-                    .collect()
+            let matches = |r: &Verified<ReleaseReceipt>, which: Which| {
+                let rb = r.body();
+                rb.which == which
+                    && rb.mailbox == mailbox
+                    && rb.device == kid
+                    && eq32(&rb.wrap_hash, &ab.wrap_hash)
+                    && r.header().signer == home
             };
-            let earliest =
-                |rs: &[&Verified<ReleaseReceipt>]| rs.iter().map(|r| r.header().hlc).min();
-            let release2 = release_for(Which::K2, d.oid());
-            let delivered_at = earliest(&release2);
+            // Embedded releases of this device's counted rejections that
+            // name this delivery.
+            let embedded: Vec<&Verified<ReleaseReceipt>> = candidates
+                .iter()
+                .filter(|x| {
+                    x.device == kid && x.counted.is_ok() && x.read.body().delivery == Some(d.oid())
+                })
+                .flat_map(|x| x.releases.iter())
+                .collect();
+            let mut release2: Vec<&Verified<ReleaseReceipt>> = st
+                .releases
+                .iter()
+                .filter(|r| matches(r, Which::K2) && r.body().predecessor == d.oid())
+                .collect();
+            for r in embedded
+                .iter()
+                .filter(|r| matches(r, Which::K2) && r.body().predecessor == d.oid())
+            {
+                if !release2.iter().any(|x| x.oid() == r.oid()) {
+                    release2.push(r);
+                }
+            }
+            let delivered_at = release2.iter().map(|r| r.header().hlc).min();
             let attested = delivered_at.unwrap_or(d.header().hlc);
             // The device's certificates valid at the delivery: any one of
-            // them makes the device valid, and the grants are checked
-            // against their KEM keys.
+            // them makes the device valid, and both grants are checked
+            // against their KEM keys (design v1.4 row 11).
             let certs = c.valid_certs(&kid, &mailbox, &home, attested);
             let signer_valid = !certs.is_empty();
-            let grant = grant_check(
-                passing.as_ref().map(|(_, w)| &*w.k2),
-                Which::K2,
-                db,
-                &kid,
-                &certs,
-                &release2,
-                mesh,
-            );
-            let mut equivocal = release2.len() > 1
-                && release2
-                    .iter()
-                    .any(|r| r.body().grant_hash != release2[0].body().grant_hash);
+            let k2 = passing.as_ref().map(|(_, w)| &*w.k2);
+            let grant = grant_check(k2, Which::K2, db, &kid, &certs, &release2, mesh);
+            let emb2: Vec<&Verified<ReleaseReceipt>> = embedded
+                .iter()
+                .copied()
+                .filter(|r| r.body().which == Which::K2)
+                .collect();
+            let mut equivocal = equivocates(&release2);
+            let mut node_wrong =
+                grant_check(k2, Which::K2, db, &kid, &certs, &emb2, mesh).failed() || equivocal;
             let (certified_grant, certified_open_at) = if certified {
-                let open = st.reads.iter().find(|r| {
-                    r.header().signer == kid
-                        && r.body().status == ReadStatus::CertifiedOpen
-                        && r.body().delivery == Some(d.oid())
-                });
-                let release3 = open.map_or_else(Vec::new, |o| release_for(Which::K3, o.oid()));
-                equivocal |= release3.len() > 1
-                    && release3
-                        .iter()
-                        .any(|r| r.body().grant_hash != release3[0].body().grant_hash);
+                // Every status-2 receipt by this device naming this delivery.
+                let opens: Vec<&Verified<ReadReceipt>> = st
+                    .reads
+                    .iter()
+                    .filter(|r| {
+                        r.header().signer == kid
+                            && r.body().status == ReadStatus::CertifiedOpen
+                            && r.body().delivery == Some(d.oid())
+                    })
+                    .collect();
+                let is_open = |p: &Oid| opens.iter().any(|o| o.oid() == *p);
+                let mut release3: Vec<&Verified<ReleaseReceipt>> = st
+                    .releases
+                    .iter()
+                    .chain(embedded.iter().copied())
+                    .filter(|r| matches(r, Which::K3) && is_open(&r.body().predecessor))
+                    .collect();
+                release3.sort_by_key(|r| r.oid());
+                release3.dedup_by_key(|r| r.oid());
                 let k3 = passing.as_ref().and_then(|(_, w)| w.k3.as_deref());
-                let check = match (k3, open) {
-                    (Some(_), None) => Check::NotChecked("no certified open in the file"),
-                    _ => grant_check(k3, Which::K3, db, &kid, &certs, &release3, mesh),
-                };
-                // The open time counts only once its grant checked.
-                let at = if check.passed() {
-                    earliest(&release3)
+                let check = if opens.is_empty() && k3.is_some() {
+                    Check::NotChecked("no certified open in the file")
                 } else {
-                    None
+                    grant_check(k3, Which::K3, db, &kid, &certs, &release3, mesh)
                 };
+                let emb3: Vec<&Verified<ReleaseReceipt>> = embedded
+                    .iter()
+                    .copied()
+                    .filter(|r| r.body().which == Which::K3)
+                    .collect();
+                equivocal |= equivocates(&release3);
+                node_wrong |=
+                    grant_check(k3, Which::K3, db, &kid, &certs, &emb3, mesh).failed() || equivocal;
+                // The open counts once its grant checked, at the first
+                // which-3 release by which the device was still valid: the
+                // status-2 signer is judged at that attested time.
+                let at = check
+                    .passed()
+                    .then(|| {
+                        release3
+                            .iter()
+                            .map(|r| r.header().hlc)
+                            .filter(|h| c.device_valid(&kid, &mailbox, &home, *h))
+                            .min()
+                    })
+                    .flatten();
+                if check.passed() && at.is_none() {
+                    c.problem(
+                        Some(d.oid()),
+                        "the device was not valid when the home node released K3",
+                    );
+                }
                 (Some(check), at)
             } else {
                 (None, None)
@@ -1162,16 +1740,23 @@ pub fn verify(
                     "the device was not valid at the attested time",
                 );
             }
+            let combined = combined_grants(&grant, certified_grant.as_ref());
+            grant_by_delivery.insert(d.oid(), (combined, node_wrong));
             let could_open = reseal_check.passed()
                 && grant.passed()
                 && certified_grant.as_ref().is_none_or(Check::passed)
+                && (!certified || certified_open_at.is_some())
                 && content_fail.is_none()
                 && addressed.passed()
-                && signer_valid;
+                && signer_valid
+                && !commitment.failed()
+                && !node_conflict;
 
             // Read time: a disclosed capsule first, then a clear claim.
             let mut read = None;
-            for cap in &bundle.capsules {
+            let mut caps: Vec<_> = bundle.capsules.iter().collect();
+            caps.sort_by_key(|cap| cap.digest);
+            for cap in caps {
                 if receipt::digest(&cap.capsule) != cap.digest {
                     continue;
                 }
@@ -1182,10 +1767,10 @@ pub fn verify(
                 let Ok(obj) = receipt::open_capsule_with_key(&key, &cap.capsule, limits) else {
                     continue;
                 };
-                let Some(key) = c.device_key(&kid) else {
+                let Some(dkey) = c.device_key(&kid) else {
                     continue;
                 };
-                let Ok(r) = sig::verify::<ReadReceipt>(&obj, key, mesh, limits) else {
+                let Ok(r) = sig::verify::<ReadReceipt>(&obj, dkey, mesh, limits) else {
                     continue;
                 };
                 let rb = r.body();
@@ -1200,14 +1785,18 @@ pub fn verify(
                 {
                     continue;
                 }
-                let stamp = st.stamps.iter().find(|s| {
-                    let sb = s.body();
-                    sb.kind == StampKind::Receipt
-                        && sb.digest == cap.digest
-                        && sb.msg_id == Some(msg_id)
-                        && sb.mailbox == mailbox
-                        && s.header().signer == home
-                });
+                let stamp = st
+                    .stamps
+                    .iter()
+                    .filter(|s| {
+                        let sb = s.body();
+                        sb.kind == StampKind::Receipt
+                            && sb.digest == cap.digest
+                            && sb.msg_id == Some(msg_id)
+                            && sb.mailbox == mailbox
+                            && s.header().signer == home
+                    })
+                    .min_by_key(|s| s.header().hlc);
                 read = Some(match stamp {
                     Some(s) => ReadTime::Attested {
                         stamped_at: s.header().hlc,
@@ -1221,11 +1810,15 @@ pub fn verify(
                 break;
             }
             if read.is_none()
-                && let Some(r) = st.reads.iter().find(|r| {
-                    r.header().signer == kid
-                        && r.body().status == ReadStatus::Displayed
-                        && r.body().delivery == Some(d.oid())
-                })
+                && let Some(r) = st
+                    .reads
+                    .iter()
+                    .filter(|r| {
+                        r.header().signer == kid
+                            && r.body().status == ReadStatus::Displayed
+                            && r.body().delivery == Some(d.oid())
+                    })
+                    .min_by_key(|r| r.header().hlc)
             {
                 read = Some(ReadTime::Claimed {
                     hlc: r.header().hlc,
@@ -1245,85 +1838,79 @@ pub fn verify(
             });
         }
 
-        // Rejections by this mailbox's devices.
+        // Weigh the rejections.
         let mut rejections = Vec::new();
-        for r in st
-            .reads
-            .iter()
-            .filter(|r| r.body().status == ReadStatus::Rejected)
-        {
-            let kid = r.header().signer;
-            if !c.device_of(&kid, &mailbox) {
-                continue;
-            }
-            let rb = r.body();
-            if rb.accept.is_some_and(|x| x != a.oid()) {
-                continue;
-            }
-            let code = rb.reason.unwrap_or(0);
-            let stamped_at = st
-                .stamps
-                .iter()
-                .find(|s| {
-                    s.body().digest == receipt::digest(&r.object().to_bytes())
-                        && s.header().signer == home
-                })
-                .map(|s| s.header().hlc);
-            // The signer is judged at the home node's Stamp, or else at its
-            // own time.
-            let signer_valid =
-                c.device_valid(&kid, &mailbox, &home, stamped_at.unwrap_or(r.header().hlc));
-            let verdict = if !rb.is_well_formed() {
-                Verdict::Malformed("breaks the status-3 pairing rules")
-            } else if !signer_valid {
-                Verdict::Malformed("signed by a device that was not valid at that time")
-            } else {
-                match rb.delivery {
-                    Some(dl) => {
-                        match devices.iter().find(|x| x.delivery == dl && x.device == kid) {
-                            None => Verdict::Malformed("names a DeliveryReceipt not in the file"),
-                            Some(dr) => {
-                                let grants =
-                                    combined_grants(&dr.grant, dr.certified_grant.as_ref());
-                                weigh(code, false, &reseal_check, &grants, |stage| {
-                                    content_fail.is_none_or(|f| (f as u8) > stage as u8)
-                                        && (stage != RejectCode::NotAddressed || addressed.passed())
-                                })
-                            }
-                        }
-                    }
-                    None => weigh(
-                        code,
-                        true,
-                        &reseal_check,
-                        &Check::NotChecked("before delivery"),
-                        |_| false,
+        for x in &candidates {
+            let rb = x.read.body();
+            let verdict = match (&x.counted, rb.delivery) {
+                (Err(why), _) => Verdict::Malformed(why),
+                (Ok(()), None) => weigh(
+                    x.code,
+                    true,
+                    &Evidence {
+                        reseal: reseal_check.clone(),
+                        reseal_blame,
+                        grants: Check::NotChecked("before delivery"),
+                        node_proven_wrong: false,
+                        stages,
+                    },
+                ),
+                (Ok(()), Some(dl)) => match grant_by_delivery.get(&dl) {
+                    None => Verdict::Unsettled(
+                        "names a DeliveryReceipt of this device that is not in the file",
                     ),
-                }
+                    Some((grants, node_wrong)) => weigh(
+                        x.code,
+                        false,
+                        &Evidence {
+                            reseal: reseal_check.clone(),
+                            reseal_blame,
+                            grants: grants.clone(),
+                            node_proven_wrong: *node_wrong,
+                            stages,
+                        },
+                    ),
+                },
             };
             rejections.push(Rejection {
-                device: kid,
-                receipt: r.oid(),
-                code,
-                known: RejectCode::from_code(code),
-                stamped_at,
+                device: x.device,
+                receipt: x.read.oid(),
+                code: x.code,
+                known: RejectCode::from_code(x.code),
+                stamped_at: x.stamped_at,
                 verdict,
             });
         }
+        rejections.sort_by_key(|x| x.receipt);
+        // A device whose rejection stands against the node or is in dispute
+        // is not said to be able to open.
+        for dr in &mut devices {
+            if rejections
+                .iter()
+                .any(|x| x.device == dr.device && x.verdict.blocks_could_open())
+            {
+                dr.could_open = false;
+            }
+        }
+        devices.sort_by_key(|d| (d.device, d.delivery));
 
         recipients.push(RecipientReport {
             mailbox,
             home,
             accept: a.oid(),
+            eid: env.oid,
             accepted_at: a.header().hlc,
+            origin: origin_check,
+            commitment,
             reseal: reseal_check,
             addressed,
+            node_conflict,
             devices,
             rejections,
         });
     }
 
-    // Rejections that name no AcceptReceipt in the file.
+    // Rejections that name no AcceptReceipt that counts.
     for r in st
         .reads
         .iter()
@@ -1335,21 +1922,16 @@ pub fn verify(
         {
             c.problem(
                 Some(r.oid()),
-                "a rejection names no AcceptReceipt in the file",
+                "a rejection names no AcceptReceipt that counts in the file",
             );
         }
     }
 
-    let bounces = st
-        .bounces
-        .iter()
-        .map(|b| (b.body().mailbox, b.body().reason, b.header().signer))
-        .collect();
     Ok(Report {
         msg_id,
-        envelope: envelope_oid,
-        origin: eh.signer,
-        envelope_hlc: eh.hlc,
+        envelopes: counted.iter().map(|e| e.oid).collect(),
+        origin,
+        envelope_hlc,
         content,
         sender,
         recipients,

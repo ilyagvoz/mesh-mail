@@ -10,13 +10,13 @@ pub mod identity;
 pub mod mail;
 pub mod receipts;
 
-pub use evidence::{DisclosedCapsule, DisclosedWrap, EvidenceBundle};
+pub use evidence::{CommittedWraps, DisclosedCapsule, DisclosedWrap, EvidenceBundle};
 pub use identity::{
     DeviceCert, KeyBundle, KeyShare, Moved, NodeKeys, UserCert, UserCertKind, UserRef,
     is_valid_local, is_valid_node_name, parse_address,
 };
 pub use mail::{
-    AttachmentInfo, AttachmentRef, Envelope, IncomingMail, Message, Part, ReceiptRequest,
+    AttachmentInfo, AttachmentRef, BlobRef, Envelope, IncomingMail, Message, Part, ReceiptRequest,
     RecipientEntry, Sealed, SelfCopy, SentCopy, Submission, SubmissionDest, SubmissionDests,
     Submit,
 };
