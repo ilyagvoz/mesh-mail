@@ -91,9 +91,13 @@ pub fn find_mek<'a, S: KemSecret>(
 }
 
 /// Seals a mailbox private key to another device of the user: the
-/// `(enc, ct)` of a KeyShare (§12.5). The MEK and the device KEM key may be
-/// of either suite: the share carries the MEK's 32 private bytes, and its
-/// KeyShare names the bundle, whose suite says how to read them.
+/// `(enc, ct)` of a KeyShare (§12.5). The share carries the MEK's 32
+/// private bytes, and its KeyShare names the bundle, whose suite says how
+/// to read them. The device KEM key must be of the MEK's suite or stronger
+/// (design v1.4 row 34 (b)): a suite-2 MEK sealed to a suite-1 device key
+/// would be read by whoever records the share and later breaks X25519, so
+/// it is refused with [`CryptoError::WeakerKey`]; a device still on suite 1
+/// gets no suite-2 MEK until it renews to a suite-2 DeviceCert.
 pub fn seal_key_share(
     rng: &mut impl SecureRng,
     to_device_kem: &impl KemPublic,
@@ -101,6 +105,7 @@ pub fn seal_key_share(
     to_device: &Kid,
     mek: &MailboxKey<impl KemSecret>,
 ) -> Result<Sealed, CryptoError> {
+    Suite::require_sealable_to(mek.secret.suite(), to_device_kem.suite())?;
     let sk = mek.secret.secret_bytes();
     to_device_kem.seal(
         rng,
@@ -147,7 +152,11 @@ pub fn open_key_share(
 /// `bundle`, the KeyBundle its KeyShare names (key 17): the key is of the
 /// bundle's suite, which must be one this build has, and its public key
 /// must be the bundle's (else [`CryptoError::Mismatch`]), so a share is
-/// never taken for a key of another suite or epoch.
+/// never taken for a key of another suite or epoch. A share of a bundle
+/// whose suite is stronger than this device's KEM key breaks design v1.4
+/// row 34 (b) and is refused before it is opened, with
+/// [`CryptoError::WeakerKey`]: the device does not take a key that may
+/// already be exposed to whoever breaks its weaker one.
 pub fn open_key_share_for(
     device_kem: &impl KemSecret,
     sealed: &Sealed,
@@ -157,6 +166,7 @@ pub fn open_key_share_for(
 ) -> Result<MailboxKey<AnyKemSecretKey>, CryptoError> {
     let suite = Suite::from_code(bundle.suite)?;
     suite.require_usable()?;
+    Suite::require_sealable_to(suite, device_kem.suite())?;
     let bytes = open_share_bytes(device_kem, sealed, mesh, own_device, bundle.epoch)?;
     let secret = AnyKemSecretKey::from_suite_bytes(suite, *bytes);
     let public = secret.public();
@@ -174,7 +184,10 @@ pub fn open_key_share_for(
 /// new_device_kid, aad = channel id, bundle)`, in the suite of the new
 /// device's KEM key, so the bundle (with the UIK and MEK private keys it
 /// may carry) is post-quantum exactly when the device's DeviceCert is. The
-/// bundle's contents and the MAC with the link secret are the client's.
+/// bundle's contents and the MAC with the link secret are the client's,
+/// which must leave out every private key of a stronger suite than the new
+/// device's KEM key (design v1.4 row 34 (b)): check each with
+/// [`Suite::require_sealable_to`], as [`seal_key_share`] does.
 pub fn seal_link_bundle(
     rng: &mut impl SecureRng,
     new_device_kem: &impl KemPublic,

@@ -1846,10 +1846,11 @@ fn suite_2_keys_that_cannot_be_sealed_to_are_refused_at_publication() {
 }
 
 /// Key shares (§12.5) and link bundles (§12.6) in suite 2: a suite-2 MEK
-/// shared to a suite-2 device and to a suite-1 device, opened against the
-/// bundle it belongs to; a share is never read as another bundle's key;
-/// and a link bundle sealed to a new suite-2 device opens only there and
-/// only on its channel.
+/// shared to a suite-2 device, opened against the bundle it belongs to; a
+/// share is never read as another bundle's key; a suite-2 MEK is never
+/// shared to a suite-1 device (design v1.4 row 34 (b), and see
+/// `a_suite_2_mek_is_never_sealed_to_a_suite_1_device`); and a link bundle
+/// sealed to a new suite-2 device opens only there and only on its channel.
 #[test]
 fn key_shares_and_link_bundles_in_suite_2() {
     let mut w = World::new(0x5eb, 1, 1, ALL_TWO);
@@ -1865,8 +1866,16 @@ fn key_shares_and_link_bundles_in_suite_2() {
             signing: SigningKey::generate(&mut w.rng),
             kem: Sk::generate(device_suite, &mut w.rng),
         };
-        let sealed =
-            keys::seal_key_share(&mut w.rng, &to.kem_public(), &mesh, &to.kid(), &mek).unwrap();
+        let shared = keys::seal_key_share(&mut w.rng, &to.kem_public(), &mesh, &to.kid(), &mek);
+        if device_suite == Suite::One {
+            // Row 34 (b): a suite-1 device gets no suite-2 MEK.
+            assert_eq!(
+                shared.unwrap_err(),
+                CryptoError::WeakerKey { secret: 2, to: 1 }
+            );
+            continue;
+        }
+        let sealed = shared.unwrap();
         assert_eq!(sealed.enc.len(), device_suite.enc_len());
         let got = keys::open_key_share_for(&to.kem, &sealed, &mesh, &to.kid(), &kb).unwrap();
         assert_eq!(got.public(), mek.public());
@@ -1919,6 +1928,78 @@ fn key_shares_and_link_bundles_in_suite_2() {
     assert!(
         keys::open_link_bundle(&new_device.kem, &sealed, &mesh, &Kid([0; 32]), &channel).is_err()
     );
+}
+
+/// Design v1.4 row 34 (b): a private key is never sealed to a weaker key
+/// than its own suite. Whoever records a suite-2 MEK sealed to a suite-1
+/// device key and later breaks X25519 would read every suite-2 message of
+/// that epoch, so `seal_key_share` refuses it, whatever the MEK's type; a
+/// suite-1 MEK still goes to a device of either suite. On the opening side,
+/// a suite-1 device refuses a share that names a suite-2 bundle before it
+/// opens it, even one a sender sealed by hand around the check.
+#[test]
+fn a_suite_2_mek_is_never_sealed_to_a_suite_1_device() {
+    let mut rng = SeededRng::from_u64(0x5e34);
+    let mesh = MeshId([0x34; 32]);
+    let device = |suite, rng: &mut SeededRng| DeviceKeys {
+        signing: SigningKey::generate(rng),
+        kem: Sk::generate(suite, rng),
+    };
+    let one = device(Suite::One, &mut rng);
+    let two = device(Suite::Two, &mut rng);
+    let mek2 = MailboxKey {
+        epoch: 9,
+        secret: Sk::generate(Suite::Two, &mut rng),
+    };
+    let mek1 = MailboxKey::generate(&mut rng, 9);
+
+    // Sealing: refused for the suite-1 device, through the suite-generic
+    // key types and through the concrete suite-1 public key alike.
+    let refused = CryptoError::WeakerKey { secret: 2, to: 1 };
+    assert_eq!(
+        keys::seal_key_share(&mut rng, &one.kem_public(), &mesh, &one.kid(), &mek2).unwrap_err(),
+        refused
+    );
+    let AnyKemPublicKey::One(x25519) = one.kem_public() else {
+        panic!("a suite-1 device key")
+    };
+    assert_eq!(
+        keys::seal_key_share(&mut rng, &x25519, &mesh, &one.kid(), &mek2).unwrap_err(),
+        refused
+    );
+    assert!(refused.to_string().contains("never sealed"));
+    // Allowed: the same suite, or a stronger device key.
+    assert!(keys::seal_key_share(&mut rng, &two.kem_public(), &mesh, &two.kid(), &mek2).is_ok());
+    for to in [&one, &two] {
+        let sealed =
+            keys::seal_key_share(&mut rng, &to.kem_public(), &mesh, &to.kid(), &mek1).unwrap();
+        let got = keys::open_key_share(&to.kem, &sealed, &mesh, &to.kid(), 9);
+        assert_eq!(got.unwrap().public(), mek1.public());
+    }
+
+    // Opening: a share of a suite-2 bundle addressed to a suite-1 device,
+    // sealed by hand around the check, is refused before it is opened.
+    let kb2 = KeyBundle {
+        epoch: 9,
+        suite: 2,
+        mek_pk: mek2.public().key_bytes().to_vec(),
+        not_before: T0_MS,
+        not_after: T0_MS + DAY_MS,
+    };
+    let info = mm_crypto::info::kshare(&mesh, &one.kid(), 9).unwrap();
+    let rogue = one
+        .kem_public()
+        .seal(&mut rng, &info, b"", mek2.secret.secret_bytes().as_ref())
+        .unwrap();
+    assert_eq!(
+        keys::open_key_share_for(&one.kem, &rogue, &mesh, &one.kid(), &kb2).unwrap_err(),
+        refused
+    );
+    // The suite-2 device still opens its own share of the same bundle.
+    let sealed =
+        keys::seal_key_share(&mut rng, &two.kem_public(), &mesh, &two.kid(), &mek2).unwrap();
+    let got = keys::open_key_share_for(&two.kem, &sealed, &mesh, &two.kid(), &kb2).unwrap();
+    assert_eq!(got.public(), mek2.public());
 }
 
 /// A read-receipt capsule is `enc ‖ ct` with `enc` of the sender MEK's
