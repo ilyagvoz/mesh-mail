@@ -109,7 +109,7 @@ impl CheckId {
             Self::EndToEndEncrypted => {
                 "Every recipient device decrypted its copy to the exact text and \
                  attachments sent, with key_commit matching, and no node's stored \
-                 data holds any message's plaintext."
+                 data holds any message's plaintext, as it is or inside a zstd frame."
             }
             Self::SenderSignatures => {
                 "Every received message names its true sender, and the sender's \
@@ -142,8 +142,9 @@ impl CheckId {
                  nothing."
             }
             Self::ClockSkew => {
-                "N3, with its clock a day off, reports loose or unsynced time and its \
-                 users' mail still flows."
+                "N3, with its clock a day off, reports loose or unsynced time and finds \
+                 its mesh-time offset is about minus one day; N1's and N2's clocks are \
+                 not dragged forward; and N3's users' mail still flows."
             }
             Self::DiskFull => "A node whose disk fills answers busy and loses nothing.",
             Self::JunkWrapRefused => {
@@ -171,10 +172,14 @@ impl CheckId {
                  LAN beacon, joins while a link is down, and is allied in the views of \
                  N1, N2 and N3 in time."
             }
-            Self::JoinerMail => "A user on N4 and a user on N1 exchange mail with every receipt.",
+            Self::JoinerMail => {
+                "A user on N4 and a user on N1 exchange mail with every receipt, and \
+                 neither node stores its plaintext."
+            }
             Self::RogueNoCert => {
                 "Rogue (a), with no node certificate, is refused with 0x10 before any \
-                 data, receives nothing, cannot read beacons, and leaves nothing stored."
+                 data (and every node logs the refusal with 0x10), receives nothing, \
+                 cannot read beacons, and leaves nothing stored."
             }
             Self::RogueUncertifiedOperator => {
                 "Rogue (b), certified by an uncertified operator with random \
