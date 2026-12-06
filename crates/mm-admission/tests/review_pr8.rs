@@ -638,6 +638,8 @@ fn kit_key_7_carries_the_certificates_that_resolve_each_revocation() {
 fn kit_key_7_refuses_other_object_types() {
     let m = Mesh::new(seed(814));
     let mut kit = m.kit_for("n4", &["n1"]);
-    kit.revocations = vec![m.nodes["n4"].endorsements[0].clone()];
+    // Design v1.4 row 22 lets key 7 carry Endorsements (those behind an
+    // operator's node revocation); NodeKeys stay another type.
+    kit.revocations = vec![m.nodes["n4"].keys.clone()];
     assert!(JoinKit::decode(&kit.encode()).is_err());
 }

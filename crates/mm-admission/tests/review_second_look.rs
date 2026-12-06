@@ -2,12 +2,17 @@
 //! request (its findings K to O). Each test named after a finding's probe
 //! fails on the code before its fix.
 //!
-//! - K: an operator that could admit a node can revoke it outright, so a
-//!   node's current operator removes it even while a former operator's
-//!   certificate is valid; such a revocation waits, rather than being
-//!   dropped, when only another operator's certificate is held.
+//! - K: an operator that a quorum vouched runs a node can revoke it
+//!   outright, so a node's current operator removes it even while a former
+//!   operator's certificate is valid; such a revocation waits, rather than
+//!   being dropped, when only another operator's certificate is held. As
+//!   design v1.4 row 22 settles it, the revoker's NodeCert must have had a
+//!   quorum (or the root) behind it, and be valid, at the revocation's own
+//!   date, which never lapses.
 //! - L: a renewal is outside the quota only when the same operator vouched
-//!   for the NodeCert it renews, so a throwaway predecessor buys nothing.
+//!   for the NodeCert it renews, earlier in its chain, so a throwaway
+//!   predecessor buys nothing; a responder keeps what keeps a renewal
+//!   outside the quota, and a kit carries it (key 8).
 //! - M: waiting revocations are checked only against certificates that can
 //!   resolve them, and one peer may leave only a few for any one key.
 //! - N: gossip bytes carry their peer, so its bounds apply; a joiner's
@@ -25,7 +30,9 @@ use mm_admission::mint::{self, Chain};
 use mm_admission::object::{Revocation, SignedObject, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
-use mm_admission::trust::{Inserted, MAX_PENDING_REVOCATIONS_PER_PEER, NodeStatus, Source};
+use mm_admission::trust::{
+    ClockState, Inserted, MAX_PENDING_REVOCATIONS_PER_PEER, NodeStatus, Source,
+};
 
 /// A NodeCert for `key` signed by `op`.
 fn cert_by(
@@ -193,11 +200,12 @@ fn k_a_joiner_applies_the_revocation_from_its_kit() {
     );
 }
 
-// Design row 17: a revocation counts against all the node's NodeCerts when
-// its signer signed a held NodeCert of the node valid at τ, endorsed or not.
-// Before the fix op3's revocation struck only the certificate op3 signed.
+// Design row 22 (a), turning round row 17's test of an unendorsed NodeCert:
+// a NodeCert nobody endorsed gives no power to revoke the node, however it
+// was minted, so a kept join request lets nobody remove the node alone. Its
+// signer's revocation still strikes the NodeCert it signed (row 15).
 #[test]
-fn k_an_operator_with_a_valid_cert_of_the_node_revokes_it_outright() {
+fn k_an_unendorsed_cert_gives_no_power_to_revoke() {
     let mut m = Mesh::new(807);
     let n4 = n4_key(&m);
     let lone = cert_by(
@@ -211,18 +219,76 @@ fn k_an_operator_with_a_valid_cert_of_the_node_revokes_it_outright() {
     );
     let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 1);
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
-    assert!(t.insert(lone).unwrap().is_stored());
-    assert!(t.judge(T0 + 10, SYNCED).node(&n4.kid()).is_allied());
-    assert!(t.insert(rev).unwrap().is_stored());
-    assert_eq!(
-        t.judge(T0 + 10, SYNCED).node(&n4.kid()),
-        NodeStatus::Revoked
-    );
+    for o in [lone, rev] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    match t.judge(T0 + 10, SYNCED).node(&n4.kid()) {
+        NodeStatus::Allied(p) => assert_eq!(p.node_cert, m.nodes["n4"].cert.oid()),
+        other => panic!("n4 should stay allied through op4's NodeCert: {other:?}"),
+    }
 }
 
-// Its NodeCert must be valid at τ: one not valid yet gives no such power.
+// Row 22 (b), the Architect's gap-2 probe turned round: before it, op3's
+// revocation stopped counting once op3's NodeCert expired, and n4 was allied
+// again through op4's longer NodeCert. The test is made at the revocation's
+// own date, so the result never changes with the clock.
 #[test]
-fn k_an_operator_whose_cert_is_not_valid_at_tau_revokes_only_that_cert() {
+fn k_a_revocation_outlasts_the_revokers_cert() {
+    let mut m = Mesh::new(812);
+    let n4 = n4_key(&m);
+    let moved = n4_moves_to_op3(&mut m, (T0 - DAY, T0 + 30 * DAY));
+    let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 3);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in moved.into_iter().chain([rev]) {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    for (tau, clock) in [
+        (T0 + 10, SYNCED),
+        (T0 + 60 * DAY, SYNCED),
+        (T0 + 60 * DAY, ClockState::Unsynced),
+    ] {
+        assert_eq!(
+            t.judge(tau, clock).node(&n4.kid()),
+            NodeStatus::Revoked,
+            "at {tau} ({clock:?})"
+        );
+    }
+}
+
+// Row 22 (b): the quorum must be complete by the revocation's date. Here
+// op1 and op2 endorse op3's NodeCert a day after op3 revoked n4, so op3 had
+// no power when it revoked, and n4 stays allied through op4's NodeCert.
+#[test]
+fn k_a_revocation_dated_before_the_quorum_gives_no_power() {
+    let mut m = Mesh::new(813);
+    let n4 = n4_key(&m);
+    let moved = cert_by(
+        &mut m,
+        "op3",
+        &n4,
+        "n4",
+        None,
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0),
+    );
+    let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 1);
+    let e1 = m.endorse("op1", &moved, hlc(T0 + DAY));
+    let e2 = m.endorse("op2", &moved, hlc(T0 + DAY) + 1);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [moved, rev, e1, e2] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    match t.judge(T0 + 2 * DAY, SYNCED).node(&n4.kid()) {
+        NodeStatus::Allied(p) => assert_eq!(p.node_cert, m.nodes["n4"].cert.oid()),
+        other => panic!("n4 should stay allied through op4's NodeCert: {other:?}"),
+    }
+}
+
+// Row 22 (b): the revoker's NodeCert must be valid at the revocation's
+// date, not at τ. op3's endorsed NodeCert starts 100 days after its
+// revocation: no power then, and none later when the NodeCert is valid.
+#[test]
+fn k_a_revocation_dated_outside_the_certs_validity_gives_no_power() {
     let mut m = Mesh::new(808);
     let n4 = n4_key(&m);
     let later = cert_by(
@@ -234,15 +300,215 @@ fn k_an_operator_whose_cert_is_not_valid_at_tau_revokes_only_that_cert() {
         (T0 + 100 * DAY, T0 + 300 * DAY),
         hlc(T0),
     );
-    let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 1);
+    let e1 = m.endorse("op1", &later, hlc(T0) + 1);
+    let e2 = m.endorse("op2", &later, hlc(T0) + 2);
+    let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 3);
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
-    for o in [later, rev] {
+    for o in [later, e1, e2, rev] {
         assert!(t.insert(o).unwrap().is_stored());
     }
+    for tau in [T0 + 10, T0 + 150 * DAY] {
+        match t.judge(tau, SYNCED).node(&n4.kid()) {
+            NodeStatus::Allied(p) => assert_eq!(p.node_cert, m.nodes["n4"].cert.oid()),
+            other => panic!("n4 should stay allied through op4's NodeCert at {tau}: {other:?}"),
+        }
+    }
+}
+
+// Row 22 (b): a revocation that counts stops only if the vouching itself is
+// struck. op1 revokes its own key with a `last_good` before its endorsement
+// of op3's NodeCert: op3's NodeCert loses its quorum, and with it op3's
+// power to revoke n4.
+#[test]
+fn k_a_struck_endorsement_ends_the_power_to_revoke() {
+    let mut m = Mesh::new(814);
+    let n4 = n4_key(&m);
+    let op1_before = m.ops["op1"].chain.head;
+    let moved = n4_moves_to_op3(&mut m, (T0 - DAY, T0 + 300 * DAY));
+    let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 3);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in moved.into_iter().chain([rev]) {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    assert_eq!(
+        t.judge(T0 + 10, SYNCED).node(&n4.kid()),
+        NodeStatus::Revoked
+    );
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let op1_kid = op1.key.kid();
+    let struck = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1_kid,
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::COMPROMISE,
+            // After op1's endorsement of op3's NodeCert: only `last_good`
+            // strikes it.
+            effective: T0 + 5,
+            last_good: op1_before,
+            evidence: vec![],
+        },
+        hlc(T0 + 10),
+    )
+    .unwrap();
+    assert!(t.insert(struck).unwrap().is_stored());
     match t.judge(T0 + 10, SYNCED).node(&n4.kid()) {
         NodeStatus::Allied(p) => assert_eq!(p.node_cert, m.nodes["n4"].cert.oid()),
-        other => panic!("n4 should stay allied through op4's NodeCert: {other:?}"),
+        other => panic!("op3's revocation should no longer count: {other:?}"),
     }
+}
+
+// Row 22 (b), "whatever the clock state": a reviewer of this change found
+// that an unsynced node skipped the endorsers' certification bounds (rule 2),
+// so it counted a revocation that the same node, once synced, did not. Here
+// op4 is certified only until a day before it endorses op3's NodeCert, so
+// op3 had no quorum when it revoked n4, at every node.
+#[test]
+fn k_the_power_to_revoke_does_not_depend_on_the_clock_state() {
+    let mut m = Mesh::new(818);
+    let n4 = n4_key(&m);
+    let signer = m.root.signer(&[2, 3, 4]).unwrap();
+    let op4_cert = mint::operator_cert(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.ops["op4"].key,
+        "op4",
+        mm_admission::object::rights::ENDORSE,
+        (T0 - 20 * DAY, T0 - DAY),
+        hlc(T0 - 20 * DAY),
+    )
+    .unwrap();
+    let at = hlc(T0);
+    let moved = cert_by(
+        &mut m,
+        "op3",
+        &n4,
+        "n4",
+        None,
+        (T0 - DAY, T0 + 300 * DAY),
+        at,
+    );
+    let e1 = m.endorse("op1", &moved, at + 1);
+    let e4 = m.endorse("op4", &moved, at + 2);
+    let rev = op_revokes(&mut m, "op3", n4.kid(), at + 3);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [op4_cert, moved, e1, e4, rev] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    for clock in [SYNCED, ClockState::Unsynced] {
+        match t.judge(T0 + 10, clock).node(&n4.kid()) {
+            NodeStatus::Allied(p) => assert_eq!(p.node_cert, m.nodes["n4"].cert.oid()),
+            other => panic!("op3 had no quorum when it revoked ({clock:?}): {other:?}"),
+        }
+    }
+}
+
+// Row 22 (b) with a root endorsement: the root's earliest counting
+// endorsement dates its vouching, whatever order the endorsements arrived
+// in. A reviewer of this change found that the last one stored was used.
+#[test]
+fn k_the_roots_earliest_endorsement_dates_its_vouching() {
+    let mut m = Mesh::new(819);
+    let n4 = n4_key(&m);
+    let at = hlc(T0);
+    let moved = cert_by(
+        &mut m,
+        "op3",
+        &n4,
+        "n4",
+        None,
+        (T0 - DAY, T0 + 300 * DAY),
+        at,
+    );
+    let signer = m.root.signer(&[1, 3, 5]).unwrap();
+    let early = mint::endorse(&signer, &mut m.root_chain, m.mesh, &moved, 0, at + 1).unwrap();
+    let late = mint::endorse(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &moved,
+        0,
+        hlc(T0 + 5 * DAY),
+    )
+    .unwrap();
+    let rev = op_revokes(&mut m, "op3", n4.kid(), at + 3);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [moved, early, late, rev] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    assert_eq!(
+        t.judge(T0 + 6 * DAY, SYNCED).node(&n4.kid()),
+        NodeStatus::Revoked
+    );
+}
+
+// The other side of the same rule: op1's key revoked with a `last_good`
+// that keeps its endorsement of op3's NodeCert leaves op3's revocation
+// counting.
+#[test]
+fn k_an_endorsers_revocation_that_keeps_its_endorsement_leaves_the_power() {
+    let mut m = Mesh::new(820);
+    let n4 = n4_key(&m);
+    let moved = n4_moves_to_op3(&mut m, (T0 - DAY, T0 + 300 * DAY));
+    let op1_after = m.ops["op1"].chain.head;
+    let rev = op_revokes(&mut m, "op3", n4.kid(), hlc(T0) + 3);
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let op1_kid = op1.key.kid();
+    let retired = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1_kid,
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0 + 5,
+            last_good: op1_after,
+            evidence: vec![],
+        },
+        hlc(T0 + 10),
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in moved.into_iter().chain([rev, retired]) {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    assert_eq!(
+        t.judge(T0 + 10, SYNCED).node(&n4.kid()),
+        NodeStatus::Revoked
+    );
+}
+
+// Row 22: kit key 7 now carries the endorsements behind an operator's node
+// revocation, so a joiner can see the quorum; key 8 takes NodeCerts,
+// Endorsements and OperatorCerts only; a kit written before key 8 existed
+// still decodes, with no renewals.
+#[test]
+fn k_kit_keys_7_and_8_take_the_types_row_22_names() {
+    let m = Mesh::new(815);
+    let mut kit = m.kit_for("n4", &["n1"]);
+    kit.revocations = vec![m.nodes["n4"].endorsements[0].clone()];
+    assert!(mm_admission::JoinKit::decode(&kit.encode()).is_ok());
+    let mut kit = m.kit_for("n4", &["n1"]);
+    kit.renewals = vec![m.nodes["n1"].keys.clone()];
+    assert!(mm_admission::JoinKit::decode(&kit.encode()).is_err());
+    let mut kit = m.kit_for("n4", &["n1"]);
+    kit.renewals = vec![
+        m.nodes["n1"].cert.clone(),
+        m.nodes["n1"].endorsements[0].clone(),
+    ];
+    let back = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
+    assert_eq!(back, kit);
+    let Value::Map(mut f) = mm_admission::cbor::decode(&kit.encode(), 1 << 20).unwrap() else {
+        panic!("a kit is a map");
+    };
+    f.retain(|(k, _)| *k != 8);
+    let old = mm_admission::JoinKit::decode(&mm_admission::cbor::encode(&Value::Map(f))).unwrap();
+    assert!(old.renewals.is_empty());
+    assert_eq!(old.node_cert, kit.node_cert);
 }
 
 // ---------------------------------------------------------------------------
@@ -613,4 +879,290 @@ fn l_mode_4_keeps_what_keeps_a_renewal_outside_the_quota() {
         NodeStatus::Allied(p) => assert_eq!(p.node_cert, renewed.oid()),
         other => panic!("still allied once its bundle is stored: {other:?}"),
     }
+}
+
+/// Node z, renewed: its earlier NodeCert (expired before T0) endorsed by
+/// op1 and op2 after their endorsements of n4, so with a quota of 2 per
+/// operator those two count and op1's and op2's later admission of node x
+/// is over quota; then z's renewal, with op1's and op2's kind-2
+/// endorsements, outside the quota only while z's earlier endorsements are
+/// held.
+struct Renewal {
+    key: SigningKey,
+    old: SignedObject,
+    old_endorsements: Vec<SignedObject>,
+    renewed: SignedObject,
+    endorsements: Vec<SignedObject>,
+    x: Vec<SignedObject>,
+}
+
+fn renewal_with_quota_used(m: &mut Mesh) -> Renewal {
+    let key = SigningKey::generate(&mut m.rng);
+    let at = hlc(T0 - DAY) + 10;
+    let old = cert_by(m, "op4", &key, "z", None, (T0 - 2 * DAY, T0 - DAY / 2), at);
+    let old_endorsements = vec![
+        m.endorse("op1", &old, at + 1),
+        m.endorse("op2", &old, at + 2),
+    ];
+    m.add_node(
+        "x",
+        "op3",
+        &["op1", "op2"],
+        false,
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0 - DAY / 2),
+    );
+    let xn = &m.nodes["x"];
+    let x: Vec<SignedObject> = std::iter::once(xn.cert.clone())
+        .chain(xn.endorsements.iter().cloned())
+        .collect();
+    let renewed = cert_by(
+        m,
+        "op4",
+        &key,
+        "z",
+        Some(old.oid()),
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0),
+    );
+    let endorsements = vec![
+        m.endorse("op1", &renewed, hlc(T0) + 1),
+        m.endorse("op2", &renewed, hlc(T0) + 2),
+    ];
+    Renewal {
+        key,
+        old,
+        old_endorsements,
+        renewed,
+        endorsements,
+        x,
+    }
+}
+
+// Task "keep held predecessors' endorsements in mode 4", from a review of
+// this pull request: a responder that already holds z's earlier NodeCert,
+// but none of its endorsements, admits the renewal on the bundle's
+// endorsements of it. Before the fix it then dropped them, since it kept
+// only endorsements of earlier NodeCerts that came in the bundle, and the
+// stored renewal fell back under the quota: z was refused until gossip
+// brought them.
+#[test]
+fn l_mode_4_keeps_the_predecessors_endorsements_when_it_holds_the_predecessor() {
+    let mut m = Mesh::new_with(816, vec![(2, Value::Uint(2))]);
+    let mut rng = SeededRng::new(8160);
+    let z = renewal_with_quota_used(&mut m);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in &z.x {
+        assert!(t.insert(o.clone()).unwrap().is_stored());
+    }
+    // The responder holds z's earlier NodeCert, but not its endorsements.
+    assert!(t.insert(z.old.clone()).unwrap().is_stored());
+    let mut bundle = vec![z.renewed.clone()];
+    bundle.extend(z.endorsements.iter().cloned());
+    bundle.extend(m.op_certs());
+    bundle.push(z.old.clone());
+    bundle.extend(z.old_endorsements.iter().cloned());
+    let a = {
+        let init = initiator(&m, &z.key, Creds::Bundle(bundle), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        handshake(&init, &resp, &mut rng).expect("renewed z admitted")
+    };
+    for e in &z.old_endorsements {
+        assert!(
+            a.to_store.iter().any(|o| o.oid() == e.oid()),
+            "the predecessor's endorsement is kept"
+        );
+    }
+    t.absorb(a.to_store);
+    match t.judge(T0, SYNCED).node(&z.key.kid()) {
+        NodeStatus::Allied(p) => assert_eq!(p.node_cert, z.renewed.oid()),
+        other => panic!("still allied once its bundle is stored: {other:?}"),
+    }
+}
+
+// Row 22 (c): kit key 8 carries a renewal's predecessor and its renewing
+// operators' endorsements of it, and the joiner's mode-4 bundle takes them
+// from there. Without them a responder whose quota view is full refuses the
+// renewed node, which errs toward refusing.
+#[test]
+fn l_a_kit_carries_a_renewals_predecessor_into_the_bundle() {
+    let mut m = Mesh::new_with(817, vec![(2, Value::Uint(2))]);
+    let mut rng = SeededRng::new(8170);
+    let z = renewal_with_quota_used(&mut m);
+    // The exporting node holds everything.
+    let mut full = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in
+        z.x.iter()
+            .chain([&z.old])
+            .chain(&z.old_endorsements)
+            .chain([&z.renewed])
+            .chain(&z.endorsements)
+    {
+        assert!(full.insert(o.clone()).unwrap().is_stored());
+    }
+    let mut kit = m.kit_for("n4", &["n1"]);
+    kit.node_cert = z.renewed.clone();
+    kit.endorsements = z.endorsements.clone();
+    kit.endorsements
+        .extend(m.nodes["n1"].endorsements.iter().cloned());
+    kit.renewals = full.renewal_set(&[z.renewed.oid(), m.nodes["n1"].cert.oid()]);
+    let mut want: Vec<Oid> = vec![z.old.oid()];
+    want.extend(z.old_endorsements.iter().map(SignedObject::oid));
+    want.extend(m.ops["op1"].cert.iter().map(SignedObject::oid));
+    want.extend(m.ops["op2"].cert.iter().map(SignedObject::oid));
+    let mut got: Vec<Oid> = kit.renewals.iter().map(SignedObject::oid).collect();
+    want.sort();
+    got.sort();
+    assert_eq!(
+        got, want,
+        "the predecessor, its endorsements, their OperatorCerts"
+    );
+    let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
+    match kit.check(&z.key.public_key(), T0, SYNCED) {
+        Ok(p) => assert_eq!(p.node_cert, z.renewed.oid()),
+        Err(e) => panic!("the kit makes renewed z allied: {e:?}"),
+    }
+    // A responder that holds x's admission but nothing of z.
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in &z.x {
+        assert!(t.insert(o.clone()).unwrap().is_stored());
+    }
+    // Without key 8 the renewal counts under the full quota: refused.
+    let mut bare = kit.clone();
+    bare.renewals.clear();
+    {
+        let init = initiator(&m, &z.key, Creds::Bundle(bare.bundle()), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        refused_with(handshake(&init, &resp, &mut rng), CLOSE_REFUSED);
+    }
+    let a = {
+        let init = initiator(&m, &z.key, Creds::Bundle(kit.bundle()), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        handshake(&init, &resp, &mut rng).expect("renewed z admitted from its kit")
+    };
+    t.absorb(a.to_store);
+    match t.judge(T0, SYNCED).node(&z.key.kid()) {
+        NodeStatus::Allied(p) => assert_eq!(p.node_cert, z.renewed.oid()),
+        other => panic!("still allied once its bundle is stored: {other:?}"),
+    }
+}
+
+// From a review of this change: while a renewed node's earlier NodeCert is
+// still valid (an operator renews from 30 days before expiry), a kit that
+// carries the earlier one in key 8 must still make the joiner allied
+// through the kit's own NodeCert, and its bundle carries the earlier one.
+#[test]
+fn l_a_kit_renewed_before_expiry_is_judged_by_its_own_cert() {
+    let mut m = Mesh::new(821);
+    let n4 = n4_key(&m);
+    let old = m.nodes["n4"].cert.clone();
+    let renewed = cert_by(
+        &mut m,
+        "op4",
+        &n4,
+        "n4",
+        Some(old.oid()),
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0),
+    );
+    let e1 = m.endorse("op1", &renewed, hlc(T0) + 1);
+    let e2 = m.endorse("op2", &renewed, hlc(T0) + 2);
+    let mut full = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [renewed.clone(), e1.clone(), e2.clone()] {
+        assert!(full.insert(o).unwrap().is_stored());
+    }
+    let mut kit = m.kit_for("n4", &["n1"]);
+    kit.node_cert = renewed.clone();
+    kit.endorsements = vec![e1, e2];
+    kit.endorsements
+        .extend(m.nodes["n1"].endorsements.iter().cloned());
+    kit.renewals = full.renewal_set(&[renewed.oid()]);
+    match kit.check(&n4.public_key(), T0, SYNCED) {
+        Ok(p) => assert_eq!(p.node_cert, renewed.oid()),
+        Err(e) => panic!("the kit makes n4 allied through its own NodeCert: {e:?}"),
+    }
+    let bundle: Vec<Oid> = kit.bundle().iter().map(SignedObject::oid).collect();
+    assert_eq!(bundle[0], renewed.oid());
+    assert!(bundle.contains(&old.oid()));
+    for e in &m.nodes["n4"].endorsements {
+        assert!(bundle.contains(&e.oid()));
+    }
+}
+
+// From a review of this change: the responder keeps only what §8.3 names.
+// Bundle endorsements of another NodeCert of the joiner that it holds, one
+// the admitted NodeCert does not renew, are dropped.
+#[test]
+fn l_mode_4_drops_endorsements_of_a_held_cert_the_renewal_does_not_renew() {
+    let mut m = Mesh::new(822);
+    let mut rng = SeededRng::new(8220);
+    let n4 = n4_key(&m);
+    let lone = cert_by(
+        &mut m,
+        "op3",
+        &n4,
+        "n4",
+        None,
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0),
+    );
+    let stray = m.endorse("op1", &lone, hlc(T0) + 1);
+    let mut t = m.genesis_trust();
+    assert!(t.insert(lone).unwrap().is_stored());
+    let mut bundle = n4_old_bundle(&m);
+    bundle.push(stray.clone());
+    let a = {
+        let init = initiator(&m, &n4, Creds::Bundle(bundle), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0 + 10, SYNCED);
+        handshake(&init, &resp, &mut rng).expect("n4 admitted")
+    };
+    assert!(!a.to_store.iter().any(|o| o.oid() == stray.oid()));
+    assert!(
+        a.to_store
+            .iter()
+            .any(|o| o.oid() == m.nodes["n4"].cert.oid())
+    );
+}
+
+// From a review of this change: a long chain of renewals never pushes a
+// joiner's bundle past the responder's bound of 33 objects; the nearest
+// earlier NodeCerts go in whole, the rest are left out.
+#[test]
+fn l_a_long_renewal_chain_keeps_the_bundle_within_its_bound() {
+    let mut m = Mesh::new(823);
+    let n4 = n4_key(&m);
+    let mut full = m.trust(&["n1", "n2", "n3", "n4"]);
+    let mut prev = m.nodes["n4"].cert.clone();
+    let mut chain = vec![prev.oid()];
+    let mut last_endorsements = Vec::new();
+    for i in 0..12 {
+        let at = hlc(T0) + 10 * i;
+        let next = cert_by(
+            &mut m,
+            "op4",
+            &n4,
+            "n4",
+            Some(prev.oid()),
+            (T0 - DAY, T0 + 300 * DAY),
+            at,
+        );
+        let e1 = m.endorse("op1", &next, at + 1);
+        let e2 = m.endorse("op2", &next, at + 2);
+        for o in [next.clone(), e1.clone(), e2.clone()] {
+            assert!(full.insert(o).unwrap().is_stored());
+        }
+        chain.push(next.oid());
+        last_endorsements = vec![e1, e2];
+        prev = next;
+    }
+    let mut kit = m.kit_for("n4", &[]);
+    kit.node_cert = prev.clone();
+    kit.endorsements = last_endorsements;
+    kit.renewals = full.renewal_set(&[prev.oid()]);
+    let bundle: Vec<Oid> = kit.bundle().iter().map(SignedObject::oid).collect();
+    assert!(bundle.len() <= 33, "{} objects", bundle.len());
+    assert_eq!(bundle[0], prev.oid());
+    let nearest = chain[chain.len() - 2];
+    assert!(bundle.contains(&nearest), "the nearest earlier NodeCert");
+    assert!(!bundle.contains(&chain[0]), "the farthest is left out");
 }

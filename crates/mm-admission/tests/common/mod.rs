@@ -315,6 +315,7 @@ impl Mesh {
                 .collect(),
             disc_key: Some(self.disc.clone()),
             revocations: vec![],
+            renewals: vec![],
         }
     }
 

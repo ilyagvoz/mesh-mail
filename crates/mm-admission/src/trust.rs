@@ -13,7 +13,7 @@
 //! revocation that arrives late by gossip takes effect the moment it is
 //! inserted.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -314,6 +314,59 @@ impl<'a> View<'a> {
 
     fn lifts(&self, subject: &Kid) -> Vec<&'a Statement> {
         self.list(|l| l.lifts.get(subject))
+    }
+
+    /// A NodeCert's endorsements, each preceded by its signer's
+    /// OperatorCerts (none for a root key), so a joiner that inserts them in
+    /// this order resolves every signer at once.
+    fn endorsements_with_signers(&self, cert: &Oid) -> Vec<&'a Statement> {
+        let mut v = Vec::new();
+        for e in self.endorsements(cert) {
+            v.extend(self.op_certs(&e.header.signer));
+            v.push(e);
+        }
+        v
+    }
+
+    /// What §8.3 has a renewing node's bundle carry for NodeCert `cert`
+    /// (§6.7 kit key 8): each earlier NodeCert it renews, back along
+    /// `renews` with the same `node_pk`, then that NodeCert's endorsements
+    /// by the operators whose kind-2 endorsements of its renewal are held,
+    /// each preceded by those operators' OperatorCerts. Empty when `cert`
+    /// renews nothing held.
+    fn renewal_part(&self, cert: &'a Statement) -> Vec<&'a Statement> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut cur = cert;
+        while let Body::NodeCert(n) = &cur.body {
+            let Some(prev_oid) = n.renews else { break };
+            if !seen.insert(prev_oid) {
+                break;
+            }
+            let Some(prev) = self.get(&prev_oid) else {
+                break;
+            };
+            if !matches!(&prev.body, Body::NodeCert(p) if p.node_pk == n.node_pk) {
+                break;
+            }
+            let renewers: Vec<Kid> = self
+                .endorsements(&cur.oid())
+                .into_iter()
+                .filter(
+                    |e| matches!(&e.body, Body::Endorsement(en) if en.kind == endorse_kind::RENEW),
+                )
+                .map(|e| e.header.signer)
+                .collect();
+            out.push(prev);
+            for e in self.endorsements(&prev_oid) {
+                if renewers.contains(&e.header.signer) {
+                    out.extend(self.op_certs(&e.header.signer));
+                    out.push(e);
+                }
+            }
+            cur = prev;
+        }
+        out
     }
 
     /// Every root public key named by a held Charter.
@@ -846,8 +899,9 @@ impl TrustSet {
     /// the root preceded by the NodeCert or OperatorCert that names its
     /// signer, so the joiner can check every revocation at once. An
     /// operator's revocation of a node brings every NodeCert of the node
-    /// that operator signed, so the joiner judges it as the rest of the mesh
-    /// does (§6.8).
+    /// that operator signed, with the endorsements that let the joiner see
+    /// whether a quorum vouched for it and their endorsers' OperatorCerts,
+    /// so the joiner judges it as the rest of the mesh does (§6.8).
     pub fn revocation_set(&self) -> Vec<SignedObject> {
         let view = self.view();
         let mut out: Vec<SignedObject> = Vec::new();
@@ -874,17 +928,26 @@ impl TrustSet {
                     view.node_certs(&r.subject).into_iter().take(1).collect()
                 }
                 // Signed by its operator: the OperatorCert, if any, and every
-                // NodeCert of the node that the operator signed, so the
-                // joiner can tell whether one is valid and the revocation
-                // counts against all the node's NodeCerts (§6.8).
-                Body::Revocation(r) if r.subject_kind == revoke::NODE => op_cert()
-                    .into_iter()
-                    .chain(
-                        view.node_certs(&r.subject)
-                            .into_iter()
-                            .filter(|c| c.header.signer == signer),
-                    )
-                    .collect(),
+                // NodeCert of the node that the operator signed, each with
+                // its endorsements and their endorsers' OperatorCerts (and,
+                // for a renewal, what keeps its endorsements outside the
+                // quota), so the joiner can tell whether a quorum vouched
+                // for one when the revocation was made, and so whether the
+                // revocation counts against all the node's NodeCerts (§6.8,
+                // design v1.4 row 22).
+                Body::Revocation(r) if r.subject_kind == revoke::NODE => {
+                    let mut v: Vec<&Statement> = op_cert().into_iter().collect();
+                    for c in view
+                        .node_certs(&r.subject)
+                        .into_iter()
+                        .filter(|c| c.header.signer == signer)
+                    {
+                        v.push(c);
+                        v.extend(view.endorsements_with_signers(&c.oid()));
+                        v.extend(view.renewal_part(c));
+                    }
+                    v
+                }
                 // An operator's own revocation, or a vote: its OperatorCert,
                 // or else a NodeCert it signed.
                 Body::Revocation(_) | Body::SuspensionVote(_) => op_cert()
@@ -901,6 +964,28 @@ impl TrustSet {
                 push(&c.obj, &mut out);
             }
             push(&s.obj, &mut out);
+        }
+        out
+    }
+
+    /// The renewal set for a join kit (§6.7 key 8): for each NodeCert named
+    /// in `certs` that renews another (the kit's own NodeCert and its
+    /// contacts'), what §8.3 has a renewing node's bundle carry: its earlier
+    /// NodeCerts, each with its endorsements by the operators whose kind-2
+    /// endorsements of the renewal are held, and those operators'
+    /// OperatorCerts. Without it a renewal's kind-2 endorsements count under
+    /// the quota where the kit is used, which errs toward refusing.
+    pub fn renewal_set(&self, certs: &[Oid]) -> Vec<SignedObject> {
+        let view = self.view();
+        let mut out: Vec<SignedObject> = Vec::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        for oid in certs {
+            let Some(c) = view.get(oid) else { continue };
+            for s in view.renewal_part(c) {
+                if seen.insert(s.oid()) {
+                    out.push(s.obj.clone());
+                }
+            }
         }
         out
     }
@@ -1043,6 +1128,25 @@ impl Overlay<'_> {
             .collect()
     }
 
+    /// What §8.3 has a responder keep for a renewal admitted on NodeCert
+    /// `cert`: the oids of its earlier NodeCerts, back along `renews`, with
+    /// their endorsements by the operators whose kind-2 endorsements of the
+    /// renewal are held here or in the bundle, and those operators'
+    /// OperatorCerts. Empty when `cert` renews nothing held.
+    pub fn renewal_part(&self, cert: &Oid) -> Vec<Oid> {
+        let view = View {
+            layers: [Some(&self.base.index), Some(&self.extra)],
+        };
+        view.get(cert)
+            .map(|c| {
+                view.renewal_part(c)
+                    .into_iter()
+                    .map(Statement::oid)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The bundle objects that verified, to store once the joiner is
     /// admitted.
     pub fn verified_objects(&self) -> Vec<SignedObject> {
@@ -1061,8 +1165,9 @@ pub enum NodeStatus {
     Allied(Box<Provenance>),
     /// The node's own key is the subject of a counting Revocation: by the
     /// root, by itself, by the operator that signed the NodeCert being
-    /// judged, or by an operator that signed a NodeCert of the node valid at
-    /// τ (§6.8), in a statement that still counts. Only this gives
+    /// judged, or by an operator that signed a NodeCert of the node that a
+    /// quorum had endorsed and that was valid at the revocation's own time
+    /// (§6.8), in a statement that still counts. Only this gives
     /// 0x11; a NodeCert that its operator's revocation excludes is
     /// `NotAllied`.
     Revoked,
@@ -1189,6 +1294,11 @@ pub struct Judge<'a> {
     /// for the life of the judge: every statement of a chain asks them.
     forks: RefCell<HashMap<Kid, Option<u64>>>,
     ancestry: RefCell<HashMap<Oid, Arc<HashSet<Oid>>>>,
+    mesh: MeshId,
+    /// The same view judged as if synced, for §6.8's test of an operator's
+    /// node revocation, which reads no clock state. Built when first needed
+    /// by a judge whose clock is not synced.
+    synced: OnceCell<Box<Judge<'a>>>,
 }
 
 /// One endorsement in its signer's chain (§6.6 rule 3).
@@ -1274,7 +1384,26 @@ impl<'a> Judge<'a> {
             tallies: RefCell::default(),
             forks: RefCell::default(),
             ancestry: RefCell::default(),
+            mesh,
+            synced: OnceCell::new(),
         }
+    }
+
+    /// This judge if its clock is synced, else a synced twin over the same
+    /// view and τ: so that a test that must not depend on the clock state
+    /// checks every time bound, as a synced node does.
+    fn as_synced(&self) -> &Judge<'a> {
+        if self.clock == ClockState::Synced {
+            return self;
+        }
+        self.synced.get_or_init(|| {
+            Box::new(Judge::new(
+                self.view,
+                self.mesh,
+                self.tau,
+                ClockState::Synced,
+            ))
+        })
     }
 
     fn root_view(view: &View<'a>, mesh: MeshId, tau: u64, clock: ClockState) -> RootView {
@@ -1776,22 +1905,73 @@ impl<'a> Judge<'a> {
             })
     }
 
-    /// Whether an operator that signed a valid NodeCert of the node revoked
-    /// it (§6.8, design v1.4 row 17, from the second review of pull request
-    /// #8, finding K): its counting revocation of the node counts against
-    /// every NodeCert of the node, not only those it signed, when it signed
-    /// a NodeCert of the node, held, that is within its validity at τ. So a
-    /// node's current operator removes it even while an older certificate
-    /// from a former operator is valid: an operator can remove a node
-    /// exactly as long as it could vouch for it.
+    /// Whether an operator that a quorum vouched runs the node revoked it
+    /// (§6.8; design v1.4 rows 17 and 22, from building finding K of the
+    /// second look at pull request #8). Its counting revocation of the node
+    /// counts against every NodeCert of the node, not only those it signed,
+    /// when it signed a held NodeCert of the node that counts in its chain,
+    /// is within `node_cert_max_life`, is within its validity at the
+    /// revocation's own `hlc` (± `tol`, whatever the clock state), and has a
+    /// counting root endorsement or `admission_quorum` counting
+    /// endorsements, the one that completes them (rule 5) dated no later
+    /// than the revocation's `hlc` + `tol`.
+    ///
+    /// A NodeCert nobody endorsed gives no such power, so a kept join
+    /// request lets nobody remove the node alone. The test is made at the
+    /// revocation's date, not at τ, so a revocation that counts keeps
+    /// counting after the NodeCert expires; it stops only if the vouching
+    /// itself is struck (an endorser's or the signer's key revoked with a
+    /// `last_good` that excludes it, or a fork below it). Rule 3 never reads
+    /// a node's revocation status, so this cannot loop through rule L.
     fn revoked_by_a_vouching_operator(&self, node: &NodeId, certs: &[&'a Statement]) -> bool {
+        // Judged as a synced node judges it, whatever this node's clock
+        // state: the endorsers' certification at their endorsements' dates
+        // then checks its time bounds (rule 2), and `tol` is the Charter's.
+        let strict = self.as_synced();
         self.operator_node_revocations(node).any(|r| {
-            certs.iter().any(|c| {
-                c.header.signer == r.header.signer
-                    && matches!(&c.body, Body::NodeCert(n)
-                        if self.bounds_ok(n.not_before, n.not_after, self.tau))
-            })
+            let at = r.header.hlc_ms();
+            certs
+                .iter()
+                .any(|c| c.header.signer == r.header.signer && strict.vouched_at(node, c, at))
         })
+    }
+
+    /// Whether NodeCert `c` of `node` was one a quorum vouched for at `at`
+    /// (ms), for §6.8's test of an operator's node revocation, on a synced
+    /// judge ([`Self::as_synced`]): it counts in
+    /// its signer's chain, its lifetime is within `node_cert_max_life`, it
+    /// is within its validity at `at` whatever the clock state, and its
+    /// root endorsement or the endorsement that completed its quorum is
+    /// dated no later than `at` + `tol`.
+    fn vouched_at(&self, node: &NodeId, c: &'a Statement, at: u64) -> bool {
+        let Body::NodeCert(n) = &c.body else {
+            return false;
+        };
+        if n.not_after.saturating_sub(n.not_before) > self.params.node_cert_max_life
+            || !self.in_time(c)
+            || !self.op_counts(c)
+        {
+            return false;
+        }
+        if !(n.not_before.saturating_sub(self.tol) <= at
+            && at <= n.not_after.saturating_add(self.tol))
+        {
+            return false;
+        }
+        let Some((root_e, vouchers, _)) = self.endorsed(node, c) else {
+            return false;
+        };
+        let by_root = root_e
+            .and_then(|o| self.view.get(&o))
+            .map(|e| e.header.hlc_ms());
+        let q = self.params.admission_quorum as usize;
+        let by_quorum = (q > 0 && vouchers.len() >= q).then(|| vouchers[q - 1].hlc >> 16);
+        let completed = match (by_root, by_quorum) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return false,
+        };
+        completed <= at.saturating_add(self.tol)
     }
 
     /// The allied rule for one node at τ (§6.6 rule 4).
@@ -1848,7 +2028,14 @@ impl<'a> Judge<'a> {
                 continue;
             }
             if self.root.keys.contains_key(&e.header.signer) {
-                if self.root_counts(e) {
+                // The earliest counting one, so the answer does not depend
+                // on the order of arrival (rule 6), and §6.8 sees when the
+                // root first vouched.
+                if self.root_counts(e)
+                    && root_e
+                        .and_then(|o| self.view.get(&o))
+                        .is_none_or(|r| (e.header.hlc, e.oid()) < (r.header.hlc, r.oid()))
+                {
                     root_e = Some(e.oid());
                 }
                 continue;
