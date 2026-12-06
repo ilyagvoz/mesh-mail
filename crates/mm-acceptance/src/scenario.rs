@@ -252,6 +252,13 @@ struct FaultRecord {
 }
 
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// N3's clock is a day ahead (§19.3 step 7).
+const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
+/// How far a node's time may be from the truth and still count as right:
+/// one hour for an unsynced responder's radius (§13.2) plus one hour for
+/// how far an unsynced HLC may run ahead of its clock (Δ, §13.1). A day off
+/// is far outside it.
+const CLOCK_TOLERANCE_MS: i64 = 2 * 3_600_000;
 const POLL: Duration = Duration::from_millis(500);
 
 struct Run {
@@ -385,7 +392,7 @@ impl Run {
             data_dir: self.data_dir(name),
             lan: (on_lan && self.sys.has(Part::Beacons)).then(|| self.lan.port(name)),
             clock_offset_ms: if name == "N3" && self.sys.has(Part::ClockSkew) {
-                86_400_000
+                N3_CLOCK_OFFSET_MS
             } else {
                 0
             },
@@ -798,6 +805,7 @@ impl Run {
 
         // Score.
         let nodes = self.inspect_nodes(&GENESIS).await?;
+        let nodes_read_at_ms = wall_clock_ms();
         let clients = self.inspect_clients().await?;
         let offline_done = lock(&faults.offline_done).clone();
         let fault_plan = {
@@ -845,7 +853,8 @@ impl Run {
                     .filter(|m| m.involves_node("N3", &self.homes))
                     .cloned()
                     .collect();
-                check_delivered(&on_n3, &nodes, &clients, None)
+                check_clocks(&nodes, nodes_read_at_ms)
+                    .and_then(|()| check_delivered(&on_n3, &nodes, &clients, None))
             } else {
                 Err("N3, a day ahead, never reported loose or unsynced time".into())
             };
@@ -1166,12 +1175,6 @@ impl Run {
         for d in &r.devices {
             self.ensure_client(d)?;
         }
-        if cheat == Cheat::WrongRelease {
-            let node = self.sys.node.clone().ok_or("no node")?;
-            let spec = lock(self.nodes.get(&r.home).ok_or("unknown node")?).clone();
-            node.arm_wrong_release(&spec, &r.addr)
-                .map_err(|e| format!("arming {}'s wrong release: {e}", r.home))?;
-        }
         let draft = Draft {
             to: vec![r.addr.clone()],
             subject: label.to_string(),
@@ -1181,15 +1184,43 @@ impl Run {
             ..Draft::default()
         };
         let spec = self.clients[sender].clone();
+        // The wrong release is armed for this message's id, which exists only
+        // once it is sent. A release needs the recipient device's
+        // DeliveryReceipt, so the device stays offline until the node is
+        // armed: the arm always comes first, however fast the mesh is.
+        let hold = cheat == Cheat::WrongRelease;
+        if hold {
+            for d in &r.devices {
+                self.mesh.set_offline(d, true);
+            }
+        }
         let send_deadline = Instant::now() + self.bound(Duration::from_secs(60));
-        let id = loop {
+        let sent = loop {
             match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
-                Ok(Ok(id)) => break id,
+                Ok(Ok(id)) => break Ok(id),
                 _ if Instant::now() < send_deadline => sleep(POLL).await,
-                Ok(Err(e)) => return Err(format!("sending {label}: {e}")),
-                Err(_) => return Err(format!("sending {label} timed out")),
+                Ok(Err(e)) => break Err(format!("sending {label}: {e}")),
+                Err(_) => break Err(format!("sending {label} timed out")),
             }
         };
+        let armed = match (&sent, hold) {
+            (Ok(id), true) => {
+                // Scoped to this message and mailbox, so nothing else can
+                // draw the wrong key, whether or not this case gets that far.
+                let node = self.sys.node.clone().ok_or("no node")?;
+                let home = lock(self.nodes.get(&r.home).ok_or("unknown node")?).clone();
+                node.arm_wrong_release(&home, id, &r.addr)
+                    .map_err(|e| format!("arming {}'s wrong release: {e}", r.home))
+            }
+            _ => Ok(()),
+        };
+        if hold {
+            for d in &r.devices {
+                self.mesh.set_offline(d, false);
+            }
+        }
+        let id = sent?;
+        armed?;
         let m = ExpMsg {
             label: label.to_string(),
             id,
@@ -1380,6 +1411,7 @@ impl Run {
             let r = views.and_then(|nodes| {
                 check_delivered(&msgs, &nodes, &clients, Some(&names))?;
                 check_e2e_received(&msgs, &clients)?;
+                check_no_plaintext(&msgs, &self.cfg.data_root, &names)?;
                 check_signatures(&msgs, &clients)?;
                 check_send_receipts(&msgs, &clients)?;
                 check_delivery_receipts(&msgs, &clients)?;
@@ -1488,6 +1520,11 @@ impl Run {
                 }
             }
             let (b, a) = (&before[t], &after[t]);
+            if b.state_fingerprint.is_empty() || a.state_fingerprint.is_empty() {
+                p.push(format!(
+                    "{t} reports no mesh-state fingerprint, so nothing shows it stored nothing"
+                ));
+            }
             if a.state_fingerprint != b.state_fingerprint {
                 p.push(format!("{t}'s mesh state changed while the rogue dialled"));
             }
@@ -1497,9 +1534,14 @@ impl Run {
             if a.allied.contains(name) {
                 p.push(format!("{t} sees the rogue as allied"));
             }
-            let new_refusals = a.refusals.len().saturating_sub(b.refusals.len());
-            if new_refusals == 0 {
+            let new_refusals = a.refusals.get(b.refusals.len()..).unwrap_or_default();
+            if new_refusals.is_empty() {
                 p.push(format!("{t} logged no refusal"));
+            }
+            for r in new_refusals {
+                if r.code != 0x10 {
+                    p.push(format!("{t} logged a refusal with {:#x}, not 0x10", r.code));
+                }
             }
         }
         let bytes: u64 = report.sessions.iter().map(|s| s.app_bytes).sum();
@@ -1530,19 +1572,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What the plaintext scan looks for: the body's marker line, and 32 bytes
-/// from the middle of each attachment (random, so they occur nowhere else).
+/// What the plaintext scan looks for: the body's marker line; its random
+/// hex token on its own (a compressor turns the shared `mm-accept-` prefix
+/// into a back-reference, but random hex stays literal in a raw-literals
+/// block); and 32 bytes from the middle of each attachment (random, so they
+/// occur nowhere else).
 fn markers_of(draft: &Draft) -> Vec<Vec<u8>> {
-    let body = draft
+    let line = draft
         .body
         .split(|b| *b == b'\n')
-        .find(|l| l.starts_with(b"mm-accept-"))
-        .map(<[u8]>::to_vec);
+        .find(|l| l.starts_with(b"mm-accept-"));
+    let token = line.and_then(|l| {
+        l.split(|b| *b == b'-')
+            .find(|w| w.len() >= 16 && w.iter().all(u8::is_ascii_hexdigit))
+    });
     let attachments = draft.attachments.iter().filter_map(|(_, a)| {
         let mid = a.len() / 2;
         a.get(mid.saturating_sub(16)..mid + 16).map(<[u8]>::to_vec)
     });
-    body.into_iter()
+    line.into_iter()
+        .chain(token)
+        .map(<[u8]>::to_vec)
         .chain(attachments)
         .filter(|m| !m.is_empty())
         .collect()
@@ -1682,6 +1732,22 @@ fn check_e2e(
     nodes: &[&str],
 ) -> Result<(), String> {
     check_e2e_received(msgs, clients)?;
+    check_no_plaintext(msgs, data_root, nodes)
+}
+
+/// No file in the nodes' data folders holds a plaintext marker, either as
+/// it is or inside a zstd frame.
+///
+/// Design §11.3 compresses the signed message with zstd before padding and
+/// encryption. A client that compressed but never encrypted would leave the
+/// body only in compressed form, where its marker line no longer appears as
+/// bytes. So the scan also decodes every zstd frame it finds (they start
+/// with a fixed magic number) and looks inside. Frames split across a
+/// store's pages, or another compressor, would still hide a marker; the
+/// design names zstd only. A frame cut short (a store that splits a row
+/// across pages) decodes to nothing, so such a leak is caught only if a
+/// marker's hex token survives in a raw-literals block.
+fn check_no_plaintext(msgs: &[ExpMsg], data_root: &Path, nodes: &[&str]) -> Result<(), String> {
     let mut p = Problems::default();
     for n in nodes {
         let mut files = Vec::new();
@@ -1690,10 +1756,18 @@ fn check_e2e(
             let Ok(bytes) = std::fs::read(&f) else {
                 continue;
             };
+            let frames = zstd_frames(&bytes);
             for m in msgs {
-                if m.markers.iter().any(|mk| contains(&bytes, mk)) {
+                let found = |hay: &[u8]| m.markers.iter().any(|mk| contains(hay, mk));
+                if found(&bytes) {
                     p.push(format!(
                         "{}: plaintext found in {n}'s {}",
+                        m.label,
+                        f.display()
+                    ));
+                } else if frames.iter().any(|fr| found(fr)) {
+                    p.push(format!(
+                        "{}: compressed plaintext found in {n}'s {}",
                         m.label,
                         f.display()
                     ));
@@ -1702,6 +1776,44 @@ fn check_e2e(
         }
     }
     p.result()
+}
+
+/// The zstd frame magic number, as it appears in a file (RFC 8878 §3.1.1).
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+/// The most a frame may decode to before the scan stops reading it.
+const ZSTD_SCAN_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Every zstd frame in `bytes` that decodes, as decoded bytes, up to
+/// [`ZSTD_SCAN_LIMIT`]. A frame cut short may yield nothing: the decoder
+/// holds back a window of output until the frame ends. Random bytes
+/// (ciphertext) that happen to hold the magic number fail at the frame
+/// header, or decode to nothing that holds a marker.
+fn zstd_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = find(&bytes[at..], &ZSTD_MAGIC) {
+        let start = at + i;
+        at = start + 1;
+        let Ok(dec) = ruzstd::decoding::StreamingDecoder::new(&bytes[start..]) else {
+            continue;
+        };
+        let mut plain = Vec::new();
+        // An error part way still leaves what decoded in `plain`.
+        let _ = dec.take(ZSTD_SCAN_LIMIT).read_to_end(&mut plain);
+        if !plain.is_empty() {
+            out.push(plain);
+        }
+    }
+    out
+}
+
+/// The offset of the first `needle` in `hay`.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1719,15 +1831,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, rest)) = needle.split_first() else {
-        return true;
-    };
-    hay.iter().enumerate().any(|(i, &b)| {
-        b == first
-            && hay
-                .get(i + 1..i + 1 + rest.len())
-                .is_some_and(|w| w == rest)
-    })
+    find(hay, needle).is_some()
 }
 
 fn check_signatures(msgs: &[ExpMsg], clients: &BTreeMap<String, ClientView>) -> Result<(), String> {
@@ -1941,6 +2045,56 @@ fn check_refuted_rejection(v: &Verdict) -> Result<(), String> {
     Ok(())
 }
 
+/// The harness's own clock, in milliseconds since the Unix epoch.
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// §13's real effect, beyond N3's own report: N3 found it is about a day
+/// ahead (so it samples mesh time at all), and N1 and N2 were not dragged
+/// forward by it. A node that never syncs has no offset and fails here.
+fn check_clocks(nodes: &BTreeMap<String, NodeView>, now_ms: i64) -> Result<(), String> {
+    let mut p = Problems::default();
+    let near = |v: i64, want: i64| (v - want).abs() <= CLOCK_TOLERANCE_MS;
+    let hours = |ms: i64| ms as f64 / 3_600_000.0;
+    match nodes.get("N3").map(|v| v.mesh_offset_ms) {
+        None => p.push("no view of N3"),
+        Some(None) => p.push("N3 never estimated a mesh-time offset"),
+        Some(Some(o)) if !near(o, -N3_CLOCK_OFFSET_MS) => p.push(format!(
+            "N3's mesh-time offset is {:+.1} h, not about -24 h",
+            hours(o)
+        )),
+        Some(Some(_)) => {}
+    }
+    for n in ["N1", "N2"] {
+        let Some(v) = nodes.get(n) else {
+            p.push(format!("no view of {n}"));
+            continue;
+        };
+        match v.hlc_ms {
+            None => p.push(format!("{n} reports no HLC")),
+            // One-sided: an HLC that reads behind (its last event's time) is
+            // not dragged.
+            Some(h) if h as i64 - now_ms > CLOCK_TOLERANCE_MS => p.push(format!(
+                "{n}'s HLC is {:+.1} h ahead of the true time: dragged by N3's clock",
+                hours(h as i64 - now_ms)
+            )),
+            Some(_) => {}
+        }
+        if let Some(o) = v.mesh_offset_ms
+            && !near(o, 0)
+        {
+            p.push(format!(
+                "{n}'s mesh-time offset is {:+.1} h, though its clock is right",
+                hours(o)
+            ));
+        }
+    }
+    p.result()
+}
+
 fn check_converged(nodes: &BTreeMap<String, NodeView>) -> Result<(), String> {
     let mut p = Problems::default();
     let mut prints = BTreeSet::new();
@@ -1984,6 +2138,70 @@ mod tests {
             "6 problem(s): p0; p1; p2; p3; and 2 more"
         );
         assert_eq!(Problems::default().result(), Ok(()));
+    }
+
+    #[test]
+    fn the_scan_finds_compressed_plaintext() {
+        let mark = b"mm-accept-0123456789abcdef-7".to_vec();
+        // A quoted earlier marker makes the compressor encode most of this
+        // one as a back-reference, so its bytes no longer appear in a row
+        // (real zstd at level 3 also Huffman-codes the literals).
+        let mut body = b"label\n> mm-accept-0123456789abcdef-6\n".to_vec();
+        body.extend(&mark);
+        body.extend(std::iter::repeat_n(b'.', 900));
+        let mut stored = vec![0x5a; 37];
+        stored.push(0x01);
+        stored.extend(ruzstd::encoding::compress_to_vec(
+            &body[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ));
+        stored.extend([0x80, 0, 0, 0]);
+        assert!(
+            !contains(&stored, &mark),
+            "compression should hide the marker"
+        );
+        let frames = zstd_frames(&stored);
+        assert!(frames.iter().any(|f| contains(f, &mark)));
+        // Random bytes with the magic number in them decode to nothing.
+        let mut junk = ZSTD_MAGIC.to_vec();
+        junk.extend((0u8..200).map(|i| i.wrapping_mul(97).wrapping_add(13)));
+        assert!(zstd_frames(&junk).iter().all(|f| !contains(f, &mark)));
+    }
+
+    fn clock_view(hlc: Option<u64>, offset: Option<i64>) -> NodeView {
+        NodeView {
+            hlc_ms: hlc,
+            mesh_offset_ms: offset,
+            ..NodeView::default()
+        }
+    }
+
+    #[test]
+    fn the_clock_check_needs_a_real_offset_and_undragged_clocks() {
+        let now = 1_800_000_000_000_i64;
+        let day = N3_CLOCK_OFFSET_MS;
+        let views = |n1: NodeView, n3: NodeView| {
+            BTreeMap::from([
+                ("N1".to_string(), n1),
+                ("N2".to_string(), clock_view(Some(now as u64), Some(0))),
+                ("N3".to_string(), n3),
+            ])
+        };
+        let good_n1 = clock_view(Some(now as u64 + 5_000), Some(0));
+        let good_n3 = clock_view(Some((now + day) as u64), Some(-day + 30_000));
+        assert_eq!(
+            check_clocks(&views(good_n1.clone(), good_n3.clone()), now),
+            Ok(())
+        );
+        // A node that never syncs: no offset at all.
+        let never = clock_view(Some((now + day) as u64), None);
+        assert!(check_clocks(&views(good_n1.clone(), never), now).is_err());
+        // N1 dragged a day forward by N3.
+        let dragged = clock_view(Some((now + day) as u64), Some(day));
+        assert!(check_clocks(&views(dragged, good_n3.clone()), now).is_err());
+        // N3 thinks it is right.
+        let wrong = clock_view(Some((now + day) as u64), Some(0));
+        assert!(check_clocks(&views(good_n1, wrong), now).is_err());
     }
 
     #[test]
