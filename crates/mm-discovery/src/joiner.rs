@@ -117,10 +117,15 @@ impl StaleProbes {
             return None;
         }
         if !self.sources.contains_key(&addr) && self.sources.len() >= p.stale_sources {
-            // Forget sources given up on, then the idle ones: a flood of
-            // fake source addresses must not grow this without bound.
+            // A flood of fake source addresses must not grow this without
+            // bound, nor crowd out a real source. Forget the idle ones and
+            // the expired bans first, then the bans still running; only
+            // attempts in flight are kept.
             self.sources
-                .retain(|_, s| s.in_flight || s.banned_until.is_none());
+                .retain(|_, s| s.in_flight || s.banned_until.is_some_and(|u| now_ms < u));
+            if self.sources.len() >= p.stale_sources {
+                self.sources.retain(|_, s| s.in_flight);
+            }
             if self.sources.len() >= p.stale_sources {
                 return None;
             }
@@ -264,6 +269,32 @@ mod tests {
             }
             assert!(sp.sources() <= 4);
         }
+    }
+
+    #[test]
+    fn a_flood_of_idle_sources_leaves_room_for_a_new_one() {
+        let p = DiscoveryParams {
+            stale_sources: 4,
+            stale_attempts: 2,
+            ..DiscoveryParams::default()
+        };
+        let c = contacts(2);
+        let mut sp = StaleProbes::new();
+        for i in 0..20u16 {
+            let a = SocketAddr::new("10.0.0.9".parse().unwrap(), 1000 + i);
+            // One attempt each, failed: idle, not yet given up on.
+            assert_eq!(sp.next(a, 0, &c, &p), Some(c[0]), "source {i}");
+            sp.done(a, false, 0, 2, &p);
+            assert!(sp.sources() <= 4);
+        }
+        // Only attempts in flight are never forgotten.
+        let mut sp = StaleProbes::new();
+        for i in 0..4u16 {
+            let a = SocketAddr::new("10.0.0.9".parse().unwrap(), 2000 + i);
+            assert!(sp.next(a, 0, &c, &p).is_some());
+        }
+        let late: SocketAddr = "10.0.0.10:47700".parse().unwrap();
+        assert_eq!(sp.next(late, 0, &c, &p), None);
     }
 
     #[test]

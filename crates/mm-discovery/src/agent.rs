@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,8 @@ pub struct Discovery {
     clock: Clock,
     state: Mutex<State>,
     counters: Counters,
+    /// Set by the first `start`; a later call does nothing.
+    started: AtomicBool,
     dialer: OnceLock<Arc<dyn Dialer>>,
     resolver: OnceLock<Resolver>,
     spawn: OnceLock<Spawner>,
@@ -242,6 +244,7 @@ impl Discovery {
                 next_review: review,
             }),
             counters: Counters::default(),
+            started: AtomicBool::new(false),
             dialer: OnceLock::new(),
             resolver: OnceLock::new(),
             spawn: OnceLock::new(),
@@ -285,9 +288,13 @@ impl Discovery {
         resolver: Option<Resolver>,
         spawn: Spawner,
     ) {
-        if self.dialer.set(dialer).is_err() || self.spawn.set(spawn).is_err() {
+        // One flag claims the start, so two racing calls cannot each set
+        // half of what the loops need.
+        if self.started.swap(true, Ordering::AcqRel) {
             return;
         }
+        let _ = self.dialer.set(dialer);
+        let _ = self.spawn.set(spawn);
         if let Some(r) = resolver {
             let _ = self.resolver.set(r);
         }

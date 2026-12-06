@@ -6,6 +6,7 @@
 //! (Leitão et al., DSN 2007).
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use mm_admission::NodeId;
 use mm_admission::ids::Kid;
@@ -49,7 +50,10 @@ fn by_cost(a: &Candidate, b: &Candidate) -> Ordering {
 pub fn choose(cands: &[Candidate], max_active: usize, max_passive: usize) -> Selection {
     let mut rest: Vec<&Candidate> = cands.iter().collect();
     rest.sort_by(|a, b| by_cost(a, b));
-    rest.dedup_by(|a, b| a.node == b.node);
+    // One entry per node, its best: the list is in cost order, so a node
+    // listed twice need not sit next to itself.
+    let mut seen = HashSet::new();
+    rest.retain(|c| seen.insert(c.node));
     let mut active: Vec<&Candidate> = Vec::new();
 
     // 1. The nodes it routes for most, by queued bytes.
@@ -159,6 +163,18 @@ mod tests {
         assert_eq!(s.active.len(), 8);
         assert_eq!(s.passive.len(), 32);
         assert!(choose(&many, 0, 0).active.is_empty());
+    }
+
+    #[test]
+    fn a_node_listed_twice_is_chosen_once() {
+        let mut far = c(1, 1, 0, Some(90));
+        far.connected = true;
+        let cands = vec![c(1, 1, 0, Some(10)), c(2, 2, 0, Some(20)), far];
+        let s = choose(&cands, 1, 8);
+        assert_eq!(s.active, ids(&[1]));
+        assert_eq!(s.passive, ids(&[2]));
+        let s = choose(&cands, 0, 8);
+        assert_eq!(s.passive, ids(&[1, 2]));
     }
 
     #[test]

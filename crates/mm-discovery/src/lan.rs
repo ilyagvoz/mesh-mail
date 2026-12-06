@@ -131,6 +131,12 @@ impl Lan for UdpLan {
         }
         if let Some(s) = &self.v6 {
             for (ip, scope) in &self.config.v6 {
+                // The scope id in the destination picks the interface on
+                // Linux; setting it on the socket too makes that explicit
+                // on every system.
+                if SockRef::from(s).set_multicast_if_v6(*scope).is_err() {
+                    continue;
+                }
                 let datagram = build(SocketAddr::new(IpAddr::V6(*ip), port));
                 let to = SocketAddr::from(SocketAddrV6::new(
                     GROUP_V6,
