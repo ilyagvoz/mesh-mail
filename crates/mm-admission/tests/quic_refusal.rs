@@ -174,6 +174,7 @@ async fn serve(
             code: auth::CLOSE_REFUSED,
             reason: "no AuthInit in time",
             store: Vec::new(),
+            discard: Vec::new(),
         }),
         Some((_, bytes)) => {
             let t = trust.lock().unwrap();

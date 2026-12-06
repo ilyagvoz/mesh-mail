@@ -2293,6 +2293,7 @@ dependencies = [
  "hkdf",
  "hpke",
  "mm-core",
+ "mm-crypto",
  "proptest",
  "sha2 0.11.3",
  "stats_alloc",

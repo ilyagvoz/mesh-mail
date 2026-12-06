@@ -10,6 +10,7 @@ use crate::object::{
     Body, Fields, FormatError, ObjectType, SignedObject, as_array, as_bytes, as_fixed,
     fixed_list_value,
 };
+use crate::params::Limits;
 use crate::types::identity::{UserRef, user_refs_from, user_refs_value};
 
 /// The required body part's media type.
@@ -231,10 +232,18 @@ impl Body for Message {
             }
             parts.push(part);
         }
-        if !parts.iter().any(|p| p.mime == MIME_TEXT_PLAIN) {
+        // One required text/plain part and at most one text/markdown part
+        // (§11.2): two text parts under one signature could show different
+        // texts to different clients.
+        let plain = parts.iter().filter(|p| p.mime == MIME_TEXT_PLAIN).count();
+        let markdown = parts
+            .iter()
+            .filter(|p| p.mime == MIME_TEXT_MARKDOWN)
+            .count();
+        if plain != 1 || markdown > 1 {
             return Err(FormatError::Invalid {
                 key: 25,
-                why: "the text/plain part is required",
+                why: "exactly one text/plain part and at most one text/markdown part",
             });
         }
         let attachments = f
@@ -242,6 +251,16 @@ impl Body for Message {
             .iter()
             .map(|v| AttachmentRef::from_value(v, 26, f))
             .collect::<Result<Vec<_>, _>>()?;
+        // max_message_bytes counts the attachments too (§15).
+        let total = attachments
+            .iter()
+            .try_fold(0u64, |sum, a| sum.checked_add(a.size));
+        if total.is_none_or(|t| t > f.limits().max_message_bytes as u64) {
+            return Err(FormatError::Invalid {
+                key: 26,
+                why: "attachments larger than max_message_bytes in total",
+            });
+        }
         let r = Fields::nested(f.value(27)?, Some(27), &[0, 1], f.limits())?;
         let bcc = f
             .opt_array(20)?
@@ -305,6 +324,10 @@ pub struct Submit {
     pub prio: u8,
     /// Absolute expiry, in milliseconds.
     pub ttl: u64,
+    /// `SHA-256("MM1-LISTS" ‖ 0x00 ‖ lh_1 ‖ lh_2 ‖ …)` over the list hash of
+    /// every sealed list, in the order of Submission key 4 (design v1.3
+    /// §11.3 step 9).
+    pub lists: [u8; 32],
 }
 
 impl Body for Submit {
@@ -319,19 +342,24 @@ impl Body for Submit {
             .put(20, self.size)
             .put(21, fixed_list_value(&self.attachments))
             .put(22, self.prio)
-            .put(23, self.ttl);
+            .put(23, self.ttl)
+            .put(24, self.lists);
     }
 
     fn read_fields(f: &Fields<'_>) -> Result<Self, FormatError> {
-        let dests: Vec<NodeId> = f
-            .fixed_list::<32>(17, usize::MAX)?
-            .into_iter()
-            .map(Kid)
-            .collect();
+        let refs = f.limits().max_submit_refs;
+        let dests: Vec<NodeId> = f.fixed_list::<32>(17, refs)?.into_iter().map(Kid).collect();
         if dests.is_empty() {
             return Err(FormatError::Invalid {
                 key: 17,
                 why: "a submission names at least one destination",
+            });
+        }
+        let attachments: Vec<[u8; 32]> = f.fixed_list(21, refs)?;
+        if dests.len() + attachments.len() > refs {
+            return Err(FormatError::Invalid {
+                key: 21,
+                why: "more sealed lists and attachments than max_submit_refs",
             });
         }
         Ok(Self {
@@ -340,9 +368,10 @@ impl Body for Submit {
             rcpt_count: f.uint(18)?,
             rcpt_digest: f.fixed(19)?,
             size: f.uint(20)?,
-            attachments: f.fixed_list(21, usize::MAX)?,
+            attachments,
             prio: check_prio(f.uint(22)?, 22)?,
             ttl: f.uint(23)?,
+            lists: f.fixed(24)?,
         })
     }
 }
@@ -370,12 +399,42 @@ impl AttachmentInfo {
 
     pub fn from_value(v: &Value, key: u64, f: &Fields<'_>) -> Result<Self, FormatError> {
         let m = Fields::nested(v, Some(key), &[0, 1, 2, 3], f.limits())?;
-        Ok(Self {
+        let info = Self {
             root: m.fixed(0)?,
             count: m.uint(1)?,
             chunk_size: m.uint(2)?,
             total: m.uint(3)?,
-        })
+        };
+        if !info.is_consistent() {
+            return Err(FormatError::Invalid {
+                key,
+                why: "attachment chunk size, count and total do not fit together",
+            });
+        }
+        Ok(info)
+    }
+
+    /// Whether the numbers can describe a STREAM-encrypted attachment
+    /// (§11.6): a chunk size that is a power of two from 16 KiB to 1 MiB,
+    /// 1 to 2^32 − 1 chunks, every chunk but the last full, and each
+    /// chunk's ciphertext its plaintext plus the 16-byte tag.
+    pub fn is_consistent(&self) -> bool {
+        const TAG: u64 = 16;
+        if !self.chunk_size.is_power_of_two()
+            || !(16 * 1024..=1024 * 1024).contains(&self.chunk_size)
+            || self.count == 0
+            || self.count > u64::from(u32::MAX)
+        {
+            return false;
+        }
+        let full = self.chunk_size + TAG;
+        let (Some(max), Some(before_last)) = (
+            self.count.checked_mul(full),
+            (self.count - 1).checked_mul(full),
+        ) else {
+            return false;
+        };
+        (before_last + TAG + 1..=max).contains(&self.total)
     }
 }
 
@@ -449,6 +508,9 @@ pub struct Envelope {
     pub suite: u64,
     pub rcpts_sealed: Sealed,
     pub attachments: Vec<AttachmentInfo>,
+    /// The sealed list's wrap commitment, copied from the Submission
+    /// (design v1.3 §11.3 step 6); the destination checks it before filing.
+    pub wraps: [u8; 32],
 }
 
 impl Body for Envelope {
@@ -465,7 +527,8 @@ impl Body for Envelope {
             .put(23, self.release_epoch)
             .put(24, self.suite)
             .put(25, self.rcpts_sealed.to_value())
-            .put(26, attachment_infos_value(&self.attachments));
+            .put(26, attachment_infos_value(&self.attachments))
+            .put(27, self.wraps);
     }
 
     fn read_fields(f: &Fields<'_>) -> Result<Self, FormatError> {
@@ -495,6 +558,7 @@ impl Body for Envelope {
             suite: f.uint(24)?,
             rcpts_sealed,
             attachments: attachment_infos_from(f.array(26)?, 26, f)?,
+            wraps: f.fixed(27)?,
         })
     }
 }
@@ -507,7 +571,9 @@ pub struct RecipientEntry {
     pub mailbox: MailboxId,
     /// Key id of the recipient's identity key.
     pub uik: Kid,
-    pub mek_epoch: u64,
+    /// Key id of the MEK public key K1 was sealed to (design v1.3 §11.3
+    /// step 5; alg 0x02 in suite 1, 0x03 in suite 2).
+    pub mek: Kid,
     pub enc1: Vec<u8>,
     pub ct1: Vec<u8>,
     pub kw: [u8; 48],
@@ -530,7 +596,7 @@ impl fmt::Debug for RecipientEntry {
         f.debug_struct("RecipientEntry")
             .field("mailbox", &self.mailbox)
             .field("uik", &self.uik)
-            .field("mek_epoch", &self.mek_epoch)
+            .field("mek", &self.mek)
             .field("k2", &"[redacted]")
             .field("k3", &self.k3.map(|_| "[redacted]"))
             .finish()
@@ -542,7 +608,7 @@ impl RecipientEntry {
         let mut b = MapBuilder::new();
         b.put(0, self.mailbox.0)
             .put(1, self.uik.0)
-            .put(2, self.mek_epoch)
+            .put(2, self.mek.0)
             .put(3, self.enc1.clone())
             .put(4, self.ct1.clone())
             .put(5, self.kw)
@@ -556,7 +622,7 @@ impl RecipientEntry {
         Ok(Self {
             mailbox: MailboxId(m.fixed(0)?),
             uik: Kid(m.fixed(1)?),
-            mek_epoch: m.uint(2)?,
+            mek: Kid(m.fixed(2)?),
             enc1: m.bytes(3)?.to_vec(),
             ct1: m.bytes(4)?.to_vec(),
             kw: m.fixed(5)?,
@@ -579,10 +645,14 @@ pub fn recipient_list_from(
 ) -> Result<Vec<RecipientEntry>, FormatError> {
     let empty = Map::new();
     let f = Fields::new(&empty, &[], limits)?;
-    let entries = as_array(v, 0)?
-        .iter()
-        .map(|e| RecipientEntry::from_value(e, 0, &f))
-        .collect::<Result<Vec<_>, _>>()?;
+    // Sized once: a vector that grows moves its entries, and the escrowed
+    // key halves of the moved-from copies would stay in freed memory (an
+    // entry wipes only itself on drop).
+    let raw = as_array(v, 0)?;
+    let mut entries = Vec::with_capacity(raw.len());
+    for e in raw {
+        entries.push(RecipientEntry::from_value(e, 0, &f)?);
+    }
     let mut mailboxes: Vec<_> = entries.iter().map(|e| e.mailbox).collect();
     mailboxes.sort();
     if mailboxes.is_empty() || mailboxes.windows(2).any(|w| w[0] == w[1]) {
@@ -594,14 +664,19 @@ pub fn recipient_list_from(
     Ok(entries)
 }
 
-/// One destination of a Submission: `{0: node_id, 1: release_epoch,
-/// 2: suite, 3: [enc, ct]}`.
+/// One sealed recipient list of a Submission (design v1.3 §11.3 step 10):
+/// `{0: node_id, 1: release_epoch, 2: suite, 3: [enc, ct], 4: wraps,
+/// 5: wrap_hashes}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmissionDest {
     pub node: NodeId,
     pub release_epoch: u64,
     pub suite: u64,
     pub rcpts_sealed: Sealed,
+    /// The list's wrap commitment over `wrap_hashes`.
+    pub wraps: [u8; 32],
+    /// The wrap hash of every entry of the list, in ascending byte order.
+    pub wrap_hashes: Vec<[u8; 32]>,
 }
 
 impl SubmissionDest {
@@ -610,18 +685,104 @@ impl SubmissionDest {
         b.put(0, self.node.0)
             .put(1, self.release_epoch)
             .put(2, self.suite)
-            .put(3, self.rcpts_sealed.to_value());
+            .put(3, self.rcpts_sealed.to_value())
+            .put(4, self.wraps)
+            .put(5, fixed_list_value(&self.wrap_hashes));
         Value::Map(b.build())
     }
 
     pub fn from_value(v: &Value, key: u64, f: &Fields<'_>) -> Result<Self, FormatError> {
-        let m = Fields::nested(v, Some(key), &[0, 1, 2, 3], f.limits())?;
+        let limits = f.limits();
+        let m = Fields::nested(v, Some(key), &[0, 1, 2, 3, 4, 5], limits)?;
+        let rcpts_sealed = Sealed::from_value(m.value(3)?, 3)?;
+        if rcpts_sealed.len() > limits.max_rcpts_sealed {
+            return Err(FormatError::Invalid {
+                key,
+                why: "sealed recipient list longer than max_rcpts_sealed",
+            });
+        }
+        // A list holds fewer entries than it has 32-byte pieces.
+        let wrap_hashes: Vec<[u8; 32]> = m.fixed_list(5, limits.max_rcpts_sealed / 32)?;
+        if wrap_hashes.is_empty() || wrap_hashes.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(FormatError::Invalid {
+                key,
+                why: "wrap_hashes must be distinct, at least one, in ascending order",
+            });
+        }
         Ok(Self {
             node: Kid(m.fixed(0)?),
             release_epoch: m.uint(1)?,
             suite: m.uint(2)?,
-            rcpts_sealed: Sealed::from_value(m.value(3)?, 3)?,
+            rcpts_sealed,
+            wraps: m.fixed(4)?,
+            wrap_hashes,
         })
+    }
+
+    /// The CBOR array of destinations, as Submission key 4 and Sent-copy
+    /// key 9 carry it (inline or as a chunked blob).
+    pub fn list_value(dests: &[SubmissionDest]) -> Value {
+        Value::Array(dests.iter().map(SubmissionDest::to_value).collect())
+    }
+
+    /// Parses a destination array, at most `max_submit_refs` long.
+    pub fn list_from(v: &Value, key: u64, limits: &Limits) -> Result<Vec<Self>, FormatError> {
+        let items = as_array(v, key)?;
+        if items.is_empty() || items.len() > limits.max_submit_refs {
+            return Err(FormatError::Invalid {
+                key,
+                why: "a submission has 1 to max_submit_refs sealed lists",
+            });
+        }
+        let empty = Map::new();
+        let f = Fields::new(&empty, &[], limits)?;
+        items
+            .iter()
+            .map(|d| SubmissionDest::from_value(d, key, &f))
+            .collect()
+    }
+
+    /// Parses the encoded destination array of a chunked blob.
+    pub fn list_decode(bytes: &[u8], limits: &Limits) -> Result<Vec<Self>, FormatError> {
+        // A blob of at most max_submit_refs lists, each within the sealed
+        // list limit plus its wrap hashes and small fields.
+        let cap = limits
+            .max_submit_refs
+            .saturating_mul(2 * limits.max_rcpts_sealed + 256);
+        let v = crate::cbor::decode(bytes, cap)?;
+        Self::list_from(&v, 4, limits)
+    }
+}
+
+/// A chunked blob's reference: `{0: root, 1: count, 2: total}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobRef {
+    pub root: [u8; 32],
+    pub count: u64,
+    pub total: u64,
+}
+
+impl BlobRef {
+    pub fn to_value(&self) -> Value {
+        let mut b = MapBuilder::new();
+        b.put(0, self.root).put(1, self.count).put(2, self.total);
+        Value::Map(b.build())
+    }
+
+    pub fn from_value(v: &Value, key: u64, limits: &Limits) -> Result<Self, FormatError> {
+        let m = Fields::nested(v, Some(key), &[0, 1, 2], limits)?;
+        let blob = Self {
+            root: m.fixed(0)?,
+            count: m.uint(1)?,
+            total: m.uint(2)?,
+        };
+        if blob.count == 0 || blob.total == 0 || blob.count > blob.total {
+            return Err(FormatError::Invalid {
+                key,
+                why: "a chunked blob has at least one chunk and one byte per chunk",
+            });
+        }
+        Ok(blob)
     }
 }
 
@@ -629,19 +790,16 @@ impl SubmissionDest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmissionDests {
     Inline(Vec<SubmissionDest>),
-    /// `{0: root, 1: count, 2: total}`.
-    Chunked {
-        root: [u8; 32],
-        count: u64,
-        total: u64,
-    },
+    /// The CBOR `dests` array uploaded as a chunked blob.
+    Chunked(BlobRef),
 }
 
-/// `{0: mek_epoch, 1: enc, 2: ct}`: the sender's own copy of the CEK and
-/// wrap seed, sealed to its own MEK.
+/// `{0: mek, 1: enc, 2: ct}`: the sender's own copy of the CEK and wrap
+/// seed, sealed to its own MEK, which `mek` names by key id (design v1.4
+/// §11.3 step 10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfCopy {
-    pub mek_epoch: u64,
+    pub mek: Kid,
     pub sealed: Sealed,
 }
 
@@ -662,17 +820,11 @@ pub struct Submission {
 impl Submission {
     pub fn to_value(&self) -> Value {
         let dests = match &self.dests {
-            SubmissionDests::Inline(d) => {
-                Value::Array(d.iter().map(SubmissionDest::to_value).collect())
-            }
-            SubmissionDests::Chunked { root, count, total } => {
-                let mut b = MapBuilder::new();
-                b.put(0, *root).put(1, *count).put(2, *total);
-                Value::Map(b.build())
-            }
+            SubmissionDests::Inline(d) => SubmissionDest::list_value(d),
+            SubmissionDests::Chunked(blob) => blob.to_value(),
         };
         let mut s = MapBuilder::new();
-        s.put(0, self.self_copy.mek_epoch)
+        s.put(0, self.self_copy.mek.0)
             .put(1, self.self_copy.sealed.enc.clone())
             .put(2, self.self_copy.sealed.ct.clone());
         let mut b = MapBuilder::new();
@@ -707,36 +859,42 @@ impl Submission {
             });
         }
         let dests = match f.value(4)? {
-            Value::Array(items) => SubmissionDests::Inline(
-                items
-                    .iter()
-                    .map(|d| SubmissionDest::from_value(d, 4, &f))
-                    .collect::<Result<_, _>>()?,
-            ),
-            other => {
-                let m = Fields::nested(other, Some(4), &[0, 1, 2], limits)?;
-                SubmissionDests::Chunked {
-                    root: m.fixed(0)?,
-                    count: m.uint(1)?,
-                    total: m.uint(2)?,
-                }
+            v @ Value::Array(_) => {
+                SubmissionDests::Inline(SubmissionDest::list_from(v, 4, limits)?)
             }
+            other => SubmissionDests::Chunked(BlobRef::from_value(other, 4, limits)?),
         };
+        let sealed_body = f.bytes(3)?;
+        if sealed_body.len() > limits.inline_body_max {
+            return Err(FormatError::Invalid {
+                key: 3,
+                why: "sealed body longer than inline_body_max",
+            });
+        }
+        let attachments = attachment_infos_from(f.array(6)?, 6, &f)?;
+        if let SubmissionDests::Inline(d) = &dests
+            && d.len() + attachments.len() > limits.max_submit_refs
+        {
+            return Err(FormatError::Invalid {
+                key: 6,
+                why: "more sealed lists and attachments than max_submit_refs",
+            });
+        }
         let s = Fields::nested(f.value(5)?, Some(5), &[0, 1, 2], limits)?;
         Ok(Self {
             submit,
             body_salt: f.fixed(1)?,
             key_commit: f.fixed(2)?,
-            sealed_body: f.bytes(3)?.to_vec(),
+            sealed_body: sealed_body.to_vec(),
             dests,
             self_copy: SelfCopy {
-                mek_epoch: s.uint(0)?,
+                mek: Kid(s.fixed(0)?),
                 sealed: Sealed {
                     enc: s.bytes(1)?.to_vec(),
                     ct: s.bytes(2)?.to_vec(),
                 },
             },
-            attachments: attachment_infos_from(f.array(6)?, 6, &f)?,
+            attachments,
             prio: check_prio(f.uint(7)?, 7)?,
             ttl: f.uint(8)?,
         })
@@ -751,7 +909,8 @@ pub struct IncomingMail {
     pub body_salt: [u8; 32],
     pub key_commit: [u8; 32],
     pub sealed_body: Vec<u8>,
-    pub mek_epoch: u64,
+    /// Key id of the MEK K1 was sealed to (design v1.3 §12.1).
+    pub mek: Kid,
     pub enc1: Vec<u8>,
     pub ct1: Vec<u8>,
     pub kw: [u8; 48],
@@ -771,7 +930,7 @@ impl IncomingMail {
             .put(1, self.body_salt)
             .put(2, self.key_commit)
             .put(3, self.sealed_body.clone())
-            .put(4, self.mek_epoch)
+            .put(4, self.mek.0)
             .put(5, self.enc1.clone())
             .put(6, self.ct1.clone())
             .put(7, self.kw)
@@ -797,7 +956,7 @@ impl IncomingMail {
             body_salt: f.fixed(1)?,
             key_commit: f.fixed(2)?,
             sealed_body: f.bytes(3)?.to_vec(),
-            mek_epoch: f.uint(4)?,
+            mek: Kid(f.fixed(4)?),
             enc1: f.bytes(5)?.to_vec(),
             ct1: f.bytes(6)?.to_vec(),
             kw: f.fixed(7)?,
@@ -810,17 +969,22 @@ impl IncomingMail {
     }
 }
 
-/// The body of a Sent-copy entry (mailbox log kind 6, §12.1).
+/// The body of a Sent-copy entry (mailbox log kind 6, design v1.4 §12.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentCopy {
     pub msg_id: MessageId,
     pub body_salt: [u8; 32],
     pub key_commit: [u8; 32],
     pub sealed_body: Vec<u8>,
-    pub mek_epoch: u64,
+    /// Key id of the own MEK the self copy is sealed to.
+    pub mek: Kid,
     pub sealed: Sealed,
     pub attachments: Vec<AttachmentInfo>,
     pub submission_receipt: Oid,
+    /// The Submission's key-4 list as a chunked blob. The origin writes it
+    /// and nobody signs it: a device checks it against the Submit before
+    /// using it (§11.3 "Rebuilding the Envelopes").
+    pub dests: BlobRef,
 }
 
 impl SentCopy {
@@ -830,28 +994,30 @@ impl SentCopy {
             .put(1, self.body_salt)
             .put(2, self.key_commit)
             .put(3, self.sealed_body.clone())
-            .put(4, self.mek_epoch)
+            .put(4, self.mek.0)
             .put(5, self.sealed.enc.clone())
             .put(6, self.sealed.ct.clone())
             .put(7, attachment_infos_value(&self.attachments))
-            .put(8, self.submission_receipt.0);
+            .put(8, self.submission_receipt.0)
+            .put(9, self.dests.to_value());
         Value::Map(b.build())
     }
 
     pub fn from_value(v: &Value, limits: &crate::params::Limits) -> Result<Self, FormatError> {
-        let f = Fields::nested(v, None, &[0, 1, 2, 3, 4, 5, 6, 7, 8], limits)?;
+        let f = Fields::nested(v, None, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], limits)?;
         Ok(Self {
             msg_id: MessageId(f.fixed(0)?),
             body_salt: f.fixed(1)?,
             key_commit: f.fixed(2)?,
             sealed_body: f.bytes(3)?.to_vec(),
-            mek_epoch: f.uint(4)?,
+            mek: Kid(f.fixed(4)?),
             sealed: Sealed {
                 enc: f.bytes(5)?.to_vec(),
                 ct: f.bytes(6)?.to_vec(),
             },
             attachments: attachment_infos_from(f.array(7)?, 7, &f)?,
             submission_receipt: Oid(f.fixed(8)?),
+            dests: BlobRef::from_value(f.value(9)?, 9, limits)?,
         })
     }
 }

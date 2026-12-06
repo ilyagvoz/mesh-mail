@@ -57,6 +57,17 @@ impl Suite {
 
 /// The suite-2 seam. Sizes are those of X-Wing (draft-connolly-cfrg-xwing
 /// -kem-11); the operations are not implemented.
+/// The fixed length of a suite's KEM `enc` (`Nenc`), for every suite the
+/// wire format knows, whether or not this build can use it: 32 bytes for
+/// DHKEM(X25519) in suite 1, 1120 for X-Wing in suite 2.
+pub fn enc_len_of(code: u64) -> Option<usize> {
+    match code {
+        1 => Some(32),
+        2 => Some(1120),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "suite2")]
 pub mod suite2 {
     use crate::error::CryptoError;

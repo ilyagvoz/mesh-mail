@@ -7,8 +7,8 @@ use crate::error::Result;
 use crate::ids::{Kid, MeshId, Oid};
 use crate::object::{
     self, Body, ChainPos, Charter, Endorsement, Header, NodeCert, NodeKeys, ObjectType,
-    OperatorCert, PeerRecord, Revocation, SignedObject, SuspensionLift, SuspensionVote,
-    endorse_kind,
+    OperatorCert, PeerRecord, PendingAdmission, Revocation, SignedObject, SuspensionLift,
+    SuspensionVote, endorse_kind,
 };
 use crate::rng::Rng;
 use crate::sig::Signer;
@@ -350,6 +350,36 @@ pub fn suspension_lift(
     hlc: u64,
 ) -> Result<SignedObject> {
     sign_chained(root, chain, mesh, hlc, Body::SuspensionLift(l))
+}
+
+/// A sponsoring operator's PendingAdmission of `node_cert` (§6.7 step 3),
+/// a link of its chain like any other statement of the key (design v1.4
+/// row 28). `expires` is at most 14 days after `hlc`.
+pub fn pending_admission(
+    by: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    node_cert: &SignedObject,
+    expires: u64,
+    message: &str,
+    hlc: u64,
+) -> Result<SignedObject> {
+    if expires > (hlc >> 16).saturating_add(object::PENDING_ADMISSION_MAX_LIFE) {
+        return Err(crate::error::Error::Invalid(
+            "a PendingAdmission expires at most 14 days on (design §6.7)",
+        ));
+    }
+    sign_chained(
+        by,
+        chain,
+        mesh,
+        hlc,
+        Body::PendingAdmission(PendingAdmission {
+            subject: node_cert.clone(),
+            expires,
+            message: message.to_owned(),
+        }),
+    )
 }
 
 /// The type of a signed object, for callers that sort kits.

@@ -214,15 +214,24 @@ impl AlliedAuthenticator {
         .respond(&init, e_i, e_r, &mut OsRng);
         drop(trust);
         match judged {
-            Ok(a) => Ok(a),
-            Err(r) => {
-                if !r.store.is_empty() {
-                    // Revocations the bundle resolved are kept, with the
-                    // certificates that resolved them, even on refusal.
+            Ok(a) => {
+                if !a.discard.is_empty() {
                     self.trust
                         .write()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .absorb(r.store);
+                        .discard_waiting(&a.discard);
+                }
+                Ok(a)
+            }
+            Err(r) => {
+                if !r.store.is_empty() || !r.discard.is_empty() {
+                    // Revocations the bundle resolved are kept, with the
+                    // certificates that resolved them, even on refusal;
+                    // waiting ones it showed can never verify are dropped,
+                    // so they cost the next attempt nothing.
+                    let mut trust = self.trust.write().unwrap_or_else(PoisonError::into_inner);
+                    trust.discard_waiting(&r.discard);
+                    trust.absorb(r.store);
                 }
                 if r.code == u64::from(mm_net::rpc::close::REFUSED) {
                     Err(refused(r.reason))

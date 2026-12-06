@@ -1,10 +1,11 @@
-//! Read receipts and read-receipt capsules (design v1.2 §11.5).
+//! Read receipts and read-receipt capsules (design v1.4 §11.5).
 
 use mm_core::MessageId;
 use mm_core::ids::{MailboxId, MeshId, Oid, sha256};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
 use mm_core::types::{ReadReceipt, ReadStatus, RejectCode, Sealed};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CryptoError;
@@ -14,18 +15,27 @@ use crate::kem::{KemPublicKey, KemSecretKey};
 use crate::pad;
 use crate::rng::SecureRng;
 
-/// A status-3 rejection. Codes 1–3 come before any DeliveryReceipt and must
-/// have no `delivery`; codes 4–10 must have one (§11.5).
+/// A status-3 rejection (§11.5). Codes 1–3 come before any DeliveryReceipt:
+/// no `delivery` and no `releases`. Codes 4–10 name the device's
+/// DeliveryReceipt and embed the ReleaseReceipts that came with the grants
+/// the device received for this message (key 22): for codes 5–10 at least
+/// the which-2 one, since the device cannot reach those checks without it.
 pub fn rejection(
     msg_id: MessageId,
     accept: Oid,
     delivery: Option<Oid>,
     message: Option<Oid>,
     code: RejectCode,
+    releases: Vec<SignedObject>,
 ) -> Result<ReadReceipt, CryptoError> {
     if code.before_delivery() != delivery.is_none() {
         return Err(CryptoError::Invalid(
             "codes 1-3 have no DeliveryReceipt, codes 4-10 have one",
+        ));
+    }
+    if code.before_delivery() && !releases.is_empty() {
+        return Err(CryptoError::Invalid(
+            "a rejection before delivery embeds no ReleaseReceipt",
         ));
     }
     Ok(ReadReceipt {
@@ -35,6 +45,7 @@ pub fn rejection(
         status: ReadStatus::Rejected,
         reason: Some(code as u64),
         accept: Some(accept),
+        releases: (!code.before_delivery()).then_some(releases),
     })
 }
 
@@ -47,6 +58,7 @@ pub fn displayed(msg_id: MessageId, message: Oid, delivery: Oid) -> ReadReceipt 
         status: ReadStatus::Displayed,
         reason: None,
         accept: None,
+        releases: None,
     }
 }
 
@@ -59,6 +71,7 @@ pub fn certified_open(msg_id: MessageId, delivery: Oid) -> ReadReceipt {
         status: ReadStatus::CertifiedOpen,
         reason: None,
         accept: None,
+        releases: None,
     }
 }
 
@@ -71,12 +84,21 @@ pub fn declined(msg_id: MessageId, delivery: Oid) -> ReadReceipt {
 }
 
 /// The key and nonce that open exactly one capsule: the key and base nonce
-/// of its single-shot HPKE context (§11.5, evidence key 8).
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+/// of its single-shot HPKE context (§11.5, evidence key 8). Equality is
+/// constant-time (§4.1).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct CapsuleKey {
     pub key: [u8; 32],
     pub nonce: [u8; 12],
 }
+
+impl PartialEq for CapsuleKey {
+    fn eq(&self, other: &Self) -> bool {
+        (self.key.ct_eq(&other.key) & self.nonce.ct_eq(&other.nonce)).into()
+    }
+}
+
+impl Eq for CapsuleKey {}
 
 impl std::fmt::Debug for CapsuleKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -173,22 +195,53 @@ mod tests {
 
     #[test]
     fn rejection_pairing() {
+        let limits = Limits::default();
         let (mid, a, d) = (MessageId([1; 32]), Oid([2; 32]), Oid([3; 32]));
-        assert!(
-            rejection(mid, a, None, None, RejectCode::K1DoesNotOpen)
-                .unwrap()
-                .is_well_formed()
-        );
-        assert!(rejection(mid, a, Some(d), None, RejectCode::K1DoesNotOpen).is_err());
-        assert!(
-            rejection(mid, a, Some(d), None, RejectCode::KwDoesNotOpen)
-                .unwrap()
-                .is_well_formed()
-        );
-        assert!(rejection(mid, a, None, None, RejectCode::KwDoesNotOpen).is_err());
-        assert!(displayed(mid, a, d).is_well_formed());
-        assert!(certified_open(mid, d).is_well_formed());
-        assert!(declined(mid, d).is_well_formed());
+        let ok = |r: Result<ReadReceipt, CryptoError>| r.unwrap().well_formed(&limits).is_ok();
+        assert!(ok(rejection(
+            mid,
+            a,
+            None,
+            None,
+            RejectCode::K1DoesNotOpen,
+            vec![]
+        )));
+        assert!(rejection(mid, a, Some(d), None, RejectCode::K1DoesNotOpen, vec![]).is_err());
+        // Before delivery nothing is embedded.
+        let release = SignedObject::from_parts(ObjectType::ReleaseReceipt, vec![0xa0], [0; 64]);
+        assert!(rejection(mid, a, None, None, RejectCode::MekNotHeld, vec![release]).is_err());
+        // A code 4 may embed nothing (its release did not verify).
+        assert!(ok(rejection(
+            mid,
+            a,
+            Some(d),
+            None,
+            RejectCode::GrantMismatch,
+            vec![]
+        )));
+        // A code 5 without its which-2 release is malformed.
+        let r = rejection(mid, a, Some(d), None, RejectCode::KwDoesNotOpen, vec![]).unwrap();
+        assert!(r.well_formed(&limits).is_err());
+        assert!(rejection(mid, a, None, None, RejectCode::KwDoesNotOpen, vec![]).is_err());
+        assert!(displayed(mid, a, d).well_formed(&limits).is_ok());
+        assert!(certified_open(mid, d).well_formed(&limits).is_ok());
+        assert!(declined(mid, d).well_formed(&limits).is_ok());
+    }
+
+    #[test]
+    fn capsule_keys_compare_in_constant_time() {
+        // The comparison covers both the key and the nonce.
+        let a = CapsuleKey {
+            key: [1; 32],
+            nonce: [2; 12],
+        };
+        assert_eq!(a, a.clone());
+        let mut b = a.clone();
+        b.nonce[11] ^= 1;
+        assert_ne!(a, b);
+        let mut b = a.clone();
+        b.key[0] ^= 1;
+        assert_ne!(a, b);
     }
 
     #[test]

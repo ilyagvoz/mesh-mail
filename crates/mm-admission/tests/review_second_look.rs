@@ -671,7 +671,12 @@ fn m_a_certificate_resolves_only_what_waits_for_it() {
         other => panic!("{other:?}"),
     }
     assert_eq!(t.pending_len(), waiting - 1);
-    assert_eq!(t.judge(T0 + 10, SYNCED).node(&n4), NodeStatus::Revoked);
+    assert!(t.contains(&rev.oid()));
+    // op4's Revocation strikes its own NodeCert of n4, which no quorum
+    // vouched for here: not allied, 0x10, never Revoked (design v1.4 row
+    // 25 (e)).
+    let st = t.judge(T0 + 10, SYNCED).node(&n4);
+    assert_eq!(st.refusal_code(), Some(CLOSE_REFUSED), "{st:?}");
 }
 
 // Probe b2_observe_* turned round. Timing, so behind slow-tests:
@@ -716,7 +721,10 @@ fn m_a_full_waiting_list_costs_a_store_or_a_joiners_attempt_nothing() {
         }
         let per_insert = start.elapsed().as_secs_f64() * 1000.0 / count as f64;
         // A joiner's mode-4 attempt: n4 with its own kit, judged against
-        // the waiting list (a stranger is refused before that).
+        // the waiting list. This junk waits for keys nobody certifies, so
+        // the attempt checks none of it; junk keyed to the joiner's own
+        // keys is checked once and then dropped (finding M2, in
+        // trust_rows.rs).
         let n4 = SigningKey::from_seed(&m.nodes["n4"].key.to_seed());
         let kit = m.kit_for("n4", &["n1"]);
         let init = initiator(&m, &n4, Creds::Bundle(kit.bundle()), m.raw_target("n1"));
@@ -815,7 +823,10 @@ fn o_the_signer_refuses_a_falling_hlc() {
 }
 
 // Before the fix a refused bundle that resolved a waiting revocation had
-// every verified certificate it carried stored, not only the resolver.
+// every verified certificate it carried stored, not only the resolver. An
+// operator's revocation of a node also keeps the bundle's endorsements of
+// that operator's NodeCert, with their endorsers' OperatorCerts, which
+// §6.8's test needs (finding F7 of the review of pull request #13).
 #[test]
 fn o_a_refused_bundle_keeps_only_the_resolvers() {
     let mut m = Mesh::new(824);
@@ -832,11 +843,20 @@ fn o_a_refused_bundle_keeps_only_the_resolvers() {
     let init = initiator(&m, &n4, Creds::Bundle(bundle), m.raw_target("n1"));
     let resp = responder(&m, "n1", &t, T0 + 10, SYNCED);
     let r = refused_with(handshake(&init, &resp, &mut rng), CLOSE_REVOKED);
-    let kept: Vec<Oid> = r.store.iter().map(SignedObject::oid).collect();
-    assert_eq!(kept, vec![m.nodes["n4"].cert.oid(), rev.oid()]);
+    let mut kept: Vec<Oid> = r.store.iter().map(SignedObject::oid).collect();
+    kept.sort();
+    // The endorsers' OperatorCerts are held already, so the bundle's are
+    // not kept again.
+    let mut want: Vec<Oid> = vec![m.nodes["n4"].cert.oid(), rev.oid()];
+    want.extend(m.nodes["n4"].endorsements.iter().map(SignedObject::oid));
+    want.sort();
+    assert_eq!(kept, want);
     t.absorb(r.store);
     assert_eq!(t.pending_len(), 0);
     assert!(!t.contains(&extra.oid()));
+    for e in &m.nodes["n4"].endorsements {
+        assert!(t.contains(&e.oid()));
+    }
 }
 
 // Design row 17 and §8.3: a renewal admitted in mode 4 on rule L stays

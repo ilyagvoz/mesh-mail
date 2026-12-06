@@ -3,7 +3,7 @@
 //! and key shares (§12.5).
 
 use crate::cbor::{MapBuilder, Value};
-use crate::ids::{Kid, MailboxId, NodeId, Oid};
+use crate::ids::{KeyAlg, Kid, MailboxId, NodeId, Oid};
 use crate::object::{Body, Fields, FormatError, ObjectType};
 
 /// Whether `local` is a valid address local part: `[a-z0-9][a-z0-9._-]{0,63}`.
@@ -253,19 +253,22 @@ impl Body for UserCert {
     }
 }
 
-/// DeviceCert (t = 9), signed by the user identity key (design §12.6).
+/// DeviceCert (t = 9), signed by the user identity key (design v1.3 §12.6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceCert {
     /// The device's Ed25519 signing key.
     pub device_pk: [u8; 32],
-    /// The device's X25519 key for grants, key shares and links.
-    pub kem_pk: [u8; 32],
+    /// The device's KEM public key for grants, key shares and links: a
+    /// key of `suite`'s KEM (32-byte X25519 in suite 1, X-Wing in suite 2).
+    pub kem_pk: Vec<u8>,
     pub name: String,
     /// Whether the device holds the user identity key.
     pub primary: bool,
     pub not_before: u64,
     pub not_after: u64,
     pub mailbox: MailboxId,
+    /// The crypto suite of `kem_pk` (key 23, design v1.3 row 7f).
+    pub suite: u64,
 }
 
 impl Body for DeviceCert {
@@ -273,28 +276,37 @@ impl Body for DeviceCert {
 
     fn write_fields(&self, b: &mut MapBuilder) {
         b.put(16, self.device_pk)
-            .put(17, self.kem_pk)
+            .put(17, self.kem_pk.clone())
             .put(18, self.name.as_str())
             .put(19, self.primary)
             .put(20, self.not_before)
             .put(21, self.not_after)
-            .put(22, self.mailbox.0);
+            .put(22, self.mailbox.0)
+            .put(23, self.suite);
     }
 
     fn read_fields(f: &Fields<'_>) -> Result<Self, FormatError> {
         let cert = Self {
             device_pk: f.fixed(16)?,
-            kem_pk: f.fixed(17)?,
+            kem_pk: f.bytes(17)?.to_vec(),
             name: f.text(18)?.to_owned(),
             primary: f.bool(19)?,
             not_before: f.uint(20)?,
             not_after: f.uint(21)?,
             mailbox: MailboxId(f.fixed(22)?),
+            suite: f.uint(23)?,
         };
         if cert.not_after < cert.not_before {
             return Err(FormatError::Invalid {
                 key: 21,
                 why: "not_after is before not_before",
+            });
+        }
+        // The KEM key must be one of its suite's KEM.
+        if KeyAlg::of_kem_suite(cert.suite).map(KeyAlg::public_key_len) != Some(cert.kem_pk.len()) {
+            return Err(FormatError::Invalid {
+                key: 17,
+                why: "kem_pk is not a key of the certificate's suite",
             });
         }
         Ok(cert)
@@ -337,7 +349,25 @@ impl Body for KeyBundle {
                 why: "not_after is before not_before",
             });
         }
+        // The MEK public key has its suite's fixed length (X25519 32 bytes,
+        // X-Wing 1216, §4.4). A suite this format does not know is left to
+        // the reader, which cannot use it.
+        if mek_pk_len(bundle.suite).is_some_and(|n| n != bundle.mek_pk.len()) {
+            return Err(FormatError::Invalid {
+                key: 18,
+                why: "mek_pk does not have its suite's key length",
+            });
+        }
         Ok(bundle)
+    }
+}
+
+/// The MEK public key length of a suite this format knows (§4.4).
+pub fn mek_pk_len(suite: u64) -> Option<usize> {
+    match suite {
+        1 => Some(32),
+        2 => Some(1216),
+        _ => None,
     }
 }
 
