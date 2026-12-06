@@ -92,12 +92,15 @@ async fn mail_is_held_through_an_outage_and_delivered_after() {
         m.node("s1").connected().is_ok_and(|c| !c.contains(&s1_id))
     })
     .await;
+    // s1 keeps trying: a dial to a silent peer fails only when its
+    // handshake times out, which can take the link's idle timeout.
+    m.wait(secs(30), "s1 to retry and fail at least once", || {
+        m.node("s1").stats().is_ok_and(|s| s.dial_failures > 0)
+    })
+    .await;
     // Held, not lost and not delivered.
-    tokio::time::sleep(secs(3)).await;
     assert_eq!(m.node("s1").queue_size().unwrap().0, 10);
     assert!(m.node("s2").mailbox(&mailbox("s2", 2)).unwrap().is_empty());
-    let failures = m.node("s1").stats().unwrap().dial_failures;
-    assert!(failures > 0, "s1 kept trying to reconnect");
 
     m.mesh.set_offline("s2", false);
     wait_filed(&m, "s2", &ids, secs(90)).await;
@@ -156,6 +159,55 @@ async fn three_nodes_relay_with_custody_over_flapping_links() {
     );
     let s1s3 = m.mesh.net().stats("s1", "s3");
     assert_eq!(s1s3.packets_out, 0, "nothing crossed the cut link");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
+    let _t = TIMING.lock().await;
+    let link = LinkProfile::perfect()
+        .with_latency(ms(150))
+        .with_jitter(ms(30))
+        .with_bandwidth(48 * 1024)
+        .with_loss(0.01);
+    let m = TestMesh::new(16, link);
+    m.mesh.net().cut("s1", "s3");
+    let mut p = params();
+    p.chunk_size = 32 * 1024;
+    m.add_node("s1", p.clone(), &[("s3", &["s2"])]);
+    m.add_node("s2", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+
+    let data: Vec<u8> = (0..100 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+        .collect();
+    let root = m.node("s1").put_blob(&data).unwrap();
+    let item = TestItem::mail(
+        id("s1"),
+        id("s3"),
+        mailbox("s3", 2),
+        now_ms() + 86_400_000,
+        b"relayed attachment".to_vec(),
+    )
+    .with_chunks(vec![root]);
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+
+    // The relay fetches the chunks from s1, takes custody, and s3 fetches
+    // them from the relay.
+    wait_filed(&m, "s3", &[eid], secs(120)).await;
+    assert_eq!(m.node("s3").blob(&root).unwrap().unwrap(), data);
+    for n in ["s1", "s2", "s3"] {
+        wait_empty(&m, n, secs(60)).await;
+    }
+    let relay = m.node("s2").stats().unwrap();
+    assert!(relay.chunk_bytes_received >= data.len() as u64, "{relay:?}");
+    assert!(
+        relay.custody_sent >= 1 && relay.custody_received >= 1,
+        "{relay:?}"
+    );
+    assert_eq!(m.mesh.net().stats("s1", "s3").packets_out, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
