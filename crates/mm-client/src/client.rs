@@ -1,0 +1,1949 @@
+//! The client: the local mailbox plus the work that moves mail to and from
+//! the home node.
+
+use std::path::Path;
+
+use rusqlite::{OptionalExtension, Transaction, params};
+
+use crate::address::{normalize_address, parse_address_list};
+use crate::backoff::Backoff;
+use crate::clock::{Clock, Rng};
+use crate::crypto::{
+    CryptoError, IncomingError, MailCrypto, OpenedMessage, SealedBlob, SealedVariant,
+    SignatureState, StatementInfo, StatementKind,
+};
+use crate::error::ClientError;
+use crate::node::{
+    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
+    PullRequest, SentCopy, SyncState,
+};
+use crate::params::Params;
+use crate::search::fts_query;
+use crate::store::{Store, blob_id, from_cbor, id_blob, to_cbor};
+use crate::types::{
+    Composed, DeliveryState, Draft, DraftId, Folder, LocalId, MailboxId, MessageDetail,
+    MessageSummary, Oid, OutboxState, RecipientStatus,
+};
+use crate::vault::KeyVault;
+use mm_core::MessageId;
+
+const META_SYNC: &str = "sync_state";
+const META_BACKOFF: &str = "backoff";
+const META_ACKED: &str = "acked_seq";
+const META_ACCOUNT: &str = "account";
+
+/// Most DeliveryReceipts sent in one Release.
+const RELEASE_BATCH: usize = 16;
+
+/// Whether the client can reach its home node, as far as it knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Connectivity {
+    /// No contact tried yet.
+    Unknown,
+    /// The last contact succeeded.
+    Online { since_ms: u64 },
+    /// The last contact failed. The next automatic try is not before
+    /// `next_try_ms`.
+    Offline {
+        since_ms: u64,
+        reason: String,
+        next_try_ms: u64,
+    },
+    /// The user chose to work offline: no contact is tried.
+    WorkingOffline,
+}
+
+impl Connectivity {
+    pub fn is_online(&self) -> bool {
+        matches!(self, Self::Online { .. })
+    }
+}
+
+/// What one sync pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// A contact with the node was tried.
+    pub attempted: bool,
+    /// Outbox variants the node signed for.
+    pub submitted: usize,
+    /// Log entries applied.
+    pub pulled: usize,
+    /// Received messages opened.
+    pub opened: usize,
+    /// Receipts handed to the node.
+    pub receipts_sent: usize,
+    /// More log entries are waiting (the pass stopped at its page limit).
+    pub more: bool,
+    /// Why the pass stopped early, if it did.
+    pub error: Option<String>,
+}
+
+/// One user's mailbox on this device.
+pub struct Client {
+    store: Store,
+    node: Box<dyn HomeNode>,
+    crypto: Box<dyn MailCrypto>,
+    clock: Box<dyn Clock>,
+    rng: Box<dyn Rng>,
+    params: Params,
+    address: String,
+    connectivity: Connectivity,
+    work_offline: bool,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("address", &self.address)
+            .field("connectivity", &self.connectivity)
+            .field("work_offline", &self.work_offline)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parts the client is built from.
+pub struct ClientParts {
+    pub node: Box<dyn HomeNode>,
+    pub crypto: Box<dyn MailCrypto>,
+    pub clock: Box<dyn Clock>,
+    pub rng: Box<dyn Rng>,
+    pub params: Params,
+}
+
+impl std::fmt::Debug for ClientParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientParts")
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
+}
+
+fn join_lines(addrs: &[String]) -> String {
+    addrs.join("\n")
+}
+
+fn split_lines(s: &str) -> Vec<String> {
+    s.lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn snippet(body: &str) -> String {
+    let flat: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(120).collect();
+    if flat.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn bounce_text(reason: u8) -> String {
+    match reason {
+        1 => "it expired before it could be delivered".into(),
+        2 => "no such mailbox on their server".into(),
+        3 => "their server's key had changed".into(),
+        4 => "their identity had changed".into(),
+        5 => "their mailbox key had changed".into(),
+        6 => "their mailbox is full".into(),
+        7 => "it was not collected in time".into(),
+        8 => "their server could not open it".into(),
+        9 => "refused by their server's policy".into(),
+        10 => "rate limited by their server".into(),
+        11 => "too large for their server".into(),
+        12 => "the recipient was revoked".into(),
+        n => format!("returned by a server (reason {n})"),
+    }
+}
+
+/// Node statuses after which repeating the same request cannot succeed.
+/// Anything else (an internal error, an unknown code) is retried with the
+/// usual backoff.
+fn permanent_submit_status(code: u16) -> bool {
+    matches!(
+        code,
+        1 | 2 | 3 | 6 | 7 | 8 | 13 | 16 | 17 | 18 | 19 | 21 | 22
+    )
+}
+
+impl Client {
+    /// Opens the mailbox of `address` in the database at `path`, creating
+    /// it if needed. The database key comes from `vault` (created there on
+    /// first use).
+    pub fn open(
+        path: &Path,
+        address: &str,
+        vault: &dyn KeyVault,
+        mut parts: ClientParts,
+    ) -> Result<Self, ClientError> {
+        let address = normalize_address(address)?;
+        let exists = std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
+        let key = match vault.load(&address)? {
+            Some(key) => key,
+            // A new key would not open the old database: say so rather
+            // than shadow the right key with a wrong one.
+            None if exists => {
+                return Err(ClientError::Vault(crate::vault::VaultError(format!(
+                    "the key for {address}'s mailbox is missing from this computer's key store"
+                ))));
+            }
+            None => vault.load_or_create(&address, parts.rng.as_mut())?,
+        };
+        let store = Store::open(path, &key)?;
+        let stored: Option<String> = store.meta_get(META_ACCOUNT)?;
+        match stored {
+            Some(a) if a != address => {
+                return Err(ClientError::Invalid(format!(
+                    "this database belongs to {a}, not {address}"
+                )));
+            }
+            Some(_) => {}
+            None => Store::meta_set(&store.conn, META_ACCOUNT, &address)?,
+        }
+        Ok(Self {
+            store,
+            node: parts.node,
+            crypto: parts.crypto,
+            clock: parts.clock,
+            rng: parts.rng,
+            params: parts.params,
+            address,
+            connectivity: Connectivity::Unknown,
+            work_offline: false,
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    pub fn connectivity(&self) -> &Connectivity {
+        &self.connectivity
+    }
+
+    /// Stops (or resumes) all contact with the node.
+    pub fn set_work_offline(&mut self, offline: bool) {
+        self.work_offline = offline;
+        self.connectivity = if offline {
+            Connectivity::WorkingOffline
+        } else {
+            Connectivity::Unknown
+        };
+    }
+
+    pub fn work_offline(&self) -> bool {
+        self.work_offline
+    }
+
+    /// The sync cursor, if the client has pulled before.
+    pub fn sync_state(&self) -> Result<Option<SyncState>, ClientError> {
+        self.store.meta_get(META_SYNC)
+    }
+
+    /// The retry state toward the node: consecutive failures and the
+    /// earliest time of the next automatic try.
+    pub fn retry_state(&self) -> Result<Backoff, ClientError> {
+        self.backoff()
+    }
+
+    fn backoff(&self) -> Result<Backoff, ClientError> {
+        Ok(self.store.meta_get(META_BACKOFF)?.unwrap_or_default())
+    }
+
+    // ----- Reading ------------------------------------------------------
+
+    /// Messages in a folder, newest first.
+    pub fn list(&self, folder: Folder) -> Result<Vec<MessageSummary>, ClientError> {
+        let filter = match folder {
+            Folder::Inbox => "m.folder = 'inbox'",
+            Folder::Sent => "m.folder = 'sent' AND m.state = 'sent'",
+            Folder::Outbox => "m.folder = 'sent' AND m.state = 'outgoing'",
+        };
+        let sql = format!(
+            "SELECT m.id FROM messages m WHERE {filter} ORDER BY m.date_ms DESC, m.id DESC"
+        );
+        let ids = self.ids(&sql, [])?;
+        ids.into_iter().map(|id| self.summary(id)).collect()
+    }
+
+    /// Full-text search over every message on this device.
+    pub fn search(&self, query: &str) -> Result<Vec<MessageSummary>, ClientError> {
+        let Some(expr) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let ids = self.ids(
+            "SELECT m.id FROM messages_fts f JOIN messages m ON m.id = f.rowid
+             WHERE messages_fts MATCH ?1
+             ORDER BY bm25(messages_fts), m.date_ms DESC LIMIT 200",
+            [expr],
+        )?;
+        ids.into_iter().map(|id| self.summary(id)).collect()
+    }
+
+    fn ids<P: rusqlite::Params>(&self, sql: &str, p: P) -> Result<Vec<LocalId>, ClientError> {
+        let mut stmt = self.store.conn.prepare(sql)?;
+        let rows = stmt.query_map(p, |r| r.get::<_, i64>(0))?;
+        Ok(rows
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(LocalId)
+            .collect())
+    }
+
+    /// Counts for the folder list: unseen inbox mail, and mail waiting to go.
+    pub fn counts(&self) -> Result<(usize, usize), ClientError> {
+        let unseen: i64 = self.store.conn.query_row(
+            "SELECT count(*) FROM messages WHERE folder = 'inbox' AND seen = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let waiting: i64 = self.store.conn.query_row(
+            "SELECT count(*) FROM messages WHERE folder = 'sent' AND state = 'outgoing'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((
+            usize::try_from(unseen).unwrap_or(0),
+            usize::try_from(waiting).unwrap_or(0),
+        ))
+    }
+
+    fn summary(&self, id: LocalId) -> Result<MessageSummary, ClientError> {
+        let d = self.detail(id)?;
+        let counterpart = match d.folder {
+            Folder::Inbox => d.from.clone(),
+            Folder::Sent | Folder::Outbox => {
+                let mut all = d.to.clone();
+                all.extend(d.cc.iter().cloned());
+                all.join(", ")
+            }
+        };
+        let seen: bool =
+            self.store
+                .conn
+                .query_row("SELECT seen FROM messages WHERE id = ?1", [id.0], |r| {
+                    r.get(0)
+                })?;
+        let delivery = match d.folder {
+            Folder::Inbox => None,
+            _ => Some(least_advanced(&d.recipients)),
+        };
+        Ok(MessageSummary {
+            id: d.id,
+            msg_id: d.msg_id,
+            folder: d.folder,
+            counterpart,
+            subject: d.subject.clone(),
+            snippet: if d.locked_reason.is_some() {
+                String::new()
+            } else {
+                snippet(&d.body)
+            },
+            date_ms: d.date_ms,
+            seen,
+            locked: d.locked_reason.is_some(),
+            signature: d.signature,
+            delivery,
+        })
+    }
+
+    /// One message, for the reader. Does not mark it seen.
+    pub fn message(&self, id: LocalId) -> Result<MessageDetail, ClientError> {
+        self.detail(id)
+    }
+
+    fn detail(&self, id: LocalId) -> Result<MessageDetail, ClientError> {
+        type Row = (
+            Option<Vec<u8>>,
+            String,
+            String,
+            Option<i64>,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            bool,
+            bool,
+            Option<Vec<u8>>,
+            Option<String>,
+        );
+        let row: Option<Row> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT msg_id, folder, state, outbox_id, from_addr, to_addrs, cc_addrs, subject,
+                        body, date_ms, read_requested, read_sent, signature, note
+                 FROM messages WHERE id = ?1",
+                [id.0],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            msg_id,
+            folder,
+            state,
+            outbox_id,
+            from,
+            to,
+            cc,
+            subject,
+            body,
+            date_ms,
+            read_requested,
+            read_sent,
+            signature,
+            note,
+        )) = row
+        else {
+            return Err(ClientError::NotFound);
+        };
+        let msg_id = msg_id.as_deref().map(blob_id).transpose()?;
+        let opened: Option<Vec<u8>> = self.store.conn.query_row(
+            "SELECT opened FROM messages WHERE id = ?1",
+            [id.0],
+            |r| r.get(0),
+        )?;
+        let oid = opened
+            .as_deref()
+            .map(from_cbor::<OpenedMessage>)
+            .transpose()?
+            .map(|m| m.oid);
+        let signature = match signature {
+            Some(bytes) => from_cbor(&bytes)?,
+            None => SignatureState::Unverified("not opened yet".into()),
+        };
+        let (folder, locked_reason, recipients, outbox) = if folder == "inbox" {
+            let locked = match state.as_str() {
+                "open" => None,
+                "new" | "awaiting_release" => Some(note.unwrap_or_else(|| {
+                    "waiting for your server to release this message's key".into()
+                })),
+                "rejected" => Some(format!(
+                    "this device refused the message: {}",
+                    note.unwrap_or_default()
+                )),
+                _ => Some(note.unwrap_or_else(|| "this message cannot be opened".into())),
+            };
+            (Folder::Inbox, locked, Vec::new(), None)
+        } else {
+            let outbox_id = outbox_id.unwrap_or(0);
+            let outbox = self.outbox_state(outbox_id)?;
+            let recipients = self.recipient_statuses(outbox_id, &outbox, &to, &cc)?;
+            let folder = if state == "sent" {
+                Folder::Sent
+            } else {
+                Folder::Outbox
+            };
+            (folder, None, recipients, Some(outbox))
+        };
+        Ok(MessageDetail {
+            id,
+            msg_id,
+            oid,
+            folder,
+            from,
+            to: split_lines(&to),
+            cc: split_lines(&cc),
+            subject,
+            body,
+            date_ms: u64::try_from(date_ms).unwrap_or(0),
+            signature,
+            locked_reason,
+            read_receipt_requested: read_requested,
+            read_receipt_sent: read_sent,
+            recipients,
+            outbox,
+        })
+    }
+
+    fn outbox_state(&self, outbox_id: i64) -> Result<OutboxState, ClientError> {
+        let (state, missing, error): (String, String, Option<String>) = self.store.conn.query_row(
+            "SELECT state, missing, error FROM outbox WHERE id = ?1",
+            [outbox_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(match state.as_str() {
+            "awaiting_keys" => OutboxState::AwaitingKeys {
+                missing: split_lines(&missing),
+            },
+            "sealed" => OutboxState::Sealed,
+            "submitted" => OutboxState::Submitted,
+            _ => OutboxState::Failed(error.unwrap_or_else(|| "unknown error".into())),
+        })
+    }
+
+    fn recipient_statuses(
+        &self,
+        outbox_id: i64,
+        outbox: &OutboxState,
+        to: &str,
+        cc: &str,
+    ) -> Result<Vec<RecipientStatus>, ClientError> {
+        let composed: Composed = {
+            let bytes: Vec<u8> = self.store.conn.query_row(
+                "SELECT composed FROM outbox WHERE id = ?1",
+                [outbox_id],
+                |r| r.get(0),
+            )?;
+            from_cbor(&bytes)?
+        };
+        let _ = (to, cc);
+        let all = composed.all_recipients();
+        if let OutboxState::Failed(why) = outbox {
+            return Ok(all
+                .into_iter()
+                .map(|address| RecipientStatus {
+                    address,
+                    state: DeliveryState::Failed(why.clone()),
+                })
+                .collect());
+        }
+        // Variant by variant: which recipients it went to, and whether the
+        // origin signed for it.
+        let mut stmt = self.store.conn.prepare(
+            "SELECT msg_id, recipients, state, last_error FROM submissions WHERE outbox_id = ?1",
+        )?;
+        let variants = stmt
+            .query_map([outbox_id], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for address in all {
+            let mut state = DeliveryState::Waiting;
+            for (msg_id, recipients, sub_state, last_error) in &variants {
+                let recipients: Vec<(String, MailboxId)> = from_cbor(recipients)?;
+                let Some((_, mailbox)) = recipients.iter().find(|(a, _)| *a == address) else {
+                    continue;
+                };
+                state = if sub_state == "failed" {
+                    DeliveryState::Failed(
+                        last_error
+                            .clone()
+                            .unwrap_or_else(|| "refused by your server".into()),
+                    )
+                } else {
+                    self.state_from_receipts(msg_id, mailbox, sub_state == "submitted")?
+                };
+            }
+            out.push(RecipientStatus { address, state });
+        }
+        Ok(out)
+    }
+
+    fn state_from_receipts(
+        &self,
+        msg_id: &[u8],
+        mailbox: &MailboxId,
+        submitted: bool,
+    ) -> Result<DeliveryState, ClientError> {
+        let mut stmt = self
+            .store
+            .conn
+            .prepare("SELECT kind, code, mailbox, device FROM receipts WHERE msg_id = ?1")?;
+        let rows = stmt
+            .query_map([msg_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mine = |m: &Option<Vec<u8>>| m.as_deref() == Some(&mailbox.0[..]);
+        let mut sent = submitted;
+        let mut accepted = false;
+        let mut read = false;
+        let mut devices: Vec<Vec<u8>> = Vec::new();
+        let mut bounced: Option<String> = None;
+        let mut bounced_all: Option<String> = None;
+        let mut refused: Option<String> = None;
+        let reason = |code: &Option<i64>| u8::try_from(code.unwrap_or(0)).unwrap_or(0);
+        for (kind, code, mb, device) in &rows {
+            match kind.as_str() {
+                "submission" => sent = true,
+                "bounce" if mine(mb) => bounced = Some(bounce_text(reason(code))),
+                // A bounce naming no mailbox is about the whole variant.
+                "bounce" if mb.is_none() => bounced_all = Some(bounce_text(reason(code))),
+                "rejected" if mine(mb) => {
+                    refused = Some(format!(
+                        "their device refused it (reason code {})",
+                        code.unwrap_or(0)
+                    ));
+                }
+                "accept" if mine(mb) => accepted = true,
+                "delivery" if mine(mb) => {
+                    let d = device.clone().unwrap_or_default();
+                    if !devices.contains(&d) {
+                        devices.push(d);
+                    }
+                }
+                "read" if mine(mb) => read = true,
+                _ => {}
+            }
+        }
+        // What a device signed outranks a server's word; a bounce for the
+        // whole variant does not undo a recipient's own accept.
+        Ok(if read {
+            DeliveryState::Read
+        } else if !devices.is_empty() {
+            DeliveryState::Delivered(u32::try_from(devices.len()).unwrap_or(u32::MAX))
+        } else if let Some(why) = refused.or(bounced) {
+            DeliveryState::Failed(why)
+        } else if let Some(why) = bounced_all.filter(|_| !accepted) {
+            DeliveryState::Failed(why)
+        } else if accepted {
+            DeliveryState::Accepted
+        } else if sent {
+            DeliveryState::Sent
+        } else {
+            DeliveryState::Waiting
+        })
+    }
+
+    /// Shows a message: marks it seen and, if the sender asked and this
+    /// device has not yet, signs a read receipt and queues it for the node
+    /// (§11.5). Works offline; the receipt goes out with the next sync.
+    pub fn open_message(&mut self, id: LocalId) -> Result<MessageDetail, ClientError> {
+        let detail = self.detail(id)?;
+        if detail.folder != Folder::Inbox || detail.locked_reason.is_some() {
+            return Ok(detail);
+        }
+        self.store
+            .conn
+            .execute("UPDATE messages SET seen = 1 WHERE id = ?1", [id.0])?;
+        if detail.read_receipt_requested && !detail.read_receipt_sent {
+            let (incoming, opened, delivery): (Vec<u8>, Vec<u8>, Vec<u8>) =
+                self.store.conn.query_row(
+                    "SELECT incoming, opened, delivery_receipt FROM messages WHERE id = ?1",
+                    [id.0],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            let incoming: IncomingMail = from_cbor(&incoming)?;
+            let opened: OpenedMessage = from_cbor(&opened)?;
+            let receipt = self.crypto.read_receipt(
+                &incoming,
+                &opened,
+                &delivery,
+                &mut self.store.counter(),
+            )?;
+            let now = self.clock.now_ms();
+            let tx = self.store.conn.transaction()?;
+            tx.execute(
+                "INSERT INTO send_queue (msg_id, receipt, created_ms) VALUES (?1, ?2, ?3)",
+                params![id_blob(&incoming.msg_id), to_cbor(&receipt), now_i(now)],
+            )?;
+            tx.execute("UPDATE messages SET read_sent = 1 WHERE id = ?1", [id.0])?;
+            tx.commit()?;
+        }
+        self.detail(id)
+    }
+
+    // ----- Drafts -------------------------------------------------------
+
+    /// Saves a draft (new or existing) and returns its id.
+    pub fn save_draft(&mut self, draft: &Draft) -> Result<DraftId, ClientError> {
+        let now = now_i(self.clock.now_ms());
+        let reply = draft.in_reply_to.map(|o| o.0.to_vec());
+        match draft.id {
+            Some(id) => {
+                let n = self.store.conn.execute(
+                    "UPDATE drafts SET to_line = ?2, cc_line = ?3, bcc_line = ?4, subject = ?5,
+                         body = ?6, in_reply_to = ?7, read_receipt = ?8, updated_ms = ?9
+                     WHERE id = ?1",
+                    params![
+                        id.0,
+                        draft.to,
+                        draft.cc,
+                        draft.bcc,
+                        draft.subject,
+                        draft.body,
+                        reply,
+                        draft.read_receipt,
+                        now
+                    ],
+                )?;
+                if n == 0 {
+                    return Err(ClientError::NotFound);
+                }
+                Ok(id)
+            }
+            None => {
+                self.store.conn.execute(
+                    "INSERT INTO drafts (to_line, cc_line, bcc_line, subject, body, in_reply_to,
+                         read_receipt, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        draft.to,
+                        draft.cc,
+                        draft.bcc,
+                        draft.subject,
+                        draft.body,
+                        reply,
+                        draft.read_receipt,
+                        now
+                    ],
+                )?;
+                Ok(DraftId(self.store.conn.last_insert_rowid()))
+            }
+        }
+    }
+
+    /// All drafts, most recently edited first.
+    pub fn drafts(&self) -> Result<Vec<Draft>, ClientError> {
+        let mut stmt = self.store.conn.prepare(
+            "SELECT id, to_line, cc_line, bcc_line, subject, body, in_reply_to, read_receipt,
+                    updated_ms
+             FROM drafts ORDER BY updated_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let reply: Option<Vec<u8>> = r.get(6)?;
+            Ok(Draft {
+                id: Some(DraftId(r.get(0)?)),
+                to: r.get(1)?,
+                cc: r.get(2)?,
+                bcc: r.get(3)?,
+                subject: r.get(4)?,
+                body: r.get(5)?,
+                in_reply_to: reply
+                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                    .map(Oid),
+                read_receipt: r.get(7)?,
+                updated_ms: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_draft(&mut self, id: DraftId) -> Result<(), ClientError> {
+        self.store
+            .conn
+            .execute("DELETE FROM drafts WHERE id = ?1", [id.0])?;
+        Ok(())
+    }
+
+    // ----- Sending ------------------------------------------------------
+
+    /// Checks a draft and turns it into a message to send.
+    pub fn compose(&self, draft: &Draft) -> Result<Composed, ClientError> {
+        let to = parse_address_list(&draft.to)?;
+        let cc = parse_address_list(&draft.cc)?;
+        let bcc = parse_address_list(&draft.bcc)?;
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+            return Err(ClientError::Invalid("add at least one recipient".into()));
+        }
+        if draft.subject.len() > self.params.subject_max_bytes {
+            return Err(ClientError::Invalid(format!(
+                "the subject is too long ({} bytes; the limit is {})",
+                draft.subject.len(),
+                self.params.subject_max_bytes
+            )));
+        }
+        if draft.subject.contains(['\r', '\n']) {
+            return Err(ClientError::Invalid("the subject must be one line".into()));
+        }
+        let size = draft.subject.len() + draft.body.len();
+        if size > self.params.max_message_bytes {
+            return Err(ClientError::Invalid(format!(
+                "the message is too large ({size} bytes; the limit is {})",
+                self.params.max_message_bytes
+            )));
+        }
+        Ok(Composed {
+            from: self.address.clone(),
+            to,
+            cc,
+            bcc,
+            subject: draft.subject.clone(),
+            body: draft.body.clone(),
+            in_reply_to: draft.in_reply_to,
+            read_receipt: draft.read_receipt,
+            created_ms: self.clock.now_ms(),
+        })
+    }
+
+    /// Queues a draft for sending, offline if need be, and deletes the
+    /// draft. If every recipient's keys are known it is sealed at once; it
+    /// goes to the node with the next sync. Returns the message's local id.
+    pub fn send(&mut self, draft: &Draft) -> Result<LocalId, ClientError> {
+        let composed = self.compose(draft)?;
+        let now = now_i(composed.created_ms);
+        let tx = self.store.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO outbox (created_ms, state, composed, missing) VALUES (?1, 'awaiting_keys', ?2, ?3)",
+            params![now, to_cbor(&composed), join_lines(&composed.all_recipients())],
+        )?;
+        let outbox_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO messages (folder, state, outbox_id, from_addr, to_addrs, cc_addrs,
+                 subject, body, date_ms, seen, read_requested, signature)
+             VALUES ('sent', 'outgoing', ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
+            params![
+                outbox_id,
+                composed.from,
+                join_lines(&composed.to),
+                join_lines(&composed.cc),
+                composed.subject,
+                composed.body,
+                now,
+                composed.read_receipt,
+                to_cbor(&SignatureState::Verified),
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        index_message(&tx, id)?;
+        if let Some(draft_id) = draft.id {
+            tx.execute("DELETE FROM drafts WHERE id = ?1", [draft_id.0])?;
+        }
+        tx.commit()?;
+        // The message is queued: a failure to seal now is noted on it and
+        // retried with the next sync, never reported as a failed send.
+        if let Err(e) = self.try_seal(outbox_id) {
+            self.store.conn.execute(
+                "UPDATE outbox SET error = ?2 WHERE id = ?1",
+                params![outbox_id, format!("not sealed yet: {e}")],
+            )?;
+        }
+        Ok(LocalId(id))
+    }
+
+    /// Seals an outbox item if every recipient's keys are held. Returns
+    /// whether it sealed.
+    fn try_seal(&mut self, outbox_id: i64) -> Result<bool, ClientError> {
+        let (state, composed): (String, Vec<u8>) = self.store.conn.query_row(
+            "SELECT state, composed FROM outbox WHERE id = ?1",
+            [outbox_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if state != "awaiting_keys" {
+            return Ok(false);
+        }
+        let composed: Composed = from_cbor(&composed)?;
+        let mut records = Vec::new();
+        let mut missing = Vec::new();
+        for addr in composed.all_recipients() {
+            match self.directory_record(&addr)? {
+                Some(r) => records.push(r),
+                None => missing.push(addr),
+            }
+        }
+        if !missing.is_empty() {
+            self.store.conn.execute(
+                "UPDATE outbox SET missing = ?2 WHERE id = ?1",
+                params![outbox_id, join_lines(&missing)],
+            )?;
+            return Ok(false);
+        }
+        let variants = match self
+            .crypto
+            .seal(&composed, &records, &mut self.store.counter())
+        {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                return Err(ClientError::Crypto(CryptoError(
+                    "sealing produced nothing to send".into(),
+                )));
+            }
+            // Kept waiting, not failed: a local fault (the key store, the
+            // counter) may pass, and the next sync tries again.
+            Err(e) => return Err(ClientError::Crypto(e)),
+        };
+        // The window and the sync pass hold two connections to this
+        // database, and either may seal: claim the item in a write
+        // transaction, so only one seal is ever kept. (The loser wastes a
+        // device counter value, which §18.2 allows.)
+        let tx = self
+            .store
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let claimed = tx.execute(
+            "UPDATE outbox SET state = 'sealed', missing = '', error = NULL
+             WHERE id = ?1 AND state = 'awaiting_keys'",
+            [outbox_id],
+        )?;
+        if claimed == 0 {
+            return Ok(false);
+        }
+        // After status 9 on part of a message, the variants still waiting,
+        // already sent or refused for good keep their recipients: only the
+        // withdrawn ones are sealed again.
+        let covered: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT recipients FROM submissions
+                 WHERE outbox_id = ?1 AND state IN ('sealed', 'submitted', 'failed')",
+            )?;
+            let rows = stmt
+                .query_map([outbox_id], |r| r.get::<_, Vec<u8>>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut covered = Vec::new();
+            for bytes in rows {
+                let recipients: Vec<(String, MailboxId)> = from_cbor(&bytes)?;
+                covered.extend(recipients.into_iter().map(|(a, _)| a));
+            }
+            covered
+        };
+        let variants: Vec<SealedVariant> = variants
+            .into_iter()
+            .filter(|v| v.recipients.iter().any(|(a, _)| !covered.contains(a)))
+            .collect();
+        for v in &variants {
+            tx.execute(
+                "INSERT INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'sealed')",
+                params![
+                    id_blob(&v.msg_id),
+                    outbox_id,
+                    to_cbor(&v.recipients),
+                    v.submission,
+                    to_cbor(&v.blobs)
+                ],
+            )?;
+        }
+        if let Some(first) = variants.first() {
+            tx.execute(
+                "UPDATE messages SET msg_id = COALESCE(msg_id, ?2) WHERE outbox_id = ?1",
+                params![outbox_id, id_blob(&first.msg_id)],
+            )?;
+        } else {
+            settle_outbox(&tx, outbox_id)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn directory_record(&self, address: &str) -> Result<Option<DirectoryRecord>, ClientError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT mailbox, material FROM directory WHERE address = ?1",
+                [address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(mailbox, material)| {
+            let mailbox: [u8; 16] = mailbox
+                .as_slice()
+                .try_into()
+                .map_err(|_| ClientError::Store("bad stored mailbox id".into()))?;
+            Ok(DirectoryRecord {
+                address: address.to_owned(),
+                mailbox: MailboxId(mailbox),
+                material,
+            })
+        })
+        .transpose()
+    }
+
+    /// Stores directory records (from Lookup, or handed in by the app, for
+    /// example from an invite or a contact card).
+    pub fn add_directory_records(
+        &mut self,
+        records: &[DirectoryRecord],
+    ) -> Result<(), ClientError> {
+        let now = now_i(self.clock.now_ms());
+        let tx = self.store.conn.transaction()?;
+        for r in records {
+            let address = normalize_address(&r.address)?;
+            tx.execute(
+                "INSERT INTO directory (address, mailbox, material, fetched_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (address) DO UPDATE SET mailbox = excluded.mailbox,
+                     material = excluded.material, fetched_ms = excluded.fetched_ms",
+                params![address, r.mailbox.0.to_vec(), r.material, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ----- Sync ---------------------------------------------------------
+
+    /// One sync pass, if the retry wait has passed: resolves recipients'
+    /// keys, uploads and submits the outbox, pulls the log, opens new mail
+    /// and hands over queued receipts. Stops at the first sign the link is
+    /// down and schedules the next try with growing, randomised waits.
+    pub fn sync(&mut self) -> Result<SyncReport, ClientError> {
+        if self.work_offline {
+            return Ok(SyncReport::default());
+        }
+        if !self.backoff()?.due(self.clock.now_ms()) {
+            return Ok(SyncReport::default());
+        }
+        self.sync_pass()
+    }
+
+    /// A sync pass now, ignoring the retry wait (the user asked).
+    pub fn sync_now(&mut self) -> Result<SyncReport, ClientError> {
+        if self.work_offline {
+            return Ok(SyncReport::default());
+        }
+        self.sync_pass()
+    }
+
+    fn sync_pass(&mut self) -> Result<SyncReport, ClientError> {
+        let mut report = SyncReport {
+            attempted: true,
+            ..SyncReport::default()
+        };
+        // Work that needs no link first: open mail the node already released
+        // and seal what can be sealed.
+        self.check_new_incoming()?;
+        match self.exchange(&mut report) {
+            Ok(()) => {
+                let mut backoff = self.backoff()?;
+                backoff.record_success();
+                Store::meta_set(&self.store.conn, META_BACKOFF, &backoff)?;
+                if !self.connectivity.is_online() {
+                    self.connectivity = Connectivity::Online {
+                        since_ms: self.clock.now_ms(),
+                    };
+                }
+            }
+            Err(Halt::Node(e)) => {
+                let now = self.clock.now_ms();
+                let retry_after = match &e {
+                    NodeError::RetryAfter { ms, .. } => Some(*ms),
+                    _ => None,
+                };
+                let mut backoff = self.backoff()?;
+                backoff.record_failure(&self.params, self.rng.as_mut(), now, retry_after);
+                Store::meta_set(&self.store.conn, META_BACKOFF, &backoff)?;
+                let since_ms = match &self.connectivity {
+                    Connectivity::Offline { since_ms, .. } if e.is_unreachable() => *since_ms,
+                    _ => now,
+                };
+                self.connectivity = if e.is_unreachable() {
+                    Connectivity::Offline {
+                        since_ms,
+                        reason: e.to_string(),
+                        next_try_ms: backoff.next_attempt_ms,
+                    }
+                } else {
+                    Connectivity::Online { since_ms: now }
+                };
+                report.error = Some(e.to_string());
+            }
+            Err(Halt::Local(e)) => return Err(e),
+        }
+        Ok(report)
+    }
+
+    fn exchange(&mut self, report: &mut SyncReport) -> Result<(), Halt> {
+        self.resolve_keys()?;
+        report.submitted += self.submit_outbox()?;
+        report.more = self.pull(&mut report.pulled)?;
+        self.check_new_incoming()?;
+        report.opened += self.release_pending()?;
+        report.receipts_sent += self.send_receipts()?;
+        self.ack()?;
+        Ok(())
+    }
+
+    /// Looks up recipients whose keys are missing, then seals what it can.
+    fn resolve_keys(&mut self) -> Result<(), Halt> {
+        let waiting = self.outbox_ids("awaiting_keys")?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let mut missing: Vec<String> = Vec::new();
+        for id in &waiting {
+            let composed: Composed = {
+                let bytes: Vec<u8> = self.store.conn.query_row(
+                    "SELECT composed FROM outbox WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                from_cbor(&bytes)?
+            };
+            for addr in composed.all_recipients() {
+                if !missing.contains(&addr) && self.directory_record(&addr)?.is_none() {
+                    missing.push(addr);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            match self.node.lookup(&missing) {
+                Ok(records) => {
+                    let wanted: Vec<DirectoryRecord> = records
+                        .into_iter()
+                        .filter(|r| missing.contains(&r.address))
+                        .collect();
+                    self.add_directory_records(&wanted)?;
+                }
+                Err(e) if halts(&e) => return Err(Halt::Node(e)),
+                // Refused: the items keep waiting with a note, and the rest
+                // of the pass (incoming mail above all) goes on.
+                Err(e) => {
+                    for id in &waiting {
+                        self.store.conn.execute(
+                            "UPDATE outbox SET error = ?2 WHERE id = ?1",
+                            params![id, format!("could not look up recipients: {e}")],
+                        )?;
+                    }
+                }
+            }
+        }
+        for id in waiting {
+            if let Err(e) = self.try_seal(id) {
+                self.store.conn.execute(
+                    "UPDATE outbox SET error = ?2 WHERE id = ?1",
+                    params![id, format!("not sealed yet: {e}")],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn outbox_ids(&self, state: &str) -> Result<Vec<i64>, ClientError> {
+        let mut stmt = self
+            .store
+            .conn
+            .prepare("SELECT id FROM outbox WHERE state = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([state], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Submits every sealed variant that is due, oldest first, byte for
+    /// byte as sealed. Only a sign that the link is down stops the pass; a
+    /// refusal that may pass puts that variant alone on its own growing
+    /// wait, so one stuck message holds up neither the others nor incoming
+    /// mail.
+    fn submit_outbox(&mut self) -> Result<usize, Halt> {
+        let now = now_i(self.clock.now_ms());
+        let pending: Vec<PendingSubmission> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT msg_id, outbox_id, submission, blobs FROM submissions
+                 WHERE state = 'sealed' AND next_ms <= ?1 ORDER BY outbox_id, rowid",
+            )?;
+            stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        let mut done = 0;
+        for (msg_id_bytes, outbox_id, submission, blobs) in pending {
+            let msg_id = blob_id(&msg_id_bytes)?;
+            // The list was read before this loop: a status 9 on a sibling
+            // variant (or the other connection) may have withdrawn this one.
+            let still_sealed = self.store.conn.execute(
+                "UPDATE submissions SET attempts = attempts + 1
+                 WHERE msg_id = ?1 AND state = 'sealed'",
+                [&msg_id_bytes],
+            )?;
+            if still_sealed == 0 {
+                continue;
+            }
+            let blobs: Vec<SealedBlob> = from_cbor(&blobs)?;
+            let result = blobs
+                .iter()
+                .try_for_each(|b| self.node.put_blob(&b.root, &b.data))
+                .and_then(|()| self.node.submit(&submission));
+            match result {
+                Ok(receipt) => match self.crypto.verify_statement(&receipt, None) {
+                    Ok(info) if info.msg_id == msg_id && info.kind == StatementKind::Submission => {
+                        let tx = self.store.conn.transaction()?;
+                        insert_receipt(&tx, &info, &receipt, None)?;
+                        mark_submitted(&tx, &msg_id_bytes, outbox_id, &receipt)?;
+                        tx.commit()?;
+                        done += 1;
+                    }
+                    // A receipt that does not verify proves nothing: keep the
+                    // item sealed and try it again later. If the node did
+                    // file it, its log says so and settles it.
+                    Ok(_) | Err(_) => {
+                        self.defer_submission(&msg_id_bytes, "the server's receipt did not verify")?
+                    }
+                },
+                Err(e) if halts(&e) => {
+                    self.note_submit_error(&msg_id_bytes, &e.to_string())?;
+                    return Err(Halt::Node(e));
+                }
+                Err(NodeError::StaleKeys { records }) => {
+                    self.add_directory_records(&records)?;
+                    self.reseal(outbox_id, &msg_id_bytes)?;
+                    if let Err(e) = self.try_seal(outbox_id) {
+                        self.store.conn.execute(
+                            "UPDATE outbox SET error = ?2 WHERE id = ?1",
+                            params![outbox_id, format!("not sealed yet: {e}")],
+                        )?;
+                    }
+                }
+                // Status 12: the node already holds this submission (§8.5),
+                // say after a lost reply. Stop resending; its receipt comes
+                // through the log.
+                Err(NodeError::Status { code: 12, .. }) => {
+                    let tx = self.store.conn.transaction()?;
+                    mark_submitted(&tx, &msg_id_bytes, outbox_id, &[])?;
+                    tx.commit()?;
+                    done += 1;
+                }
+                Err(NodeError::Status { code, detail }) if permanent_submit_status(code) => {
+                    let why = format!("refused by your server (status {code}): {detail}");
+                    let tx = self.store.conn.transaction()?;
+                    tx.execute(
+                        "UPDATE submissions SET state = 'failed', last_error = ?2 WHERE msg_id = ?1",
+                        params![msg_id_bytes, why],
+                    )?;
+                    // Other variants (Bcc recipients) still go out.
+                    settle_outbox(&tx, outbox_id)?;
+                    tx.commit()?;
+                }
+                Err(e) => self.defer_submission(&msg_id_bytes, &e.to_string())?,
+            }
+        }
+        Ok(done)
+    }
+
+    /// Puts one variant on its own retry wait (§8.7) and notes why.
+    fn defer_submission(&mut self, msg_id: &[u8], why: &str) -> Result<(), ClientError> {
+        let Some(failures): Option<u32> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT failures FROM submissions WHERE msg_id = ?1",
+                [msg_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let mut backoff = Backoff {
+            failures,
+            next_attempt_ms: 0,
+        };
+        backoff.record_failure(&self.params, self.rng.as_mut(), self.clock.now_ms(), None);
+        self.store.conn.execute(
+            "UPDATE submissions SET failures = ?2, next_ms = ?3, last_error = ?4 WHERE msg_id = ?1",
+            params![
+                msg_id,
+                backoff.failures,
+                now_i(backoff.next_attempt_ms),
+                why
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Status 9 (stale key): a recipient's keys changed after sealing.
+    /// The refused variant and the variants never tried are withdrawn and
+    /// the item goes back to waiting for keys, so the next pass seals them
+    /// again to the current keys. A variant tried before keeps its content
+    /// id and is resent byte for byte, since the node may already hold it
+    /// (a lost reply); if its keys changed too, it gets its own status 9.
+    /// Variants that went out are not sent again (see `try_seal`).
+    fn reseal(&mut self, outbox_id: i64, refused: &[u8]) -> Result<(), ClientError> {
+        let tx = self
+            .store
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            // Only the refused variant and variants never sent: one sent
+            // before may already be held by the node (a lost reply, or a
+            // resend answered 12), so it keeps its content id.
+            "DELETE FROM submissions WHERE outbox_id = ?1 AND state = 'sealed'
+                 AND (msg_id = ?2 OR attempts = 0)",
+            params![outbox_id, refused],
+        )?;
+        let gone_out: i64 = tx.query_row(
+            "SELECT count(*) FROM submissions WHERE outbox_id = ?1",
+            [outbox_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE outbox SET state = 'awaiting_keys', error = ?2 WHERE id = ?1",
+            params![outbox_id, "a recipient's keys changed; sealing again"],
+        )?;
+        if gone_out == 0 {
+            tx.execute(
+                "UPDATE messages SET msg_id = NULL WHERE outbox_id = ?1",
+                [outbox_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn note_submit_error(&self, msg_id: &[u8], why: &str) -> Result<(), ClientError> {
+        self.store.conn.execute(
+            "UPDATE submissions SET last_error = ?2 WHERE msg_id = ?1",
+            params![msg_id, why],
+        )?;
+        Ok(())
+    }
+
+    /// Pulls the log from the cursor, a page at a time. Each page and the
+    /// cursor after it commit together, so a cut loses nothing and repeats
+    /// nothing.
+    fn pull(&mut self, applied: &mut usize) -> Result<bool, Halt> {
+        let mut resynced = false;
+        for _ in 0..self.params.pull_pages_per_pass {
+            let state: Option<SyncState> = self.store.meta_get(META_SYNC)?;
+            let request = PullRequest {
+                state,
+                max_bytes: self.params.pull_max_bytes,
+                max_items: self.params.pull_max_items,
+            };
+            let page = match self.node.pull(&request) {
+                Ok(page) => page,
+                Err(NodeError::CursorExpired) if !resynced => {
+                    // §12.2: start again from what the node still holds.
+                    // Every entry applies idempotently, so mail already here
+                    // stays and nothing is doubled.
+                    resynced = true;
+                    Store::meta_delete(&self.store.conn, META_SYNC)?;
+                    Store::meta_delete(&self.store.conn, META_ACKED)?;
+                    continue;
+                }
+                Err(e) => return Err(Halt::Node(e)),
+            };
+            check_page(state.as_ref(), &page.entries, &page.state)?;
+            let tx = self.store.conn.transaction()?;
+            for entry in &page.entries {
+                apply_entry(&tx, self.crypto.as_ref(), page.state.log_epoch, entry)?;
+            }
+            Store::meta_set(&tx, META_SYNC, &page.state)?;
+            tx.commit()?;
+            *applied += page.entries.len();
+            if !page.more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Runs the device checks on newly filed mail and signs a
+    /// DeliveryReceipt for each message that passes (§11.4).
+    fn check_new_incoming(&mut self) -> Result<(), ClientError> {
+        let new: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = self
+                .store
+                .conn
+                .prepare("SELECT id, incoming FROM messages WHERE state = 'new' ORDER BY id")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (id, incoming) in new {
+            let incoming: IncomingMail = from_cbor(&incoming)?;
+            if incoming.k3_required {
+                self.store.conn.execute(
+                    "UPDATE messages SET state = 'unavailable', note = ?2 WHERE id = ?1",
+                    params![
+                        id,
+                        "a certified message is waiting; this version cannot open certified mail yet"
+                    ],
+                )?;
+                continue;
+            }
+            match self
+                .crypto
+                .check_incoming(&incoming, &mut self.store.counter())
+            {
+                Ok(delivery_receipt) => {
+                    self.store.conn.execute(
+                        "UPDATE messages SET state = 'awaiting_release', delivery_receipt = ?2
+                         WHERE id = ?1",
+                        params![id, delivery_receipt],
+                    )?;
+                }
+                Err(IncomingError::Rejected(rejection)) => {
+                    self.reject(id, &incoming.msg_id, &rejection)?
+                }
+                Err(IncomingError::Local(e)) => self.note_local(id, &e)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// A local failure (say, the device counter could not be saved) is not
+    /// the sender's fault: no receipt goes out, and the message keeps its
+    /// state so the next pass tries again.
+    fn note_local(&mut self, id: i64, error: &CryptoError) -> Result<(), ClientError> {
+        self.store.conn.execute(
+            "UPDATE messages SET note = ?2 WHERE id = ?1",
+            params![
+                id,
+                format!("could not be checked on this device yet: {error}")
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn reject(
+        &mut self,
+        id: i64,
+        msg_id: &MessageId,
+        rejection: &crate::crypto::Rejection,
+    ) -> Result<(), ClientError> {
+        let receipt = OutgoingReceipt {
+            msg_id: *msg_id,
+            capsule: None,
+            clear: Some(rejection.receipt.clone()),
+        };
+        let now = now_i(self.clock.now_ms());
+        let tx = self.store.conn.transaction()?;
+        tx.execute(
+            "UPDATE messages SET state = 'rejected', note = ?2, signature = ?3 WHERE id = ?1",
+            params![
+                id,
+                format!("{} (reason code {})", rejection.detail, rejection.code),
+                to_cbor(&SignatureState::Invalid(rejection.detail.clone()))
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO send_queue (msg_id, receipt, created_ms) VALUES (?1, ?2, ?3)",
+            params![id_blob(msg_id), to_cbor(&receipt), now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Hands DeliveryReceipts to the node, opens what it releases.
+    fn release_pending(&mut self) -> Result<usize, Halt> {
+        let pending: Vec<ReleasePending> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT id, incoming, delivery_receipt FROM messages
+                 WHERE state = 'awaiting_release' ORDER BY id",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        let mut opened = 0;
+        for batch in pending.chunks(RELEASE_BATCH) {
+            let receipts: Vec<Vec<u8>> = batch.iter().map(|(_, _, dr)| dr.clone()).collect();
+            let outcomes = self.node.release(&receipts)?;
+            for (id, incoming, delivery) in batch {
+                let incoming: IncomingMail = from_cbor(incoming)?;
+                let Some(outcome) = outcomes.iter().find(|o| o.msg_id == incoming.msg_id) else {
+                    continue;
+                };
+                match &outcome.result {
+                    Ok(grant) => {
+                        match self.crypto.open_incoming(
+                            &incoming,
+                            grant,
+                            delivery,
+                            &mut self.store.counter(),
+                        ) {
+                            Ok(message) => {
+                                let tx = self.store.conn.transaction()?;
+                                store_opened(&tx, *id, &message)?;
+                                tx.commit()?;
+                                opened += 1;
+                            }
+                            Err(IncomingError::Rejected(rejection)) => {
+                                self.reject(*id, &incoming.msg_id, &rejection)?
+                            }
+                            Err(IncomingError::Local(e)) => self.note_local(*id, &e)?,
+                        }
+                    }
+                    Err(code) => {
+                        let permanent = matches!(code, 5 | 6 | 17 | 18 | 21);
+                        let note = format!("your server could not release its key (status {code})");
+                        self.store.conn.execute(
+                            "UPDATE messages SET note = ?2,
+                                 state = CASE WHEN ?3 THEN 'unavailable' ELSE state END
+                             WHERE id = ?1",
+                            params![id, note, permanent],
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(opened)
+    }
+
+    /// Hands queued receipts to the node (SendReceipt, op 26).
+    fn send_receipts(&mut self) -> Result<usize, Halt> {
+        let queued: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = self
+                .store
+                .conn
+                .prepare("SELECT id, receipt FROM send_queue ORDER BY id")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        let mut sent = 0;
+        for (id, receipt) in queued {
+            let receipt: OutgoingReceipt = from_cbor(&receipt)?;
+            match self.node.send_receipt(&receipt) {
+                // Status 12: the node already holds it.
+                Ok(_) | Err(NodeError::Status { code: 12, .. }) => {
+                    self.store
+                        .conn
+                        .execute("DELETE FROM send_queue WHERE id = ?1", [id])?;
+                    sent += 1;
+                }
+                Err(NodeError::Status { code, detail }) if permanent_submit_status(code) => {
+                    // A refusal that will not change on retry: keep a note
+                    // for diagnosis, give it three tries, then drop it.
+                    self.store.conn.execute(
+                        "UPDATE send_queue SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
+                        params![id, format!("status {code}: {detail}")],
+                    )?;
+                    self.store.conn.execute(
+                        "DELETE FROM send_queue WHERE id = ?1 AND attempts >= 3",
+                        [id],
+                    )?;
+                }
+                Err(e) if halts(&e) => return Err(Halt::Node(e)),
+                // Kept for the next pass.
+                Err(e) => {
+                    self.store.conn.execute(
+                        "UPDATE send_queue SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
+                        params![id, e.to_string()],
+                    )?;
+                }
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Tells the node how far this device has applied the log (§12.2).
+    fn ack(&mut self) -> Result<(), Halt> {
+        let Some(state) = self.store.meta_get::<SyncState>(META_SYNC)? else {
+            return Ok(());
+        };
+        let acked: u64 = self.store.meta_get(META_ACKED)?.unwrap_or(0);
+        if state.seq <= acked {
+            return Ok(());
+        }
+        let ack = self
+            .crypto
+            .device_ack(state.seq, &mut self.store.counter())
+            .map_err(ClientError::from)?;
+        self.node.ack(&ack)?;
+        Store::meta_set(&self.store.conn, META_ACKED, &state.seq)?;
+        Ok(())
+    }
+}
+
+/// A sealed variant to submit: msg_id, outbox id, submission, blobs.
+type PendingSubmission = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
+
+/// Mail waiting for its key: local id, entry, this device's DeliveryReceipt.
+type ReleasePending = (i64, Vec<u8>, Vec<u8>);
+
+/// Errors that end a sync pass: the link is down or the node asked for a
+/// pause. Any other refusal is about one item, which waits on its own.
+fn halts(e: &NodeError) -> bool {
+    matches!(e, NodeError::Unreachable(_) | NodeError::RetryAfter { .. })
+}
+
+/// Why a sync pass stopped.
+enum Halt {
+    Node(NodeError),
+    Local(ClientError),
+}
+
+impl From<NodeError> for Halt {
+    fn from(e: NodeError) -> Self {
+        Self::Node(e)
+    }
+}
+
+impl From<ClientError> for Halt {
+    fn from(e: ClientError) -> Self {
+        Self::Local(e)
+    }
+}
+
+impl From<rusqlite::Error> for Halt {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Local(e.into())
+    }
+}
+
+fn now_i(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn rank(state: &DeliveryState) -> u8 {
+    match state {
+        DeliveryState::Failed(_) => 0,
+        DeliveryState::Waiting => 1,
+        DeliveryState::Sent => 2,
+        DeliveryState::Accepted => 3,
+        DeliveryState::Delivered(_) => 4,
+        DeliveryState::Read => 5,
+    }
+}
+
+fn least_advanced(recipients: &[RecipientStatus]) -> DeliveryState {
+    recipients
+        .iter()
+        .map(|r| r.state.clone())
+        .min_by_key(rank)
+        .unwrap_or(DeliveryState::Waiting)
+}
+
+/// A page must continue the log exactly where the cursor stands.
+fn check_page(
+    state: Option<&SyncState>,
+    entries: &[LogEntry],
+    after: &SyncState,
+) -> Result<(), Halt> {
+    let gap = |detail: &str| {
+        Halt::Node(NodeError::Status {
+            code: 8,
+            detail: format!("the server's log page is inconsistent: {detail}"),
+        })
+    };
+    let mut expected = match state {
+        Some(s) if s.log_epoch == after.log_epoch => s.seq + 1,
+        Some(_) => return Err(gap("the log epoch changed without a resync")),
+        None => entries.first().map_or(after.seq + 1, |e| e.seq),
+    };
+    for entry in entries {
+        if entry.seq != expected {
+            return Err(gap("missing or repeated entries"));
+        }
+        expected += 1;
+    }
+    if after.seq + 1 != expected {
+        return Err(gap("the cursor does not match the entries"));
+    }
+    Ok(())
+}
+
+fn index_message(tx: &Transaction<'_>, id: i64) -> Result<(), ClientError> {
+    tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", [id])?;
+    tx.execute(
+        "INSERT INTO messages_fts (rowid, subject, body, people)
+         SELECT id, subject, body,
+                from_addr || ' ' || replace(to_addrs, char(10), ' ') || ' ' || replace(cc_addrs, char(10), ' ')
+         FROM messages WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+fn store_opened(tx: &Transaction<'_>, id: i64, m: &OpenedMessage) -> Result<(), ClientError> {
+    tx.execute(
+        "UPDATE messages SET state = 'open', note = NULL, from_addr = ?2, to_addrs = ?3,
+             cc_addrs = ?4, subject = ?5, body = ?6, date_ms = ?7, read_requested = ?8,
+             signature = ?9, opened = ?10, uid = ?11
+         WHERE id = ?1",
+        params![
+            id,
+            m.from,
+            join_lines(&m.to),
+            join_lines(&m.cc),
+            m.subject,
+            m.body,
+            now_i(m.date_ms),
+            m.read_receipt_requested,
+            to_cbor(&m.signature),
+            to_cbor(m),
+            m.uid.to_vec(),
+        ],
+    )?;
+    index_message(tx, id)
+}
+
+fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
+    match kind {
+        StatementKind::Submission => ("submission", None),
+        StatementKind::Accept => ("accept", None),
+        StatementKind::Delivery => ("delivery", None),
+        StatementKind::Release => ("release", None),
+        StatementKind::Read => ("read", None),
+        StatementKind::Rejected { code } => ("rejected", Some(i64::from(*code))),
+        StatementKind::Declined => ("declined", None),
+        StatementKind::Bounce { reason } => ("bounce", Some(i64::from(*reason))),
+    }
+}
+
+fn insert_receipt(
+    tx: &Transaction<'_>,
+    info: &StatementInfo,
+    statement: &[u8],
+    stamp: Option<&[u8]>,
+) -> Result<(), ClientError> {
+    let (kind, code) = statement_kind_tag(&info.kind);
+    tx.execute(
+        "INSERT OR IGNORE INTO receipts (oid, msg_id, kind, code, mailbox, device, at_ms, statement,
+             stamp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            info.oid.0.to_vec(),
+            id_blob(&info.msg_id),
+            kind,
+            code,
+            info.mailbox.map(|m| m.0.to_vec()),
+            info.device.map(|d| d.to_vec()),
+            now_i(info.at_ms),
+            statement,
+            stamp,
+        ],
+    )?;
+    Ok(())
+}
+
+fn mark_submitted(
+    tx: &Transaction<'_>,
+    msg_id: &[u8],
+    outbox_id: i64,
+    receipt: &[u8],
+) -> Result<(), ClientError> {
+    tx.execute(
+        "UPDATE submissions SET state = 'submitted', receipt = ?2, last_error = NULL
+         WHERE msg_id = ?1 AND state IN ('sealed', 'failed')",
+        params![msg_id, receipt],
+    )?;
+    settle_outbox(tx, outbox_id)
+}
+
+/// Sets an outbox item's state from its variants: still sealed while any
+/// variant waits; submitted once none waits and the node took at least one
+/// (a variant refused for good shows as failed for its recipients); failed
+/// only if every variant was refused.
+fn settle_outbox(tx: &Transaction<'_>, outbox_id: i64) -> Result<(), ClientError> {
+    let (sealed, submitted): (i64, i64) = tx.query_row(
+        "SELECT count(*) FILTER (WHERE state = 'sealed'),
+                count(*) FILTER (WHERE state = 'submitted')
+         FROM submissions WHERE outbox_id = ?1",
+        [outbox_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if sealed > 0 {
+        return Ok(());
+    }
+    if submitted > 0 {
+        tx.execute(
+            "UPDATE outbox SET state = 'submitted', error = NULL WHERE id = ?1",
+            [outbox_id],
+        )?;
+        tx.execute(
+            "UPDATE messages SET state = 'sent' WHERE outbox_id = ?1",
+            [outbox_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE outbox SET state = 'failed',
+                 error = (SELECT last_error FROM submissions
+                          WHERE outbox_id = ?1 AND state = 'failed' LIMIT 1)
+             WHERE id = ?1",
+            [outbox_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies one log entry inside the page's transaction. Every entry is
+/// idempotent: applying the same entry twice changes nothing.
+fn apply_entry(
+    tx: &Transaction<'_>,
+    crypto: &dyn MailCrypto,
+    epoch: [u8; 8],
+    entry: &LogEntry,
+) -> Result<(), ClientError> {
+    let seq = i64::try_from(entry.seq).unwrap_or(i64::MAX);
+    let at = (epoch, seq);
+    match &entry.body {
+        EntryBody::IncomingMail(mail) => {
+            tx.execute(
+                "INSERT OR IGNORE INTO messages (msg_id, folder, state, filed_seq, date_ms, incoming)
+                 VALUES (?1, 'inbox', 'new', ?2, ?3, ?4)",
+                params![id_blob(&mail.msg_id), seq, now_i(entry.filed_hlc >> 16), to_cbor(mail)],
+            )?;
+        }
+        EntryBody::Statement { statement, stamp } => {
+            match crypto.verify_statement(statement, stamp.as_deref()) {
+                Ok(info) => {
+                    insert_receipt(tx, &info, statement, stamp.as_deref())?;
+                    if info.kind == StatementKind::Submission {
+                        // The node filed our submission even if its reply
+                        // was lost: stop resending.
+                        let row: Option<i64> = tx
+                            .query_row(
+                                "SELECT outbox_id FROM submissions WHERE msg_id = ?1",
+                                [id_blob(&info.msg_id)],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(outbox_id) = row {
+                            mark_submitted(tx, &id_blob(&info.msg_id), outbox_id, statement)?;
+                        }
+                    }
+                }
+                Err(e) => keep_raw(tx, at, 2, statement, &format!("did not verify: {e}"))?,
+            }
+        }
+        EntryBody::ReadCapsule {
+            msg_id,
+            capsule,
+            stamp,
+        } => match crypto.open_capsule(msg_id, capsule, stamp) {
+            Ok(info) => insert_receipt(tx, &info, capsule, Some(stamp))?,
+            Err(e) => keep_raw(tx, at, 3, capsule, &format!("did not open: {e}"))?,
+        },
+        EntryBody::SentCopy(copy) => apply_sent_copy(tx, crypto, at, copy)?,
+        EntryBody::SyncOp(op) => keep_raw(tx, at, 5, op, "sync operations are not applied yet")?,
+        EntryBody::Other { kind, body } => keep_raw(
+            tx,
+            at,
+            i64::from(*kind),
+            body,
+            "not processed by this version",
+        )?,
+    }
+    Ok(())
+}
+
+fn apply_sent_copy(
+    tx: &Transaction<'_>,
+    crypto: &dyn MailCrypto,
+    at: ([u8; 8], i64),
+    copy: &SentCopy,
+) -> Result<(), ClientError> {
+    let id = id_blob(&copy.msg_id);
+    // This device's own submission, or a copy already applied.
+    let known: i64 = tx.query_row(
+        "SELECT (SELECT count(*) FROM messages WHERE msg_id = ?1 AND folder = 'sent')
+              + (SELECT count(*) FROM submissions WHERE msg_id = ?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    if known > 0 {
+        return Ok(());
+    }
+    // Sent from another of the user's devices.
+    let m = match crypto.open_sent_copy(copy) {
+        Ok(m) => m,
+        Err(e) => return keep_raw(tx, at, 6, &copy.entry, &format!("did not open: {e}")),
+    };
+    // A Bcc variant names its Bcc recipient; the main variant names the
+    // others (§11.3).
+    let recipients: Vec<(String, MailboxId)> = m
+        .mailboxes
+        .iter()
+        .filter(|(a, _)| {
+            if m.bcc.is_empty() {
+                m.to.contains(a) || m.cc.contains(a)
+            } else {
+                m.bcc.contains(a)
+            }
+        })
+        .cloned()
+        .collect();
+    // Variants of one message share its uid: they become one sent message.
+    let existing: Option<(i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT m.outbox_id, o.composed FROM messages m JOIN outbox o ON o.id = m.outbox_id
+             WHERE m.uid = ?1 AND m.folder = 'sent'",
+            [m.uid.to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let outbox_id = match existing {
+        Some((outbox_id, composed)) => {
+            let mut composed: Composed = from_cbor(&composed)?;
+            for a in &m.bcc {
+                if !composed.bcc.contains(a) {
+                    composed.bcc.push(a.clone());
+                }
+            }
+            tx.execute(
+                "UPDATE outbox SET composed = ?2 WHERE id = ?1",
+                params![outbox_id, to_cbor(&composed)],
+            )?;
+            outbox_id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO outbox (created_ms, state, composed) VALUES (?1, 'submitted', ?2)",
+                params![
+                    now_i(m.date_ms),
+                    to_cbor(&Composed {
+                        from: m.from.clone(),
+                        to: m.to.clone(),
+                        cc: m.cc.clone(),
+                        bcc: m.bcc.clone(),
+                        subject: m.subject.clone(),
+                        body: m.body.clone(),
+                        in_reply_to: m.in_reply_to,
+                        read_receipt: m.read_receipt_requested,
+                        created_ms: m.date_ms,
+                    })
+                ],
+            )?;
+            let outbox_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO messages (msg_id, uid, folder, state, outbox_id, filed_seq, from_addr,
+                     to_addrs, cc_addrs, subject, body, date_ms, seen, read_requested, signature,
+                     opened)
+                 VALUES (?1, ?2, 'sent', 'sent', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13)",
+                params![
+                    id,
+                    m.uid.to_vec(),
+                    outbox_id,
+                    at.1,
+                    m.from,
+                    join_lines(&m.to),
+                    join_lines(&m.cc),
+                    m.subject,
+                    m.body,
+                    now_i(m.date_ms),
+                    m.read_receipt_requested,
+                    to_cbor(&m.signature),
+                    to_cbor(&m),
+                ],
+            )?;
+            index_message(tx, tx.last_insert_rowid())?;
+            outbox_id
+        }
+    };
+    // The node filed it, so it was submitted; receipts attach by msg_id.
+    tx.execute(
+        "INSERT OR IGNORE INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state)
+         VALUES (?1, ?2, ?3, x'', ?4, 'submitted')",
+        params![id, outbox_id, to_cbor(&recipients), to_cbor(&Vec::<SealedBlob>::new())],
+    )?;
+    Ok(())
+}
+
+fn keep_raw(
+    tx: &Transaction<'_>,
+    (epoch, seq): ([u8; 8], i64),
+    kind: i64,
+    body: &[u8],
+    note: &str,
+) -> Result<(), ClientError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO raw_entries (log_epoch, seq, kind, body, note)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![epoch.to_vec(), seq, kind, body, note],
+    )?;
+    Ok(())
+}

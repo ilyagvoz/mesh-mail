@@ -14,7 +14,13 @@ path = "src/main.rs"
 [dependencies]
 iced.workspace = true
 mm-client.workspace = true
-mm-core.workspace = true
+# The OS keychain holds the local database key (design §18.2): Keychain on
+# macOS, Credential Manager on Windows, the Secret Service on Linux (pure
+# Rust D-Bus, so no system libraries are needed to build).
+keyring = "4.2"
+
+[dev-dependencies]
+iced_test = "0.14"
 
 [lints]
 workspace = true
