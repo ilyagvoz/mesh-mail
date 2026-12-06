@@ -97,12 +97,13 @@ impl DeviceSecrets {
             issued_ms << 16,
             DeviceCert {
                 device_pk: self.device.public_key().to_bytes(),
-                kem_pk: self.device_kem.public_key().0,
+                kem_pk: self.device_kem.public_key().0.to_vec(),
                 name: self.device_name.clone(),
                 primary: self.primary,
                 not_before: issued_ms.saturating_sub(DAY_MS),
                 not_after: issued_ms + 3650 * DAY_MS,
                 mailbox: self.mailbox,
+                suite: 1,
             },
         );
         let mek = self.current_mek();
@@ -142,7 +143,8 @@ impl std::fmt::Debug for CoreCrypto {
 /// (signed by an allied node); a user it knows must match its record.
 struct SenderDirectory {
     inner: StaticDirectory,
-    known: BTreeSet<MailboxId>,
+    /// (home node, mailbox): mailbox ids are unique only per node.
+    known: BTreeSet<(NodeId, MailboxId)>,
 }
 
 impl Directory for SenderDirectory {
@@ -150,8 +152,12 @@ impl Directory for SenderDirectory {
         self.inner.allied_node_key(node, hlc)
     }
 
-    fn uik_current(&self, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
-        !self.known.contains(mailbox) || self.inner.uik_current(mailbox, uik, hlc)
+    fn uik_current(&self, home: &NodeId, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
+        !self.known.contains(&(*home, *mailbox)) || self.inner.uik_current(home, mailbox, uik, hlc)
+    }
+
+    fn node_name_valid(&self, node: &NodeId, name: &str, at_ms: u64) -> bool {
+        self.inner.node_name_valid(node, name, at_ms)
     }
 
     fn revoked_before(&self, kid: &Kid, hlc: u64) -> bool {
@@ -200,9 +206,14 @@ impl CoreCrypto {
 
     fn sender_directory(&self) -> SenderDirectory {
         let mut inner = self.dir.crypto_directory();
-        inner.set_uik(self.s.mailbox, self.s.uik.kid(), 0, u64::MAX);
-        let mut known: BTreeSet<MailboxId> = self.dir.records().iter().map(|r| r.mailbox).collect();
-        known.insert(self.s.mailbox);
+        inner.set_uik(self.s.home, self.s.mailbox, self.s.uik.kid(), 0, u64::MAX);
+        let mut known: BTreeSet<(NodeId, MailboxId)> = self
+            .dir
+            .records()
+            .iter()
+            .map(|r| (r.home, r.mailbox))
+            .collect();
+        known.insert((self.s.home, self.s.mailbox));
         SenderDirectory { inner, known }
     }
 
@@ -233,11 +244,11 @@ impl CoreCrypto {
         msg_id: MessageId,
         entry: &IncomingMail,
         delivery: Option<Oid>,
-        message: Option<Oid>,
         code: RejectCode,
+        releases: Vec<SignedObject>,
         counter: &mut dyn DeviceCounter,
     ) -> IncomingError {
-        let made = receipt::rejection(msg_id, entry.accept.oid(), delivery, message, code)
+        let made = receipt::rejection(msg_id, entry.accept.oid(), delivery, None, code, releases)
             .map_err(err)
             .and_then(|r| self.sign_device(r, counter));
         match made {
@@ -396,7 +407,6 @@ impl MailCrypto for CoreCrypto {
         let mek = self.s.current_mek();
         let own_mb = OwnMailbox {
             mailbox: self.s.mailbox,
-            mek_epoch: mek.epoch,
             mek: mek.public(),
         };
         let mut out = Vec::new();
@@ -433,7 +443,6 @@ impl MailCrypto for CoreCrypto {
                     mailbox: r.mailbox,
                     uik: r.uik.kid(),
                     home: r.home,
-                    mek_epoch: r.mek_epoch,
                     mek: r.mek,
                 });
                 if !dests.iter().any(|d| d.node == r.home) {
@@ -456,7 +465,8 @@ impl MailCrypto for CoreCrypto {
                 self.limits(),
             )
             .map_err(err)?;
-            let submit = self.sign_device(seal::submit_for(&sealed, &[], 1, ttl), counter)?;
+            let submit = seal::submit_for(&sealed, &[], 1, ttl, self.limits()).map_err(err)?;
+            let submit = self.sign_device(submit, counter)?;
             let submission =
                 seal::submission(submit, &sealed, vec![], 1, ttl, self.limits()).map_err(err)?;
             out.push(SealedVariant {
@@ -479,13 +489,12 @@ impl MailCrypto for CoreCrypto {
     ) -> Result<Vec<u8>, IncomingError> {
         let entry = self.entry(mail)?;
         let ctx = self.ctx()?;
-        let mek = self.s.mek(entry.mek_epoch).map(|m| &m.secret);
-        match open::check_entry(&ctx, &entry, mek) {
+        match open::check_entry(&ctx, &entry, &self.s.meks) {
             Ok(accepted) => {
                 let d = open::delivery_receipt(&accepted, OsRng.bytes());
                 Ok(self.sign_device(d, counter)?.to_bytes())
             }
-            Err(code) => Err(self.reject(mail.msg_id, &entry, None, None, code, counter)),
+            Err(code) => Err(self.reject(mail.msg_id, &entry, None, code, vec![], counter)),
         }
     }
 
@@ -498,8 +507,7 @@ impl MailCrypto for CoreCrypto {
     ) -> Result<OpenedMessage, IncomingError> {
         let entry = self.entry(mail)?;
         let ctx = self.ctx()?;
-        let mek = self.s.mek(entry.mek_epoch).map(|m| &m.secret);
-        let accepted = open::check_entry(&ctx, &entry, mek)
+        let accepted = open::check_entry(&ctx, &entry, &self.s.meks)
             .map_err(|c| err(format!("the entry no longer checks (code {})", c as u8)))?;
         let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
         let delivery = sig::verify::<DeliveryReceipt>(
@@ -518,24 +526,34 @@ impl MailCrypto for CoreCrypto {
                 mail.msg_id,
                 &entry,
                 Some(d_oid),
-                None,
                 RejectCode::GrantMismatch,
+                vec![],
                 counter,
             ));
         };
+        let releases = vec![g.release.clone()];
         let k2 = open::check_grant(
             &ctx,
-            &self.s.device_kem,
+            std::slice::from_ref(&self.s.device_kem),
             &entry,
             &delivery,
             d_oid,
             Which::K2,
             &g,
         )
-        .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), None, c, counter))?;
+        .map_err(|c| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                releases.clone(),
+                counter,
+            )
+        })?;
         let dir = self.sender_directory();
         let opened = open::open_mail(&ctx, &entry, &accepted, &k2, None, &dir)
-            .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), None, c, counter))?;
+            .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),
@@ -547,10 +565,8 @@ impl MailCrypto for CoreCrypto {
         let v =
             mm_core::cbor::decode(&copy.entry, self.limits().max_envelope_bytes).map_err(err)?;
         let sc = SentCopy::from_value(&v, self.limits()).map_err(err)?;
-        let mek = self
-            .s
-            .mek(sc.mek_epoch)
-            .ok_or_else(|| err("the mailbox key of that epoch is not held"))?;
+        let mek = mm_crypto::keys::find_mek(&self.s.meks, &sc.mek)
+            .ok_or_else(|| err("the mailbox key that sealed it is not held"))?;
         let secrets = seal::open_self_copy(
             &mek.secret,
             &self.mesh(),

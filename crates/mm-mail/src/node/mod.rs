@@ -15,7 +15,7 @@
 
 pub mod store;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
@@ -25,12 +25,13 @@ use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{Body, ObjectType, Seq, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::{
-    AcceptReceipt, Bounce, DeliveryReceipt, DeviceCert, Envelope, Grant, IncomingMail, KeyBundle,
-    NodeKeys, ReceiptEnvelope, ReceiptItem, ReceiptItemKind, SentCopy, Stamp, StampKind,
-    Submission, SubmissionDests, SubmissionReceipt, Submit, UserCert, UserCertKind, Which,
+    AcceptReceipt, BlobRef, Bounce, DeliveryReceipt, DeviceCert, Envelope, Grant, IncomingMail,
+    KeyBundle, NodeKeys, ReceiptEnvelope, ReceiptItem, ReceiptItemKind, SentCopy, Stamp, StampKind,
+    Submission, SubmissionDest, SubmissionDests, SubmissionReceipt, Submit, UserCert, UserCertKind,
+    Which,
 };
 use mm_crypto::sig::{self, PublicKey, Signer, SigningKey};
-use mm_crypto::{KemSecretKey, node as cnode, receipt as creceipt};
+use mm_crypto::{KemPublicKey, KemSecretKey, node as cnode, receipt as creceipt};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, Request, Response, Session};
 use mm_node::item::{ItemError, ItemId, ItemKind, ItemMeta};
@@ -180,6 +181,9 @@ pub struct MailCore {
     sessions: Mutex<Vec<Session>>,
     /// This node's signed NodeKeys (its release key).
     node_keys: Vec<u8>,
+    /// Each node's newest release key seen in a checked record (and this
+    /// node's own), for sealing ReceiptEnvelopes to it (§11.7).
+    release_keys: RwLock<HashMap<NodeId, (u64, KemPublicKey)>>,
     stats: Mutex<MailStats>,
 }
 
@@ -256,6 +260,16 @@ impl MailCore {
             .into_iter()
             .map(|k| k.0)
             .collect();
+        let mut release_keys = HashMap::new();
+        release_keys.insert(me.id(), (me.release_epoch, me.release.public_key()));
+        // Stored records were checked when they came in.
+        for (_, _, material) in store.remotes().map_err(|e| e.to_string())? {
+            if let Ok(m) = Material::decode(&material)
+                && let Some((node, epoch, pk)) = release_key_of(&m.node_keys, &limits)
+            {
+                keep_newest(&mut release_keys, node, epoch, pk);
+            }
+        }
         Ok(Arc::new(Self {
             me,
             limits,
@@ -269,6 +283,7 @@ impl MailCore {
             devices: RwLock::new(devices),
             sessions: Mutex::new(Vec::new()),
             node_keys,
+            release_keys: RwLock::new(release_keys),
             stats: Mutex::new(MailStats::default()),
         }))
     }
@@ -441,8 +456,16 @@ impl MailCore {
         sig::verify::<KeyBundle>(&kb, &uik, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
         let nk = SignedObject::decode(&m.node_keys, &self.limits).map_err(|e| e.to_string())?;
-        sig::verify::<NodeKeys>(&nk, &node_key, &self.me.mesh, &self.limits)
+        let nk = sig::verify::<NodeKeys>(&nk, &node_key, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
+        if let Ok(pk) = KemPublicKey::from_slice(&nk.body().release_pk) {
+            keep_newest(
+                &mut self.release_keys.write().unwrap_or_else(|e| e.into_inner()),
+                signer,
+                nk.body().epoch,
+                pk,
+            );
+        }
         Ok(())
     }
 
@@ -542,52 +565,36 @@ impl MailCore {
             sig::verify::<Submit>(&submission.submit, &device_pk, &self.me.mesh, &self.limits)
                 .map_err(|e| Refuse(status::INVALID_SIGNATURE, format!("Submit: {e}")))?;
         let s = submit.body();
-        cnode::check_msg_id(
-            &submission.body_salt,
-            &submission.key_commit,
-            &submission.sealed_body,
-            &s.msg_id,
-        )
-        .map_err(invalid)?;
         let SubmissionDests::Inline(dests) = &submission.dests else {
             return Err(Refuse(
                 status::TOO_LARGE,
                 "chunked destination lists".into(),
             ));
         };
-        let mut named: Vec<NodeId> = dests.iter().map(|d| d.node).collect();
-        named.dedup();
-        if named != s.dests {
-            return Err(invalid("Submit dests do not match the sealed lists"));
-        }
-        if submission.ttl != s.ttl || submission.prio != s.prio {
-            return Err(invalid("ttl or prio differ from the Submit"));
-        }
+        // Origin checks 2 and 3 (§11.3): lists, sizes, msg_id, the
+        // Submit's fields and every list's wrap commitment.
+        cnode::check_submission(&submission, s, dests, &self.limits).map_err(invalid)?;
         for d in dests {
             if d.node != self.me.id() && self.trust.node_key(&d.node).is_none() {
                 return Err(Refuse(status::NOT_ALLIED, "destination not allied".into()));
             }
         }
+        // The device rebuilds these bodies from its sent copy (§11.3
+        // "Rebuilding the Envelopes"): every Envelope at one hlc, the
+        // SubmissionReceipt's envelope_hlc.
         let hlc = self.tick();
-        let mut envelopes = Vec::with_capacity(dests.len());
-        for d in dests {
-            envelopes.push(self.sign(
-                hlc,
-                Envelope {
-                    msg_id: s.msg_id,
-                    dest: d.node,
-                    ttl: submission.ttl,
-                    prio: submission.prio,
-                    body_salt: submission.body_salt,
-                    key_commit: submission.key_commit,
-                    body: submission.sealed_body.clone(),
-                    release_epoch: d.release_epoch,
-                    suite: d.suite,
-                    rcpts_sealed: d.rcpts_sealed.clone(),
-                    attachments: submission.attachments.clone(),
-                },
-            )?);
-        }
+        let envelopes = cnode::envelopes(
+            s,
+            &submission.body_salt,
+            &submission.key_commit,
+            &submission.sealed_body,
+            dests,
+            &submission.attachments,
+        )
+        .into_iter()
+        .map(|e| self.sign(hlc, e))
+        .collect::<Result<Vec<_>, _>>()?;
+        let dests_blob = self.put_dests(dests)?;
         let receipt = self.sign(
             hlc,
             SubmissionReceipt {
@@ -596,6 +603,7 @@ impl MailCore {
                 eids: envelopes.iter().map(SignedObject::oid).collect(),
                 sender_mailbox: dev.mailbox,
                 device: *device,
+                envelope_hlc: hlc,
             },
         )?;
         let sent_copy = SentCopy {
@@ -603,10 +611,11 @@ impl MailCore {
             body_salt: submission.body_salt,
             key_commit: submission.key_commit,
             sealed_body: submission.sealed_body.clone(),
-            mek_epoch: submission.self_copy.mek_epoch,
+            mek: submission.self_copy.mek,
             sealed: submission.self_copy.sealed.clone(),
             attachments: submission.attachments.clone(),
             submission_receipt: receipt.oid(),
+            dests: dests_blob,
         };
         let env_bytes: Vec<Vec<u8>> = envelopes.iter().map(SignedObject::to_bytes).collect();
         let receipt_bytes = receipt.to_bytes();
@@ -653,6 +662,24 @@ impl MailCore {
         Ok(Value::map([(0, Value::bytes(receipt_bytes))]))
     }
 
+    /// Stores a Submission's destination list as a chunked blob, for the
+    /// sent copy (§12.1 kind 6).
+    fn put_dests(&self, dests: &[SubmissionDest]) -> Result<BlobRef, Refuse> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
+        let bytes = mm_core::cbor::encode(&SubmissionDest::list_value(dests));
+        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        let root = node.put_blob(&bytes).map_err(internal)?;
+        let chunk = node.chunk_size().map_err(internal)?.max(1);
+        Ok(BlobRef {
+            root,
+            count: bytes.len().div_ceil(chunk) as u64,
+            total: bytes.len() as u64,
+        })
+    }
+
     /// Hands items to the node to route (or file, if addressed here).
     fn queue(&self, items: &[Vec<u8>]) {
         let Some(node) = self.node.get() else {
@@ -665,7 +692,7 @@ impl MailCore {
         }
     }
 
-    /// Sends receipt items to `origin` in a ReceiptEnvelope, or files them
+    /// Sends receipt items to `origin` in ReceiptEnvelopes, or files them
     /// here when this node is the origin.
     fn send_receipts(
         &self,
@@ -673,28 +700,73 @@ impl MailCore {
         ttl: u64,
         items: Vec<ReceiptItem>,
     ) -> Result<(), Refuse> {
-        let re = self.sign(
-            self.tick(),
-            ReceiptEnvelope {
-                dest: *origin,
-                ttl,
-                items,
-            },
-        )?;
         if *origin == self.me.id() {
-            self.file_receipt_items(&re)?;
-        } else {
-            self.queue(&[re.to_bytes()]);
+            return self.file_receipt_items(&items);
         }
+        let envelopes = self.receipt_envelopes(origin, ttl, &items, None, self.tick())?;
+        self.queue(
+            &envelopes
+                .iter()
+                .map(SignedObject::to_bytes)
+                .collect::<Vec<_>>(),
+        );
         Ok(())
+    }
+
+    /// ReceiptEnvelopes to `dest` carrying `items`, at most 32 each, sealed
+    /// and padded to `dest`'s release key (§11.7). `accepts` (key 22) names
+    /// the Envelope whose acceptance they carry.
+    fn receipt_envelopes(
+        &self,
+        dest: &NodeId,
+        ttl: u64,
+        items: &[ReceiptItem],
+        accepts: Option<Oid>,
+        hlc: u64,
+    ) -> Result<Vec<SignedObject>, Refuse> {
+        let (epoch, pk) = self
+            .release_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dest)
+            .cloned()
+            .ok_or_else(|| Refuse(status::NOT_FOUND, "no release key for that node".into()))?;
+        items
+            .chunks(mm_core::types::receipts::MAX_RECEIPT_ITEMS)
+            .map(|batch| {
+                let sealed = cnode::seal_receipt_items(
+                    &mut mm_crypto::OsRng,
+                    &self.me.mesh,
+                    dest,
+                    epoch,
+                    &pk,
+                    batch,
+                    &self.limits,
+                )
+                .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?;
+                self.sign(
+                    hlc,
+                    ReceiptEnvelope {
+                        dest: *dest,
+                        ttl,
+                        release_epoch: epoch,
+                        suite: 1,
+                        sealed,
+                        accepts,
+                    },
+                )
+            })
+            .collect()
     }
 
     // ----- destination (design §11.4) -----
 
     /// Files an Envelope addressed here. Returns the ReceiptEnvelope to
     /// route back to its origin (`None` when the origin is this node, whose
-    /// sender's log gets the acceptances directly). Idempotent: an Envelope
-    /// filed before gets its stored ReceiptEnvelope again, byte for byte.
+    /// sender's log gets the acceptances directly); a list of more than 32
+    /// entries needs more than one, and the others are queued. Idempotent:
+    /// an Envelope filed before gets its stored ReceiptEnvelopes again,
+    /// byte for byte.
     pub fn file_envelope(&self, eid: &ItemId, bytes: &[u8]) -> Option<Vec<u8>> {
         match self.try_file_envelope(&Oid(eid.0), bytes) {
             Ok(r) => r,
@@ -709,7 +781,10 @@ impl MailCore {
         let obj = SignedObject::decode(bytes, &self.limits).map_err(invalid)?;
         let origin = obj.header(&self.limits).map_err(invalid)?.signer;
         if let Some(stored) = self.store().filed_envelope(eid)? {
-            return Ok((origin != self.me.id()).then_some(stored));
+            if origin == self.me.id() {
+                return Ok(None);
+            }
+            return Ok(self.hand_back(split_stored(&stored)));
         }
         let origin_key = if origin == self.me.id() {
             self.me.signing.public_key()
@@ -726,6 +801,8 @@ impl MailCore {
         let mut escrows = Vec::new();
         let mut entries = Vec::new();
         let hlc = self.tick();
+        // §11.4 step 2: open the list, then check its wrap commitment;
+        // either failing files nothing and signs one Bounce.
         let opened = if e.release_epoch == self.me.release_epoch {
             cnode::open_recipient_list(
                 &self.me.release,
@@ -736,7 +813,12 @@ impl MailCore {
                 &e.rcpts_sealed,
                 &self.limits,
             )
-            .map_err(|_| 8)
+            .map_err(|_| cnode::ListBounce::CannotOpen.reason())
+            .and_then(|list| {
+                cnode::check_wraps(&list, &e.wraps)
+                    .map(|filings| (list, filings))
+                    .map_err(cnode::ListBounce::reason)
+            })
         } else {
             Err(3)
         };
@@ -763,8 +845,8 @@ impl MailCore {
                         mailbox: None,
                     });
                 }
-                Ok(list) => {
-                    for entry in &list {
+                Ok((list, filings)) => {
+                    for (entry, filing) in list.iter().zip(filings) {
                         if !self.accounts.contains_key(&entry.mailbox) {
                             let b = self.sign(
                                 hlc,
@@ -788,7 +870,6 @@ impl MailCore {
                         if store::has_escrow(&tx, &e.msg_id, &entry.mailbox)? {
                             continue;
                         }
-                        let filing = cnode::file_entry(entry).map_err(invalid)?;
                         let seq = store::next_seq(&tx, &entry.mailbox)?;
                         let accept = self.sign(
                             hlc,
@@ -807,7 +888,7 @@ impl MailCore {
                             body_salt: e.body_salt,
                             key_commit: e.key_commit,
                             sealed_body: e.body.clone(),
-                            mek_epoch: entry.mek_epoch,
+                            mek: entry.mek,
                             enc1: entry.enc1.clone(),
                             ct1: entry.ct1.clone(),
                             kw: entry.kw,
@@ -848,43 +929,93 @@ impl MailCore {
                     }
                 }
             }
-            let re = self.sign(
-                hlc,
-                ReceiptEnvelope {
-                    dest: origin,
-                    ttl: e.ttl,
-                    items,
-                },
-            )?;
-            let re_bytes = re.to_bytes();
-            store::put_filed_envelope(&tx, eid, &re_bytes)?;
+            if origin == self.me.id() {
+                store::put_filed_envelope(&tx, eid, &[])?;
+                tx.commit()?;
+                drop(st);
+                lock(&self.stats).envelopes_filed += 1;
+                self.file_receipt_items(&items)?;
+                return Ok(None);
+            }
+            let envelopes: Vec<Vec<u8>> = self
+                .receipt_envelopes(&origin, e.ttl, &items, Some(*eid), hlc)?
+                .iter()
+                .map(SignedObject::to_bytes)
+                .collect();
+            store::put_filed_envelope(&tx, eid, &join_stored(&envelopes))?;
             tx.commit()?;
             drop(st);
             lock(&self.stats).envelopes_filed += 1;
-            if origin == self.me.id() {
-                self.file_receipt_items(&re)?;
-                return Ok(None);
-            }
-            Ok(Some(re_bytes))
+            Ok(self.hand_back(envelopes))
         }
     }
 
+    /// The first ReceiptEnvelope to hand back to the node; any others are
+    /// queued.
+    fn hand_back(&self, mut envelopes: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+        if envelopes.is_empty() {
+            return None;
+        }
+        let first = envelopes.remove(0);
+        self.queue(&envelopes);
+        Some(first)
+    }
+
     /// Files the items of a ReceiptEnvelope addressed here (this node is
-    /// the messages' origin) into their senders' logs.
+    /// the messages' origin) into their senders' logs. The node checked
+    /// its signature when it parsed it; here its items are opened with
+    /// this node's release key (§11.7). Statements a node signs must be
+    /// signed by the ReceiptEnvelope's signer; a device's statements are
+    /// checked by the sender's devices, which hold the keys.
     pub fn file_receipts(&self, bytes: &[u8]) {
-        let result = SignedObject::decode(bytes, &self.limits)
-            .map_err(invalid)
-            .and_then(|re| self.file_receipt_items(&re));
+        let result = self
+            .open_receipts(bytes)
+            .and_then(|items| self.file_receipt_items(&items));
         if let Err(Refuse(code, why)) = result {
             tracing::warn!(node = %self.me.name, code, "receipts not filed: {why}");
         }
     }
 
-    fn file_receipt_items(&self, re: &SignedObject) -> Result<(), Refuse> {
-        let st = re.parse::<ReceiptEnvelope>(&self.limits).map_err(invalid)?;
+    fn open_receipts(&self, bytes: &[u8]) -> Result<Vec<ReceiptItem>, Refuse> {
+        let obj = SignedObject::decode(bytes, &self.limits).map_err(invalid)?;
+        let signer = obj.header(&self.limits).map_err(invalid)?.signer;
+        let re = obj
+            .parse::<ReceiptEnvelope>(&self.limits)
+            .map_err(invalid)?;
+        let r = re.body;
+        if r.dest != self.me.id() || r.release_epoch != self.me.release_epoch {
+            return Err(invalid("not sealed to this node's release key"));
+        }
+        let items = cnode::open_receipt_items(
+            &self.me.release,
+            &self.me.mesh,
+            &self.me.id(),
+            r.release_epoch,
+            &r.sealed,
+            &self.limits,
+        )
+        .map_err(invalid)?;
+        let signer_key = if signer == self.me.id() {
+            Some(self.me.signing.public_key())
+        } else {
+            self.trust.node_key(&signer)
+        };
+        let Some(signer_key) = signer_key else {
+            return Err(invalid("ReceiptEnvelope signer not allied"));
+        };
+        Ok(items
+            .into_iter()
+            .filter(|item| {
+                item.kind == ReceiptItemKind::ReadCapsule
+                    || node_statement_ok(&item.data, &signer_key, &self.me.mesh, &self.limits)
+            })
+            .collect())
+    }
+
+    fn file_receipt_items(&self, items: &[ReceiptItem]) -> Result<(), Refuse> {
         let mut st_store = self.store();
         let mut new = Vec::new();
-        for item in &st.body.items {
+        for item in items {
             let Some((sender, _)) = st_store.origin_of(&item.msg_id)? else {
                 continue;
             };
@@ -1193,6 +1324,73 @@ impl MailCore {
     }
 }
 
+/// A NodeKeys' signer, epoch and release key, read without checking its
+/// signature (for records checked when they were stored).
+fn release_key_of(node_keys: &[u8], limits: &Limits) -> Option<(NodeId, u64, KemPublicKey)> {
+    let obj = SignedObject::decode(node_keys, limits).ok()?;
+    let signer = obj.header(limits).ok()?.signer;
+    let nk = obj.parse::<NodeKeys>(limits).ok()?.body;
+    Some((
+        signer,
+        nk.epoch,
+        KemPublicKey::from_slice(&nk.release_pk).ok()?,
+    ))
+}
+
+fn keep_newest(
+    keys: &mut HashMap<NodeId, (u64, KemPublicKey)>,
+    node: NodeId,
+    epoch: u64,
+    pk: KemPublicKey,
+) {
+    if keys.get(&node).is_none_or(|(e, _)| *e <= epoch) {
+        keys.insert(node, (epoch, pk));
+    }
+}
+
+/// The ReceiptEnvelopes stored for a filed Envelope, as one CBOR array.
+fn join_stored(envelopes: &[Vec<u8>]) -> Vec<u8> {
+    mm_core::cbor::encode(&mm_core::cbor::Value::Array(
+        envelopes
+            .iter()
+            .map(|e| mm_core::cbor::Value::Bytes(e.clone()))
+            .collect(),
+    ))
+}
+
+fn split_stored(stored: &[u8]) -> Vec<Vec<u8>> {
+    mm_core::cbor::decode(stored, usize::MAX)
+        .ok()
+        .and_then(|v| match v {
+            mm_core::cbor::Value::Array(a) => Some(
+                a.into_iter()
+                    .filter_map(|e| match e {
+                        mm_core::cbor::Value::Bytes(b) => Some(b),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a receipt item's statement, if it is one a node signs, is
+/// signed by `key` (the ReceiptEnvelope's signer). Device statements pass.
+fn node_statement_ok(data: &[u8], key: &PublicKey, mesh: &MeshId, limits: &Limits) -> bool {
+    let Ok(obj) = SignedObject::decode(data, limits) else {
+        return false;
+    };
+    match obj.t() {
+        ObjectType::AcceptReceipt => sig::verify::<AcceptReceipt>(&obj, key, mesh, limits).is_ok(),
+        ObjectType::Bounce => sig::verify::<Bounce>(&obj, key, mesh, limits).is_ok(),
+        ObjectType::ReleaseReceipt => {
+            sig::verify::<mm_core::types::ReleaseReceipt>(&obj, key, mesh, limits).is_ok()
+        }
+        _ => true,
+    }
+}
+
 fn sign_with<B: Body>(
     key: &SigningKey,
     mesh: &MeshId,
@@ -1292,7 +1490,12 @@ impl DeviceGate for MailCore {
                 &DeviceRow {
                     mailbox: account.mailbox,
                     cert: device_cert.to_bytes(),
-                    kem: dc.body().kem_pk,
+                    kem: dc
+                        .body()
+                        .kem_pk
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| "the device's KEM key is not a suite-1 key")?,
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -1372,38 +1575,10 @@ impl ItemCodec for MailCodec {
                 let re = sig::verify::<ReceiptEnvelope>(&obj, &key, mesh, limits)
                     .map_err(|_| ItemError::BadSignature)?;
                 let r = re.body();
-                // Only acceptances signed by the node that filed (the
-                // ReceiptEnvelope's own signer) end the origin's copy.
-                let mut accepts = Vec::new();
-                for item in &r.items {
-                    if item.kind == ReceiptItemKind::ReadCapsule {
-                        continue;
-                    }
-                    let Ok(s) = SignedObject::decode(&item.data, limits) else {
-                        continue;
-                    };
-                    let Ok(h) = s.header(limits) else { continue };
-                    if h.signer != signer {
-                        continue;
-                    }
-                    match s.t() {
-                        ObjectType::AcceptReceipt => {
-                            if let Ok(a) = s.parse::<AcceptReceipt>(limits) {
-                                accepts.push(ItemId(a.body.eid.0));
-                            }
-                        }
-                        ObjectType::Bounce => {
-                            if let Ok(b) = s.parse::<Bounce>(limits)
-                                && b.body.reason != 1
-                            {
-                                accepts.push(ItemId(b.body.eid.0));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                accepts.sort();
-                accepts.dedup();
+                // Key 22 names the Envelope this one accepts; mm-node
+                // counts it only when the signer is that Envelope's dest
+                // (§20.1).
+                let accepts: Vec<ItemId> = r.accepts.iter().map(|e| ItemId(e.0)).collect();
                 Ok(ItemMeta {
                     kind: ItemKind::Receipt,
                     origin: PeerId(signer.0),

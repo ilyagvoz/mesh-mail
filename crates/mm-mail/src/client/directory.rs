@@ -117,11 +117,12 @@ impl ClientDirectory {
     pub fn crypto_directory(&self) -> StaticDirectory {
         let i = self.lock();
         let mut d = StaticDirectory::new();
-        for (pk, _) in i.nodes.values() {
+        for (id, (pk, name)) in &i.nodes {
             d.ally(*pk, 0, u64::MAX);
+            d.name_node(*id, name, 0, u64::MAX);
         }
         for r in i.records.values() {
-            d.set_uik(r.mailbox, r.uik.kid(), 0, u64::MAX);
+            d.set_uik(r.home, r.mailbox, r.uik.kid(), 0, u64::MAX);
         }
         d
     }

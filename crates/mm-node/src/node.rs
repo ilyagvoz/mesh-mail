@@ -453,6 +453,11 @@ impl NodeHandle {
         Ok(root)
     }
 
+    /// The chunk size `put_blob` splits with (Charter 27).
+    pub fn chunk_size(&self) -> Result<usize, NodeError> {
+        Ok(self.get()?.params.chunk_size)
+    }
+
     /// The object, if every chunk of it is held here.
     pub fn blob(&self, root: &Root) -> Result<Option<Vec<u8>>, NodeError> {
         Ok(lock(&self.get()?.store).read_blob(root)?)
