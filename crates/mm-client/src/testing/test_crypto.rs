@@ -1,0 +1,346 @@
+//! An insecure [`MailCrypto`] for tests and the demo: nothing is encrypted
+//! and the "signatures" are public hashes. It behaves like the real layer
+//! where the client can tell: content ids, variants per Bcc recipient,
+//! delivery receipts before opening, rejections with reason codes, one
+//! counter value per signed statement.
+
+use std::sync::Mutex;
+
+use super::wire::{self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, device_kid};
+use crate::clock::{Clock, Rng};
+use crate::crypto::{
+    CryptoError, DeviceCounter, IncomingError, MailCrypto, OpenedMessage, Rejection, SealedBlob,
+    SealedVariant, SignatureState, StatementInfo, StatementKind,
+};
+use crate::node::{DirectoryRecord, IncomingMail, OutgoingReceipt, SentCopy};
+use crate::store::{from_cbor, to_cbor};
+use crate::types::{Composed, MailboxId, Oid};
+use mm_core::MessageId;
+
+/// Sealed bodies larger than this go as a blob (`inline_body_max`, §16).
+const INLINE_BODY_MAX: usize = 8 * 1024;
+
+/// The insecure test double. One per device.
+pub struct TestCrypto {
+    address: String,
+    clock: Box<dyn Clock>,
+    rng: Mutex<Box<dyn Rng>>,
+}
+
+impl std::fmt::Debug for TestCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestCrypto")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TestCrypto {
+    pub fn new(address: &str, clock: Box<dyn Clock>, rng: Box<dyn Rng>) -> Self {
+        Self {
+            address: address.to_owned(),
+            clock,
+            rng: Mutex::new(rng),
+        }
+    }
+
+    fn salt(&self) -> [u8; 16] {
+        let mut salt = [0u8; 16];
+        self.rng.lock().expect("rng lock").fill(&mut salt);
+        salt
+    }
+
+    fn dseq(counter: &mut dyn DeviceCounter) -> Result<u64, CryptoError> {
+        counter.next_dseq()
+    }
+
+    fn reject(
+        &self,
+        mail: &IncomingMail,
+        entry: Option<&Entry>,
+        code: u8,
+        detail: &str,
+        counter: &mut dyn DeviceCounter,
+    ) -> IncomingError {
+        let dseq = match counter.next_dseq() {
+            Ok(n) => n,
+            Err(e) => return IncomingError::Local(e),
+        };
+        let receipt = Statement::sign(
+            &self.address,
+            StatementKind::Rejected { code },
+            mail.msg_id.0,
+            entry.map(|e| e.mailbox),
+            Some(device_kid(&self.address)),
+            self.clock.now_ms(),
+            dseq,
+        );
+        IncomingError::Rejected(Rejection {
+            code,
+            receipt,
+            detail: detail.to_owned(),
+        })
+    }
+}
+
+fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
+    let m = sealed.decode()?;
+    let mailboxes =
+        m.to.iter()
+            .chain(&m.cc)
+            .chain(&m.bcc)
+            .map(|a| (a.clone(), MailboxId(wire::mailbox_of(a))))
+            .collect();
+    Some(OpenedMessage {
+        oid: Oid(sealed.oid()),
+        uid: m.uid,
+        from: m.from,
+        to: m.to,
+        cc: m.cc,
+        bcc: m.bcc,
+        mailboxes,
+        subject: m.subject,
+        body: m.body,
+        date_ms: m.date_ms,
+        in_reply_to: m.in_reply_to.map(Oid),
+        read_receipt_requested: m.read_receipt,
+        signature,
+    })
+}
+
+fn info(s: &Statement, oid_of: &[u8]) -> StatementInfo {
+    StatementInfo {
+        msg_id: MessageId(s.msg_id),
+        kind: s.kind.clone(),
+        oid: Oid(wire::sha(&[b"test-oid", oid_of])),
+        mailbox: s.mailbox.map(MailboxId),
+        device: s.device,
+        at_ms: s.at_ms,
+    }
+}
+
+impl MailCrypto for TestCrypto {
+    fn seal(
+        &self,
+        message: &Composed,
+        keys: &[DirectoryRecord],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<SealedVariant>, CryptoError> {
+        let mailbox = |addr: &str| -> Result<[u8; 16], CryptoError> {
+            keys.iter()
+                .find(|r| r.address == addr)
+                .map(|r| r.mailbox.0)
+                .ok_or_else(|| CryptoError(format!("no keys for {addr}")))
+        };
+        // The visible variant, then one per Bcc recipient (§11.2).
+        let mut plans: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let visible: Vec<String> = message.to.iter().chain(&message.cc).cloned().collect();
+        if !visible.is_empty() {
+            plans.push((visible, Vec::new()));
+        }
+        for b in &message.bcc {
+            if !message.to.contains(b) && !message.cc.contains(b) {
+                plans.push((vec![b.clone()], vec![b.clone()]));
+            }
+        }
+        let uid = self.salt();
+        let mut out = Vec::new();
+        for (recipients, bcc) in plans {
+            let msg = Msg {
+                from: message.from.clone(),
+                to: message.to.clone(),
+                cc: message.cc.clone(),
+                bcc,
+                subject: message.subject.clone(),
+                body: message.body.clone(),
+                date_ms: message.created_ms,
+                in_reply_to: message.in_reply_to.map(|o| o.0),
+                read_receipt: message.read_receipt,
+                salt: self.salt(),
+                uid,
+            };
+            let sealed = Sealed::new(&msg, Self::dseq(counter)?);
+            let msg_id = sealed.msg_id();
+            let recipients: Vec<(String, [u8; 16])> = recipients
+                .iter()
+                .map(|a| Ok((a.clone(), mailbox(a)?)))
+                .collect::<Result<_, CryptoError>>()?;
+            let blobs = if message.body.len() > INLINE_BODY_MAX {
+                let data = message.body.as_bytes().to_vec();
+                vec![SealedBlob {
+                    root: wire::sha(&[b"test-blob", &data]),
+                    data,
+                }]
+            } else {
+                Vec::new()
+            };
+            let submission = Submission {
+                msg_id,
+                recipients: recipients.clone(),
+                sealed,
+                blobs: blobs.iter().map(|b| b.root).collect(),
+            };
+            out.push(SealedVariant {
+                msg_id: MessageId(msg_id),
+                recipients: recipients
+                    .into_iter()
+                    .map(|(a, m)| (a, MailboxId(m)))
+                    .collect(),
+                submission: to_cbor(&submission),
+                blobs,
+            });
+        }
+        Ok(out)
+    }
+
+    fn check_incoming(
+        &self,
+        mail: &IncomingMail,
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, IncomingError> {
+        let Ok(entry) = from_cbor::<Entry>(&mail.entry) else {
+            return Err(self.reject(mail, None, 1, "the entry is malformed", counter));
+        };
+        if entry.msg_id != mail.msg_id.0 || Statement::verify(&entry.accept).is_none() {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                1,
+                "the server's acceptance does not verify",
+                counter,
+            ));
+        }
+        if !entry.wrap_ok {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                2,
+                "the message key does not open",
+                counter,
+            ));
+        }
+        let dseq = counter.next_dseq()?;
+        Ok(Statement::sign(
+            &self.address,
+            StatementKind::Delivery,
+            mail.msg_id.0,
+            Some(entry.mailbox),
+            Some(device_kid(&self.address)),
+            self.clock.now_ms(),
+            dseq,
+        ))
+    }
+
+    fn open_incoming(
+        &self,
+        mail: &IncomingMail,
+        grant: &[u8],
+        _delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry: Entry = from_cbor(&mail.entry)
+            .map_err(|_| self.reject(mail, None, 7, "the entry is malformed", counter))?;
+        let grant: Grant = from_cbor(grant).map_err(|_| {
+            self.reject(mail, Some(&entry), 4, "the key grant is malformed", counter)
+        })?;
+        if !grant.key_ok || grant.msg_id != mail.msg_id.0 {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                4,
+                "the released key does not match",
+                counter,
+            ));
+        }
+        if !entry.sealed.verifies() {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                9,
+                "the sender's signature does not verify",
+                counter,
+            ));
+        }
+        let Some(message) = opened(&entry.sealed, SignatureState::Verified) else {
+            return Err(self.reject(mail, Some(&entry), 7, "the body does not decode", counter));
+        };
+        let me = &self.address;
+        if !message.to.contains(me) && !message.cc.contains(me) && !message.bcc.contains(me) {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                10,
+                "you are not among its recipients",
+                counter,
+            ));
+        }
+        Ok(message)
+    }
+
+    fn open_sent_copy(&self, copy: &SentCopy) -> Result<OpenedMessage, CryptoError> {
+        let c: SelfCopy = from_cbor(&copy.entry).map_err(|e| CryptoError(e.to_string()))?;
+        let state = if c.sealed.verifies() {
+            SignatureState::Verified
+        } else {
+            SignatureState::Invalid("the self copy's signature does not verify".into())
+        };
+        opened(&c.sealed, state).ok_or_else(|| CryptoError("the self copy does not decode".into()))
+    }
+
+    fn read_receipt(
+        &self,
+        mail: &IncomingMail,
+        _opened: &OpenedMessage,
+        _delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OutgoingReceipt, CryptoError> {
+        let entry: Entry = from_cbor(&mail.entry).map_err(|e| CryptoError(e.to_string()))?;
+        let capsule = Statement::sign(
+            &self.address,
+            StatementKind::Read,
+            mail.msg_id.0,
+            Some(entry.mailbox),
+            Some(device_kid(&self.address)),
+            self.clock.now_ms(),
+            counter.next_dseq()?,
+        );
+        Ok(OutgoingReceipt {
+            msg_id: mail.msg_id,
+            capsule: Some(capsule),
+            clear: None,
+        })
+    }
+
+    fn verify_statement(
+        &self,
+        statement: &[u8],
+        _stamp: Option<&[u8]>,
+    ) -> Result<StatementInfo, CryptoError> {
+        let s = Statement::verify(statement)
+            .ok_or_else(|| CryptoError("signature does not verify".into()))?;
+        Ok(info(&s, statement))
+    }
+
+    fn open_capsule(
+        &self,
+        msg_id: &MessageId,
+        capsule: &[u8],
+        _stamp: &[u8],
+    ) -> Result<StatementInfo, CryptoError> {
+        let s = Statement::verify(capsule)
+            .ok_or_else(|| CryptoError("signature does not verify".into()))?;
+        if s.msg_id != msg_id.0 || s.kind != StatementKind::Read {
+            return Err(CryptoError("the capsule is for another message".into()));
+        }
+        Ok(info(&s, capsule))
+    }
+
+    fn device_ack(
+        &self,
+        upto_seq: u64,
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let dseq = counter.next_dseq()?;
+        Ok(to_cbor(&(self.address.clone(), upto_seq, dseq)))
+    }
+}
