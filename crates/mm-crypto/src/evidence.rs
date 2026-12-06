@@ -1139,6 +1139,9 @@ impl Checker<'_> {
                 Some(tol) => {
                     hi.saturating_add(tol) >= b.not_before && lo <= b.not_after.saturating_add(tol)
                 }
+                // Unsynced: `not_after` is not enforced (§13.3), as in
+                // `trust::device_valid_at`; only a `not_before` after the
+                // span rules the certificate out.
                 None => hi >= b.not_before,
             };
             (d.cert.oid() == *oid

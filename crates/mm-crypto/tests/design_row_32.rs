@@ -748,3 +748,67 @@ fn the_tests_that_do_not_depend_on_time_still_fail() {
         );
     }
 }
+
+/// With an unsynced clock the verifier does not enforce `not_after`
+/// (§13.3), in the span as at a single time: a certificate valid only after
+/// the which-3 receipt is still ruled out; one that lapsed long ago is
+/// valid at the DeliveryReceipt itself and checks; the renewal of the probe
+/// is not checked; and a lapsed certificate under an identity key that
+/// counts only after the DeliveryReceipt is not checked either, since an
+/// unsynced node may rightly choose it.
+#[test]
+fn an_unsynced_verifier_keeps_to_not_before_alone() {
+    for case in ["renewal", "future", "lapsed", "lapsed, new uik"] {
+        let mut s = story(3210, T0_MS, T0_MS + MIN_MS);
+        s.w.dir.set_tolerance(None);
+        let kem = KemSecretKey::generate(&mut s.w.rng);
+        let uik2 = SigningKey::generate(&mut s.w.rng);
+        let t = T0_MS + 3 * HOUR_MS;
+        let (nb, na) = match case {
+            "renewal" => (t - 1000, t + 365 * DAY_MS),
+            "future" => (t + 30 * DAY_MS, t + 365 * DAY_MS),
+            _ => (T0_MS - 400 * DAY_MS, T0_MS - 2 * DAY_MS),
+        };
+        let mut extra = vec![];
+        let (cert, signer) = if case == "lapsed, new uik" {
+            let home = s.w.users[B].home;
+            let node_id = s.w.nodes[home].id();
+            let mb = s.w.users[B].mailbox;
+            s.w.dir
+                .set_uik(node_id, mb, uik2.kid(), hlc(T0_MS + 150 * MIN_MS), u64::MAX);
+            extra.push(s.w.sign_plain(
+                &s.w.nodes[home].signing,
+                UserCert {
+                    local: s.w.users[B].local.clone(),
+                    mailbox: mb,
+                    uik_pk: uik2.public_key().to_bytes(),
+                    prev: None,
+                    kind: UserCertKind::NewAccount,
+                    rot_sig: None,
+                    moved: None,
+                },
+            ));
+            (s.cert(&uik2, &kem, nb, na), uik2.public_key())
+        } else {
+            (s.cert(&s.w.users[B].uik, &kem, nb, na), s.uik1())
+        };
+        let open = s.open(t + MIN_MS);
+        let g3 = s.release(
+            t + 2 * MIN_MS,
+            Which::K3,
+            &s.k3(),
+            open.oid(),
+            &cert,
+            &signer,
+        );
+        let mut f = s.file(&[open.clone(), g3.release.clone()]);
+        f.certificates.extend(extra);
+        let d = s.device(&f);
+        let want = match case {
+            "future" => Check::Failed(NOT_VALID),
+            "lapsed" => Check::Passed,
+            _ => Check::NotChecked(UNDATED),
+        };
+        assert_eq!(d.certified_grant, Some(want), "{case}");
+    }
+}
