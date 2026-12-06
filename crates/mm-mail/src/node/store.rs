@@ -45,12 +45,17 @@ CREATE TABLE IF NOT EXISTS filings(n INTEGER PRIMARY KEY AUTOINCREMENT, msg_id B
     mailbox BLOB NOT NULL);
 ";
 
-fn arr<const N: usize>(v: Vec<u8>) -> [u8; N] {
-    let mut out = [0u8; N];
-    if v.len() == N {
-        out.copy_from_slice(&v);
-    }
-    out
+/// A fixed-size value from a stored blob; a blob of another length is a
+/// corrupt row, and an error rather than a zeroed value.
+fn arr<const N: usize>(v: Vec<u8>) -> Result<[u8; N]> {
+    let len = v.len();
+    v.try_into().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            format!("a stored value of {len} bytes where {N} belong").into(),
+        )
+    })
 }
 
 /// A log entry as stored: (seq, kind, filed hlc, body).
@@ -150,9 +155,9 @@ impl MailStore {
                 [&kid.0[..]],
                 |r| {
                     Ok(DeviceRow {
-                        mailbox: MailboxId(arr(r.get(0)?)),
+                        mailbox: MailboxId(arr(r.get(0)?)?),
                         cert: r.get(1)?,
-                        kem: arr(r.get(2)?),
+                        kem: arr(r.get(2)?)?,
                     })
                 },
             )
@@ -161,7 +166,7 @@ impl MailStore {
 
     pub fn device_kids(&self) -> Result<Vec<Kid>> {
         let mut st = self.conn.prepare("SELECT kid FROM devices")?;
-        let rows = st.query_map([], |r| Ok(Kid(arr(r.get(0)?))))?;
+        let rows = st.query_map([], |r| Ok(Kid(arr(r.get(0)?)?)))?;
         rows.collect()
     }
 
@@ -277,7 +282,7 @@ impl MailStore {
             )
             .optional()?
         {
-            return Ok(arr(e));
+            return arr(e);
         }
         self.conn.execute(
             "INSERT INTO log_heads(mailbox, epoch, next_seq) VALUES (?1, ?2, 1)",
@@ -322,6 +327,16 @@ impl MailStore {
 
     // ----- origin -----
 
+    /// The Envelopes of every stored submission.
+    pub fn submission_envelopes(&self) -> Result<Vec<Vec<u8>>> {
+        let mut q = self.conn.prepare("SELECT envelopes FROM submissions")?;
+        let mut out = Vec::new();
+        for b in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+            out.extend(split_blobs(&b?));
+        }
+        Ok(out)
+    }
+
     pub fn submission(&self, submit: &Oid) -> Result<Option<StoredSubmission>> {
         let row: Option<(Vec<u8>, Vec<u8>)> = self
             .conn
@@ -339,7 +354,7 @@ impl MailStore {
             .query_row(
                 "SELECT mailbox, device FROM origin_msgs WHERE msg_id = ?1",
                 [&msg_id.0[..]],
-                |r| Ok((MailboxId(arr(r.get(0)?)), Kid(arr(r.get(1)?)))),
+                |r| Ok((MailboxId(arr(r.get(0)?)?), Kid(arr(r.get(1)?)?))),
             )
             .optional()
     }
@@ -364,14 +379,16 @@ impl MailStore {
                 params![&msg_id.0[..], &mailbox.0[..]],
                 |r| {
                     Ok(EscrowRow {
-                        eid: Oid(arr(r.get(0)?)),
-                        accept_oid: Oid(arr(r.get(1)?)),
-                        wrap_hash: arr(r.get(2)?),
-                        k2: zeroize::Zeroizing::new(arr(r.get(3)?)),
+                        eid: Oid(arr(r.get(0)?)?),
+                        accept_oid: Oid(arr(r.get(1)?)?),
+                        wrap_hash: arr(r.get(2)?)?,
+                        k2: zeroize::Zeroizing::new(arr(r.get(3)?)?),
                         k3: r
                             .get::<_, Option<Vec<u8>>>(4)?
-                            .map(|v| zeroize::Zeroizing::new(arr(v))),
-                        origin: Kid(arr(r.get(5)?)),
+                            .map(arr)
+                            .transpose()?
+                            .map(zeroize::Zeroizing::new),
+                        origin: Kid(arr(r.get(5)?)?),
                     })
                 },
             )
@@ -411,7 +428,7 @@ impl MailStore {
             .conn
             .prepare("SELECT msg_id, mailbox FROM filings ORDER BY n")?;
         let rows = st.query_map([], |r| {
-            Ok((MessageId(arr(r.get(0)?)), MailboxId(arr(r.get(1)?))))
+            Ok((MessageId(arr(r.get(0)?)?), MailboxId(arr(r.get(1)?)?)))
         })?;
         rows.collect()
     }
@@ -444,7 +461,7 @@ pub fn append(tx: &Transaction<'_>, entries: &[NewEntry], hlc: u64) -> Result<Ve
         let seq = match next {
             Some(n) => n,
             None => {
-                let epoch: [u8; 8] = arr(sha2_8(&e.mailbox.0, hlc).to_vec());
+                let epoch: [u8; 8] = sha2_8(&e.mailbox.0, hlc);
                 tx.execute(
                     "INSERT INTO log_heads(mailbox, epoch, next_seq) VALUES (?1, ?2, 1)",
                     params![&e.mailbox.0[..], &epoch[..]],

@@ -1410,18 +1410,22 @@ impl Store {
     /// tell.
     pub fn held_receipts(&self) -> Result<Vec<Vec<u8>>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut q = self
             .conn
             .prepare("SELECT bytes FROM items WHERE kind = ?1")?;
-        for b in q.query_map([ItemKind::Receipt as u8], |r| r.get(0))? {
-            out.push(b?);
+        for b in q.query_map([ItemKind::Receipt as u8], |r| r.get::<_, Vec<u8>>(0))? {
+            let b = b?;
+            if seen.insert(b.clone()) {
+                out.push(b);
+            }
         }
         let mut q = self
             .conn
             .prepare("SELECT acceptance FROM delivered WHERE acceptance IS NOT NULL")?;
         for b in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
             let b = b?;
-            if !out.contains(&b) {
+            if seen.insert(b.clone()) {
                 out.push(b);
             }
         }

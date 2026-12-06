@@ -297,7 +297,35 @@ impl MailCore {
     /// and queues again the Envelopes of every stored submission, so a
     /// crash between storing a submission and queuing it loses nothing.
     pub fn attach(&self, node: NodeHandle) {
-        let _ = self.node.set(node);
+        let _ = self.node.set(node.clone());
+        let stored = match self.store().submission_envelopes() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(node = %self.me.name, "cannot read stored submissions: {e}");
+                return;
+            }
+        };
+        let now = self.clock.now_ms();
+        let mut lost = Vec::new();
+        for env in stored {
+            // Only Envelopes the node has never seen, or has forgotten, and
+            // that have not expired: one held, filed or known delivered is
+            // not sent again.
+            let Ok(obj) = SignedObject::decode(&env, &self.limits) else {
+                continue;
+            };
+            let live = obj
+                .parse::<Envelope>(&self.limits)
+                .is_ok_and(|e| e.body.ttl > now);
+            let eid = ItemId(obj.oid().0);
+            if live && matches!(node.lookup(&eid), Ok(mm_node::Held::Unknown)) {
+                lost.push(env);
+            }
+        }
+        if !lost.is_empty() {
+            tracing::info!(node = %self.me.name, n = lost.len(), "queuing stored Envelopes again");
+            self.queue(&lost);
+        }
     }
 
     pub fn id(&self) -> NodeId {
@@ -1395,7 +1423,7 @@ fn keep_newest(
     epoch: u64,
     pk: KemPublicKey,
 ) {
-    if keys.get(&node).is_none_or(|(e, _)| *e <= epoch) {
+    if keys.get(&node).is_none_or(|(e, _)| *e < epoch) {
         keys.insert(node, (epoch, pk));
     }
 }
