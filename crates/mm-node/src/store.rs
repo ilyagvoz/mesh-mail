@@ -12,8 +12,8 @@ use std::path::Path;
 use mm_net::{NodeId, PeerId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::chunks::{ChunkId, Root, chunk_id, merkle_root};
-use crate::item::{ItemId, ItemKind, ItemMeta, MailboxId};
+use crate::chunks::{CHUNK_TAG, ChunkId, ChunkRef, Root, chunk_id, merkle_root};
+use crate::item::{Bounce, ItemId, ItemKind, ItemMeta, MailboxId};
 
 /// Item states (design §10.9, condensed).
 pub mod state {
@@ -145,7 +145,12 @@ pub struct CustodyOutcome {
 }
 
 /// 2: `delivered.acceptance` (design v1.4 §10.7).
-const SCHEMA_VERSION: i64 = 2;
+/// 3: `custody_owed.ttl_ms` (custody owed is kept to the item's ttl + 30 d).
+const SCHEMA_VERSION: i64 = 3;
+
+/// How long past an item's ttl custody owed for it is still sent: as long
+/// as the sender keeps custody receipts (design §10.4, "TTL plus 30 days").
+const CUSTODY_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
@@ -188,6 +193,8 @@ CREATE TABLE IF NOT EXISTS custody_owed (
     peer BLOB NOT NULL,
     eid BLOB NOT NULL,
     since_ms INTEGER NOT NULL,
+    -- The item's ttl, when known: the debt is kept until 30 days after it.
+    ttl_ms INTEGER,
     PRIMARY KEY (peer, eid)
 );
 CREATE TABLE IF NOT EXISTS manifests (
@@ -304,6 +311,14 @@ impl Store {
         if !has_acceptance {
             tx.execute_batch("ALTER TABLE delivered ADD COLUMN acceptance BLOB")?;
         }
+        let has_owed_ttl: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('custody_owed') WHERE name = 'ttl_ms')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_owed_ttl {
+            tx.execute_batch("ALTER TABLE custody_owed ADD COLUMN ttl_ms INTEGER")?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()?;
         Ok(Self { conn })
@@ -385,10 +400,10 @@ impl Store {
             ],
         )?;
         if n == 1 {
-            for root in &meta.chunk_roots {
+            for c in &meta.chunks {
                 tx.execute(
                     "INSERT OR IGNORE INTO item_chunks (eid, root) VALUES (?1, ?2)",
-                    params![&eid.0[..], &root[..]],
+                    params![&eid.0[..], &c.root[..]],
                 )?;
             }
         }
@@ -504,32 +519,7 @@ impl Store {
             (ItemKind::Mail, false) => meta.mailboxes.clone(),
         };
         for mb in &mailboxes {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM mailbox_log WHERE eid = ?1 AND mailbox = ?2)",
-                params![&eid.0[..], &mb[..]],
-                |r| r.get(0),
-            )?;
-            if exists {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO mailboxes (mailbox, next_seq) VALUES (?1, 1)",
-                [&mb[..]],
-            )?;
-            let seq: u64 = tx.query_row(
-                "SELECT next_seq FROM mailboxes WHERE mailbox = ?1",
-                [&mb[..]],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "INSERT INTO mailbox_log (mailbox, seq, eid, filed_ms, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&mb[..], seq, &eid.0[..], now, bytes],
-            )?;
-            tx.execute(
-                "UPDATE mailboxes SET next_seq = next_seq + 1 WHERE mailbox = ?1",
-                [&mb[..]],
-            )?;
-            new = true;
+            new |= Self::file_entry(&tx, mb, eid, bytes, now)?;
         }
         let first_delivery = tx.execute(
             "INSERT OR IGNORE INTO delivered (eid_prefix, expires_ms) VALUES (?1, ?2)",
@@ -541,10 +531,10 @@ impl Store {
             // Applied on every filing, not only the first: idempotent.
             accepted = Self::apply_accepts(&tx, bytes, meta)?;
         }
-        for root in &meta.chunk_roots {
+        for c in &meta.chunks {
             tx.execute(
                 "INSERT OR IGNORE INTO item_chunks (eid, root) VALUES (?1, ?2)",
-                params![&eid.0[..], &root[..]],
+                params![&eid.0[..], &c.root[..]],
             )?;
         }
         // A copy waiting for chunks is now filed; the mailbox entry keeps
@@ -558,6 +548,43 @@ impl Store {
             newly: new,
             accepted,
         })
+    }
+
+    /// Adds `bytes` to `mb`'s log under the next sequence number, once
+    /// per (item, mailbox). True if added.
+    fn file_entry(
+        tx: &Transaction<'_>,
+        mb: &MailboxId,
+        eid: &ItemId,
+        bytes: &[u8],
+        now: u64,
+    ) -> Result<bool> {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mailbox_log WHERE eid = ?1 AND mailbox = ?2)",
+            params![&eid.0[..], &mb[..]],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO mailboxes (mailbox, next_seq) VALUES (?1, 1)",
+            [&mb[..]],
+        )?;
+        let seq: u64 = tx.query_row(
+            "SELECT next_seq FROM mailboxes WHERE mailbox = ?1",
+            [&mb[..]],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO mailbox_log (mailbox, seq, eid, filed_ms, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![&mb[..], seq, &eid.0[..], now, bytes],
+        )?;
+        tx.execute(
+            "UPDATE mailboxes SET next_seq = next_seq + 1 WHERE mailbox = ?1",
+            [&mb[..]],
+        )?;
+        Ok(true)
     }
 
     /// The item's bytes and facts, if held in the queue.
@@ -635,14 +662,23 @@ impl Store {
         Ok(claimed)
     }
 
-    /// Puts handed items back in the queue, to retry from `retry_at_ms`.
-    pub fn release(&mut self, eids: &[ItemId], retry_at_ms: u64) -> Result<()> {
+    /// Puts items handed to `peer` back in the queue, to retry from
+    /// `retry_at_ms`. An item handed to another neighbour since (a stale
+    /// claim was requeued and claimed again) stays with that one: a late
+    /// failure of the old transfer must not offer it a second time.
+    pub fn release(&mut self, eids: &[ItemId], peer: NodeId, retry_at_ms: u64) -> Result<()> {
         let tx = self.tx()?;
         for eid in eids {
             tx.execute(
                 "UPDATE items SET state = ?2, handed_to = NULL, next_attempt_ms = ?3
-                 WHERE eid = ?1 AND state = ?4",
-                params![&eid.0[..], state::QUEUED, retry_at_ms, state::HANDED],
+                 WHERE eid = ?1 AND state = ?4 AND handed_to = ?5",
+                params![
+                    &eid.0[..],
+                    state::QUEUED,
+                    retry_at_ms,
+                    state::HANDED,
+                    &peer.0[..]
+                ],
             )?;
         }
         tx.commit()?;
@@ -890,11 +926,15 @@ impl Store {
 
     // ----- custody owed to neighbours -----
 
+    /// Owes `peer` custody for `eids`, with each item's ttl from the queue
+    /// or the delivered set, so the debt outlives the copy (design §10.4).
     fn owe(tx: &Transaction<'_>, peer: NodeId, eids: &[ItemId], now: u64) -> Result<()> {
         for eid in eids {
             tx.execute(
-                "INSERT OR IGNORE INTO custody_owed (peer, eid, since_ms) VALUES (?1, ?2, ?3)",
-                params![&peer.0[..], &eid.0[..], now],
+                "INSERT OR IGNORE INTO custody_owed (peer, eid, since_ms, ttl_ms) VALUES (?1, ?2, ?3,
+                    COALESCE((SELECT ttl_ms FROM items WHERE eid = ?2),
+                             (SELECT expires_ms FROM delivered WHERE eid_prefix = ?4)))",
+                params![&peer.0[..], &eid.0[..], now, prefix(eid)],
             )?;
         }
         Ok(())
@@ -961,6 +1001,23 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Items waiting for chunks from a neighbour other than `peer`, with
+    /// that neighbour.
+    pub fn need_chunks_elsewhere(&self, peer: NodeId) -> Result<Vec<(ItemId, Option<NodeId>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT eid, chunk_source FROM items
+             WHERE state = ?1 AND (chunk_source IS NULL OR chunk_source != ?2)
+             ORDER BY created_ms",
+        )?;
+        let rows = stmt
+            .query_map(params![state::NEED_CHUNKS, &peer.0[..]], |r| {
+                let src: Option<Vec<u8>> = r.get(1)?;
+                Ok((ItemId(id32(r.get(0)?)), src.map(|v| PeerId(id32(v)))))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
     }
 
     /// The neighbour a waiting item's chunks come from; `None` unless the
@@ -1068,23 +1125,52 @@ impl Store {
         Ok(ids)
     }
 
-    /// Adds a page of a manifest being fetched. Pages must arrive in order
-    /// (`start` = ids held); others are ignored. When the last page is in,
-    /// the ids are checked against the root: on a mismatch the manifest is
-    /// discarded and `Err` explains.
+    /// Adds a page of a manifest being fetched for `object`, whose count
+    /// and chunk size come from the item that references it, never from
+    /// the node serving the pages. Pages must arrive in order (`start` =
+    /// ids held); others are ignored. A partial manifest begun with other
+    /// values (by an item that misstated them) is started over. When the
+    /// last page is in, the ids are checked against the root: on a
+    /// mismatch the manifest is discarded and `Err` explains.
     pub fn put_manifest_page(
         &mut self,
-        root: &Root,
-        chunk_size: u64,
-        total: u64,
+        object: &ChunkRef,
         start: u64,
         ids: &[ChunkId],
     ) -> Result<ManifestInfo> {
+        let (root, chunk_size, total) = (&object.root, object.chunk_size, object.count);
         let tx = self.tx()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO manifests (root, chunk_size, total, complete) VALUES (?1, ?2, ?3, 0)",
-            params![&root[..], chunk_size, total],
-        )?;
+        let held: Option<(u64, u64, bool)> = tx
+            .query_row(
+                "SELECT chunk_size, total, complete FROM manifests WHERE root = ?1",
+                [&root[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match held {
+            Some((_, _, true)) => {
+                // Verified already: the root fixed its ids.
+                drop(tx);
+                return self
+                    .manifest(root)?
+                    .ok_or_else(|| StoreError("manifest vanished".into()));
+            }
+            Some((cs, t, false)) if (cs, t) != (chunk_size, total) => {
+                tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [&root[..]])?;
+                tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
+                tx.execute(
+                    "UPDATE manifests SET chunk_size = ?2, total = ?3 WHERE root = ?1",
+                    params![&root[..], chunk_size, total],
+                )?;
+            }
+            Some(_) => {}
+            None => {
+                tx.execute(
+                    "INSERT INTO manifests (root, chunk_size, total, complete) VALUES (?1, ?2, ?3, 0)",
+                    params![&root[..], chunk_size, total],
+                )?;
+            }
+        }
         let have: u64 = tx.query_row(
             "SELECT COUNT(*) FROM manifest_chunks WHERE root = ?1",
             [&root[..]],
@@ -1181,10 +1267,14 @@ impl Store {
 
     /// Appends a piece of chunk `index` at byte `offset`. A piece that does
     /// not continue exactly where the held bytes end is ignored (a
-    /// duplicate or a stale resend). When `last` is set the chunk is
+    /// duplicate or a stale resend). When `last` is set, or the chunk has
+    /// reached the longest a chunk of its object may be, the chunk is
     /// checked against its id and stored; a chunk that fails is discarded
-    /// so it is fetched again. Returns the bytes now held of the chunk
-    /// (its full length once stored), or `None` if ignored.
+    /// so it is fetched again. A piece that would make the chunk longer
+    /// than that discards what was held of it too: no source can leave a
+    /// part that honest sources then fail to continue. Returns the bytes
+    /// now held of the chunk (its full length once stored), or `None` if
+    /// ignored.
     pub fn put_piece(
         &mut self,
         root: &Root,
@@ -1205,6 +1295,12 @@ impl Store {
         let Some(expected) = expected.map(id32) else {
             return Ok(None);
         };
+        let chunk_size: u64 = tx.query_row(
+            "SELECT chunk_size FROM manifests WHERE root = ?1",
+            [&root[..]],
+            |r| r.get(0),
+        )?;
+        let max_len = chunk_size.saturating_add(CHUNK_TAG);
         let held: u64 = tx
             .query_row(
                 "SELECT length(data) FROM chunk_parts WHERE root = ?1 AND idx = ?2",
@@ -1216,13 +1312,21 @@ impl Store {
         if offset != held {
             return Ok(None);
         }
+        if held + data.len() as u64 > max_len {
+            tx.execute(
+                "DELETE FROM chunk_parts WHERE root = ?1 AND idx = ?2",
+                params![&root[..], index],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO chunk_parts (root, idx, data) VALUES (?1, ?2, ?3)
              ON CONFLICT (root, idx) DO UPDATE SET data = CAST(data || excluded.data AS BLOB)",
             params![&root[..], index, data],
         )?;
         let mut now_held = held + data.len() as u64;
-        if last {
+        if last || now_held == max_len {
             let whole: Vec<u8> = tx.query_row(
                 "SELECT data FROM chunk_parts WHERE root = ?1 AND idx = ?2",
                 params![&root[..], index],
@@ -1267,20 +1371,36 @@ impl Store {
 
     /// Deletes expired items: the origin's at `ttl`, others at `ttl` +
     /// `grace_ms` (design §10.5). Returns them, with whether this node was
-    /// the origin (the origin owes its sender a bounce).
-    pub fn expire(&mut self, now: u64, grace_ms: u64) -> Result<Vec<(ItemId, bool)>> {
+    /// the origin. For its own mail, the origin files the Bounce that
+    /// `bounce` makes (the sender's mailbox, the Bounce's id and bytes) in
+    /// the same transaction as the deletion: the sender gets exactly one,
+    /// and a crash loses neither the copy nor the Bounce.
+    pub fn expire(
+        &mut self,
+        now: u64,
+        grace_ms: u64,
+        bounce: &dyn Fn(&ItemId, &[u8]) -> Option<Bounce>,
+    ) -> Result<Vec<(ItemId, bool)>> {
         let tx = self.tx()?;
-        let rows: Vec<(Vec<u8>, bool)> = {
+        let rows: Vec<(Vec<u8>, bool, u8, Vec<u8>)> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT eid, is_origin FROM items
+                "SELECT eid, is_origin, kind, bytes FROM items
                  WHERE (is_origin = 1 AND ttl_ms <= ?1) OR (is_origin = 0 AND ttl_ms + ?2 <= ?1)",
             )?;
-            stmt.query_map(params![now, grace_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<std::result::Result<_, _>>()?
+            stmt.query_map(params![now, grace_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?
         };
         let mut out = Vec::new();
-        for (eid, is_origin) in rows {
+        for (eid, is_origin, kind, bytes) in rows {
             let eid = ItemId(id32(eid));
+            if is_origin
+                && kind == ItemKind::Mail as u8
+                && let Some((mb, b_id, b)) = bounce(&eid, &bytes)
+            {
+                Self::file_entry(&tx, &mb, &b_id, &b, now)?;
+            }
             Self::delete_item(&tx, &eid)?;
             out.push((eid, is_origin));
         }
@@ -1288,11 +1408,12 @@ impl Store {
             "DELETE FROM delivered WHERE expires_ms + ?2 <= ?1",
             params![now, grace_ms],
         )?;
+        // Custody owed stays until it is sent, or 30 days past the item's
+        // ttl (since it was owed, if the ttl is unknown): a sender back
+        // from a long outage still gets it, and does not re-send a copy.
         tx.execute(
-            "DELETE FROM custody_owed WHERE NOT EXISTS (SELECT 1 FROM items WHERE items.eid = custody_owed.eid)
-             AND NOT EXISTS (SELECT 1 FROM mailbox_log WHERE mailbox_log.eid = custody_owed.eid)
-             AND since_ms + ?2 <= ?1",
-            params![now, grace_ms],
+            "DELETE FROM custody_owed WHERE COALESCE(ttl_ms, since_ms) + ?2 <= ?1",
+            params![now, CUSTODY_KEEP_MS],
         )?;
         tx.commit()?;
         Ok(out)
@@ -1436,7 +1557,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunks::split;
+    use crate::chunks::split_ref;
     use crate::item::{ItemCodec, TestCodec, TestItem};
 
     fn node(n: &str) -> NodeId {
@@ -1480,6 +1601,102 @@ mod tests {
         let out = s.custody_received(&[eid], node("b"), 13, 1000).unwrap();
         assert_eq!(out.dropped, 1);
         assert_eq!(s.lookup(&eid).unwrap(), Held::Unknown);
+    }
+
+    /// Review F5: custody owed to a sender is kept past the item's copy
+    /// until 30 days after its ttl (design §10.4), not an hour, so a
+    /// sender back from a long outage still gets it and sends no copy
+    /// again.
+    #[test]
+    fn custody_owed_is_kept_until_thirty_days_past_the_ttl() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (eid, bytes, meta) = mail("owed");
+        s.insert_received(&eid, &bytes, &meta, &[node("a")], 2, node("a"), false, 5)
+            .unwrap();
+        // Forwarded on: the copy goes, the debt to a stays.
+        s.claim(&[eid], node("b"), 6).unwrap();
+        s.custody_received(&[eid], node("b"), 7, 1000).unwrap();
+        assert_eq!(s.lookup(&eid).unwrap(), Held::Unknown);
+        let hour = 3_600_000;
+        // a is away for two hours, then until just before ttl + 30 d.
+        for now in [7 + 2 * hour, meta.ttl_ms + CUSTODY_KEEP_MS - 1] {
+            s.expire(now, hour, &|_, _| None).unwrap();
+            assert_eq!(
+                s.owed_custody(node("a"), 10).unwrap().0,
+                vec![eid],
+                "at {now}"
+            );
+        }
+        s.expire(meta.ttl_ms + CUSTODY_KEEP_MS, hour, &|_, _| None)
+            .unwrap();
+        assert!(s.owed_custody(node("a"), 10).unwrap().0.is_empty());
+    }
+
+    /// Review F5 (design §10.5): the origin's copy of mail that expires
+    /// with no acceptance is replaced, in one transaction, by a Bounce in
+    /// the sender's mailbox. Only the origin bounces, and only once.
+    #[test]
+    fn expired_origin_mail_bounces_to_its_sender_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        let sender = [9; 16];
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"late".to_vec())
+            .with_sender(sender);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_origin(&eid, &bytes, &item.meta, 2, Some(5_000), 1)
+            .unwrap();
+        // A relay's copy of other mail, expiring too: dropped silently.
+        let (r_eid, r_bytes, r_meta) = mail("relayed");
+        s.insert_received(
+            &r_eid,
+            &r_bytes,
+            &r_meta,
+            &[node("a")],
+            2,
+            node("a"),
+            false,
+            1,
+        )
+        .unwrap();
+        let bounce = |id: &ItemId, b: &[u8]| {
+            let m = TestCodec.parse(b).ok()?;
+            TestCodec.ttl_bounce(*id, b, &m)
+        };
+        assert!(s.expire(9_999, 0, &bounce).unwrap().is_empty());
+        assert!(s.mailbox(&sender).unwrap().is_empty());
+        let gone = s.expire(10_000, 0, &bounce).unwrap();
+        assert_eq!(gone, vec![(eid, true), (r_eid, false)]);
+        let filed = s.mailbox(&sender).unwrap();
+        assert_eq!(filed.len(), 1);
+        let b = TestItem::decode(&filed[0].body).unwrap();
+        assert!(b.payload.ends_with(&eid.0), "names the bounced mail");
+        assert!(b.meta.accepts.is_empty(), "a bounce accepts nothing");
+        s.expire(20_000, 0, &bounce).unwrap();
+        assert_eq!(s.mailbox(&sender).unwrap().len(), 1);
+        assert!(s.mailbox(&[1; 16]).unwrap().is_empty());
+    }
+
+    /// Review F5: a transfer to b that fails late puts back only what is
+    /// still handed to b. An item requeued meanwhile and handed to c stays
+    /// with c, so it is not offered a second time.
+    #[test]
+    fn a_late_failure_releases_only_what_is_still_handed_to_that_peer() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (eid, bytes, meta) = mail("claimed twice");
+        s.insert_received(&eid, &bytes, &meta, &[node("a")], 2, node("a"), false, 5)
+            .unwrap();
+        s.claim(&[eid], node("b"), 6).unwrap();
+        // No custody from b in time: back in the queue, then handed to c.
+        assert_eq!(s.requeue_stale_handed(7).unwrap(), 1);
+        assert_eq!(s.claim(&[eid], node("c"), 8).unwrap(), vec![eid]);
+        // b's old transfer now fails.
+        s.release(&[eid], node("b"), 0).unwrap();
+        let v = s.item_view(&eid).unwrap().unwrap();
+        assert_eq!((v.state, v.handed_to), (state::HANDED, Some(node("c"))));
+        assert!(s.queued(9, u64::MAX).unwrap().is_empty());
+        // c's own failure does put it back.
+        s.release(&[eid], node("c"), 0).unwrap();
+        assert_eq!(s.queued(9, u64::MAX).unwrap().len(), 1);
     }
 
     #[test]
@@ -1692,17 +1909,24 @@ mod tests {
         assert_eq!(s.delivered_acceptance(&r_id).unwrap(), None);
     }
 
-    /// A store written by the previous schema opens and gains the column.
+    /// A store written by an older schema opens and gains the columns.
     #[test]
     fn a_version_1_store_is_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&SCHEMA.replace(
-                "    expires_ms INTEGER NOT NULL,\n    -- The acceptance (receipt) bytes that put the entry here; null for a\n    -- receipt's own id (receipts are not acknowledged).\n    acceptance BLOB\n",
-                "    expires_ms INTEGER NOT NULL\n",
-            ))
+            conn.execute_batch(
+                &SCHEMA
+                    .replace(
+                        "    expires_ms INTEGER NOT NULL,\n    -- The acceptance (receipt) bytes that put the entry here; null for a\n    -- receipt's own id (receipts are not acknowledged).\n    acceptance BLOB\n",
+                        "    expires_ms INTEGER NOT NULL\n",
+                    )
+                    .replace(
+                        "    -- The item's ttl, when known: the debt is kept until 30 days after it.\n    ttl_ms INTEGER,\n",
+                        "",
+                    ),
+            )
             .unwrap();
             let cols: i64 = conn
                 .query_row(
@@ -1712,14 +1936,28 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(cols, 2, "the old shape");
+            let cols: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('custody_owed')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cols, 3, "the old shape");
             conn.execute_batch(
                 "INSERT INTO delivered (eid_prefix, expires_ms) VALUES (x'00', 5);
+                 INSERT INTO custody_owed (peer, eid, since_ms) VALUES (x'01', x'02', 3);
                  PRAGMA user_version = 1;",
             )
             .unwrap();
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(s.delivered_acceptance(&ItemId([0; 32])).unwrap(), None);
+        let owed_ttl: Option<u64> = s
+            .conn
+            .query_row("SELECT ttl_ms FROM custody_owed", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owed_ttl, None, "an old debt keeps its row, ttl unknown");
         let v: i64 = s
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -1753,16 +1991,13 @@ mod tests {
     fn chunks_resume_at_byte_offsets_and_are_verified() {
         let mut s = Store::open_in_memory().unwrap();
         let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
-        let (chunks, ids, root) = split(&data, 4096);
-        let info = s.put_manifest_page(&root, 4096, 3, 0, &ids[..2]).unwrap();
+        let (chunks, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let info = s.put_manifest_page(&object, 0, &ids[..2]).unwrap();
         assert!(!info.complete);
         // An out-of-order page is ignored.
-        s.put_manifest_page(&root, 4096, 3, 0, &ids[..1]).unwrap();
-        assert!(
-            s.put_manifest_page(&root, 4096, 3, 2, &ids[2..])
-                .unwrap()
-                .complete
-        );
+        s.put_manifest_page(&object, 0, &ids[..1]).unwrap();
+        assert!(s.put_manifest_page(&object, 2, &ids[2..]).unwrap().complete);
         assert_eq!(s.missing_chunks(&root).unwrap().len(), 3);
         assert_eq!(
             s.put_piece(&root, 0, 0, &chunks[0][..1000], false).unwrap(),
@@ -1794,20 +2029,78 @@ mod tests {
     fn a_bad_manifest_is_discarded() {
         let mut s = Store::open_in_memory().unwrap();
         let data: Vec<u8> = (0..9000u32).map(|i| (i % 253) as u8).collect();
-        let (_, ids, root) = split(&data, 4096);
+        let (_, ids, object) = split_ref(&data, 4096);
         let mut wrong = ids.clone();
         wrong.swap(0, 1);
-        assert!(s.put_manifest_page(&root, 4096, 3, 0, &wrong).is_err());
-        assert!(s.manifest(&root).unwrap().is_none());
+        assert!(s.put_manifest_page(&object, 0, &wrong).is_err());
+        assert!(s.manifest(&object.root).unwrap().is_none());
+    }
+
+    /// Review F3: a manifest first begun with a misstated count (here by a
+    /// node that served too many pages for it) no longer sticks; the next
+    /// fetch, with the item's values, starts it over and completes it.
+    #[test]
+    fn a_manifest_begun_with_other_values_is_started_over() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 249) as u8).collect();
+        let (_, ids, object) = split_ref(&data, 4096);
+        let misstated = ChunkRef {
+            count: 1_000,
+            ..object
+        };
+        let junk: Vec<ChunkId> = (0..40u8).map(|i| [i; 32]).collect();
+        assert!(!s.put_manifest_page(&misstated, 0, &junk).unwrap().complete);
+        let info = s.put_manifest_page(&object, 0, &ids).unwrap();
+        assert!(info.complete, "{info:?}");
+        assert_eq!((info.total, info.have), (3, 3));
+    }
+
+    /// Review F3: a chunk piece longer than the object's chunks may be is
+    /// refused, and what was held of that chunk goes with it, so honest
+    /// pieces from another source still complete it.
+    #[test]
+    fn an_over_long_piece_is_refused_and_honest_pieces_still_complete() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 247) as u8).collect();
+        let (chunks, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        // 1000 bytes, then 3200 more: past 4096 + the tag.
+        assert_eq!(
+            s.put_piece(&root, 0, 0, &[7; 1000], false).unwrap(),
+            Some(1000)
+        );
+        assert_eq!(
+            s.put_piece(&root, 0, 1000, &[7; 3200], false).unwrap(),
+            None
+        );
+        assert_eq!(s.missing_chunks(&root).unwrap()[0].have, 0);
+        // At once too long.
+        assert_eq!(s.put_piece(&root, 1, 0, &[7; 5000], false).unwrap(), None);
+        // A chunk at the longest length is checked without waiting for
+        // `last`: a wrong one is dropped.
+        let longest = (4096 + CHUNK_TAG) as usize;
+        assert_eq!(
+            s.put_piece(&root, 1, 0, &vec![7; longest], false).unwrap(),
+            Some(0)
+        );
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(
+                s.put_piece(&root, i as u64, 0, c, true).unwrap(),
+                Some(c.len() as u64)
+            );
+        }
+        assert_eq!(s.read_blob(&root).unwrap().unwrap(), data);
     }
 
     #[test]
     fn unreferenced_chunks_are_collected_with_their_item() {
         let mut s = Store::open_in_memory().unwrap();
-        let (chunks, ids, root) = split(&[9u8; 5000], 4096);
+        let (chunks, ids, object) = split_ref(&[9u8; 5000], 4096);
+        let root = object.root;
         s.put_blob(&root, 4096, &ids, &chunks).unwrap();
         let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
-            .with_chunks(vec![root]);
+            .with_chunks(vec![object]);
         let bytes = item.encode();
         let eid = TestCodec.id(&bytes);
         s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
