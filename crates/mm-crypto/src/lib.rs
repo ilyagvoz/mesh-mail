@@ -42,7 +42,9 @@ pub mod wrap;
 pub use error::CryptoError;
 pub use kem::{KemPublicKey, KemSecretKey};
 pub use keys::{DeviceKeys, MailboxKey};
-pub use rng::{OsRng, SecureRng, SeededRng};
+#[cfg(any(test, feature = "test-rng"))]
+pub use rng::SeededRng;
+pub use rng::{OsRng, SecureRng};
 pub use sig::{PublicKey, Signer, SigningKey, Verified};
 pub use suite::Suite;
 pub use trust::{Directory, StaticDirectory};

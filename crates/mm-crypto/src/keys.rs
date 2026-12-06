@@ -3,6 +3,7 @@
 
 use mm_core::ids::{Kid, MeshId};
 use mm_core::types::Sealed;
+use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 use crate::hpke;
@@ -58,6 +59,18 @@ impl MailboxKey {
     pub fn public(&self) -> KemPublicKey {
         self.secret.public_key()
     }
+
+    /// The key id of the public key, as a recipient entry's or self copy's
+    /// `mek` names it (design v1.3 §11.3).
+    pub fn kid(&self) -> Kid {
+        self.public().kid()
+    }
+}
+
+/// The held mailbox key whose public key has key id `mek`, if any: the
+/// device opens with exactly the key the entry names (design v1.3 §11.4).
+pub fn find_mek<'a>(held: &'a [MailboxKey], mek: &Kid) -> Option<&'a MailboxKey> {
+    held.iter().find(|k| k.kid() == *mek)
 }
 
 /// Seals a mailbox private key to another device of the user: the
@@ -93,13 +106,15 @@ pub fn open_key_share(
         &info::kshare(mesh, own_device, epoch)?,
         b"",
     )?;
-    let bytes: [u8; 32] = pt
-        .as_slice()
-        .try_into()
-        .map_err(|_| CryptoError::DecryptFailed)?;
+    if pt.len() != 32 {
+        return Err(CryptoError::DecryptFailed);
+    }
+    // Keep the private key's bytes in wiped memory until the key holds them.
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    bytes.copy_from_slice(&pt);
     Ok(MailboxKey {
         epoch,
-        secret: KemSecretKey::from_bytes(bytes),
+        secret: KemSecretKey::from_bytes(*bytes),
     })
 }
 

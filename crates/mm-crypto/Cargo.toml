@@ -12,6 +12,10 @@ default = []
 # Suite 2 (HPKE with the X-Wing hybrid post-quantum KEM). Off by default and
 # off in every test Charter: only the seam exists in this build.
 suite2 = []
+# The deterministic SeededRng, for tests, simulations and fixed vectors
+# only: never in a production build (review finding). This crate's own
+# integration tests turn it on through the dev-dependency below.
+test-rng = []
 
 [dependencies]
 mm-core.workspace = true
@@ -28,6 +32,7 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 zstd = { version = "0.14.5", default-features = false }
 
 [dev-dependencies]
+mm-crypto = { path = ".", features = ["test-rng"] }
 hex = "0.4.3"
 # An independent HPKE implementation, used only to cross-check ours.
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }

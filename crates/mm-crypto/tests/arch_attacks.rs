@@ -1,9 +1,12 @@
 //! Regression tests from the Architect's review of pull request #4: each
 //! probe tried to make the device or the evidence checker give a wrong
 //! answer, and each now checks the answer the design asks for. The
-//! review's probes 2, 3 and 6 show gaps in the design itself (the MEK
+//! review's probes 2, 3 and 6 showed gaps in the design itself (the MEK
 //! epoch label, a destination node framing the sender, the `from`
-//! address); they wait for design v1.3 and are not here.
+//! address); design v1.3 and v1.4 closed them: probes 2 and 3 are cases
+//! of `verdict_model.rs`, probe 6 is below. Since v1.4 a rejection after
+//! delivery embeds the ReleaseReceipts the device was given (ReadReceipt
+//! key 22).
 
 mod common;
 
@@ -13,7 +16,7 @@ use mm_core::types::{
     AcceptReceipt, DeviceCert, KeyBundle, Message, Part, ReceiptRequest, RecipientEntry,
     RejectCode, UserCert, UserCertKind, UserRef, Which,
 };
-use mm_crypto::evidence::{self, Blame, Check, Report, Verdict};
+use mm_crypto::evidence::{self, Blame, Check, Content, Report, Verdict};
 use mm_crypto::keys::MailboxKey;
 use mm_crypto::seal::SealOptions;
 use mm_crypto::sig::{Signer, SigningKey};
@@ -38,8 +41,10 @@ fn check(w: &World, file: &mm_core::types::EvidenceBundle) -> Report {
 
 /// Probe 1. Certified message, honest node and sender. The device signs
 /// its DeliveryReceipt, gets the right K2, never makes the certified open,
-/// and sends a false code 5, 4 or 7. The file shows no K3 release, so it
-/// settles nothing, and the honest node is not blamed.
+/// and sends a false code 5, 4 or 7, embedding the K2 ReleaseReceipt. A
+/// code 5 or 7 without the which-3 ReleaseReceipt is malformed (the device
+/// cannot reach those checks without K3); a false code 4 with the correct
+/// receipt is a dispute. Either way the honest node is not blamed.
 #[test]
 fn p1_missing_certified_open_blames_nobody() {
     let mut w = world();
@@ -75,7 +80,14 @@ fn p1_missing_certified_open_blames_nobody() {
     )
     .unwrap();
     for code in [5u64, 4, 7] {
-        let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code);
+        let (rej, stamp) = w.reject_with(
+            &filed,
+            B,
+            0,
+            Some(delivered.delivery.oid()),
+            code,
+            vec![g2.release.clone()],
+        );
         let st = vec![
             filed.entry.accept.clone(),
             delivered.delivery.object().clone(),
@@ -92,27 +104,38 @@ fn p1_missing_certified_open_blames_nobody() {
             Some(Check::NotChecked(_))
         ));
         assert!(!r.devices[0].could_open);
-        assert!(
-            matches!(r.rejections[0].verdict, Verdict::Unsettled(_)),
-            "code {code}: {:?}",
-            r.rejections[0].verdict
-        );
+        let want_malformed = code != 4;
+        match &r.rejections[0].verdict {
+            Verdict::Malformed(_) => assert!(want_malformed, "code {code}"),
+            v => assert_eq!(
+                (code, v),
+                (4, &Verdict::Stands(Blame::Dispute)),
+                "code {code}"
+            ),
+        }
     }
 
-    // With the certified open but no which-3 ReleaseReceipt: still
-    // unsettled, and no open time is reported.
+    // With the certified open but no which-3 ReleaseReceipt: a code 5 is
+    // still malformed, and no open time is reported.
     let open = w.sign_device(
         &w.users[B].devices[0],
         receipt::certified_open(sent.msg_id, delivered.delivery.oid()),
     );
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), 5);
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        5,
+        vec![g2.release.clone()],
+    );
     let st = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
         g2.release.clone(),
         open.clone(),
-        rej.clone(),
-        stamp.clone(),
+        rej,
+        stamp,
     ];
     let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
     let r = report.recipient(&w.users[B].mailbox).unwrap();
@@ -121,33 +144,49 @@ fn p1_missing_certified_open_blames_nobody() {
         Some(Check::NotChecked(_))
     ));
     assert_eq!(r.devices[0].certified_open_at, None);
-    assert!(matches!(r.rejections[0].verdict, Verdict::Unsettled(_)));
+    assert!(matches!(r.rejections[0].verdict, Verdict::Malformed(_)));
 
     // A wrong K3 released: the which-3 grant fails, which is evidence, and
-    // the rejection stands against the node.
+    // the device's code 4 (or a code 5) stands against the node.
     let wrong: [u8; 32] = w.rng.bytes();
     let g3 = w.release(B, 0, &delivered, Which::K3, &wrong, open.oid());
-    let st = vec![
-        filed.entry.accept.clone(),
-        delivered.delivery.object().clone(),
-        g2.release.clone(),
-        open,
-        g3.release,
-        rej,
-        stamp,
-    ];
-    let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
-    let r = report.recipient(&w.users[B].mailbox).unwrap();
-    assert!(matches!(
-        r.devices[0].certified_grant,
-        Some(Check::Failed(_))
-    ));
-    assert_eq!(r.devices[0].certified_open_at, None);
-    assert_eq!(r.rejections[0].verdict, Verdict::Stands(Blame::HomeNode));
+    for code in [4u64, 5] {
+        let (rej, stamp) = w.reject_with(
+            &filed,
+            B,
+            0,
+            Some(delivered.delivery.oid()),
+            code,
+            vec![g2.release.clone(), g3.release.clone()],
+        );
+        let st = vec![
+            filed.entry.accept.clone(),
+            delivered.delivery.object().clone(),
+            g2.release.clone(),
+            open.clone(),
+            g3.release.clone(),
+            rej,
+            stamp,
+        ];
+        let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
+        let r = report.recipient(&w.users[B].mailbox).unwrap();
+        assert!(
+            matches!(r.devices[0].certified_grant, Some(Check::Failed(_))),
+            "code {code}"
+        );
+        assert_eq!(r.devices[0].certified_open_at, None, "code {code}");
+        assert_eq!(
+            r.rejections[0].verdict,
+            Verdict::Stands(Blame::HomeNode),
+            "code {code}"
+        );
+    }
 }
 
-/// A plain message whose file lacks the K2 ReleaseReceipt: a code-5
-/// rejection is unsettled, not blamed on the node.
+/// A plain message whose file holds no K2 ReleaseReceipt at all: a code 5
+/// that embeds none is malformed (the device cannot reach check 5 without
+/// one), and a code 4 that embeds none is a dispute, never blamed on the
+/// node, which is blamed only on positive evidence.
 #[test]
 fn missing_release_receipt_blames_nobody() {
     let mut w = world();
@@ -155,18 +194,29 @@ fn missing_release_receipt_blames_nobody() {
     let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
     let filed = w.file(&sent, B);
     let delivered = w.deliver(&filed, B, 0).unwrap();
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), 5);
-    let st = vec![
-        filed.entry.accept.clone(),
-        delivered.delivery.object().clone(),
-        rej,
-        stamp,
-    ];
-    let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
-    let r = report.recipient(&w.users[B].mailbox).unwrap();
-    assert_eq!(r.reseal, Check::Passed);
-    assert!(matches!(r.devices[0].grant, Check::NotChecked(_)));
-    assert!(matches!(r.rejections[0].verdict, Verdict::Unsettled(_)));
+    for (code, want) in [(5u64, None), (4, Some(Verdict::Stands(Blame::Dispute)))] {
+        let (rej, stamp) =
+            w.reject_with(&filed, B, 0, Some(delivered.delivery.oid()), code, vec![]);
+        let st = vec![
+            filed.entry.accept.clone(),
+            delivered.delivery.object().clone(),
+            rej,
+            stamp,
+        ];
+        let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
+        let r = report.recipient(&w.users[B].mailbox).unwrap();
+        assert_eq!(r.reseal, Check::Passed);
+        assert!(matches!(r.devices[0].grant, Check::NotChecked(_)));
+        assert!(!r.devices[0].could_open, "code {code}");
+        match want {
+            None => assert!(
+                matches!(r.rejections[0].verdict, Verdict::Malformed(_)),
+                "code {code}: {:?}",
+                r.rejections[0].verdict
+            ),
+            Some(v) => assert_eq!(r.rejections[0].verdict, v, "code {code}"),
+        }
+    }
 }
 
 fn compose_to(w: &World, from: usize, to: Vec<UserRef>) -> mm_core::object::SignedObject {
@@ -249,7 +299,14 @@ fn addressed_to(
         g.release.clone(),
     ];
     if let Err(code) = opened {
-        let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+        let (rej, stamp) = w.reject_with(
+            &filed,
+            B,
+            0,
+            Some(delivered.delivery.oid()),
+            code as u64,
+            vec![g.release.clone()],
+        );
         st.extend([rej, stamp]);
     }
     let file = w.evidence(A, &sent, &[B], st, vec![]);
@@ -274,7 +331,8 @@ fn p4_another_or_old_usercert_does_not_address_the_recipient() {
         let cert = extra_user_cert(&w, signer, &other);
         if variant == "old-uik" {
             let mb = w.users[B].mailbox;
-            w.dir.set_uik(mb, other.kid(), 0, 1);
+            let home = w.nodes[w.users[B].home].id();
+            w.dir.set_uik(home, mb, other.kid(), 0, 1);
         }
         let (opened, mut file) = addressed_to(&mut w, other.kid());
         assert_eq!(opened, Err(RejectCode::NotAddressed), "{variant}");
@@ -308,7 +366,8 @@ fn previous_uik_within_its_overlap_addresses_the_recipient() {
     let previous = SigningKey::generate(&mut w.rng);
     let cert = extra_user_cert(&w, w.users[B].home, &previous);
     let mb = w.users[B].mailbox;
-    w.dir.set_uik(mb, previous.kid(), 0, u64::MAX);
+    let home = w.nodes[w.users[B].home].id();
+    w.dir.set_uik(home, mb, previous.kid(), 0, u64::MAX);
     let (opened, mut file) = addressed_to(&mut w, previous.kid());
     assert_eq!(opened, Ok(()));
     file.certificates.push(cert);
@@ -320,8 +379,10 @@ fn previous_uik_within_its_overlap_addresses_the_recipient() {
 
 /// Probe 5. The home node signs two ReleaseReceipts for one
 /// DeliveryReceipt: the right grant (sent to the origin) and a wrong K2
-/// (given to the device). The device sends code 4. The verdict no longer
-/// depends on the order of the statements: the wrong one is evidence.
+/// (given to the device). The device sends code 4, embedding the receipt
+/// it was given. The verdict does not depend on the order of the
+/// statements, and holds even when the node keeps the wrong receipt out of
+/// the origin's hands: the embedded copy is evidence.
 #[test]
 fn p5_conflicting_release_receipts_stand_against_the_node_in_any_order() {
     let mut w = world();
@@ -358,7 +419,14 @@ fn p5_conflicting_release_receipts_stand_against_the_node_in_any_order() {
         )
         .unwrap_err();
     assert_eq!(code, RejectCode::GrantMismatch);
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code as u64,
+        vec![bad.release.clone()],
+    );
     for (name, order) in [
         (
             "good first",
@@ -389,9 +457,8 @@ fn p5_conflicting_release_receipts_stand_against_the_node_in_any_order() {
             "{name}"
         );
     }
-    // With only the right ReleaseReceipt in the file, the device's code 4
-    // is refuted: the single-releaser limit the review describes, which
-    // design v1.3 is to state.
+    // Only the right ReleaseReceipt in the statements: the wrong one the
+    // rejection embeds still proves the node's misbehaviour.
     let st = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
@@ -401,7 +468,29 @@ fn p5_conflicting_release_receipts_stand_against_the_node_in_any_order() {
     ];
     let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
     let r = report.recipient(&w.users[B].mailbox).unwrap();
-    assert_eq!(r.rejections[0].verdict, Verdict::Refuted);
+    assert_eq!(r.rejections[0].verdict, Verdict::Stands(Blame::HomeNode));
+    // A device given junk bytes with the right receipt embeds that receipt:
+    // a dispute, never refuted (the single-releaser limit of §11.7).
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code as u64,
+        vec![good.release.clone()],
+    );
+    let st = vec![
+        filed.entry.accept.clone(),
+        delivered.delivery.object().clone(),
+        good.release.clone(),
+        rej,
+        stamp,
+    ];
+    let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    assert_eq!(r.rejections[0].verdict, Verdict::Stands(Blame::Dispute));
+    assert!(!r.devices[0].could_open);
+    assert!(r.devices[0].delivered_at.is_some());
 }
 
 /// Probe 7. A rejection signed by a device that was revoked before the
@@ -482,8 +571,11 @@ fn p8_cbor_spot_checks() {
 
 /// Probe 9. The sender's own node signs a UserCert for B's mailbox id with
 /// a UIK the sender holds; the sender signs a KeyBundle under it for a key
-/// it holds and seals B's K1 to that key. B's device honestly sends code
-/// 2. The forged KeyBundle no longer passes the re-seal check.
+/// it holds and seals B's K1 to that key. Since v1.3 the entry names its
+/// MEK by key id: labelled with the forged key, B's device sends code 3
+/// ("not held"), which is reported and never refuted; labelled with B's
+/// own key, B's device honestly sends code 2. The forged KeyBundle passes
+/// the re-seal check in neither case.
 #[test]
 fn p9_forged_keybundle_does_not_pass_the_reseal() {
     let mut w = world();
@@ -501,10 +593,37 @@ fn p9_forged_keybundle_does_not_pass_the_reseal() {
         },
     );
     // Seal B's K1 to X: swap B's MEK while sealing, then restore it.
+    let real_kid = w.users[B].mek.kid();
     let real = std::mem::replace(&mut w.users[B].mek, x);
     let sm = w.compose(A, &[B], "forged bundle", req(false));
-    let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+    let labelled_x = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+    let sent = w.submit(A, &sm, &[B], SealOptions::default(), |e| {
+        e.mek = real_kid;
+    });
     let _x = std::mem::replace(&mut w.users[B].mek, real);
+
+    // Labelled with X's key id: B holds no such MEK (code 3, reported).
+    let filed = w.file(&labelled_x, B);
+    let code = w.deliver(&filed, B, 0).unwrap_err();
+    assert_eq!(code, RejectCode::MekNotHeld);
+    let (rej, stamp) = w.reject(&filed, B, 0, None, code as u64);
+    let mut file = w.evidence(
+        A,
+        &labelled_x,
+        &[B],
+        vec![filed.entry.accept.clone(), rej, stamp],
+        vec![],
+    );
+    file.certificates.push(forged_cert.clone());
+    file.certificates.push(forged_bundle.clone());
+    file.wraps[0].key_bundle = forged_bundle.oid();
+    let report = check(&w, &file);
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    assert!(matches!(r.reseal, Check::Failed(_)), "{:?}", r.reseal);
+    assert_eq!(r.rejections[0].verdict, Verdict::Reported);
+    assert!(!r.devices.iter().any(|d| d.could_open));
+
+    // Labelled with B's own key id but sealed to X: K1 does not open.
     let filed = w.file(&sent, B);
     let code = w.deliver(&filed, B, 0).unwrap_err();
     assert_eq!(code, RejectCode::K1DoesNotOpen);
@@ -612,12 +731,13 @@ fn second_cert(
         uik,
         DeviceCert {
             device_pk: d.keys.signing.public_key().to_bytes(),
-            kem_pk,
+            kem_pk: kem_pk.to_vec(),
             name: "device 0".to_owned(),
             primary: true,
             not_before,
             not_after,
             mailbox: w.users[B].mailbox,
+            suite: 1,
         },
     )
 }
@@ -712,7 +832,8 @@ fn p10b_a_devicecert_under_a_past_identity_key_does_not_void_a_rejection() {
             moved: None,
         },
     );
-    w.dir.set_uik(mb, uik0.kid(), 0, 1);
+    let home = w.nodes[w.users[B].home].id();
+    w.dir.set_uik(home, mb, uik0.kid(), 0, 1);
     let kem = w.users[B].devices[0].keys.kem_public().0;
     let old_dev = second_cert(&w, &uik0, kem, T0_MS - 400 * DAY_MS, T0_MS + 365 * DAY_MS);
     let file = junk_wrap_rejected(&mut w, "old identity key");
@@ -766,7 +887,14 @@ fn released_then_rejected(
             )
         }
     };
-    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code);
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(delivered.delivery.oid()),
+        code,
+        vec![g.release.clone()],
+    );
     let st = vec![
         filed.entry.accept.clone(),
         delivered.delivery.object().clone(),
@@ -841,5 +969,109 @@ fn a_grant_to_an_expired_certificates_kem_key_stands_against_the_node() {
             Verdict::Stands(Blame::HomeNode),
             "order {i}"
         );
+    }
+}
+
+/// Probe 6 and design v1.3 row 4 / v1.4 row 7: `from` must match the
+/// sender's verified records. Its `node` must be the UserCert's signer and
+/// its `addr` the UserCert's `local` "@" a name of that node's NodeCert
+/// valid at the envelope's time or at the Message's `date` (a rename while
+/// the mail waited is accepted). Anything else is code 8, on the device and
+/// in the checker, and the rejection stands against the sender.
+#[test]
+fn p6_from_must_match_the_senders_records() {
+    let mut w = world();
+    let home = w.nodes[w.users[A].home].id();
+    // A name of A's node that ended after the Message's date and before
+    // the envelope's time.
+    w.dir.name_node(home, "old-name", 0, T0_MS + 500);
+    let own = w.user_ref(A);
+    let local = w.users[A].local.clone();
+    let mut other_name = own.clone();
+    other_name.addr = format!("{local}@node1");
+    let mut other_node = own.clone();
+    other_node.node = w.nodes[1].id();
+    let mut renamed = own.clone();
+    renamed.addr = format!("{local}@old-name");
+    let mut nowhere = own.clone();
+    nowhere.addr = format!("{local}@nowhere");
+    let mut other_local = own.clone();
+    other_local.addr = "ceo@node0".to_owned();
+    for (case, from, ok) in [
+        ("own address", own, true),
+        ("a name valid at the Message's date only", renamed, true),
+        ("another node's name", other_name, false),
+        ("another node id", other_node, false),
+        ("a name never valid", nowhere, false),
+        ("another local part", other_local, false),
+    ] {
+        let u = &w.users[A];
+        let msg = Message {
+            uid: [7; 16],
+            from,
+            to: vec![w.user_ref(B)],
+            cc: vec![],
+            bcc: None,
+            subject: "Hello".to_owned(),
+            date: T0_MS,
+            in_reply_to: None,
+            refs: vec![],
+            parts: vec![Part {
+                mime: MIME_TEXT_PLAIN.to_owned(),
+                content: b"hi".to_vec(),
+            }],
+            attachments: vec![],
+            receipts: req(false),
+            device_cert: u.devices[0].cert.clone(),
+            user_cert: u.user_cert.clone(),
+            resend_of: None,
+            expires: None,
+        };
+        let sm = w.sign_device(&u.devices[0], msg);
+        let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+        let filed = w.file(&sent, B);
+        let delivered = w.deliver(&filed, B, 0).unwrap();
+        let pred = delivered.delivery.oid();
+        let g = w.release(B, 0, &delivered, Which::K2, &filed.k2, pred);
+        let k2 = w
+            .check_grant(&filed, B, 0, &delivered, Which::K2, pred, &g)
+            .unwrap();
+        let opened = w.open_mail(&filed, B, 0, &delivered, &k2, None).map(|_| ());
+        let mut st = vec![
+            filed.entry.accept.clone(),
+            delivered.delivery.object().clone(),
+            g.release.clone(),
+        ];
+        if ok {
+            assert_eq!(opened, Ok(()), "{case}");
+        } else {
+            assert_eq!(opened, Err(RejectCode::SenderCertInvalid), "{case}");
+            let (rej, stamp) = w.reject_with(
+                &filed,
+                B,
+                0,
+                Some(pred),
+                RejectCode::SenderCertInvalid as u64,
+                vec![g.release.clone()],
+            );
+            st.extend([rej, stamp]);
+        }
+        let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
+        let r = report.recipient(&w.users[B].mailbox).unwrap();
+        if ok {
+            assert!(matches!(report.content, Content::Verified { .. }), "{case}");
+            assert!(r.devices[0].could_open, "{case}");
+        } else {
+            assert_eq!(
+                report.content,
+                Content::Failed(RejectCode::SenderCertInvalid),
+                "{case}"
+            );
+            assert_eq!(
+                r.rejections[0].verdict,
+                Verdict::Stands(Blame::Sender),
+                "{case}"
+            );
+        }
     }
 }

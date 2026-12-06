@@ -1,4 +1,4 @@
-//! The HPKE `info` strings of design §4.3, and the other domain labels of
+//! The HPKE `info` strings of design v1.4 §4.3, and the other domain labels of
 //! §11. `‖` in the design is plain concatenation; ids are raw bytes and
 //! epochs are `u32` big-endian.
 
@@ -36,6 +36,17 @@ pub fn rcpts(
         &mesh.0,
         &dest.0,
         &msg_id.0,
+        &epoch32(release_epoch)?,
+    ]))
+}
+
+/// Receipt-envelope items sealed to the destination node's release key
+/// (design v1.4 §11.7).
+pub fn rcptenv(mesh: &MeshId, dest: &NodeId, release_epoch: u64) -> Result<Vec<u8>, CryptoError> {
+    Ok(cat(&[
+        b"MM1-RCPTENV",
+        &mesh.0,
+        &dest.0,
         &epoch32(release_epoch)?,
     ]))
 }
@@ -104,5 +115,10 @@ mod tests {
         assert_eq!(grant(&mesh, &kid, &mid, Which::K3).last(), Some(&3));
         assert_eq!(grant_eph(&kid, &mid, Which::K2).last(), Some(&2));
         assert!(rcpts(&mesh, &kid, &mid, 1 << 32).is_err());
+        let e = rcptenv(&mesh, &kid, 7).unwrap();
+        assert_eq!(e.len(), 11 + 32 + 32 + 4);
+        assert!(e.starts_with(b"MM1-RCPTENV"));
+        assert_eq!(&e[e.len() - 4..], &[0, 0, 0, 7]);
+        assert!(rcptenv(&mesh, &kid, 1 << 32).is_err());
     }
 }

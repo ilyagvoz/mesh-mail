@@ -2,7 +2,9 @@
 //! (design §19.1), so tests and the simulator can run deterministically.
 //! Production code passes [`OsRng`].
 
+#[cfg(any(test, feature = "test-rng"))]
 use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "test-rng"))]
 use zeroize::Zeroize;
 
 /// A source of cryptographically secure random bytes.
@@ -45,7 +47,10 @@ impl SecureRng for OsRng {
 /// A deterministic generator for tests, simulations and fixed vectors:
 /// block `i` is `SHA-256("MM1-TEST-RNG" ‖ seed ‖ u64_be(i))`.
 ///
-/// Its output is predictable from the seed. Never use it for real keys.
+/// Its output is predictable from the seed. Never use it for real keys: it
+/// exists only in test builds and with the `test-rng` feature, so a
+/// production build cannot name it.
+#[cfg(any(test, feature = "test-rng"))]
 #[derive(Clone)]
 pub struct SeededRng {
     seed: [u8; 32],
@@ -54,6 +59,7 @@ pub struct SeededRng {
     used: usize,
 }
 
+#[cfg(any(test, feature = "test-rng"))]
 impl std::fmt::Debug for SeededRng {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeededRng")
@@ -62,6 +68,7 @@ impl std::fmt::Debug for SeededRng {
     }
 }
 
+#[cfg(any(test, feature = "test-rng"))]
 impl SeededRng {
     pub fn new(seed: [u8; 32]) -> Self {
         Self {
@@ -80,6 +87,7 @@ impl SeededRng {
     }
 }
 
+#[cfg(any(test, feature = "test-rng"))]
 impl Drop for SeededRng {
     fn drop(&mut self) {
         self.seed.zeroize();
@@ -87,6 +95,7 @@ impl Drop for SeededRng {
     }
 }
 
+#[cfg(any(test, feature = "test-rng"))]
 impl SecureRng for SeededRng {
     fn fill(&mut self, dest: &mut [u8]) {
         for byte in dest.iter_mut() {

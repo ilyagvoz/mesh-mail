@@ -93,7 +93,7 @@ fn decap(enc: &[u8], sk_r: &KemSecretKey) -> Result<Zeroizing<[u8; 32]>, CryptoE
 /// An HPKE encryption context (RFC 9180 §5.2), base mode.
 pub struct Context {
     key: Zeroizing<[u8; 32]>,
-    base_nonce: [u8; 12],
+    base_nonce: Zeroizing<[u8; 12]>,
     exporter_secret: Zeroizing<[u8; 32]>,
     seq: u64,
 }
@@ -119,14 +119,14 @@ impl Context {
         let exporter_secret = labeled_expand::<32>(HPKE_SUITE_ID, &secret, b"exp", &ks_context);
         Self {
             key,
-            base_nonce: *base_nonce,
+            base_nonce,
             exporter_secret,
             seq: 0,
         }
     }
 
     fn nonce(&self) -> [u8; 12] {
-        let mut nonce = self.base_nonce;
+        let mut nonce = *self.base_nonce;
         for (n, s) in nonce[4..].iter_mut().zip(self.seq.to_be_bytes()) {
             *n ^= s;
         }

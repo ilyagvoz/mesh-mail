@@ -1,6 +1,6 @@
 //! What a device or verifier must know about the mesh to judge a signer,
-//! and the certificate checks built on it (design §6.6, §6.8, §11.4
-//! check 4, §12.7).
+//! and the certificate checks built on it (design v1.4 §6.6, §6.8, §11.4
+//! checks 4 and 5, §12.7).
 //!
 //! The [`Directory`] trait is the seam for the admission task: the allied
 //! rule over Charters, NodeCerts, endorsements and FROST-signed root
@@ -13,11 +13,12 @@ use std::collections::HashMap;
 use mm_core::ids::{Kid, MailboxId, MeshId, NodeId};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
-use mm_core::types::{DeviceCert, KeyBundle, Message, UserCert};
+use mm_core::types::{DeviceCert, KeyBundle, Message, UserCert, parse_address};
 
 use crate::error::CryptoError;
 use crate::kem::KemPublicKey;
 use crate::sig::{self, PublicKey, Verified};
+use crate::suite::Suite;
 
 /// The milliseconds part of an HLC (48-bit ms ‖ 16-bit counter, §13.1).
 pub fn hlc_ms(hlc: u64) -> u64 {
@@ -29,9 +30,15 @@ pub trait Directory {
     /// The signing key of `node` if it was an allied node at `hlc` (§6.6).
     fn allied_node_key(&self, node: &NodeId, hlc: u64) -> Option<PublicKey>;
 
-    /// Whether `uik` was the current UIK of `mailbox` at `hlc`, or the
-    /// previous one within its overlap (§12.7).
-    fn uik_current(&self, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool;
+    /// Whether `uik` was the current UIK of the mailbox `mailbox` of home
+    /// node `home` at `hlc`, or the previous one within its overlap (§12.7).
+    /// Mailbox ids are unique only per node, so the rule is keyed by both
+    /// (design v1.3 row 7e).
+    fn uik_current(&self, home: &NodeId, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool;
+
+    /// Whether `name` is the name in a NodeCert of `node` valid at `at_ms`
+    /// (§11.4 check 5; design v1.4 row 7).
+    fn node_name_valid(&self, node: &NodeId, name: &str, at_ms: u64) -> bool;
 
     /// Whether `kid` (a device key, UIK or key bundle) was revoked with
     /// effect before `hlc`, counting only revocations whose time is before
@@ -45,11 +52,16 @@ pub trait Directory {
     }
 }
 
+/// A key with the HLC range `[from, until)` it is current for.
+type Spans = Vec<(Kid, u64, u64)>;
+
 /// An in-memory [`Directory`].
 #[derive(Clone, Debug, Default)]
 pub struct StaticDirectory {
     nodes: HashMap<NodeId, (PublicKey, u64, u64)>,
-    uiks: HashMap<MailboxId, Vec<(Kid, u64, u64)>>,
+    /// Keyed by (home node, mailbox): mailbox ids are unique only per node.
+    uiks: HashMap<(NodeId, MailboxId), Spans>,
+    names: HashMap<NodeId, Vec<(String, u64, u64)>>,
     revoked: HashMap<Kid, u64>,
     tolerance: Option<u64>,
 }
@@ -68,12 +80,36 @@ impl StaticDirectory {
         self
     }
 
-    /// `uik` is current for `mailbox` for HLCs in `[from, until)`.
-    pub fn set_uik(&mut self, mailbox: MailboxId, uik: Kid, from: u64, until: u64) -> &mut Self {
+    /// `uik` is current for `mailbox` of home node `home` for HLCs in
+    /// `[from, until)`.
+    pub fn set_uik(
+        &mut self,
+        home: NodeId,
+        mailbox: MailboxId,
+        uik: Kid,
+        from: u64,
+        until: u64,
+    ) -> &mut Self {
         self.uiks
-            .entry(mailbox)
+            .entry((home, mailbox))
             .or_default()
             .push((uik, from, until));
+        self
+    }
+
+    /// `node` holds a NodeCert naming it `name`, valid for milliseconds in
+    /// `[from_ms, until_ms)`.
+    pub fn name_node(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        from_ms: u64,
+        until_ms: u64,
+    ) -> &mut Self {
+        self.names
+            .entry(node)
+            .or_default()
+            .push((name.to_owned(), from_ms, until_ms));
         self
     }
 
@@ -97,10 +133,17 @@ impl Directory for StaticDirectory {
             .map(|(key, _, _)| *key)
     }
 
-    fn uik_current(&self, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
-        self.uiks.get(mailbox).is_some_and(|v| {
+    fn uik_current(&self, home: &NodeId, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
+        self.uiks.get(&(*home, *mailbox)).is_some_and(|v| {
             v.iter()
                 .any(|(k, from, until)| k == uik && (*from..*until).contains(&hlc))
+        })
+    }
+
+    fn node_name_valid(&self, node: &NodeId, name: &str, at_ms: u64) -> bool {
+        self.names.get(node).is_some_and(|v| {
+            v.iter()
+                .any(|(n, from, until)| n == name && (*from..*until).contains(&at_ms))
         })
     }
 
@@ -160,7 +203,10 @@ pub fn verify_user_cert(
 pub struct DeviceIdentity {
     pub cert: Verified<DeviceCert>,
     pub key: PublicKey,
-    pub kem: KemPublicKey,
+    /// The device's KEM key, when its suite (DeviceCert key 23) is one this
+    /// build can seal to; `None` otherwise (a suite-2 key in a build
+    /// without suite 2). A grant to it cannot then be recomputed here.
+    pub kem: Option<KemPublicKey>,
 }
 
 impl DeviceIdentity {
@@ -185,7 +231,13 @@ pub fn verify_device_cert(
         return Err(CryptoError::Mismatch("DeviceCert mailbox"));
     }
     let key = PublicKey::from_bytes(&cert.body().device_pk)?;
-    let kem = KemPublicKey(cert.body().kem_pk);
+    let body = cert.body();
+    let kem = match Suite::from_code(body.suite) {
+        Ok(suite) if suite.require_usable().is_ok() => {
+            Some(KemPublicKey::from_slice(&body.kem_pk)?)
+        }
+        _ => None,
+    };
     Ok(DeviceIdentity { cert, key, kem })
 }
 
@@ -209,7 +261,7 @@ pub fn device_valid_at(
     hlc: u64,
     dir: &dyn Directory,
 ) -> Result<(), CryptoError> {
-    if !dir.uik_current(&user.mailbox(), &user.uik_kid(), hlc) {
+    if !dir.uik_current(&user.home, &user.mailbox(), &user.uik_kid(), hlc) {
         return Err(CryptoError::Invalid("UIK is not current for the mailbox"));
     }
     if dir.revoked_before(&device.kid(), hlc) || dir.revoked_before(&user.uik_kid(), hlc) {
@@ -254,7 +306,10 @@ pub enum SenderFault {
 /// Checks a decrypted Message the way a recipient device does (§11.4 check
 /// 4 and the first half of check 5): type and mesh, the embedded UserCert
 /// and DeviceCert, the current-UIK and revocation rules at the envelope's
-/// `hlc`, the strict signature, then `from.uik`.
+/// `hlc`, the strict signature, then `from`: its `uik` and `mailbox` are the
+/// UserCert's, its `node` the UserCert's signer, and its `addr` exactly the
+/// UserCert's `local`, "@", and the name in a NodeCert of that node valid
+/// at the envelope's `hlc` or at the Message's `date` (design v1.4 row 7).
 pub fn verify_sender(
     sm: &SignedObject,
     mesh: &MeshId,
@@ -279,8 +334,18 @@ pub fn verify_sender(
     device_valid_at(&device, &user, envelope_hlc, dir).map_err(|_| SenderFault::Certificates)?;
     let message = sig::verify::<Message>(sm, &device.key, mesh, limits)
         .map_err(|_| SenderFault::Signature)?;
-    let from = &message.body().from;
-    if from.uik != user.uik_kid() || from.mailbox != user.mailbox() {
+    let m = message.body();
+    let from = &m.from;
+    let addr_ok = parse_address(&from.addr).is_some_and(|(local, name)| {
+        local == user.cert.body().local
+            && (dir.node_name_valid(&user.home, name, hlc_ms(envelope_hlc))
+                || dir.node_name_valid(&user.home, name, m.date))
+    });
+    if from.uik != user.uik_kid()
+        || from.mailbox != user.mailbox()
+        || from.node != user.home
+        || !addr_ok
+    {
         return Err(SenderFault::Certificates);
     }
     Ok(SenderInfo {

@@ -8,15 +8,16 @@
 use std::cell::Cell;
 
 use mm_core::MessageId;
+use mm_core::cbor::Map;
 use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{Body, Seq, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::mail::MIME_TEXT_PLAIN;
 use mm_core::types::{
-    AcceptReceipt, DeliveryReceipt, DeviceCert, DisclosedCapsule, DisclosedWrap, Envelope,
-    EvidenceBundle, Grant, IncomingMail, KeyBundle, Message, Part, ReadReceipt, ReceiptRequest,
-    RecipientEntry, RejectCode, ReleaseReceipt, Sealed, Stamp, StampKind, SubmissionReceipt,
-    UserCert, UserCertKind, UserRef, Which,
+    AcceptReceipt, Bounce, CommittedWraps, DeliveryReceipt, DeviceCert, DisclosedCapsule,
+    DisclosedWrap, Envelope, EvidenceBundle, Grant, IncomingMail, KeyBundle, Message, Part,
+    ReadReceipt, ReceiptRequest, RecipientEntry, RejectCode, ReleaseReceipt, Sealed, Stamp,
+    StampKind, SubmissionDest, SubmissionReceipt, UserCert, UserCertKind, UserRef, Which,
 };
 use mm_crypto::body;
 use mm_crypto::keys::{DeviceKeys, MailboxKey};
@@ -62,6 +63,18 @@ pub struct User {
     pub devices: Vec<Device>,
     pub mek: MailboxKey,
     pub bundle: SignedObject,
+    /// Further mailbox keys the devices hold (another bundle of the same
+    /// epoch, an older epoch).
+    pub more_meks: Vec<MailboxKey>,
+}
+
+impl User {
+    /// Every mailbox private key the user's devices hold.
+    pub fn held(&self) -> Vec<MailboxKey> {
+        std::iter::once(self.mek.clone())
+            .chain(self.more_meks.iter().cloned())
+            .collect()
+    }
 }
 
 pub struct World {
@@ -80,9 +93,29 @@ pub struct Sent {
     pub msg_id: MessageId,
     pub secrets: SenderSecrets,
     pub submit: SignedObject,
+    /// The Envelopes the origin signed, in the order of Submission key 4.
     pub envelopes: Vec<SignedObject>,
     pub submission_receipt: SignedObject,
     pub certified: bool,
+    /// The sender's Submission key 4 (its own records: key 9 and key 10).
+    pub dests: Vec<SubmissionDest>,
+    pub list_hashes: Vec<[u8; 32]>,
+    pub envelope_hlc: u64,
+    /// The destination entries the origin built its Envelopes from, as it
+    /// would write them to Sent-copy key 9 (equal to `dests` unless the
+    /// origin swapped a list).
+    pub origin_dests: Vec<SubmissionDest>,
+}
+
+/// What the sender's device commits to in each list's `wraps`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Commit {
+    /// The wrap hashes of the entries it seals (an honest sender, or one
+    /// whose fault the destination files).
+    Sealed,
+    /// The wrap hashes of the honest entries, whatever it seals (the
+    /// destination refuses the Envelope: Bounce 13).
+    Honest,
 }
 
 /// What a destination node filed for one recipient.
@@ -113,13 +146,14 @@ impl World {
             now: Cell::new(T0_MS),
             rng,
         };
-        for _ in 0..nodes {
+        for i in 0..nodes {
             let n = Node {
                 signing: SigningKey::generate(&mut w.rng),
                 release: KemSecretKey::generate(&mut w.rng),
                 release_epoch: 3,
             };
             w.dir.ally(n.signing.public_key(), 0, u64::MAX);
+            w.dir.name_node(n.id(), &format!("node{i}"), 0, u64::MAX);
             w.nodes.push(n);
         }
         for home in 0..nodes {
@@ -168,7 +202,8 @@ impl World {
                 moved: None,
             },
         );
-        self.dir.set_uik(mailbox, uik.kid(), 0, u64::MAX);
+        self.dir
+            .set_uik(self.nodes[home].id(), mailbox, uik.kid(), 0, u64::MAX);
         let mek = MailboxKey::generate(&mut self.rng, 1);
         let bundle = self.sign_plain(
             &uik,
@@ -189,6 +224,7 @@ impl World {
             devices: vec![],
             mek,
             bundle,
+            more_meks: vec![],
         };
         for d in 0..devices {
             let keys = DeviceKeys::generate(&mut self.rng);
@@ -196,12 +232,13 @@ impl World {
                 &user.uik,
                 DeviceCert {
                     device_pk: keys.signing.public_key().to_bytes(),
-                    kem_pk: keys.kem_public().0,
+                    kem_pk: keys.kem_public().0.to_vec(),
                     name: format!("device {d}"),
                     primary: d == 0,
                     not_before: T0_MS - DAY_MS,
                     not_after: T0_MS + 365 * DAY_MS,
                     mailbox,
+                    suite: 1,
                 },
             );
             user.devices.push(Device {
@@ -277,7 +314,6 @@ impl World {
             mailbox: user.mailbox,
             uik: user.uik.kid(),
             home: self.nodes[user.home].id(),
-            mek_epoch: user.mek.epoch,
             mek: user.mek.public(),
         }
     }
@@ -295,14 +331,32 @@ impl World {
 
     /// Seals and submits `sm` to `rcpts`, with `tamper` applied to each
     /// recipient entry before the lists are sealed (the honest sender
-    /// passes a no-op). Returns what the origin node produced.
+    /// passes a no-op); each list commits to what it seals. Returns what the
+    /// origin node produced.
     pub fn submit(
         &mut self,
         from: usize,
         sm: &SignedObject,
         rcpts: &[usize],
         options: SealOptions,
+        tamper: impl FnMut(&mut RecipientEntry),
+    ) -> Sent {
+        self.submit_with(from, sm, rcpts, options, tamper, Commit::Sealed, false)
+    }
+
+    /// [`World::submit`] with the sender's commitment chosen, and an origin
+    /// that may swap the first sealed list for one of its own (the same
+    /// entries with a junk `kw`, and a commitment over them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_with(
+        &mut self,
+        from: usize,
+        sm: &SignedObject,
+        rcpts: &[usize],
+        options: SealOptions,
         mut tamper: impl FnMut(&mut RecipientEntry),
+        commit: Commit,
+        origin_swaps: bool,
     ) -> Sent {
         let mesh = self.mesh;
         let limits = self.limits;
@@ -311,7 +365,6 @@ impl World {
         let sender = &self.users[from];
         let own = OwnMailbox {
             mailbox: sender.mailbox,
-            mek_epoch: sender.mek.epoch,
             mek: sender.mek.public(),
         };
         let mut sealed = seal::seal_message(
@@ -329,8 +382,9 @@ impl World {
         // equivalent lists).
         let msg_id = sealed.msg_id();
         let mut new_dests = Vec::new();
+        let mut sealed_entries = Vec::new();
         for dest in &dests {
-            let mut entries: Vec<RecipientEntry> = recipients
+            let honest: Vec<RecipientEntry> = recipients
                 .iter()
                 .filter(|r| r.home == dest.node)
                 .map(|r| {
@@ -345,68 +399,92 @@ impl World {
                     .unwrap()
                 })
                 .collect();
-            if entries.is_empty() {
+            if honest.is_empty() {
                 continue;
             }
+            let mut entries = honest.clone();
             entries.iter_mut().for_each(&mut tamper);
-            for s in
-                seal::seal_recipient_lists(&mut self.rng, &mesh, dest, &msg_id, &entries, &limits)
-                    .unwrap()
-            {
-                new_dests.push(mm_core::types::SubmissionDest {
-                    node: dest.node,
-                    release_epoch: dest.release_epoch,
-                    suite: 1,
-                    rcpts_sealed: s,
-                });
+            match commit {
+                Commit::Sealed => {
+                    let lists = seal::seal_recipient_lists(
+                        &mut self.rng,
+                        &mesh,
+                        dest,
+                        &msg_id,
+                        &entries,
+                        &limits,
+                    )
+                    .unwrap();
+                    for _ in &lists {
+                        sealed_entries.push((dest.clone(), entries.clone()));
+                    }
+                    new_dests.extend(lists);
+                }
+                Commit::Honest => {
+                    let mut d = seal::submission_dest(
+                        &mut self.rng,
+                        &mesh,
+                        dest,
+                        &msg_id,
+                        &honest,
+                        &limits,
+                    )
+                    .unwrap();
+                    d.rcpts_sealed = seal::seal_recipient_list(
+                        &mut self.rng,
+                        &mesh,
+                        dest,
+                        &msg_id,
+                        &entries,
+                        &limits,
+                    )
+                    .unwrap();
+                    sealed_entries.push((dest.clone(), entries.clone()));
+                    new_dests.push(d);
+                }
             }
         }
         sealed.dests = new_dests;
+        let list_hashes = sealed.list_hashes().unwrap();
 
+        let ttl = T0_MS + 30 * DAY_MS;
+        let submit_body = seal::submit_for(&sealed, &[], 1, ttl, &limits).unwrap();
         let sender = &self.users[from];
-        let submit_body = seal::submit_for(&sealed, &[], 1, T0_MS + 30 * DAY_MS);
-        let submit = self.sign_device(&sender.devices[0], submit_body);
-        let submission = seal::submission(
-            submit.clone(),
-            &sealed,
-            vec![],
-            1,
-            T0_MS + 30 * DAY_MS,
-            &limits,
-        )
-        .unwrap();
+        let submit = self.sign_device(&sender.devices[0], submit_body.clone());
+        let submission =
+            seal::submission(submit.clone(), &sealed, vec![], 1, ttl, &limits).unwrap();
 
         // The origin node.
         let origin = &self.nodes[sender.home];
-        node::check_msg_id(
-            &submission.body_salt,
-            &submission.key_commit,
-            &submission.sealed_body,
-            &msg_id,
-        )
-        .unwrap();
-        let mut envelopes = Vec::new();
         let mm_core::types::SubmissionDests::Inline(sd) = &submission.dests else {
             unreachable!()
         };
-        for d in sd {
-            envelopes.push(self.sign_plain(
-                &origin.signing,
-                Envelope {
-                    msg_id,
-                    dest: d.node,
-                    ttl: submission.ttl,
-                    prio: 1,
-                    body_salt: submission.body_salt,
-                    key_commit: submission.key_commit,
-                    body: submission.sealed_body.clone(),
-                    release_epoch: d.release_epoch,
-                    suite: d.suite,
-                    rcpts_sealed: d.rcpts_sealed.clone(),
-                    attachments: vec![],
-                },
-            ));
+        node::check_submission(&submission, &submit_body, sd, &limits).unwrap();
+        let mut built = sd.clone();
+        if origin_swaps {
+            let (dest, entries) = &sealed_entries[0];
+            let mut swapped = entries.clone();
+            for e in &mut swapped {
+                e.kw = [0x55; 48];
+            }
+            built[0] =
+                seal::submission_dest(&mut self.rng, &mesh, dest, &msg_id, &swapped, &limits)
+                    .unwrap();
         }
+        let envelope_hlc = self.tick();
+        let envs = node::envelopes(
+            &submit_body,
+            &submission.body_salt,
+            &submission.key_commit,
+            &submission.sealed_body,
+            &built,
+            &submission.attachments,
+        );
+        let envelopes: Vec<SignedObject> =
+            node::envelope_statements(&mesh, &origin.id(), envelope_hlc, envs)
+                .iter()
+                .map(|st| sig::sign(&origin.signing, st).unwrap())
+                .collect();
         let submission_receipt = self.sign_plain(
             &origin.signing,
             SubmissionReceipt {
@@ -415,6 +493,7 @@ impl World {
                 eids: envelopes.iter().map(SignedObject::oid).collect(),
                 sender_mailbox: sender.mailbox,
                 device: sender.devices[0].keys.kid(),
+                envelope_hlc,
             },
         );
         Sent {
@@ -425,12 +504,57 @@ impl World {
             envelopes,
             submission_receipt,
             certified: options.certified,
+            dests: sd.clone(),
+            list_hashes,
+            envelope_hlc,
+            origin_dests: built,
         }
+    }
+
+    /// The sender's device rebuilds the Envelope bodies from its Submission
+    /// and the SubmissionReceipt (§11.3).
+    pub fn rebuild(&self, sent: &Sent) -> Result<Vec<Vec<u8>>, mm_crypto::CryptoError> {
+        let e = sent.envelopes[0].parse::<Envelope>(&self.limits).unwrap();
+        let sr = sent
+            .submission_receipt
+            .parse::<SubmissionReceipt>(&self.limits)
+            .unwrap();
+        let submit = sent
+            .submit
+            .parse::<mm_core::types::Submit>(&self.limits)
+            .unwrap();
+        seal::rebuild_envelopes(
+            &self.mesh,
+            &submit.body,
+            &sr.header.signer,
+            sr.body.envelope_hlc,
+            &e.body.body_salt,
+            &e.body.key_commit,
+            &e.body.body,
+            &sent.dests,
+            &[],
+            &sr.body.eids,
+        )
     }
 
     /// The destination node files every entry of every Envelope addressed
     /// to it; returns the filing for user `u`.
     pub fn file(&self, sent: &Sent, u: usize) -> Filed {
+        match self.file_with(sent, u, |_| {}) {
+            Ok(f) => f,
+            Err(b) => panic!("the destination bounced the Envelope: {b:?}"),
+        }
+    }
+
+    /// Filing with `node_tamper` applied to the user's entry after the
+    /// commitment check (a node that alters what it files). The Envelope's
+    /// Bounce when its list fails the check (§11.4 step 2).
+    pub fn file_with(
+        &self,
+        sent: &Sent,
+        u: usize,
+        mut node_tamper: impl FnMut(&mut RecipientEntry),
+    ) -> Result<Filed, SignedObject> {
         let user = &self.users[u];
         let n = &self.nodes[user.home];
         for env_obj in &sent.envelopes {
@@ -464,7 +588,21 @@ impl World {
             let Some(entry) = entries.iter().find(|x| x.mailbox == user.mailbox) else {
                 continue;
             };
-            let filing = node::file_entry(entry).unwrap();
+            if let Err(b) = node::check_wraps(&entries, &e.wraps) {
+                return Err(self.sign_plain(
+                    &n.signing,
+                    Bounce {
+                        msg_id: e.msg_id,
+                        eid: env.oid(),
+                        mailbox: None,
+                        reason: b.reason(),
+                        detail: Map::new(),
+                    },
+                ));
+            }
+            let mut entry = entry.clone();
+            node_tamper(&mut entry);
+            let filing = node::file_entry(&entry).unwrap();
             let accept = self.sign_plain(
                 &n.signing,
                 AcceptReceipt {
@@ -477,13 +615,13 @@ impl World {
                     mailbox_seq: 1,
                 },
             );
-            return Filed {
+            return Ok(Filed {
                 entry: IncomingMail {
                     accept,
                     body_salt: e.body_salt,
                     key_commit: e.key_commit,
                     sealed_body: e.body.clone(),
-                    mek_epoch: entry.mek_epoch,
+                    mek: entry.mek,
                     enc1: entry.enc1.clone(),
                     ct1: entry.ct1.clone(),
                     kw: entry.kw,
@@ -496,7 +634,7 @@ impl World {
                 k2: Zeroizing::new(entry.k2),
                 k3: entry.k3.map(Zeroizing::new),
                 envelope: env_obj.clone(),
-            };
+            });
         }
         panic!("no entry for this user");
     }
@@ -504,7 +642,7 @@ impl World {
     /// Device check 1 and the DeliveryReceipt.
     pub fn deliver(&mut self, filed: &Filed, u: usize, d: usize) -> Result<Delivered, RejectCode> {
         let ctx = self.device_ctx(u, d);
-        let accepted = open::check_entry(&ctx, &filed.entry, Some(&self.users[u].mek.secret))?;
+        let accepted = open::check_entry(&ctx, &filed.entry, &self.users[u].held())?;
         let nonce: [u8; 16] = self.rng.bytes();
         let body = open::delivery_receipt(&accepted, nonce);
         let obj = self.sign_device(&self.users[u].devices[d], body);
@@ -592,7 +730,7 @@ impl World {
         let ctx = self.device_ctx(u, d);
         open::check_grant(
             &ctx,
-            &self.users[u].devices[d].keys.kem,
+            std::slice::from_ref(&self.users[u].devices[d].keys.kem),
             &filed.entry,
             &delivered.delivery,
             predecessor,
@@ -614,7 +752,8 @@ impl World {
         open::open_mail(&ctx, &filed.entry, &delivered.accepted, k2, k3, &self.dir)
     }
 
-    /// A signed status-3 rejection and the home node's Stamp of it.
+    /// A signed status-3 rejection embedding nothing, and the home node's
+    /// Stamp of it.
     pub fn reject(
         &self,
         filed: &Filed,
@@ -622,6 +761,20 @@ impl World {
         d: usize,
         delivery: Option<Oid>,
         code: u64,
+    ) -> (SignedObject, SignedObject) {
+        self.reject_with(filed, u, d, delivery, code, vec![])
+    }
+
+    /// A signed status-3 rejection embedding `releases` (key 22, after
+    /// delivery), and the home node's Stamp of it.
+    pub fn reject_with(
+        &self,
+        filed: &Filed,
+        u: usize,
+        d: usize,
+        delivery: Option<Oid>,
+        code: u64,
+        releases: Vec<SignedObject>,
     ) -> (SignedObject, SignedObject) {
         let user = &self.users[u];
         let rr = ReadReceipt {
@@ -637,6 +790,7 @@ impl World {
             status: mm_core::types::ReadStatus::Rejected,
             reason: Some(code),
             accept: Some(filed.entry.accept.oid()),
+            releases: delivery.is_some().then_some(releases),
         };
         let obj = self.sign_device(&user.devices[d], rr);
         let stamp = self.sign_plain(
@@ -737,18 +891,28 @@ impl World {
             });
         }
         let mut all = vec![sent.submit.clone(), sent.submission_receipt.clone()];
-        // The Envelopes to the other destinations.
-        all.extend(sent.envelopes[1..].iter().cloned());
         all.extend(statements);
         EvidenceBundle {
             statements: all,
             certificates,
             revocations: vec![],
-            envelope: sent.envelopes[0].clone(),
+            // The Envelope bodies the sender's device rebuilt (the same
+            // bytes the origin signed, unless it swapped one).
+            envelopes: sent.envelopes.iter().map(|e| e.body().to_vec()).collect(),
             sealed_body: vec![],
             cek: Some(*sent.secrets.cek),
             wraps,
             capsules,
+            list_hashes: Some(sent.list_hashes.clone()),
+            committed: sent
+                .envelopes
+                .iter()
+                .zip(&sent.dests)
+                .map(|(e, d)| CommittedWraps {
+                    eid: e.oid(),
+                    wrap_hashes: d.wrap_hashes.clone(),
+                })
+                .collect(),
         }
     }
 
