@@ -1,0 +1,15 @@
+[package]
+name = "mm-node"
+description = "Mesh Mail server node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+mm-core.workspace = true
+mm-net.workspace = true
+
+[lints]
+workspace = true

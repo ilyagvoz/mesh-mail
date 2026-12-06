@@ -1,0 +1,20 @@
+[package]
+name = "mm-desktop"
+description = "Native Mesh Mail desktop app for Windows, macOS and Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mesh-mail"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+mm-client.workspace = true
+mm-core.workspace = true
+
+[lints]
+workspace = true
