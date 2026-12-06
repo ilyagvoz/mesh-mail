@@ -25,6 +25,7 @@ for Windows, macOS and Linux.
 | --- | --- |
 | `crates/mm-core` | Message types (ids, addresses, envelopes) and storage traits |
 | `crates/mm-crypto` | Keys, end-to-end encryption, signatures and receipts |
+| `crates/mm-admission` | Allied-node admission: charter, root chain, node certificates, quorum endorsements, revocation, and the session check that refuses rogues |
 | `crates/mm-net` | QUIC transport between nodes and clients, peer discovery and admission |
 | `crates/mm-node` | The server node binary (`mm-node`) |
 | `crates/mm-client` | Client core: encrypted local mailbox (SQLCipher + FTS5 search), outbox, cursor sync with the home node; the apps build on it |

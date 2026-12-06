@@ -1,0 +1,343 @@
+//! Making trust statements: the operator and steward side of admission
+//! (design §6.3–§6.8). Each chain-signing key (the root, every operator)
+//! keeps a [`Chain`] so its statements get consecutive `cseq` and the right
+//! `cprev`; a tool persists it between runs.
+
+use crate::error::Result;
+use crate::ids::{Kid, MeshId, Oid};
+use crate::object::{
+    self, Body, ChainPos, Charter, Endorsement, Header, NodeCert, NodeKeys, ObjectType,
+    OperatorCert, PeerRecord, Revocation, SignedObject, SuspensionLift, SuspensionVote,
+    endorse_kind,
+};
+use crate::rng::Rng;
+use crate::sig::Signer;
+
+/// An HLC for a wall-clock time in ms with counter 0 (§13.1).
+pub fn hlc(ms: u64) -> u64 {
+    ms << 16
+}
+
+/// One key's statement chain: the next `cseq` and the current head.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chain {
+    pub next: u64,
+    pub head: Option<Oid>,
+}
+
+impl Chain {
+    pub fn new() -> Self {
+        Self {
+            next: 1,
+            head: None,
+        }
+    }
+
+    fn pos(&self) -> ChainPos {
+        ChainPos {
+            cseq: self.next.max(1),
+            cprev: self.head,
+        }
+    }
+
+    fn advance(&mut self, oid: Oid) {
+        self.next = self.next.max(1) + 1;
+        self.head = Some(oid);
+    }
+}
+
+/// Signs a statement in `signer`'s chain and advances the chain.
+pub fn sign_chained(
+    signer: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    hlc: u64,
+    body: Body,
+) -> Result<SignedObject> {
+    let header = Header {
+        t: body.object_type(),
+        mesh,
+        signer: signer.kid(),
+        hlc,
+        chain: Some(chain.pos()),
+    };
+    let obj = object::sign(signer, &header, &body)?;
+    chain.advance(obj.oid());
+    Ok(obj)
+}
+
+/// Signs a statement that carries no chain fields (node-signed).
+pub fn sign_plain(signer: &dyn Signer, mesh: MeshId, hlc: u64, body: Body) -> Result<SignedObject> {
+    let header = Header {
+        t: body.object_type(),
+        mesh,
+        signer: signer.kid(),
+        hlc,
+        chain: None,
+    };
+    object::sign(signer, &header, &body)
+}
+
+/// The fields of a Charter a founder chooses.
+#[derive(Clone, Debug)]
+pub struct CharterSpec {
+    pub name: String,
+    pub stewards: Vec<(String, Kid)>,
+    pub threshold: u64,
+    pub params: Vec<(u64, crate::cbor::Value)>,
+}
+
+/// The genesis Charter, signed by the stewards' root (`cseq` 1). Its oid is
+/// the mesh id.
+pub fn genesis_charter(
+    root: &dyn Signer,
+    chain: &mut Chain,
+    spec: &CharterSpec,
+    hlc: u64,
+) -> Result<SignedObject> {
+    let body = Body::Charter(Charter {
+        name: spec.name.clone(),
+        version: 1,
+        prev: None,
+        root_pk: root.public_key().to_bytes(),
+        stewards: spec.stewards.clone(),
+        threshold: spec.threshold,
+        params: spec.params.clone(),
+        suites: vec![1],
+        succession: (667, 30 * 86_400_000),
+        alpn: "mm1".into(),
+        root_last: None,
+    });
+    sign_chained(root, chain, MeshId::default(), hlc, body)
+}
+
+/// The next Charter, signed by the current root. Passing a new `root_pk`
+/// ends the current key's chain at this Charter (§6.2).
+pub fn next_charter(
+    root: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    prev: (Oid, &Charter),
+    new_root_pk: Option<[u8; 32]>,
+    params: Option<Vec<(u64, crate::cbor::Value)>>,
+    hlc: u64,
+) -> Result<SignedObject> {
+    let (prev_oid, p) = prev;
+    let body = Body::Charter(Charter {
+        version: p.version + 1,
+        prev: Some(prev_oid),
+        root_pk: new_root_pk.unwrap_or(p.root_pk),
+        params: params.unwrap_or_else(|| p.params.clone()),
+        ..p.clone()
+    });
+    sign_chained(root, chain, mesh, hlc, body)
+}
+
+/// An Operator Certificate from the root.
+#[allow(clippy::too_many_arguments)]
+pub fn operator_cert(
+    root: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    op: &dyn Signer,
+    label: &str,
+    rights: u64,
+    validity: (u64, u64),
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_chained(
+        root,
+        chain,
+        mesh,
+        hlc,
+        Body::OperatorCert(OperatorCert {
+            op_pk: op.public_key().to_bytes(),
+            label: label.into(),
+            rights,
+            max_nodes: 0,
+            not_before: validity.0,
+            not_after: validity.1,
+        }),
+    )
+}
+
+/// What `node init` produces (§6.7 step 1): the node's proof that it holds
+/// its key, bound to the mesh, its operator and its name.
+#[derive(Clone, Debug)]
+pub struct JoinRequest {
+    pub node_pk: [u8; 32],
+    pub name: String,
+    pub pop: [u8; 64],
+    pub nonce: [u8; 16],
+}
+
+pub fn join_request(
+    node: &dyn Signer,
+    mesh: &MeshId,
+    operator: &Kid,
+    name: &str,
+    rng: &mut dyn Rng,
+) -> JoinRequest {
+    let mut nonce = [0u8; 16];
+    rng.fill(&mut nonce);
+    let pop = node.sign_bytes(&object::pop_input(mesh, operator, name, &nonce));
+    JoinRequest {
+        node_pk: node.public_key().to_bytes(),
+        name: name.into(),
+        pop,
+        nonce,
+    }
+}
+
+/// The operator signs the node's NodeCert (§6.7 step 2).
+#[allow(clippy::too_many_arguments)]
+pub fn node_cert(
+    op: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    req: &JoinRequest,
+    op_label: &str,
+    roles: u64,
+    validity: (u64, u64),
+    renews: Option<Oid>,
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_chained(
+        op,
+        chain,
+        mesh,
+        hlc,
+        Body::NodeCert(NodeCert {
+            node_pk: req.node_pk,
+            pop: req.pop,
+            name: req.name.clone(),
+            op_label: op_label.into(),
+            roles,
+            not_before: validity.0,
+            not_after: validity.1,
+            nonce: req.nonce,
+            renews,
+            kit_hint: Vec::new(),
+            op_pk: op.public_key().to_bytes(),
+        }),
+    )
+}
+
+/// An endorsement of a NodeCert, by a certified operator or the root.
+pub fn endorse(
+    by: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    node_cert: &SignedObject,
+    checked: u64,
+    hlc: u64,
+) -> Result<SignedObject> {
+    let s = object::Statement::parse(node_cert.clone(), Some(&mesh))?;
+    let (node, kind) = match &s.body {
+        Body::NodeCert(n) => (
+            n.node_id(),
+            if n.renews.is_some() {
+                endorse_kind::RENEW
+            } else {
+                endorse_kind::ADMIT
+            },
+        ),
+        _ => return Err(crate::error::Error::Invalid("not a NodeCert")),
+    };
+    sign_chained(
+        by,
+        chain,
+        mesh,
+        hlc,
+        Body::Endorsement(Endorsement {
+            subject: node_cert.oid(),
+            subject_node: node,
+            kind,
+            checked,
+            note: None,
+        }),
+    )
+}
+
+/// A node's published keys (§8.2).
+pub fn node_keys(
+    node: &dyn Signer,
+    mesh: MeshId,
+    epoch: u64,
+    handshake_pk: [u8; 32],
+    validity: (u64, u64),
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_plain(
+        node,
+        mesh,
+        hlc,
+        Body::NodeKeys(NodeKeys {
+            epoch,
+            suite: 1,
+            handshake_pk: handshake_pk.to_vec(),
+            // The release and bundle keys belong to the mail and bundle
+            // work; until then they repeat the handshake key's slot length.
+            release_pk: handshake_pk.to_vec(),
+            not_before: validity.0,
+            not_after: validity.1,
+            bundle_pk: handshake_pk.to_vec(),
+        }),
+    )
+}
+
+/// A node's signed PeerRecord (§7.1).
+pub fn peer_record(
+    node: &dyn Signer,
+    mesh: MeshId,
+    record: PeerRecord,
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_plain(node, mesh, hlc, Body::PeerRecord(record))
+}
+
+/// A revocation signed by a chain key (root or operator).
+pub fn revoke_chained(
+    by: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    r: Revocation,
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_chained(by, chain, mesh, hlc, Body::Revocation(r))
+}
+
+/// A node revoking its own key (no chain fields).
+pub fn revoke_self(
+    node: &dyn Signer,
+    mesh: MeshId,
+    r: Revocation,
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_plain(node, mesh, hlc, Body::Revocation(r))
+}
+
+pub fn suspension_vote(
+    by: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    v: SuspensionVote,
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_chained(by, chain, mesh, hlc, Body::SuspensionVote(v))
+}
+
+pub fn suspension_lift(
+    root: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    l: SuspensionLift,
+    hlc: u64,
+) -> Result<SignedObject> {
+    sign_chained(root, chain, mesh, hlc, Body::SuspensionLift(l))
+}
+
+/// The type of a signed object, for callers that sort kits.
+pub fn type_of(o: &SignedObject) -> ObjectType {
+    o.object_type()
+}
