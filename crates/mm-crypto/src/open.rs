@@ -1,9 +1,9 @@
-//! Opening mail on the recipient's device (design v1.2 §11.4): the checks
+//! Opening mail on the recipient's device (design v1.4 §11.4): the checks
 //! before a DeliveryReceipt, the grant checks, and decryption with the
 //! sender checks. Each failure is the status-3 reason code the device sends.
 
 use mm_core::MessageId;
-use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
+use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::SignedObject;
 use mm_core::params::Limits;
 use mm_core::types::{
@@ -13,6 +13,7 @@ use mm_core::types::{
 use crate::body::{self, BodyError};
 use crate::grant::{self, NONCE_LEN};
 use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::keys::{MailboxKey, find_mek};
 use crate::node;
 use crate::sig::{self, PublicKey, Verified};
 use crate::trust::{self, Directory, SenderFault, SenderInfo};
@@ -29,10 +30,19 @@ pub struct DeviceContext {
     pub uik: Kid,
     /// This device's signing key id.
     pub device: Kid,
+    /// The KEM key of this device's current DeviceCert. A grant is checked
+    /// against the key that opened it (see [`check_grant`]).
     pub device_kem: KemPublicKey,
     /// The home node's signing key.
     pub home_key: PublicKey,
     pub limits: Limits,
+}
+
+impl DeviceContext {
+    /// The home node's id: mailbox ids are unique only per node.
+    pub fn home(&self) -> NodeId {
+        self.home_key.kid()
+    }
 }
 
 /// A mail entry that passed the checks before delivery.
@@ -57,12 +67,14 @@ impl Accepted {
 
 /// Device check 1: the AcceptReceipt verifies and names this mailbox,
 /// `msg_id` recomputes, the wrap hash matches, `h3` agrees with
-/// `k3_required` (else code 1); the MEK of `mek_epoch` is held (else
-/// code 3); K1 opens (else code 2).
+/// `k3_required` (else code 1); the device holds the private key of the MEK
+/// whose key id is the entry's `mek`, among every mailbox key it holds
+/// (an epoch can have two bundles, §12.5; else code 3); K1 opens with
+/// exactly that key (else code 2).
 pub fn check_entry(
     ctx: &DeviceContext,
     entry: &IncomingMail,
-    mek: Option<&KemSecretKey>,
+    held: &[MailboxKey],
 ) -> Result<Accepted, RejectCode> {
     let accept = sig::verify::<AcceptReceipt>(&entry.accept, &ctx.home_key, &ctx.mesh, &ctx.limits)
         .map_err(|_| RejectCode::EntryInvalid)?;
@@ -70,6 +82,7 @@ pub fn check_entry(
     let wrap_ok = wrap::check_wrap_lengths(&entry.enc1, &entry.ct1).is_ok()
         && eq32(
             &wrap::wrap_hash(
+                &entry.mek,
                 &entry.enc1,
                 &entry.ct1,
                 &entry.kw,
@@ -91,9 +104,9 @@ pub fn check_entry(
     {
         return Err(RejectCode::EntryInvalid);
     }
-    let mek = mek.ok_or(RejectCode::MekNotHeld)?;
+    let mek = find_mek(held, &entry.mek).ok_or(RejectCode::MekNotHeld)?;
     let k1 = wrap::open_k1(
-        mek,
+        &mek.secret,
         &ctx.mesh,
         &ctx.mailbox,
         &a.msg_id,
@@ -125,7 +138,31 @@ pub fn delivery_receipt(accepted: &Accepted, nonce: [u8; NONCE_LEN]) -> Delivery
 /// these, a home node could hand over the right key in a grant that does
 /// not match its ReleaseReceipt, and so void its user's delivery evidence
 /// unnoticed. Any failure is code 4.
+///
+/// `device_kems` are the device's KEM private keys of the DeviceCerts valid
+/// when K2 was first released against this delivery: the node seals both
+/// grants to one of them (design v1.4 row 11), and the device keeps them
+/// until it has the message's grants. Each is tried.
 pub fn check_grant(
+    ctx: &DeviceContext,
+    device_kems: &[KemSecretKey],
+    entry: &IncomingMail,
+    delivery: &Verified<DeliveryReceipt>,
+    predecessor: Oid,
+    which: Which,
+    g: &Grant,
+) -> Result<Secret32, RejectCode> {
+    let mut last = RejectCode::GrantMismatch;
+    for kem in device_kems {
+        match check_grant_with(ctx, kem, entry, delivery, predecessor, which, g) {
+            Ok(k) => return Ok(k),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn check_grant_with(
     ctx: &DeviceContext,
     device_kem: &KemSecretKey,
     entry: &IncomingMail,
@@ -175,7 +212,7 @@ pub fn check_grant(
         &nonce,
         which,
         &ctx.device,
-        &ctx.device_kem,
+        &device_kem.public_key(),
         &ctx.mesh,
         &d.msg_id,
     )
@@ -211,9 +248,10 @@ impl Opened {
 /// Decrypts and checks a message with its key halves (§11.4 decryption
 /// steps 1–5): `kw` (code 5), `key_commit` (6), the body (7), the sender
 /// (7, 8, 9), `from` (8) and that this user is a recipient (10): some
-/// entry of `to`, `cc` or `bcc` names this mailbox with a UIK that was
-/// current for it at the envelope's time, the previous UIK within its
-/// overlap included (§12.7), the rule the evidence checker applies too.
+/// entry of `to`, `cc` or `bcc` names this user's home node, this mailbox
+/// and a UIK that counts for it at the envelope's time, the previous UIK
+/// within its overlap included (§12.7), the rule the evidence checker
+/// applies too.
 pub fn open_mail(
     ctx: &DeviceContext,
     entry: &IncomingMail,
@@ -250,10 +288,12 @@ pub fn open_mail(
         },
     )?;
     let m = sender.message.body();
-    if !m
-        .all_recipients()
-        .any(|r| r.mailbox == ctx.mailbox && dir.uik_current(&ctx.mailbox, &r.uik, envelope_hlc))
-    {
+    let home = ctx.home();
+    if !m.all_recipients().any(|r| {
+        r.mailbox == ctx.mailbox
+            && r.node == home
+            && dir.uik_current(&home, &ctx.mailbox, &r.uik, envelope_hlc)
+    }) {
         return Err(RejectCode::NotAddressed);
     }
     Ok(Opened {
