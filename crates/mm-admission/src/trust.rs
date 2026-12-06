@@ -1724,7 +1724,7 @@ impl TrustSet {
             }
         }
         // Row 33 (f): each node Revocation by an operator key, by key and
-        // `cseq`; not one the root's walks exclude, which is no link (g).
+        // `cseq`; not one every root walk proves off, which is no link (g).
         let operator_node_revs: Vec<(Kid, u64, Kid)> = view
             .all_revocations()
             .into_iter()
@@ -1733,7 +1733,7 @@ impl TrustSet {
                     if rv.subject_kind == revoke::NODE
                         && r.header.signer != rv.subject
                         && !is_root(&r.header.signer)
-                        && !j.released_by_root(r) =>
+                        && !j.off_every_root_walk(r) =>
                 {
                     Some((r.header.signer, pos.cseq, rv.subject))
                 }
@@ -1830,11 +1830,12 @@ impl TrustSet {
                             if *c > top {
                                 break;
                             }
-                            // Row 33 (g): a Revocation the root's walks
-                            // exclude is not live, not even as a link of
-                            // the run, though it sits at a kept position
-                            // (a thief's fork below the root's `last_good`).
-                            if view.get(o).is_some_and(|x| j.released_by_root(x)) {
+                            // Row 33 (g): a Revocation that every root walk
+                            // proves off is not live, not even as a link of
+                            // the run, though it sits at a kept position (a
+                            // thief's fork below the root's `last_good`).
+                            // One on any root walk stays: that walk needs it.
+                            if view.get(o).is_some_and(|x| j.off_every_root_walk(x)) {
                                 continue;
                             }
                             add(*o, &mut live, &mut queue);
@@ -3179,6 +3180,28 @@ impl<'a> Judge<'a> {
             && !self.whole_root().keys.contains_key(&s.header.signer)
             && self.deciding(&s.header.signer).1
             && self.op_chain(s) == ChainVerdict::Excluded
+    }
+
+    /// Whether `s` is an operator key's Revocation that every deciding root
+    /// Revocation's walk proves off its run (design v1.4 row 33 (g)): it is
+    /// no link of any walk, so the run rule keeps it at no position. One
+    /// that a shorter root walk excludes but a longer one passes through
+    /// ([`Self::released_by_root`] alone) is still a link of that walk.
+    fn off_every_root_walk(&self, s: &Statement) -> bool {
+        if !self.released_by_root(s) {
+            return false;
+        }
+        let Some(pos) = s.header.chain else {
+            return false;
+        };
+        let op = s.header.signer;
+        self.deciding(&op).0.iter().all(|r| match &r.body {
+            Body::Revocation(rv) => match rv.last_good {
+                Some(lg) => place(&self.walk(&op, &lg), s, pos.cseq) == Place::Off,
+                None => true,
+            },
+            _ => true,
+        })
     }
 
     /// Whether an operator-signed chain statement still counts: forks stop

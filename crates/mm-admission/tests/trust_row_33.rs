@@ -2891,3 +2891,36 @@ fn a_lagging_node_reads_the_root_keys_of_its_68_test_on_the_whole_chain() {
         assert_eq!(st, NodeStatus::Revoked, "{clock:?}");
     }
 }
+
+/// (g), a link of a longer root walk: op3 retired its key at n3's NodeCert
+/// (`cseq` 2), then signed one more statement (3). The root revokes op3
+/// twice, at that statement and at n3's NodeCert. The shorter walk proves
+/// the own Revocation at 2 off, but the longer one passes through it: it
+/// stays as a link, so after pruning the longer walk still reaches n3's
+/// NodeCert, and n3 stays allied. From the review of pull request #30.
+#[test]
+fn a_revocation_on_a_longer_root_walk_stays_as_its_link() {
+    let mut m = Mesh::new(33_113);
+    let op3 = m.ops["op3"].key.kid();
+    let n3 = m.nodes["n3"].key.kid();
+    let n3_cert = m.nodes["n3"].cert.oid();
+    let n1_cert = m.nodes["n1"].cert.clone();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    let own = retire(&mut m, "op3", n3_cert, T0);
+    let after = m.endorse("op3", &n1_cert, hlc(T0 + DAY));
+    for o in [&own, &after] {
+        insert(&mut t, o);
+    }
+    insert(
+        &mut t,
+        &root_revokes(&mut m, op3, after.oid(), T0 + 2 * DAY),
+    );
+    insert(&mut t, &root_revokes(&mut m, op3, n3_cert, T0 + 3 * DAY));
+    let tau = T0 + 5 * DAY;
+    assert!(t.judge(tau, SYNCED).node(&n3).is_allied());
+    assert!(t.kept_as_link(&own.oid(), tau));
+    let p = pruned(&t, &m.genesis, tau);
+    assert!(p.contains(&own.oid()));
+    let st = p.judge(tau, SYNCED).node(&n3);
+    assert!(st.is_allied(), "{st:?}");
+}
