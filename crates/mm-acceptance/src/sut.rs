@@ -810,11 +810,15 @@ pub trait ClientImpl: Send + Sync {
 
     /// Renew this device's DeviceCert with a fresh KEM key, keeping its
     /// signing key and the old certificate valid until it expires
-    /// ([`Part::DeviceRenewal`], design v1.4 row 11). Releases made after it
-    /// use the new certificate, and [`ClientView::device_cert`] names it.
-    /// Grants of a delivery, its K3 grant included, stay sealed to the
-    /// certificate valid at its first release, and the evidence of mail
-    /// delivered before the renewal must still verify.
+    /// ([`Part::DeviceRenewal`], design v1.4 row 11). Return only once the
+    /// home node has accepted the new certificate (op 28): the renewal is
+    /// done then (design v1.4 row 30). Releases first made after it use the
+    /// new certificate, and [`ClientView::device_cert`] names it. Grants of
+    /// a delivery, its K3 grant included, stay sealed to the certificate
+    /// chosen at its first release, and the evidence of mail delivered
+    /// before the renewal must still verify. The sender's evidence bundle
+    /// carries every DeviceCert of the device valid at a delivery (key 2),
+    /// so the new one for mail delivered after the renewal.
     fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
         let _ = spec;
         Box::pin(std::future::ready(Err::<(), Error>(

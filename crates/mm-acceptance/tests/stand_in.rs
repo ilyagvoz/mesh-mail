@@ -128,6 +128,10 @@ struct Flaws {
     /// certificate, not the one of the delivery's first release (design v1.4
     /// row 11).
     k3_to_newest_cert: bool,
+    /// Devices ignore certified read: a certified message is opened on
+    /// delivery, its status-2 receipt sent and K3 released at once, so no
+    /// K3 release ever crosses a renewal (design v1.4 row 11).
+    certified_opened_at_delivery: bool,
     /// Clients sign text as drafted, not stream-safe: the recipients'
     /// decoders reject it (code 7) (design v1.4 row 10).
     not_stream_safe: bool,
@@ -1100,7 +1104,8 @@ impl StandIn {
                 unverified: (forged && !trusted).then_some(8),
             };
             let c = w.clients.get_mut(device).unwrap();
-            if draft.certified_read {
+            let open_now = draft.certified_read && flaws.certified_opened_at_delivery;
+            if draft.certified_read && !open_now {
                 // Delivered and K2 released; it opens only at its certified
                 // open (design §11.5).
                 c.unopened.push(shown);
@@ -1112,6 +1117,21 @@ impl StandIn {
             }
             for kind in [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt] {
                 w.receipt_to_sender(&msg, receipt(kind, Some(&spec.address), Some(device)));
+            }
+            if open_now {
+                // The certified open, done on delivery: K3 under the
+                // certificate of this first release, as an honest node would.
+                w.k3_gen
+                    .insert((msg.clone(), device.to_string()), generation);
+                let mut r = receipt(ReceiptKind::ReadReceipt, Some(&spec.address), Some(device));
+                r.status = Some(2);
+                w.receipt_to_sender(&msg, r);
+                let r = receipt(
+                    ReceiptKind::ReleaseReceipt,
+                    Some(&spec.address),
+                    Some(device),
+                );
+                w.receipt_to_sender(&msg, r);
             }
             if forged && !trusted {
                 // §11.4 step 7: unverified, and rejected with code 8.
@@ -2232,6 +2252,17 @@ fn cases() -> Vec<Case> {
             flaws: Flaws {
                 renew_no_op: true,
                 verifier_newest_cert_only: true,
+                ..f()
+            },
+            fails: &[EvidenceAfterRenewal],
+        },
+        Case {
+            // The Architect's second look at #16: without the check that the
+            // certified message is still unopened at the renewal, this system
+            // passes, since its K3 grant never crosses the renewal.
+            name: "certified-opened-at-delivery",
+            flaws: Flaws {
+                certified_opened_at_delivery: true,
                 ..f()
             },
             fails: &[EvidenceAfterRenewal],

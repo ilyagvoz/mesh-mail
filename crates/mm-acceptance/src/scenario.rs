@@ -1108,6 +1108,33 @@ impl Run {
             }
             sleep(POLL).await;
         }
+        // Still unopened at the renewal, so its K3 release comes after it:
+        // that late release is what the step tests. A system that ignores
+        // certified read and opens the message on delivery would otherwise
+        // skip it and pass.
+        let held = self.inspect_client(a2).await?;
+        if held.inbox.iter().any(|x| x.msg == certified.id) {
+            return Err(format!(
+                "{}: A2 shows it before its renewal, so it was opened on delivery and \
+                 its K3 was released before the renewal (certified read ignored)",
+                certified.label
+            ));
+        }
+        let v = self.inspect_client(&certified.sender_device).await?;
+        let early = sent_receipts(
+            &BTreeMap::from([(certified.sender_device.clone(), v)]),
+            &certified,
+        )
+        .unwrap_or_default()
+        .iter()
+        .any(|x| x.kind == ReceiptKind::ReadReceipt && x.device.as_deref() == Some(a2));
+        if early {
+            return Err(format!(
+                "{}: the sender holds a ReadReceipt from A2 before A2's renewal, so it was \
+                 opened before its K3 release could cross the renewal",
+                certified.label
+            ));
+        }
         let old = self
             .inspect_client(a2)
             .await?
@@ -1186,6 +1213,10 @@ impl Run {
                         .collect();
                     if used != BTreeSet::from([want.as_slice()]) {
                         let named: Vec<String> = used.iter().map(|c| hex(c)).collect();
+                        // For mail after the renewal this also needs the
+                        // sender's bundle to carry the new DeviceCert (design
+                        // v1.4 row 30: key 2 holds every DeviceCert valid at
+                        // the delivery).
                         return Err(format!(
                             "its which-{which} grant should recompute with {which_cert} \
                              certificate {} alone; the verifier names [{}]",

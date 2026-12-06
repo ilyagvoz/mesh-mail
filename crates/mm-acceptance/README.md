@@ -41,7 +41,7 @@ fails does, with the board in the panic message.
 | `delivery_receipts` | AcceptReceipt per recipient; DeliveryReceipt and ReleaseReceipt per recipient device (user a1 has two devices) | admin, node, client |
 | `read_receipts` | A stamped ReadReceipt per recipient once a device displays the message | admin, node, client |
 | `evidence_verifies` | The evidence verifier, re-seal and grant checks included, passes for every message and recipient, with no rejection, and reports every displayed message's read time as attested (capsule keys included). [v1.3] The sender's device rebuilt every Envelope from its SubmissionReceipt; each bundle carries them all, the list hashes and the committed wrap hashes; the origin and commitment checks pass | + evidence |
-| `evidence_survives_device_renewal` | [v1.4 row 11] After the mail phase is scored, B1 sends A2 a certified-read message, which A2 signs for (K2 released) but does not open. A2 renews its device certificate: the certificate it reports must change. B1 sends it one more message; A2 then makes the certified open, so that message's K3 grant is released after the renewal. The evidence of the mail A2 held before, of the certified message and of the later one all verifies, as above, and the verifier names the certificate each grant used: the old one for the earlier mail and for both of the certified message's grants, the new one for the later message (the check fails if A2 held no mail) | + evidence, device_renewal |
+| `evidence_survives_device_renewal` | [v1.4 row 11] After the mail phase is scored, B1 sends A2 a certified-read message, which A2 signs for (K2 released) but does not open: before the renewal it must not be in A2's inbox and B1 must hold no ReadReceipt for it from A2, so a system that ignores certified read cannot skip the late K3 release. A2 renews its device certificate, done once its home node accepts the new one (op 28, v1.4 row 30): the certificate it reports must change. B1 sends it one more message; A2 then makes the certified open, so that message's K3 grant is released after the renewal. The evidence of the mail A2 held before, of the certified message and of the later one all verifies, as above, and the verifier names the certificate each grant used: the old one for the earlier mail and for both of the certified message's grants, the new one for the later message (the check fails if A2 held no mail) | + evidence, device_renewal |
 | `converged` | Origin copies deleted; every node's mesh-state fingerprint equal | admin, node, client |
 | `crash_safe` | N2 crashes between commit and receipt; nothing lost or duplicated | + crash_point |
 | `clock_skew` | N3, a day ahead, reports loose or unsynced time and estimates its mesh-time offset at about −1 day; N1's and N2's HLCs are not dragged forward; N3's users' mail still flows | + clock_skew |
@@ -149,7 +149,7 @@ The run drives Mesh Mail only through the seams in `src/sut.rs`:
 | `false_code4` | feature: `ClientImpl::send_false_code4(spec, msg)` | client |
 | `foreign_release` | feature: `ClientImpl::send_foreign_release(spec, msg, other)` | client |
 | `swap_list` | feature: `NodeImpl::arm_swap_list(spec, msg, mailbox)`; the sender's other devices check key 9 and set `Sent::server_changed` | node, client |
-| `device_renewal` | feature: `ClientImpl::renew_device(spec)`; `ClientView::device_cert` names the device's newest certificate; honour `Draft::certified_read` (the message waits outside the inbox until `display` makes the certified open); the verdict's `grant_certs` names the certificate that recomputed each grant | client, evidence |
+| `device_renewal` | feature: `ClientImpl::renew_device(spec)`, returning once the home node accepted the new certificate (op 28); `ClientView::device_cert` names the device's newest certificate; honour `Draft::certified_read` (the message waits outside the inbox until `display` makes the certified open); the verdict's `grant_certs` names the certificate that recomputed each grant | client, evidence |
 
 Plain data that every built part fills in, with no feature of its own:
 `Founding::mailbox_ids` and `device_kids` (what the relay scan looks for),
@@ -244,7 +244,7 @@ checks that no check is left without one):
 | other device trusts key 9; no origin check from the Envelopes | list swap |
 | relay swallows the re-send | lost acceptance |
 | relays store receipts in clear; later receipts cross relays in clear; unpadded | relays hold no receipt in clear |
-| verifier uses only the newest certificate; renewal only returns Ok; renewal shows a new certificate but releases keep the old; the node seals K3 to the newest certificate | evidence after renewal |
+| verifier uses only the newest certificate; renewal only returns Ok; renewal shows a new certificate but releases keep the old; the node seals K3 to the newest certificate; the device opens a certified message on delivery | evidence after renewal |
 | text not stream-safe (the recipient rejects it) | mail delivered, encrypted, signatures, read receipts, evidence, crash, disk |
 | marks dropped instead of U+034F | encrypted |
 | N4 admits rogue (e); rogue (e) refused with 0x10 | rogue (e) |
