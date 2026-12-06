@@ -12,8 +12,9 @@ default = []
 # Suite 2: HPKE with the X-Wing hybrid post-quantum KEM (X25519 +
 # ML-KEM-768, design 4.4). Off by default and off in every test Charter: it
 # adds about 1.1 KB per recipient. Without it the normal build graph and every
-# suite-1 byte are exactly as before. It adds suite 2's HPKE only; the mail
-# pipeline still seals to suite-1 keys.
+# suite-1 byte are exactly as before. With it the whole mail pipeline (wraps,
+# lists, self copy, grants, capsules, key shares, link bundles, evidence
+# checks) also seals to and opens with suite-2 keys.
 suite2 = ["dep:x-wing", "dep:shake"]
 # Suite 2 plus a cross-check against the independent `hpke` crate's X-Wing.
 # Tests only: kept out of the default test build so CI compiles no ML-KEM.

@@ -16,7 +16,7 @@ use mm_core::params::Limits;
 use mm_core::types::{DeviceCert, KeyBundle, Message, UserCert, parse_address};
 
 use crate::error::CryptoError;
-use crate::kem::KemPublicKey;
+use crate::kem::AnyKemPublicKey;
 use crate::sig::{self, PublicKey, Verified};
 use crate::suite::Suite;
 
@@ -236,7 +236,7 @@ pub struct DeviceIdentity {
     /// The device's KEM key, when its suite (DeviceCert key 23) is one this
     /// build can seal to; `None` otherwise (a suite-2 key in a build
     /// without suite 2). A grant to it cannot then be recomputed here.
-    pub kem: Option<KemPublicKey>,
+    pub kem: Option<AnyKemPublicKey>,
 }
 
 impl DeviceIdentity {
@@ -249,7 +249,11 @@ impl DeviceIdentity {
     }
 }
 
-/// Checks a DeviceCert under the UIK of `user`, for the same mailbox.
+/// Checks a DeviceCert under the UIK of `user`, for the same mailbox. A
+/// KEM key of a suite this build can seal to must be one that may be
+/// published: in suite 2, an X-Wing key whose ML-KEM part is canonical and
+/// whose X25519 part is not of small order (the Architect's look at pull
+/// request #15). A suite-1 key is checked for its length alone, as before.
 pub fn verify_device_cert(
     obj: &SignedObject,
     user: &UserIdentity,
@@ -264,21 +268,33 @@ pub fn verify_device_cert(
     let body = cert.body();
     let kem = match Suite::from_code(body.suite) {
         Ok(suite) if suite.require_usable().is_ok() => {
-            Some(KemPublicKey::from_slice(&body.kem_pk)?)
+            Some(AnyKemPublicKey::from_suite_bytes(body.suite, &body.kem_pk)?)
         }
         _ => None,
     };
     Ok(DeviceIdentity { cert, key, kem })
 }
 
-/// Checks a KeyBundle under the UIK of `user`.
+/// Checks a KeyBundle under the UIK of `user`. A suite-2 MEK, in a build
+/// that has suite 2, must be one that may be published (see
+/// [`verify_device_cert`]), so that no outbox waits on a key no
+/// sender can seal to. Suite 1 and the suites this build lacks are checked
+/// as before.
 pub fn verify_key_bundle(
     obj: &SignedObject,
     user: &UserIdentity,
     mesh: &MeshId,
     limits: &Limits,
 ) -> Result<Verified<KeyBundle>, CryptoError> {
-    sig::verify::<KeyBundle>(obj, &user.uik, mesh, limits)
+    let kb = sig::verify::<KeyBundle>(obj, &user.uik, mesh, limits)?;
+    let body = kb.body();
+    if let Ok(suite) = Suite::from_code(body.suite)
+        && suite != Suite::One
+        && suite.require_usable().is_ok()
+    {
+        AnyKemPublicKey::from_suite_bytes(body.suite, &body.mek_pk)?;
+    }
+    Ok(kb)
 }
 
 /// Whether a device of `user` could sign at `hlc`: the UIK was current for
