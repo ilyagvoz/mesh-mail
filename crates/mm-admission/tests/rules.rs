@@ -256,6 +256,7 @@ fn operator_chain_fork_stops_counting_until_resolved() {
     let mut forked = Chain {
         next: 2,
         head: Some(n2_cert),
+        ..Chain::new()
     };
     let other = m.nodes["n1"].cert.clone();
     let fork = mint::endorse(&op2.key, &mut forked, m.mesh, &other, 0, hlc(T0 - DAY + 50)).unwrap();

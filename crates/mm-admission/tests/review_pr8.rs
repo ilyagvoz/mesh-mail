@@ -487,6 +487,8 @@ fn c_a_true_renewal_is_outside_the_quota() {
 #[test]
 fn d_a_falling_hlc_is_a_fork_and_escapes_no_quota() {
     let mut m = Mesh::new_with(seed(804), vec![(2, Value::Uint(1))]);
+    // The falling hlc is the point: mint refuses it unless told.
+    m.backdating = true;
     let mut ids = Vec::new();
     let mut objs = Vec::new();
     for i in 0..3u64 {

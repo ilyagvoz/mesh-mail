@@ -18,11 +18,14 @@ pub fn hlc(ms: u64) -> u64 {
     ms << 16
 }
 
-/// One key's statement chain: the next `cseq` and the current head.
+/// One key's statement chain: the next `cseq`, the current head, and the
+/// `hlc` of the head, which the next statement may not go below (§3.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chain {
     pub next: u64,
     pub head: Option<Oid>,
+    /// The head's `hlc` (0 before the first statement).
+    pub last_hlc: u64,
 }
 
 impl Chain {
@@ -30,6 +33,7 @@ impl Chain {
         Self {
             next: 1,
             head: None,
+            last_hlc: 0,
         }
     }
 
@@ -40,13 +44,19 @@ impl Chain {
         }
     }
 
-    fn advance(&mut self, oid: Oid) {
+    fn advance(&mut self, oid: Oid, hlc: u64) {
         self.next = self.next.max(1) + 1;
         self.head = Some(oid);
+        self.last_hlc = hlc;
     }
 }
 
 /// Signs a statement in `signer`'s chain and advances the chain.
+///
+/// Refuses an `hlc` lower than the chain head's: within one chain `hlc`
+/// must not decrease (§3.2), and a node treats a falling one as a fork, so
+/// signing it would stop every later statement of the key from counting.
+/// The chain is left as it was.
 pub fn sign_chained(
     signer: &dyn Signer,
     chain: &mut Chain,
@@ -54,6 +64,11 @@ pub fn sign_chained(
     hlc: u64,
     body: Body,
 ) -> Result<SignedObject> {
+    if hlc < chain.last_hlc {
+        return Err(crate::error::Error::Invalid(
+            "hlc lower than the chain head's (design §3.2)",
+        ));
+    }
     let header = Header {
         t: body.object_type(),
         mesh,
@@ -62,7 +77,7 @@ pub fn sign_chained(
         chain: Some(chain.pos()),
     };
     let obj = object::sign(signer, &header, &body)?;
-    chain.advance(obj.oid());
+    chain.advance(obj.oid(), hlc);
     Ok(obj)
 }
 

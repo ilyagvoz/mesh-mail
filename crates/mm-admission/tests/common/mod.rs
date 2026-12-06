@@ -53,6 +53,11 @@ pub struct Mesh {
     pub ops: BTreeMap<String, Operator>,
     pub nodes: BTreeMap<String, Node>,
     pub disc: DiscKey,
+    /// Lets [`Self::cert_for`] and [`Self::endorse`] sign below an
+    /// operator chain's last `hlc`, which `mint` refuses (§3.2). For tests
+    /// that date statements in the past against a trust set that never
+    /// holds the chain's later statements, or that make a fork on purpose.
+    pub backdating: bool,
 }
 
 pub fn hlc(ms: u64) -> u64 {
@@ -102,6 +107,7 @@ impl Mesh {
             ops: BTreeMap::new(),
             nodes: BTreeMap::new(),
             disc,
+            backdating: false,
         };
         for (i, op) in ["op1", "op2", "op3", "op4"].iter().enumerate() {
             let key = SigningKey::generate(&mut m.rng);
@@ -230,6 +236,9 @@ impl Mesh {
         at: u64,
     ) -> SignedObject {
         let op = self.ops.get_mut(operator).unwrap();
+        if self.backdating {
+            op.chain.last_hlc = 0;
+        }
         let req = mint::join_request(key, &self.mesh, &op.key.kid(), name, &mut self.rng);
         mint::node_cert(
             &op.key,
@@ -247,6 +256,9 @@ impl Mesh {
 
     pub fn endorse(&mut self, op: &str, cert: &SignedObject, at: u64) -> SignedObject {
         let o = self.ops.get_mut(op).unwrap();
+        if self.backdating {
+            o.chain.last_hlc = 0;
+        }
         mint::endorse(&o.key, &mut o.chain, self.mesh, cert, 3, at).unwrap()
     }
 

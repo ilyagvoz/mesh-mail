@@ -602,10 +602,11 @@ impl Responder<'_> {
                 let status = overlay.judge(self.tau_ms, self.clock).node(&peer);
                 // Once admitted, store what made the joiner allied (its
                 // NodeCert, the counting endorsements and their endorsers'
-                // OperatorCerts), its own earlier NodeCerts (a renewal's
-                // predecessor keeps its endorsements outside the quota once
-                // stored, §6.6 rule 3) and the waiting revocations it
-                // resolved, and nothing else the bundle carried.
+                // OperatorCerts), its own earlier NodeCerts and their
+                // endorsements (a renewal's predecessor keeps its
+                // endorsements outside the quota once stored, §6.6 rule 3)
+                // and the waiting revocations it resolved, and nothing else
+                // the bundle carried.
                 let mut keep: Vec<Oid> = Vec::new();
                 if let NodeStatus::Allied(p) = &status {
                     keep.push(p.node_cert);
@@ -621,14 +622,48 @@ impl Responder<'_> {
                         Ok(Body::NodeCert(n)) if n.node_pk == peer_pk.to_bytes()
                     )
                 };
+                // A renewal's endorsements stay outside the quota only
+                // while the same operators' endorsements of the renewed
+                // NodeCert are held (§6.6 rule 3): keep those too.
+                let verified = overlay.verified_objects();
+                let own_certs: Vec<Oid> = if keep.is_empty() {
+                    Vec::new()
+                } else {
+                    verified
+                        .iter()
+                        .filter(|o| own_cert(o))
+                        .map(SignedObject::oid)
+                        .collect()
+                };
+                // Those endorsements, and their endorsers' OperatorCerts
+                // from the bundle, so each can be stored.
+                let mut own_endorsements: Vec<Oid> = Vec::new();
+                let mut own_endorsers: Vec<Kid> = Vec::new();
+                for o in &verified {
+                    if let Ok(s) = Statement::parse(o.clone(), Some(&mesh))
+                        && let Body::Endorsement(e) = &s.body
+                        && own_certs.contains(&e.subject)
+                    {
+                        own_endorsements.push(o.oid());
+                        own_endorsers.push(s.header.signer);
+                    }
+                }
+                let certifies_own_endorser = |o: &SignedObject| {
+                    matches!(
+                        Statement::parse(o.clone(), Some(&mesh)).map(|s| s.body),
+                        Ok(Body::OperatorCert(c))
+                            if own_endorsers.contains(&ids::kid(ids::KeyAlg::Ed25519, &c.op_pk))
+                    )
+                };
                 let resolved = overlay.resolved_objects();
-                let to_store = overlay
-                    .verified_objects()
+                let to_store = verified
                     .into_iter()
                     .filter(|o| {
                         keep.contains(&o.oid())
                             || resolved.contains(o)
-                            || (!keep.is_empty() && own_cert(o))
+                            || own_certs.contains(&o.oid())
+                            || own_endorsements.contains(&o.oid())
+                            || certifies_own_endorser(o)
                     })
                     .collect();
                 (status, to_store, resolved)
