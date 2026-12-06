@@ -372,8 +372,8 @@ pub struct Transport {
 /// See [`Transport::heard_inbound`].
 #[derive(Default)]
 struct Inbound {
-    /// Admissions begun, QUIC handshakes finished, and the datagrams of
-    /// authentications that have ended.
+    /// QUIC handshakes finished, and the datagrams of authentications
+    /// that have ended.
     heard: u64,
     /// Connections still authenticating, by key.
     authenticating: Vec<(u64, Connection)>,
@@ -750,12 +750,15 @@ impl Transport {
     }
 
     /// How much the host of `addr` has been heard to send on connections
-    /// it dialled here: one for each admission begun and each QUIC
-    /// handshake finished, and the datagrams of each authentication. It
-    /// only grows, while kept (see [`INBOUND_FOR`]). A dial to `addr` that
-    /// sees it grow knows the peer's host is reachable and dials here
+    /// it dialled here: one for each QUIC handshake finished, and the
+    /// datagrams of each authentication. It only grows, while kept (see
+    /// [`INBOUND_FOR`]). A dial to `addr` that sees it grow knows the link
+    /// to the peer's host carries round trips and the peer dials here
     /// itself: on a slow link where both ends dial at once, a fresh
-    /// attempt would only delay both. By host, not address, as the peer's
+    /// attempt would only delay both. A handshake begun counts for
+    /// nothing, as on a flapping link an Initial gets through now and
+    /// then, and there fresh attempts are what bring the link back. By
+    /// host, not address, as the peer's
     /// dials may come from another port (behind a NAT, or a relay); where
     /// several nodes share a host, a dial to one of them holds back for
     /// the others' too, as without fresh attempts.
@@ -769,11 +772,10 @@ impl Transport {
         })
     }
 
-    /// Notes that the host of `addr` was heard on a connection it
-    /// dialled: an admission begun, or with `conn` a QUIC handshake
-    /// finished, whose authentication is then counted until the returned
-    /// guard drops.
-    fn note_inbound(&self, addr: SocketAddr, conn: Option<&Connection>) -> Option<Admitting<'_>> {
+    /// Notes that the host of `addr` finished the QUIC handshake of
+    /// `conn`, a connection it dialled, whose authentication is then
+    /// counted until the returned guard drops.
+    fn note_inbound(&self, addr: SocketAddr, conn: &Connection) -> Option<Admitting<'_>> {
         let now = Instant::now();
         let host = host_of(addr.ip());
         let mut inbound = lock(&self.inbound);
@@ -789,7 +791,6 @@ impl Transport {
         let i = inbound.entry(host).or_default();
         i.heard += 1;
         i.last = Some(now);
-        let conn = conn?;
         let key = i.next_key;
         i.next_key += 1;
         i.authenticating.push((key, conn.clone()));
@@ -846,12 +847,11 @@ impl Transport {
             return Err(AdmitError::Blocked);
         }
         let started = Instant::now();
-        self.note_inbound(addr, None);
         let conn = incoming
             .await
             .map_err(|e| AdmitError::Handshake(e.to_string()))?;
         let took = started.elapsed();
-        let admitting = self.note_inbound(addr, Some(&conn));
+        let admitting = self.note_inbound(addr, &conn);
         let link = self.settings.server_link;
         let limit = auth_timeout(self.settings.auth_timeout_min, link.initial_rtt);
         let result = tokio::time::timeout(limit, self.auth.respond(&conn))
@@ -2092,7 +2092,10 @@ mod tests {
             let (dialler, peer_dials) = (dialler.clone(), peer_dials.clone());
             async move {
                 while peer_dials.load(Ordering::SeqCst) {
-                    drop(dialler.note_inbound(addr, None));
+                    lock(&dialler.inbound)
+                        .entry(host_of(addr.ip()))
+                        .or_default()
+                        .heard += 1;
                     tokio::time::sleep(ms(30)).await;
                 }
             }
@@ -2120,8 +2123,8 @@ mod tests {
         assert!(lock(&attempts).len() >= 3, "fresh attempts once quiet");
     }
 
-    /// What a peer's dial here is heard to send: its start, its QUIC
-    /// handshake, and its authentication's datagrams. It only grows.
+    /// What a peer's dial here is heard to send: its QUIC handshake, and
+    /// its authentication's datagrams. It only grows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_peers_own_dial_is_heard() {
         use crate::SharedSecretTrust;
@@ -2148,8 +2151,8 @@ mod tests {
             .expect("dial succeeds");
         admitted.await.unwrap().expect("admitted");
         let heard = here.heard_inbound(from);
-        // Begun, handshaken, and at least the proof.
-        assert!(heard >= 3, "{heard}");
+        // Handshaken, and at least the proof.
+        assert!(heard >= 2, "{heard}");
         dialled.close(close::NORMAL, b"");
         tokio::time::sleep(ms(100)).await;
         assert_eq!(here.heard_inbound(from), heard, "no longer counted, kept");
