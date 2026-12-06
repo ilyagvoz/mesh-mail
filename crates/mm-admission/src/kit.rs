@@ -52,14 +52,14 @@ pub struct JoinKit {
 }
 
 fn objs(v: &[SignedObject]) -> Value {
-    Value::Array(v.iter().map(SignedObject::to_value).collect())
+    Value::Array(v.iter().map(SignedObject::embed).collect())
 }
 
 fn read_objs(v: Option<&Value>) -> Result<Vec<SignedObject>> {
     v.and_then(Value::as_array)
         .ok_or(Error::Malformed("kit object list"))?
         .iter()
-        .map(|o| SignedObject::from_value(o, MAX_OBJECT_BYTES))
+        .map(|o| SignedObject::from_embedded(o, MAX_OBJECT_BYTES))
         .collect()
 }
 
@@ -68,7 +68,7 @@ impl JoinKit {
         cbor::encode(&Value::map([
             (0, Value::Uint(1)),
             (1, objs(&self.charter_chain)),
-            (2, self.node_cert.to_value()),
+            (2, self.node_cert.embed()),
             (3, objs(&self.endorsements)),
             (4, objs(&self.operator_certs)),
             (
@@ -78,13 +78,13 @@ impl JoinKit {
                         .iter()
                         .map(|c| {
                             Value::map([
-                                (0, c.node_cert.to_value()),
-                                (1, c.node_keys.to_value()),
+                                (0, c.node_cert.embed()),
+                                (1, c.node_keys.embed()),
                                 (
                                     2,
                                     c.peer_record
                                         .as_ref()
-                                        .map_or(Value::Null, SignedObject::to_value),
+                                        .map_or(Value::Null, SignedObject::embed),
                                 ),
                             ])
                         })
@@ -120,17 +120,17 @@ impl JoinKit {
                 let m = c.as_map().ok_or(Error::Malformed("contact"))?;
                 m.only_keys(&[0, 1, 2]).map_err(bad)?;
                 Ok(Contact {
-                    node_cert: SignedObject::from_value(
+                    node_cert: SignedObject::from_embedded(
                         m.get(0).ok_or(Error::Malformed("contact"))?,
                         MAX_OBJECT_BYTES,
                     )?,
-                    node_keys: SignedObject::from_value(
+                    node_keys: SignedObject::from_embedded(
                         m.get(1).ok_or(Error::Malformed("contact"))?,
                         MAX_OBJECT_BYTES,
                     )?,
                     peer_record: match m.get(2) {
                         None | Some(Value::Null) => None,
-                        Some(p) => Some(SignedObject::from_value(p, MAX_OBJECT_BYTES)?),
+                        Some(p) => Some(SignedObject::from_embedded(p, MAX_OBJECT_BYTES)?),
                     },
                 })
             })
@@ -149,7 +149,7 @@ impl JoinKit {
         };
         Ok(Self {
             charter_chain: read_objs(f.get(1))?,
-            node_cert: SignedObject::from_value(
+            node_cert: SignedObject::from_embedded(
                 f.get(2).ok_or(Error::Malformed("node_cert"))?,
                 MAX_OBJECT_BYTES,
             )?,
@@ -279,7 +279,7 @@ impl NodeBootstrap {
             (3, Value::Uint(self.handshake_epoch)),
             (4, Value::bytes(*self.handshake_seed)),
             (5, Value::Bytes(self.kit.encode())),
-            (6, self.node_keys.to_value()),
+            (6, self.node_keys.embed()),
         ])))
     }
 
@@ -297,7 +297,7 @@ impl NodeBootstrap {
             handshake_epoch: f.u64(3).map_err(bad)?,
             handshake_seed: Zeroizing::new(f.array_n(4).map_err(bad)?),
             kit: JoinKit::decode(f.bytes(5).map_err(bad)?)?,
-            node_keys: SignedObject::from_value(
+            node_keys: SignedObject::from_embedded(
                 f.get(6).ok_or(Error::Malformed("node_keys"))?,
                 MAX_OBJECT_BYTES,
             )?,

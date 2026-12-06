@@ -37,9 +37,7 @@ pub mod root;
 pub mod sig;
 pub mod trust;
 
-pub use auth::{
-    Admitted, Creds, DialTarget, HandshakeKey, Initiator, Refusal, RefusalGuard, Responder,
-};
+pub use auth::{Admitted, Creds, DialTarget, HandshakeKey, Initiator, Refusal, Responder};
 pub use error::{Error, Result};
 pub use ids::{Kid, MeshId, NodeId, Oid};
 pub use kit::{JoinKit, NodeBootstrap};

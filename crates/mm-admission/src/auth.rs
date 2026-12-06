@@ -8,10 +8,14 @@
 //! the allied rule (§6.6). **Until all of that passes it sends nothing**:
 //! every failure becomes a [`Refusal`] whose code is 0x10, the same for
 //! every cause, and the caller closes the connection with that code and an
-//! empty reason after a random 200–800 ms ([`RefusalGuard`]). Only a peer
-//! that has proven a key the responder knows to be revoked, expired or
-//! suspended gets 0x11, 0x12 or 0x13, since it already knows its own
-//! status.
+//! empty reason after a random 200–800 ms ([`refusal_delay`]). Only a peer
+//! that has proven its own key, and whose own key the responder knows to
+//! be revoked, or whose otherwise allied NodeCert is expired or suspended,
+//! gets 0x11, 0x12 or 0x13, since it already knows its own status. A
+//! NodeCert that its operator's revocation excludes gets 0x10.
+//!
+//! The per-address refusal limit of §8.3 lives in mm-net's transport, which
+//! sees source addresses: it counts per socket address and per host.
 //!
 //! Modes handled here: 1 (node to node, NodeCert named by id) and 4
 //! (joining node, full NodeCert bundle). Device modes (2, 3, 5–7) belong to
@@ -23,9 +27,7 @@
 //! with the refusal code. See `tests/quic_refusal.rs` for that wiring over
 //! real QUIC connections.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hpke::kem::X25519HkdfSha256 as Kem;
 use hpke::{Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable};
@@ -34,7 +36,7 @@ use zeroize::Zeroizing;
 use crate::cbor::{self, Value};
 use crate::error::Error;
 use crate::ids::{self, Kid, MeshId, NodeId, Oid};
-use crate::object::{Body, SignedObject};
+use crate::object::{Body, SignedObject, Statement};
 use crate::rng::{Rc10, Rng};
 use crate::sig::{PublicKey, Signer};
 use crate::trust::{ClockState, NodeStatus, Provenance, TrustSet};
@@ -167,7 +169,7 @@ impl Creds {
     fn to_value(&self) -> Value {
         match self {
             Self::Cert(o) => Value::Array(vec![Value::bytes(o.0)]),
-            Self::Bundle(objs) => Value::Array(objs.iter().map(SignedObject::to_value).collect()),
+            Self::Bundle(objs) => Value::Array(objs.iter().map(SignedObject::embed).collect()),
         }
     }
 }
@@ -488,6 +490,18 @@ impl Responder<'_> {
             .iter()
             .find(|k| k.epoch == epoch)
             .ok_or(Refusal::generic("unknown handshake epoch"))?;
+        // A handshake key is used from its NodeKeys' `not_before` to
+        // `not_after` + `node_kem_overlap` (§8.2), and only as published:
+        // this node's own NodeKeys for that epoch, with that key, must be
+        // usable at τ.
+        if !self
+            .trust
+            .node_keys(&my_id, self.tau_ms)
+            .iter()
+            .any(|k| k.epoch == epoch && k.handshake_pk == key.pk)
+        {
+            return Err(Refusal::generic("handshake key outside its validity"));
+        }
 
         // 2. Open the seal, bound to E_i.
         let enc = <Kem as KemTrait>::EncappedKey::from_bytes(f.bytes(5).map_err(bad)?)
@@ -570,18 +584,42 @@ impl Responder<'_> {
                 let limit = crate::object::MAX_OBJECT_BYTES;
                 let objs = creds
                     .iter()
-                    .map(|c| SignedObject::from_value(c, limit))
+                    .map(|c| SignedObject::from_embedded(c, limit))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| Refusal::generic("bundle object"))?;
+                // The bundle starts with the initiator's own NodeCert.
+                match objs
+                    .first()
+                    .and_then(|o| Statement::parse(o.clone(), Some(&mesh)).ok())
+                    .map(|s| s.body)
+                {
+                    Some(Body::NodeCert(n)) if n.node_pk == peer_pk.to_bytes() => {}
+                    _ => return Err(Refusal::generic("bundle's NodeCert is not the initiator's")),
+                }
                 // Judged with every waiting revocation the bundle resolves
                 // applied first (§8.3 step 2, §6.6).
                 let overlay = self.trust.overlay(&objs);
                 let status = overlay.judge(self.tau_ms, self.clock).node(&peer);
-                (
-                    status,
-                    overlay.verified_objects(),
-                    overlay.resolved_objects(),
-                )
+                // Once admitted, store what made the joiner allied (its
+                // NodeCert, the counting endorsements and their endorsers'
+                // OperatorCerts) and the waiting revocations it resolved,
+                // and nothing else the bundle carried.
+                let mut keep: Vec<Oid> = Vec::new();
+                if let NodeStatus::Allied(p) = &status {
+                    keep.push(p.node_cert);
+                    keep.extend(p.root_endorsement);
+                    for v in &p.endorsements {
+                        keep.push(v.endorsement);
+                        keep.push(v.operator_cert);
+                    }
+                }
+                let resolved = overlay.resolved_objects();
+                let to_store = overlay
+                    .verified_objects()
+                    .into_iter()
+                    .filter(|o| keep.contains(&o.oid()) || resolved.contains(o))
+                    .collect();
+                (status, to_store, resolved)
             }
         };
         let provenance = match status {
@@ -653,70 +691,6 @@ pub fn joiner_bundle(
     v
 }
 
-/// The refusal rules of §8.3 that need memory: a random 200–800 ms wait
-/// before the close, and per source address, more than 5 refusals in a
-/// minute → drop that address's connections without reply for 10 minutes.
-#[derive(Debug, Default)]
-pub struct RefusalGuard {
-    by_addr: HashMap<IpAddr, AddrState>,
-}
-
-#[derive(Debug, Default)]
-struct AddrState {
-    refusals: Vec<Instant>,
-    blocked_until: Option<Instant>,
-}
-
-/// Refusals per minute from one address before it is blocked.
-pub const REFUSALS_PER_MINUTE: usize = 5;
-/// How long a blocked address is ignored.
-pub const BLOCK_FOR: Duration = Duration::from_secs(600);
-
-impl RefusalGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Whether to serve a new connection from `addr` at all. A blocked
-    /// address is dropped without any reply.
-    pub fn admit(&mut self, addr: IpAddr, now: Instant) -> bool {
-        match self.by_addr.get_mut(&addr) {
-            Some(s) => match s.blocked_until {
-                Some(t) if now < t => false,
-                Some(_) => {
-                    s.blocked_until = None;
-                    true
-                }
-                None => true,
-            },
-            None => true,
-        }
-    }
-
-    /// Records a refusal and returns how long to wait before closing.
-    pub fn refused(&mut self, addr: IpAddr, now: Instant, rng: &mut dyn Rng) -> Duration {
-        let s = self.by_addr.entry(addr).or_default();
-        s.refusals
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-        s.refusals.push(now);
-        if s.refusals.len() > REFUSALS_PER_MINUTE {
-            s.blocked_until = Some(now + BLOCK_FOR);
-            s.refusals.clear();
-        }
-        refusal_delay(rng)
-    }
-
-    /// Forgets addresses with nothing recent, to bound memory.
-    pub fn prune(&mut self, now: Instant) {
-        self.by_addr.retain(|_, s| {
-            s.blocked_until.is_some_and(|t| now < t)
-                || s.refusals
-                    .iter()
-                    .any(|t| now.duration_since(*t) < Duration::from_secs(60))
-        });
-    }
-}
-
 /// A uniform wait of 200–800 ms, so the time to refusal tells nothing.
 pub fn refusal_delay(rng: &mut dyn Rng) -> Duration {
     let mut b = [0u8; 8];
@@ -730,22 +704,11 @@ mod tests {
     use crate::rng::SeededRng;
 
     #[test]
-    fn guard_blocks_after_five_refusals_a_minute() {
-        let mut g = RefusalGuard::new();
+    fn refusal_delay_is_within_200_to_800_ms() {
         let mut rng = SeededRng::new(1);
-        let a: IpAddr = "192.0.2.7".parse().unwrap();
-        let t0 = Instant::now();
-        for i in 0..5 {
-            assert!(g.admit(a, t0));
-            let d = g.refused(a, t0 + Duration::from_secs(i), &mut rng);
-            assert!((200..=800).contains(&(d.as_millis() as u64)));
+        for _ in 0..1000 {
+            let d = refusal_delay(&mut rng).as_millis() as u64;
+            assert!((200..=800).contains(&d), "{d} ms");
         }
-        assert!(g.admit(a, t0 + Duration::from_secs(6)));
-        g.refused(a, t0 + Duration::from_secs(6), &mut rng);
-        assert!(!g.admit(a, t0 + Duration::from_secs(7)));
-        assert!(!g.admit(a, t0 + Duration::from_secs(605)));
-        assert!(g.admit(a, t0 + Duration::from_secs(607)));
-        let other: IpAddr = "192.0.2.8".parse().unwrap();
-        assert!(g.admit(other, t0 + Duration::from_secs(7)));
     }
 }

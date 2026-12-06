@@ -203,8 +203,15 @@ impl Signer for RootSigner<'_> {
         self.root.pk
     }
 
+    /// 64 zero bytes on a failed round, which verify under no key; use
+    /// [`Signer::try_sign`] to learn why. Statements are signed through
+    /// `try_sign`, so a failure never advances a chain.
     fn sign_bytes(&self, msg: &[u8]) -> [u8; 64] {
         self.root.sign_with(&self.ids, msg).unwrap_or([0u8; 64])
+    }
+
+    fn try_sign(&self, msg: &[u8]) -> Result<[u8; 64]> {
+        self.root.sign_with(&self.ids, msg)
     }
 }
 
