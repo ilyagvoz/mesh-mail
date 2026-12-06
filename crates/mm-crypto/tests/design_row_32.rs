@@ -921,3 +921,58 @@ fn an_identity_key_replaced_inside_the_span_is_not_ruled_out() {
         assert_eq!(s.verdict(&file(&with_rej)), Verdict::Stands(blame));
     }
 }
+
+/// The other side of the identity-key test: a UIK that only starts counting
+/// after the earliest which-3 receipt counts at no time in the span, so the
+/// release is ruled out; one that starts counting exactly at that receipt's
+/// hlc may have been current at a first release made then, so the check is
+/// not made.
+#[test]
+fn an_identity_key_that_starts_counting_after_the_span_is_ruled_out() {
+    for (after, want, blame) in [
+        (1, Check::Failed(NOT_VALID), Blame::HomeNode),
+        (0, Check::NotChecked(UNDATED), Blame::Dispute),
+    ] {
+        let mut s = story(3211, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+        let home = s.w.users[B].home;
+        let node_id = s.w.nodes[home].id();
+        let mb = s.w.users[B].mailbox;
+        let u2 = SigningKey::generate(&mut s.w.rng);
+        let user2 = s.w.sign_plain(
+            &s.w.nodes[home].signing,
+            UserCert {
+                local: s.w.users[B].local.clone(),
+                mailbox: mb,
+                uik_pk: u2.public_key().to_bytes(),
+                prev: None,
+                kind: UserCertKind::NewAccount,
+                rot_sig: None,
+                moved: None,
+            },
+        );
+        let kem = KemSecretKey::generate(&mut s.w.rng);
+        let cert = s.cert(&u2, &kem, T0_MS - 365 * DAY_MS, T0_MS + 365 * DAY_MS);
+        let open = s.open(T0_MS + HOUR_MS);
+        let g3 = s.release(
+            T0_MS + HOUR_MS + MIN_MS,
+            Which::K3,
+            &s.k3(),
+            open.oid(),
+            &cert,
+            &u2.public_key(),
+        );
+        // The earliest (here the only) which-3 receipt's hlc ends the span.
+        let start = g3.release.header(&s.w.limits).unwrap().hlc + after;
+        s.w.dir.set_uik(node_id, mb, u2.kid(), start, u64::MAX);
+        let file = |more: &[SignedObject]| {
+            let mut f = s.file(more);
+            f.certificates.push(user2.clone());
+            f
+        };
+        let st = [open.clone(), g3.release.clone()];
+        assert_eq!(s.device(&file(&st)).certified_grant, Some(want));
+        let mut with_rej = st.to_vec();
+        with_rej.extend(s.code4(T0_MS + HOUR_MS + 2 * MIN_MS, vec![g3.release.clone()]));
+        assert_eq!(s.verdict(&file(&with_rej)), Verdict::Stands(blame));
+    }
+}
