@@ -23,7 +23,7 @@ use crate::object::{
     Body, Charter, NodeCert, NodeKeys, ObjectType, OperatorCert, PeerRecord, SignedObject,
     Statement, endorse_kind, revoke, rights,
 };
-use crate::params::{Params, SUSPEND_QUOTA_WINDOW};
+use crate::params::{MAX_QUOTA_WINDOW, Params, SUSPEND_QUOTA_WINDOW};
 use crate::sig::PublicKey;
 
 /// Most objects held as pending (signer not known yet), revocations and
@@ -1498,8 +1498,9 @@ impl TrustSet {
     ///   every node can verify that link (row 33 (f));
     /// - an Endorsement of a live NodeCert, or one held before its NodeCert,
     ///   for 7 days; also, as a link, while a later Endorsement of the same
-    ///   signer, signed within `quota_window` after it, is live, so pruning
-    ///   never changes the endorsement quota (row 33 (e));
+    ///   signer, signed within 90 days after it (the most `quota_window`
+    ///   may be, [`MAX_QUOTA_WINDOW`]), is live, so pruning never changes
+    ///   the endorsement quota, whatever Charter arrives later (row 33 (e));
     /// - a SuspensionVote within `suspension_period` + 30 days of its `hlc`,
     ///   or while a later vote of its signer cast within 30 days after it is
     ///   live (row 27 (f));
@@ -1652,21 +1653,12 @@ impl TrustSet {
                 forks.insert(*key, f);
             }
         }
-        // Row 33 (e): the quota window the keep rule honours is the largest
-        // of every held Charter's, not only the one in force at τ: a node
-        // that holds a Charter dated after τ which raises `quota_window`
-        // would otherwise prune endorsements that this Charter's quota
-        // still counts once it is in force.
-        let quota_window = view
-            .charters()
-            .into_iter()
-            .filter_map(|c| match &c.body {
-                Body::Charter(ch) => Some(Params::from_charter(&ch.params).quota_window),
-                _ => None,
-            })
-            .chain([p.quota_window])
-            .max()
-            .unwrap_or(p.quota_window);
+        // Row 33 (e), settled: the keep rule honours the most any Charter's
+        // `quota_window` may be, a fixed 90 days that reads no Charter. A
+        // node that keeps by the windows of the Charters it holds would
+        // prune links that a Charter reaching it later, dated before the
+        // endorsements it judges, still needs.
+        let quota_window = MAX_QUOTA_WINDOW;
         // Row 33 (e): each operator key's endorsements, by `cseq`, with
         // their `hlc`.
         let mut endorsements_by: HashMap<Kid, Vec<(u64, u64, Oid)>> = HashMap::new();
@@ -2507,6 +2499,15 @@ impl std::fmt::Debug for Judge<'_> {
 /// holds two statements at one position, or where `hlc` falls below the
 /// statement it follows (§3.2 "within one chain hlc MUST NOT decrease";
 /// both are evidence of a misused key).
+/// The `endorse_quota` and `quota_window` in force at `hlc` in a
+/// [`Judge::quota_schedule`]: those of the newest Charter dated no later
+/// than `hlc`, else genesis's.
+fn quota_at(schedule: &[(u64, u64, u64)], hlc: u64) -> (u64, u64) {
+    let i = schedule.partition_point(|(ch, _, _)| *ch <= hlc);
+    let (_, q, w) = schedule[i.saturating_sub(1)];
+    (q, w)
+}
+
 fn chain_fork_at(view: &View<'_>, signer: &Kid) -> Option<u64> {
     let mut seen: HashMap<u64, Oid> = HashMap::new();
     let mut fork: Option<u64> = None;
@@ -2851,17 +2852,7 @@ impl<'a> Judge<'a> {
     /// strikes the vouching is read whatever its date.
     fn as_of(&self, at_hlc: u64) -> Judge<'a> {
         let root = self.whole_root();
-        let charter = root
-            .chain
-            .iter()
-            .rev()
-            .filter_map(|o| self.view.get(o))
-            .find(|c| c.header.hlc <= at_hlc)
-            .or_else(|| root.chain.first().and_then(|o| self.view.get(o)));
-        let params = match charter.map(|c| &c.body) {
-            Some(Body::Charter(c)) => Params::from_charter(&c.params),
-            _ => Params::from_charter(&root.current.params),
-        };
+        let params = self.params_at(&root, at_hlc);
         let j = Judge::with_root(
             self.view,
             self.mesh,
@@ -2873,6 +2864,47 @@ impl<'a> Judge<'a> {
         );
         let _ = j.full_root.set(root);
         j
+    }
+
+    /// The parameters of the Charter in force at `at_hlc` on `root`, the
+    /// whole held Charter chain: the newest whose `hlc` is no later than
+    /// `at_hlc`, else genesis (design v1.4 rows 25 (b) and 33 (e)).
+    fn params_at(&self, root: &RootView, at_hlc: u64) -> Params {
+        let charter = root
+            .chain
+            .iter()
+            .rev()
+            .filter_map(|o| self.view.get(o))
+            .find(|c| c.header.hlc <= at_hlc)
+            .or_else(|| root.chain.first().and_then(|o| self.view.get(o)));
+        match charter.map(|c| &c.body) {
+            Some(Body::Charter(c)) => Params::from_charter(&c.params),
+            _ => Params::from_charter(&root.current.params),
+        }
+    }
+
+    /// The endorsement quota of each Charter on the whole held Charter
+    /// chain, oldest first: (`hlc`, `endorse_quota`, `quota_window`), for
+    /// [`quota_at`] (§6.6 rule 3, design v1.4 row 33 (e)).
+    fn quota_schedule(&self) -> Vec<(u64, u64, u64)> {
+        let root = self.whole_root();
+        let out: Vec<(u64, u64, u64)> = root
+            .chain
+            .iter()
+            .filter_map(|o| self.view.get(o))
+            .filter_map(|c| match &c.body {
+                Body::Charter(ch) => {
+                    let p = Params::from_charter(&ch.params);
+                    Some((c.header.hlc, p.endorse_quota, p.quota_window))
+                }
+                _ => None,
+            })
+            .collect();
+        if out.is_empty() {
+            let p = Params::from_charter(&root.current.params);
+            return vec![(0, p.endorse_quota, p.quota_window)];
+        }
+        out
     }
 
     /// A synced twin of this judge over the same view and τ that takes
@@ -3489,8 +3521,12 @@ impl<'a> Judge<'a> {
             })
             .collect();
         chain.sort_by_key(|(c, s, _)| (*c, s.oid()));
-        let window = self.params.quota_window;
-        let quota = self.params.endorse_quota;
+        // Design v1.4 row 33 (e): each endorsement's quota is judged with
+        // the `endorse_quota` and `quota_window` of the Charter in force at
+        // its own `hlc`, on the whole held Charter chain, so a Charter that
+        // changes them applies to endorsements dated from it on and never
+        // re-judges older ones.
+        let schedule = self.quota_schedule();
         let mut out: HashMap<Oid, Tally> = HashMap::new();
         // The `hlc` (ms) of every listed endorsement at a lower `cseq`,
         // sorted, so the count within the window is a binary search.
@@ -3519,6 +3555,7 @@ impl<'a> Judge<'a> {
                     },
                 };
                 let h = e.header.hlc_ms();
+                let (quota, window) = quota_at(&schedule, e.header.hlc);
                 // Earlier listed ones with hlc + window > h.
                 let in_window = || {
                     let first = listed_before.partition_point(|lh| lh.saturating_add(window) <= h);

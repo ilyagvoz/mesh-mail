@@ -127,13 +127,15 @@ pub struct CharterSpec {
 }
 
 /// The genesis Charter, signed by the stewards' root (`cseq` 1). Its oid is
-/// the mesh id.
+/// the mesh id. Refuses `params` that break a bound of §16.1
+/// ([`crate::params::Params::check_charter`]) before it signs.
 pub fn genesis_charter(
     root: &dyn Signer,
     chain: &mut Chain,
     spec: &CharterSpec,
     hlc: u64,
 ) -> Result<SignedObject> {
+    crate::params::Params::check_charter(&spec.params)?;
     let body = Body::Charter(Charter {
         name: spec.name.clone(),
         version: 1,
@@ -151,7 +153,9 @@ pub fn genesis_charter(
 }
 
 /// The next Charter, signed by the current root. Passing a new `root_pk`
-/// ends the current key's chain at this Charter (§6.2).
+/// ends the current key's chain at this Charter (§6.2). Refuses `params`
+/// that break a bound of §16.1 before it signs, leaving the chain as it
+/// was.
 pub fn next_charter(
     root: &dyn Signer,
     chain: &mut Chain,
@@ -162,11 +166,15 @@ pub fn next_charter(
     hlc: u64,
 ) -> Result<SignedObject> {
     let (prev_oid, p) = prev;
+    let params = params.unwrap_or_else(|| p.params.clone());
+    // Refused before any signing round, so no steward signs a Charter that
+    // every node refuses (design v1.4 row 33 (e)).
+    crate::params::Params::check_charter(&params)?;
     let body = Body::Charter(Charter {
         version: p.version + 1,
         prev: Some(prev_oid),
         root_pk: new_root_pk.unwrap_or(p.root_pk),
-        params: params.unwrap_or_else(|| p.params.clone()),
+        params,
         ..p.clone()
     });
     sign_chained(root, chain, mesh, hlc, body)

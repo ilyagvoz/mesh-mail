@@ -20,8 +20,16 @@ use crate::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject, Statement}
 use crate::sig::{PublicKey, SigningKey};
 use crate::trust::{ClockState, NodeStatus, Provenance, RevocationSet, TrustSet};
 
-/// Largest kit or bootstrap file read.
+/// Largest kit read.
 pub const MAX_KIT_BYTES: usize = 1 << 20;
+
+/// Largest bootstrap file read: room for every kit that fits
+/// [`MAX_KIT_BYTES`], its own NodeKeys (at most [`MAX_OBJECT_BYTES`]) and
+/// its few other fields (a node name of at most 32 bytes, two seeds, an
+/// epoch and the heads: under 200 bytes), so
+/// any kit an export accepts can start its node (design v1.4 row 33 (c)).
+/// The kit inside is still read under [`MAX_KIT_BYTES`].
+pub const MAX_BOOTSTRAP_BYTES: usize = MAX_KIT_BYTES + MAX_OBJECT_BYTES + 1024;
 
 /// One allied contact in a kit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,8 +514,10 @@ impl NodeBootstrap {
         ])))
     }
 
+    /// Reads a bootstrap file of at most [`MAX_BOOTSTRAP_BYTES`]; its kit
+    /// is read as [`JoinKit::decode`] reads one, within [`MAX_KIT_BYTES`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let v = cbor::decode(bytes, MAX_KIT_BYTES)?;
+        let v = cbor::decode(bytes, MAX_BOOTSTRAP_BYTES)?;
         let f = v.as_map().ok_or(Error::Malformed("bootstrap"))?;
         let bad = |_| Error::Malformed("bootstrap field");
         f.only_keys(&[0, 1, 2, 3, 4, 5, 6]).map_err(bad)?;
