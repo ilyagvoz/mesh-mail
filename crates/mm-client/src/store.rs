@@ -111,7 +111,9 @@ CREATE TABLE receipts (
     mailbox BLOB,
     device BLOB,
     at_ms INTEGER NOT NULL,
-    statement BLOB NOT NULL
+    statement BLOB NOT NULL,
+    -- The node's Stamp, kept as evidence with the statement (§11.5).
+    stamp BLOB
 );
 CREATE INDEX receipts_by_msg ON receipts (msg_id);
 

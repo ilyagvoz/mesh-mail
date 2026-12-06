@@ -9,8 +9,8 @@ use crate::address::{normalize_address, parse_address_list};
 use crate::backoff::Backoff;
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    CryptoError, IncomingError, MailCrypto, OpenedMessage, SealedBlob, SignatureState,
-    StatementInfo, StatementKind,
+    CryptoError, IncomingError, MailCrypto, OpenedMessage, SealedBlob, SealedVariant,
+    SignatureState, StatementInfo, StatementKind,
 };
 use crate::error::ClientError;
 use crate::node::{
@@ -877,7 +877,43 @@ impl Client {
             // counter) may pass, and the next sync tries again.
             Err(e) => return Err(ClientError::Crypto(e)),
         };
-        let tx = self.store.conn.transaction()?;
+        // The window and the sync pass hold two connections to this
+        // database, and either may seal: claim the item in a write
+        // transaction, so only one seal is ever kept. (The loser wastes a
+        // device counter value, which §18.2 allows.)
+        let tx = self
+            .store
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let claimed = tx.execute(
+            "UPDATE outbox SET state = 'sealed', missing = '', error = NULL
+             WHERE id = ?1 AND state = 'awaiting_keys'",
+            [outbox_id],
+        )?;
+        if claimed == 0 {
+            return Ok(false);
+        }
+        // After status 9 on part of a message, the variants that already
+        // went out (or were refused for good) are not sent again.
+        let covered: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT recipients FROM submissions
+                 WHERE outbox_id = ?1 AND state IN ('submitted', 'failed')",
+            )?;
+            let rows = stmt
+                .query_map([outbox_id], |r| r.get::<_, Vec<u8>>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut covered = Vec::new();
+            for bytes in rows {
+                let recipients: Vec<(String, MailboxId)> = from_cbor(&bytes)?;
+                covered.extend(recipients.into_iter().map(|(a, _)| a));
+            }
+            covered
+        };
+        let variants: Vec<SealedVariant> = variants
+            .into_iter()
+            .filter(|v| v.recipients.iter().any(|(a, _)| !covered.contains(a)))
+            .collect();
         for v in &variants {
             tx.execute(
                 "INSERT INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state)
@@ -891,14 +927,14 @@ impl Client {
                 ],
             )?;
         }
-        tx.execute(
-            "UPDATE outbox SET state = 'sealed', missing = '' WHERE id = ?1",
-            [outbox_id],
-        )?;
-        tx.execute(
-            "UPDATE messages SET msg_id = ?2 WHERE outbox_id = ?1",
-            params![outbox_id, id_blob(&variants[0].msg_id)],
-        )?;
+        if let Some(first) = variants.first() {
+            tx.execute(
+                "UPDATE messages SET msg_id = COALESCE(msg_id, ?2) WHERE outbox_id = ?1",
+                params![outbox_id, id_blob(&first.msg_id)],
+            )?;
+        } else {
+            settle_outbox(&tx, outbox_id)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -1114,10 +1150,16 @@ impl Client {
         let mut done = 0;
         for (msg_id_bytes, outbox_id, submission, blobs) in pending {
             let msg_id = blob_id(&msg_id_bytes)?;
-            self.store.conn.execute(
-                "UPDATE submissions SET attempts = attempts + 1 WHERE msg_id = ?1",
+            // The list was read before this loop: a status 9 on a sibling
+            // variant (or the other connection) may have withdrawn this one.
+            let still_sealed = self.store.conn.execute(
+                "UPDATE submissions SET attempts = attempts + 1
+                 WHERE msg_id = ?1 AND state = 'sealed'",
                 [&msg_id_bytes],
             )?;
+            if still_sealed == 0 {
+                continue;
+            }
             let blobs: Vec<SealedBlob> = from_cbor(&blobs)?;
             let result = blobs
                 .iter()
@@ -1127,7 +1169,7 @@ impl Client {
                 Ok(receipt) => match self.crypto.verify_statement(&receipt, None) {
                     Ok(info) if info.msg_id == msg_id && info.kind == StatementKind::Submission => {
                         let tx = self.store.conn.transaction()?;
-                        insert_receipt(&tx, &info, &receipt)?;
+                        insert_receipt(&tx, &info, &receipt, None)?;
                         mark_submitted(&tx, &msg_id_bytes, outbox_id, &receipt)?;
                         tx.commit()?;
                         done += 1;
@@ -1145,7 +1187,13 @@ impl Client {
                 }
                 Err(NodeError::StaleKeys { records }) => {
                     self.add_directory_records(&records)?;
-                    self.reseal_or_fail(&msg_id_bytes, outbox_id)?;
+                    self.reseal(outbox_id)?;
+                    if let Err(e) = self.try_seal(outbox_id) {
+                        self.store.conn.execute(
+                            "UPDATE outbox SET error = ?2 WHERE id = ?1",
+                            params![outbox_id, format!("not sealed yet: {e}")],
+                        )?;
+                    }
                 }
                 Err(NodeError::Status { code, detail }) if permanent_submit_status(code) => {
                     let why = format!("refused by your server (status {code}): {detail}");
@@ -1166,11 +1214,18 @@ impl Client {
 
     /// Puts one variant on its own retry wait (§8.7) and notes why.
     fn defer_submission(&mut self, msg_id: &[u8], why: &str) -> Result<(), ClientError> {
-        let failures: u32 = self.store.conn.query_row(
-            "SELECT failures FROM submissions WHERE msg_id = ?1",
-            [msg_id],
-            |r| r.get(0),
-        )?;
+        let Some(failures): Option<u32> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT failures FROM submissions WHERE msg_id = ?1",
+                [msg_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
         let mut backoff = Backoff {
             failures,
             next_attempt_ms: 0,
@@ -1188,36 +1243,34 @@ impl Client {
         Ok(())
     }
 
-    /// Status 9 (stale key): the recipients' keys changed after sealing.
-    /// If nothing of the message has gone out yet it is sealed again, to
-    /// the current keys, with the next pass; a variant that went out keeps
-    /// its content id, so only the refused one fails.
-    fn reseal_or_fail(&mut self, msg_id: &[u8], outbox_id: i64) -> Result<(), ClientError> {
-        let tx = self.store.conn.transaction()?;
+    /// Status 9 (stale key): a recipient's keys changed after sealing.
+    /// Every variant not yet sent is withdrawn and the item goes back to
+    /// waiting for keys, so the next pass seals it again to the current
+    /// keys. Variants that already went out keep their content ids and are
+    /// not sent again (see `try_seal`).
+    fn reseal(&mut self, outbox_id: i64) -> Result<(), ClientError> {
+        let tx = self
+            .store
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM submissions WHERE outbox_id = ?1 AND state = 'sealed'",
+            [outbox_id],
+        )?;
         let gone_out: i64 = tx.query_row(
-            "SELECT count(*) FROM submissions WHERE outbox_id = ?1 AND state = 'submitted'",
+            "SELECT count(*) FROM submissions WHERE outbox_id = ?1",
             [outbox_id],
             |r| r.get(0),
         )?;
+        tx.execute(
+            "UPDATE outbox SET state = 'awaiting_keys', error = ?2 WHERE id = ?1",
+            params![outbox_id, "a recipient's keys changed; sealing again"],
+        )?;
         if gone_out == 0 {
-            tx.execute("DELETE FROM submissions WHERE outbox_id = ?1", [outbox_id])?;
-            tx.execute(
-                "UPDATE outbox SET state = 'awaiting_keys', error = ?2 WHERE id = ?1",
-                params![outbox_id, "a recipient's keys changed; sealing again"],
-            )?;
             tx.execute(
                 "UPDATE messages SET msg_id = NULL WHERE outbox_id = ?1",
                 [outbox_id],
             )?;
-        } else {
-            tx.execute(
-                "UPDATE submissions SET state = 'failed', last_error = ?2 WHERE msg_id = ?1",
-                params![
-                    msg_id,
-                    "the recipient's keys changed after part of the message went out"
-                ],
-            )?;
-            settle_outbox(&tx, outbox_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -1618,11 +1671,13 @@ fn insert_receipt(
     tx: &Transaction<'_>,
     info: &StatementInfo,
     statement: &[u8],
+    stamp: Option<&[u8]>,
 ) -> Result<(), ClientError> {
     let (kind, code) = statement_kind_tag(&info.kind);
     tx.execute(
-        "INSERT OR IGNORE INTO receipts (oid, msg_id, kind, code, mailbox, device, at_ms, statement)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR IGNORE INTO receipts (oid, msg_id, kind, code, mailbox, device, at_ms, statement,
+             stamp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             info.oid.0.to_vec(),
             id_blob(&info.msg_id),
@@ -1632,6 +1687,7 @@ fn insert_receipt(
             info.device.map(|d| d.to_vec()),
             now_i(info.at_ms),
             statement,
+            stamp,
         ],
     )?;
     Ok(())
@@ -1708,7 +1764,7 @@ fn apply_entry(
         EntryBody::Statement { statement, stamp } => {
             match crypto.verify_statement(statement, stamp.as_deref()) {
                 Ok(info) => {
-                    insert_receipt(tx, &info, statement)?;
+                    insert_receipt(tx, &info, statement, stamp.as_deref())?;
                     if info.kind == StatementKind::Submission {
                         // The node filed our submission even if its reply
                         // was lost: stop resending.
@@ -1732,7 +1788,7 @@ fn apply_entry(
             capsule,
             stamp,
         } => match crypto.open_capsule(msg_id, capsule, stamp) {
-            Ok(info) => insert_receipt(tx, &info, capsule)?,
+            Ok(info) => insert_receipt(tx, &info, capsule, Some(stamp))?,
             Err(e) => keep_raw(tx, at, 3, capsule, &format!("did not open: {e}"))?,
         },
         EntryBody::SentCopy(copy) => apply_sent_copy(tx, crypto, at, copy)?,

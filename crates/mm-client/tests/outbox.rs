@@ -163,3 +163,60 @@ fn bcc_mail_from_another_device_is_one_sent_message_with_receipts() {
         "{detail:?}"
     );
 }
+
+/// Status 9 on one variant of a Bcc message: neither recipient loses it,
+/// and neither gets it twice.
+fn stale_keys_on_a_bcc_message(fault_on_second_submit: bool) {
+    let (node, clock) = mesh();
+    let alice = Device::new("alice@north", &clock);
+    let bob = Device::new("bob@south", &clock);
+    let carol = Device::new("carol@east", &clock);
+    let mut a = alice.open(&node);
+    let bcc = |subject: &str| Draft {
+        bcc: "carol@east".into(),
+        ..draft("bob@south", subject, "x")
+    };
+    // Keys held first, so the next message seals at once.
+    a.send(&bcc("first")).unwrap();
+    settle(&mut a);
+    if fault_on_second_submit {
+        node.inject(Op::Submit, Fault::Pass);
+    }
+    node.inject(Op::Submit, Fault::StaleKeys);
+    let id = a.send(&bcc("second")).unwrap();
+    for _ in 0..5 {
+        a.sync_now().unwrap();
+        clock.advance_ms(3_600_000);
+    }
+    let sent = a.message(id).unwrap();
+    assert_eq!(sent.outbox, Some(OutboxState::Submitted), "{sent:?}");
+    let (mut b, mut c) = (bob.open(&node), carol.open(&node));
+    settle(&mut b);
+    settle(&mut c);
+    let got = |c: &mm_client::Client| {
+        c.list(Folder::Inbox)
+            .unwrap()
+            .iter()
+            .filter(|m| m.subject == "second")
+            .count()
+    };
+    assert_eq!((got(&b), got(&c)), (1, 1));
+    settle(&mut a);
+    let sent = a.message(id).unwrap();
+    assert!(
+        sent.recipients
+            .iter()
+            .all(|r| matches!(r.state, DeliveryState::Delivered(_))),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn stale_keys_on_the_visible_variant_of_a_bcc_message() {
+    stale_keys_on_a_bcc_message(false);
+}
+
+#[test]
+fn stale_keys_on_the_bcc_variant_after_the_visible_one_went_out() {
+    stale_keys_on_a_bcc_message(true);
+}
