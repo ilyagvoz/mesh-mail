@@ -82,6 +82,13 @@ pub struct NodeParams {
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
     pub max_streams: u32,
+    /// A dial starts fresh attempts while it makes no progress (see
+    /// `mm_net::Transport::dial_with`), but never sooner than this after
+    /// the last.
+    pub redial_min_wait: Duration,
+    /// While the peer stays silent, the wait between fresh attempts
+    /// doubles every eighth attempt, up to this.
+    pub redial_max_wait: Duration,
 }
 
 impl Default for NodeParams {
@@ -115,6 +122,8 @@ impl Default for NodeParams {
             status_answer_delay: Duration::ZERO,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
+            redial_min_wait: Duration::from_millis(500),
+            redial_max_wait: Duration::from_secs(60),
         }
     }
 }

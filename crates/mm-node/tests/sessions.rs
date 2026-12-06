@@ -435,3 +435,86 @@ async fn a_restart_of_either_end_is_replaced_without_waiting() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// A link that goes down long enough to kill the session strands the
+/// redials begun while it is down: their first packets are lost, and QUIC
+/// sends them again only after its probe timeout, three round trips (9 s
+/// on this link), then doubling. Fresh attempts, every half handshake
+/// while the peer answers nothing, bring the link back within about one
+/// and a half handshakes and a sign-in once it returns. The link comes
+/// back a second after the first redial's packets were lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redials_stranded_by_an_outage_come_through_once_the_link_returns() {
+    let _t = TIMING.lock().await;
+    let link = LinkProfile::perfect()
+        .with_latency(ms(1500))
+        .with_jitter(ms(20))
+        .with_bandwidth(32 * 1024);
+    let mut bad = Vec::new();
+    for seed in [61u64, 62] {
+        let mesh = Mesh::builder()
+            .seed(Seed::from_env_or(seed))
+            .default_profile(link)
+            .build();
+        let dir = tempfile::tempdir().unwrap();
+        let reg: Reg = Arc::default();
+        for n in ["a", "b"] {
+            add(
+                &mesh,
+                dir.path().to_path_buf(),
+                reg.clone(),
+                n,
+                NodeParams::for_tests(),
+            );
+        }
+        while reg.lock().unwrap().len() < 2 {
+            tokio::time::sleep(ms(20)).await;
+        }
+        for n in ["a", "b"] {
+            get(&reg, n).1.store(true, Ordering::SeqCst);
+        }
+        assert!(
+            wait_both_up(&reg, secs(30)).await.is_some(),
+            "first contact"
+        );
+        tokio::time::sleep(secs(3)).await;
+        mesh.net().cut("a", "b");
+        let start = Instant::now();
+        while up(&reg, "a", "b") || up(&reg, "b", "a") {
+            assert!(start.elapsed() < secs(40), "the dead session never closed");
+            tokio::time::sleep(ms(50)).await;
+        }
+        // The first packet lost after that is a redial's.
+        let lost =
+            || mesh.net().stats("a", "b").dropped_down + mesh.net().stats("b", "a").dropped_down;
+        let before = lost();
+        let start = Instant::now();
+        while lost() == before {
+            assert!(
+                start.elapsed() < secs(10),
+                "no redial while the link was down"
+            );
+            tokio::time::sleep(ms(20)).await;
+        }
+        tokio::time::sleep(secs(1)).await;
+        mesh.net().restore("a", "b");
+        let back = wait_both_up(&reg, secs(30)).await;
+        tokio::time::sleep(secs(5)).await;
+        let kept = up(&reg, "a", "b") && up(&reg, "b", "a");
+        let sa = get(&reg, "a").0.stats().unwrap();
+        let sb = get(&reg, "b").0.stats().unwrap();
+        let held = |s: &mm_node::NodeStats| s.sessions_opened - s.sessions_closed;
+        let line = format!(
+            "seed {seed}: both ends up {back:?} after the link returned, kept 5 s later: {kept}, \
+             sessions held a {} b {}",
+            held(&sa),
+            held(&sb)
+        );
+        eprintln!("{line}");
+        if !back.is_some_and(|t| t < secs(10)) || !kept || held(&sa) != 1 || held(&sb) != 1 {
+            bad.push(line);
+        }
+        mesh.shutdown().await;
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

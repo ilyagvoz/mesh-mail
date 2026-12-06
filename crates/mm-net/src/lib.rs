@@ -29,7 +29,7 @@ pub use auth::{Authenticated, Authenticator, SharedSecretTrust};
 pub use cbor::Value;
 pub use link::{LinkClass, LinkEstimate, LinkOverrides, LinkSettings};
 pub use rpc::{Request, Response};
-pub use session::{EndpointSettings, IncomingRequest, Session, Transport};
+pub use session::{EndpointSettings, IncomingRequest, Redial, Session, Transport};
 
 /// Default ALPN, the Charter's `alpn` default (design §8.1).
 pub const ALPN: &[u8] = b"mm1";

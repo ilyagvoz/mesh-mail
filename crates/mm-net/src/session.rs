@@ -10,17 +10,21 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use tokio::sync::mpsc;
 
 use crate::PeerId;
-use crate::auth::{AuthError, Authenticator, auth_timeout};
+use crate::auth::{AuthError, Authenticated, Authenticator, auth_timeout};
 use crate::cbor::{CborError, Value};
 use crate::frame::{self, ABSOLUTE_MAX_FRAME, FrameError};
 use crate::link::{LinkClass, LinkEstimate, LinkSettings};
@@ -78,6 +82,8 @@ impl EndpointSettings {
 pub enum DialError {
     Connect(String),
     Auth(AuthError),
+    /// The dial reached its [`Redial::give_up`] time with no session.
+    GaveUp,
 }
 
 impl fmt::Display for DialError {
@@ -85,6 +91,7 @@ impl fmt::Display for DialError {
         match self {
             Self::Connect(e) => write!(f, "connect failed: {e}"),
             Self::Auth(e) => write!(f, "{e}"),
+            Self::GaveUp => write!(f, "no session in the time allowed"),
         }
     }
 }
@@ -97,6 +104,9 @@ pub enum AdmitError {
     /// The source address is blocked after repeated refusals; ignored.
     Blocked,
     Handshake(String),
+    /// The peer closed the connection with 0x18 before authenticating:
+    /// its dial gave this attempt up for another. No refusal.
+    GivenUp,
     Auth(AuthError),
 }
 
@@ -105,6 +115,7 @@ impl fmt::Display for AdmitError {
         match self {
             Self::Blocked => f.write_str("source address blocked after repeated refusals"),
             Self::Handshake(e) => write!(f, "QUIC handshake failed: {e}"),
+            Self::GivenUp => f.write_str("the peer gave this attempt up for another"),
             Self::Auth(e) => write!(f, "{e}"),
         }
     }
@@ -376,37 +387,202 @@ impl Transport {
             .close(VarInt::from_u32(close::SHUTTING_DOWN), b"");
     }
 
-    /// Dials `addr`, expecting `expected` there, with `link`'s settings.
+    /// Dials `addr`, expecting `expected` there, with `link`'s settings:
+    /// one attempt, left to QUIC's own retransmissions.
     pub async fn dial(
         &self,
         addr: SocketAddr,
         expected: PeerId,
         link: LinkSettings,
     ) -> Result<Session, DialError> {
+        self.dial_with(addr, expected, link, None).await
+    }
+
+    /// Dials like [`Transport::dial`], and with `redial` also starts
+    /// fresh attempts while the dial makes no progress.
+    ///
+    /// A handshake whose packets were lost while a link was down waits
+    /// for QUIC's probe timeout, three initial RTTs and then doubling: on
+    /// a 3 s link 9 s, then 18 s more. While the peer has answered
+    /// nothing, the dial sends a fresh attempt every half handshake
+    /// instead (see [`Redial::interval`]), so once the link is back an
+    /// attempt gets through within about one and a half handshakes.
+    /// Progress is the peer answering an attempt or an attempt's QUIC
+    /// handshake finishing; after it, the next step gets a little more
+    /// than one handshake before a fresh attempt joins in (see
+    /// [`Redial::patience`]). The handshake time is the one `redial`
+    /// expects, then the one this dial measures; a dial that expects none
+    /// starts fresh attempts only once it has measured one. The first
+    /// attempt keeps going alongside the fresh ones, so a link slower
+    /// than expected still connects as without `redial`.
+    ///
+    /// At most one attempt authenticates at a time, so the peer never
+    /// registers two sessions of one dial in an order the dial did not
+    /// choose. The first attempt whose QUIC handshake finishes
+    /// authenticates; the others still in their handshake are closed
+    /// with 0x18 (duplicate session), which the peer does not count as a
+    /// refusal. Once the peer has confirmed that attempt's handshake it
+    /// has our authentication or will get it, as QUIC resends what was
+    /// lost: the dial then starts no fresh attempt and closes any that
+    /// comes through, as cutting the authentication off could leave the
+    /// peer a session this end drops. Before that confirmation a fresh
+    /// attempt that comes through replaces it: the peer has not finished
+    /// the handshake, and QUIC resends our part of it only after its
+    /// probe timeout. An authentication that times out or whose
+    /// connection is lost is stuck, not refused: the dial goes on.
+    ///
+    /// On a link whose bandwidth is the bottleneck every spare attempt
+    /// delays the others, and the round trips a handshake measures do
+    /// not show it: the caller keeps attempts apart by
+    /// [`Redial::min_wait`].
+    ///
+    /// The dial gives up once the peer has not answered for
+    /// [`Redial::give_up`], longer than an authentication may take: it
+    /// closes what it has in flight. After three times that in all it
+    /// starts no more attempts but lets those in flight finish, as the
+    /// peer may already have registered one still authenticating here.
+    pub async fn dial_with(
+        &self,
+        addr: SocketAddr,
+        expected: PeerId,
+        link: LinkSettings,
+        redial: Option<Redial>,
+    ) -> Result<Session, DialError> {
         let mut config = quinn::ClientConfig::new(self.client_crypto.clone());
         config.transport_config(link.transport(self.settings.max_streams));
-        let connecting = self
-            .endpoint
-            .connect_with(config, addr, tls::SERVER_NAME)
-            .map_err(|e| DialError::Connect(e.to_string()))?;
-        let conn = connecting
-            .await
-            .map_err(|e| DialError::Connect(e.to_string()))?;
-        let limit = auth_timeout(self.settings.auth_timeout_min, link.initial_rtt);
-        let result = tokio::time::timeout(limit, self.auth.initiate(&conn, expected))
-            .await
-            .unwrap_or(Err(AuthError::Timeout));
-        match result {
-            Ok(a) => Ok(Session::new(
-                self.next_id.fetch_add(1, Ordering::Relaxed),
+        let auth_limit = auth_timeout(self.settings.auth_timeout_min, link.initial_rtt);
+        let (heard_tx, mut heard_rx) = mpsc::unbounded_channel();
+        let attempt = || {
+            let connecting = self
+                .endpoint
+                .connect_with(config.clone(), addr, tls::SERVER_NAME)
+                .map_err(|e| DialError::Connect(e.to_string()))?;
+            Ok::<_, DialError>(Attempt::new(connecting, heard_tx.clone()))
+        };
+        let mut dial = Attempts::default();
+        dial.first = Some(attempt()?);
+        let started = Instant::now();
+        // How long a handshake takes on this link, as far as known.
+        let mut handshake = redial.and_then(|r| r.handshake);
+        // The last progress, and the fresh attempts started since.
+        let mut progress: Option<Instant> = None;
+        let mut silent = 0u32;
+        // When the last progress or fresh attempt was.
+        let mut last = started;
+        let authenticate = |conn: Connection, took: Duration| {
+            let auth = self.auth.clone();
+            let c = conn.clone();
+            Authing {
                 conn,
-                a.peer,
-                true,
-                link,
-            )),
-            Err(e) => {
-                conn.close(VarInt::from_u32(close::REFUSED), b"");
-                Err(DialError::Auth(e))
+                took,
+                fut: Box::pin(async move {
+                    tokio::time::timeout(auth_limit, auth.initiate(&c, expected))
+                        .await
+                        .unwrap_or(Err(AuthError::Timeout))
+                }),
+            }
+        };
+        let mut timers = redial.map(|r| Timers {
+            restart: Box::pin(tokio::time::sleep(r.max_wait)),
+            give_up: Box::pin(tokio::time::sleep(r.give_up)),
+        });
+        loop {
+            if let (Some(r), Some(t)) = (redial, &mut timers) {
+                let wait = match (handshake, progress) {
+                    // Nothing to time attempts by, or an authentication
+                    // that QUIC will see through.
+                    (None, _) => Duration::from_secs(86_400),
+                    _ if dial.authing.as_ref().is_some_and(Authing::confirmed) => {
+                        Duration::from_secs(86_400)
+                    }
+                    (Some(h), Some(_)) if silent == 0 => r.patience(h),
+                    (Some(h), _) => r.interval(h, silent),
+                };
+                t.restart.as_mut().reset((last + wait).into());
+                let at = (progress.unwrap_or(started) + r.give_up).min(started + r.give_up * 3);
+                t.give_up.as_mut().reset(at.into());
+            }
+            let event =
+                std::future::poll_fn(|cx| dial.poll_event(cx, &mut heard_rx, timers.as_mut()))
+                    .await;
+            match event {
+                Event::Heard => {
+                    tracing::debug!(%addr, "dial: peer answered");
+                    silent = 0;
+                    last = Instant::now();
+                    progress = Some(last);
+                }
+                Event::GiveUp => {
+                    tracing::debug!(%addr, authing = dial.authing.is_some(), "dial: giving up");
+                    let silent_for = progress.unwrap_or(started).elapsed();
+                    if redial.is_some_and(|r| silent_for >= r.give_up) || dial.is_empty() {
+                        // Dropping `dial` closes what is in flight.
+                        return Err(DialError::GaveUp);
+                    }
+                    // The peer still answers: let what is in flight finish.
+                    timers = None;
+                }
+                Event::Restart if dial.authing.as_ref().is_some_and(Authing::confirmed) => {}
+                Event::Restart => {
+                    tracing::debug!(%addr, silent, "dial: fresh attempt");
+                    if dial.fresh.len() == FRESH_KEPT
+                        && let Some(old) = dial.fresh.pop_front()
+                    {
+                        old.abandon();
+                    }
+                    dial.fresh.push_back(attempt()?);
+                    silent = silent.saturating_add(1);
+                    last = Instant::now();
+                }
+                Event::Connected(Ok((conn, took))) => {
+                    let confirmed = dial.authing.as_ref().is_some_and(Authing::confirmed);
+                    tracing::debug!(%addr, ?took, authing = dial.authing.is_some(), confirmed, "dial: handshake done");
+                    // This attempt has just come through: the others are
+                    // slower or stuck.
+                    dial.abandon_connecting();
+                    silent = 0;
+                    last = Instant::now();
+                    progress = Some(last);
+                    handshake = Some(took);
+                    if confirmed {
+                        conn.close(VarInt::from_u32(close::DUPLICATE_SESSION), b"");
+                    } else {
+                        if let Some(old) = dial.authing.take() {
+                            old.conn
+                                .close(VarInt::from_u32(close::DUPLICATE_SESSION), b"");
+                        }
+                        dial.authing = Some(authenticate(conn, took));
+                    }
+                }
+                Event::Connected(Err(e)) => {
+                    tracing::debug!(%addr, "dial: attempt failed: {e}");
+                    if dial.is_empty() {
+                        return Err(DialError::Connect(e.to_string()));
+                    }
+                }
+                Event::Authed(Ok(a), conn, took) => {
+                    dial.abandon_connecting();
+                    return Ok(Session::new(
+                        self.next_id.fetch_add(1, Ordering::Relaxed),
+                        conn,
+                        a.peer,
+                        true,
+                        link,
+                        Some(took),
+                    ));
+                }
+                Event::Authed(Err(e), conn, _) if auth_stuck(&e, &conn) => {
+                    tracing::debug!(%addr, "dial: authentication stuck: {e}");
+                    // Not refused: leave the peer nothing to count.
+                    conn.close(VarInt::from_u32(close::DUPLICATE_SESSION), b"");
+                    if dial.is_empty() {
+                        return Err(DialError::Auth(e));
+                    }
+                }
+                Event::Authed(Err(e), conn, _) => {
+                    conn.close(VarInt::from_u32(close::REFUSED), b"");
+                    return Err(DialError::Auth(e));
+                }
             }
         }
     }
@@ -455,7 +631,11 @@ impl Transport {
                 a.peer,
                 false,
                 link,
+                None,
             )),
+            // Not a refusal: the peer's dial gave this attempt up (an
+            // honest node on a flapping link does that often).
+            Err(_) if given_up_by_peer(&conn) => Err(AdmitError::GivenUp),
             Err(AuthError::Status(code)) => {
                 self.record_refusal(addr);
                 conn.close(VarInt::from_u32(code), b"");
@@ -471,6 +651,227 @@ impl Transport {
             }
         }
     }
+}
+
+/// How [`Transport::dial_with`] starts fresh attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Redial {
+    /// How long a QUIC handshake is expected to take on this link, if
+    /// known: the last one measured. Without it the dial starts fresh
+    /// attempts only once it has measured a handshake itself.
+    pub handshake: Option<Duration>,
+    /// The shortest wait between fresh attempts.
+    pub min_wait: Duration,
+    /// The longest wait between fresh attempts. While the peer stays
+    /// silent the wait doubles after every eighth fresh attempt, up to
+    /// this, so a peer that is gone for long gets few packets.
+    pub max_wait: Duration,
+    /// The dial gives up once the peer has not answered for this long, or
+    /// has taken three times this in all.
+    pub give_up: Duration,
+}
+
+impl Redial {
+    /// While the peer has answered nothing, the wait before the next
+    /// fresh attempt, after `silent` fresh attempts: half a `handshake`,
+    /// doubling after every eighth. Below a round trip, so a link that
+    /// comes back gets an attempt soon; on a sound link that costs one
+    /// spare handshake.
+    pub fn interval(&self, handshake: Duration, silent: u32) -> Duration {
+        let factor = 1u32 << (silent / 8).min(16);
+        (handshake / 2)
+            .max(self.min_wait)
+            .saturating_mul(factor)
+            .min(self.max_wait.max(self.min_wait))
+    }
+
+    /// After progress, how long the next step (the rest of the
+    /// handshake, or authentication) may take before a fresh attempt
+    /// joins in: an eighth more than a `handshake`.
+    pub fn patience(&self, handshake: Duration) -> Duration {
+        (handshake + handshake / 8).max(self.min_wait)
+    }
+}
+
+/// Whether an authentication that failed with `e` on `conn` is stuck
+/// rather than refused: it timed out, or its connection was lost, not
+/// closed by the peer.
+fn auth_stuck(e: &AuthError, conn: &Connection) -> bool {
+    match e {
+        AuthError::Timeout => true,
+        AuthError::Connection(_) => matches!(
+            conn.close_reason(),
+            Some(ConnectionError::TimedOut | ConnectionError::Reset)
+        ),
+        AuthError::Refused(_) | AuthError::Status(_) => false,
+    }
+}
+
+type Handshake =
+    Pin<Box<dyn Future<Output = Result<(Connection, Duration), ConnectionError>> + Send>>;
+
+/// One connection attempt of a dial, still in its QUIC handshake. It
+/// yields the connection and how long the handshake took.
+struct Attempt {
+    fut: Handshake,
+}
+
+impl Attempt {
+    fn new(mut connecting: quinn::Connecting, heard: mpsc::UnboundedSender<()>) -> Self {
+        let started = Instant::now();
+        Self {
+            fut: Box::pin(async move {
+                // The peer's first answer: this attempt is not lost.
+                let answered = connecting.handshake_data().await.is_ok().then(|| {
+                    let _ = heard.send(());
+                    Instant::now()
+                });
+                let conn = connecting.await?;
+                // What the handshake takes on this link: a round trip and
+                // the rest of the peer's answer, without the time its
+                // first packets waited to be resent.
+                let took = match answered {
+                    Some(at) => started.elapsed().min(conn.rtt() + at.elapsed()),
+                    None => started.elapsed(),
+                };
+                Ok((conn, took))
+            }),
+        }
+    }
+
+    /// Gives the attempt up. One whose handshake has just finished,
+    /// unseen, is closed with 0x18, which the peer does not count as a
+    /// refusal; any other closes as it is dropped, before the peer could
+    /// have finished its side.
+    fn abandon(mut self) {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(Ok((conn, _))) = self.fut.as_mut().poll(&mut cx) {
+            conn.close(VarInt::from_u32(close::DUPLICATE_SESSION), b"");
+        }
+    }
+}
+
+/// The attempt of a dial that is authenticating: there is at most one.
+struct Authing {
+    conn: Connection,
+    took: Duration,
+    fut: Pin<Box<dyn Future<Output = Result<Authenticated, AuthError>> + Send>>,
+}
+
+impl Authing {
+    /// Whether the peer has confirmed the QUIC handshake (its
+    /// HANDSHAKE_DONE has arrived): it has finished its side.
+    fn confirmed(&self) -> bool {
+        self.conn.stats().frame_rx.handshake_done > 0
+    }
+}
+
+/// Fresh attempts a dial keeps in flight: started half a handshake
+/// apart, the oldest is a handshake and a half old when the next one
+/// replaces it, time enough to come through on a link that was back when
+/// it started.
+const FRESH_KEPT: usize = 3;
+
+/// The attempts of one dial in flight. Dropping it gives them all up.
+#[derive(Default)]
+struct Attempts {
+    /// The dial's first attempt, kept to the end: on a link slower than
+    /// expected it is the one that gets through.
+    first: Option<Attempt>,
+    /// The latest fresh attempts, oldest first.
+    fresh: VecDeque<Attempt>,
+    authing: Option<Authing>,
+}
+
+/// The timers of a dial with [`Redial`].
+struct Timers {
+    /// When to start a fresh attempt.
+    restart: Pin<Box<tokio::time::Sleep>>,
+    /// When to give up.
+    give_up: Pin<Box<tokio::time::Sleep>>,
+}
+
+enum Event {
+    /// The peer answered an attempt.
+    Heard,
+    /// Time for a fresh attempt.
+    Restart,
+    /// Time to give up.
+    GiveUp,
+    /// An attempt finished or failed its QUIC handshake.
+    Connected(Result<(Connection, Duration), ConnectionError>),
+    /// Authentication finished or failed.
+    Authed(Result<Authenticated, AuthError>, Connection, Duration),
+}
+
+impl Attempts {
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.fresh.is_empty() && self.authing.is_none()
+    }
+
+    fn abandon_connecting(&mut self) {
+        for a in self.first.take().into_iter().chain(self.fresh.drain(..)) {
+            a.abandon();
+        }
+    }
+
+    fn poll_event(
+        &mut self,
+        cx: &mut Context<'_>,
+        heard: &mut mpsc::UnboundedReceiver<()>,
+        timers: Option<&mut Timers>,
+    ) -> Poll<Event> {
+        if let Some(a) = &mut self.authing
+            && let Poll::Ready(r) = a.fut.as_mut().poll(cx)
+        {
+            let a = self.authing.take().expect("just polled");
+            return Poll::Ready(Event::Authed(r, a.conn, a.took));
+        }
+        if let Some(a) = &mut self.first
+            && let Poll::Ready(r) = a.fut.as_mut().poll(cx)
+        {
+            self.first = None;
+            return Poll::Ready(Event::Connected(r));
+        }
+        for i in 0..self.fresh.len() {
+            if let Poll::Ready(r) = self.fresh[i].fut.as_mut().poll(cx) {
+                self.fresh.remove(i);
+                return Poll::Ready(Event::Connected(r));
+            }
+        }
+        if heard.poll_recv(cx).is_ready() {
+            return Poll::Ready(Event::Heard);
+        }
+        if let Some(t) = timers {
+            if t.give_up.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Event::GiveUp);
+            }
+            if t.restart.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Event::Restart);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Attempts {
+    fn drop(&mut self) {
+        self.abandon_connecting();
+        if let Some(a) = self.authing.take() {
+            a.conn
+                .close(VarInt::from_u32(close::DUPLICATE_SESSION), b"");
+        }
+    }
+}
+
+/// Whether the peer closed `conn` with 0x18 (duplicate session): an
+/// attempt that its dial gave up for another (see [`Transport::dial_with`]).
+fn given_up_by_peer(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(c))
+            if c.error_code == VarInt::from_u32(close::DUPLICATE_SESSION)
+    )
 }
 
 /// Why a transport could not start.
@@ -509,6 +910,7 @@ struct SessionInner {
     peer: PeerId,
     initiated_by_us: bool,
     established: Instant,
+    handshake: Option<Duration>,
     link: Mutex<LinkSettings>,
 }
 
@@ -529,6 +931,7 @@ impl Session {
         peer: PeerId,
         initiated_by_us: bool,
         link: LinkSettings,
+        handshake: Option<Duration>,
     ) -> Self {
         Self {
             inner: Arc::new(SessionInner {
@@ -537,6 +940,7 @@ impl Session {
                 peer,
                 initiated_by_us,
                 established: Instant::now(),
+                handshake,
                 link: Mutex::new(link),
             }),
         }
@@ -557,6 +961,13 @@ impl Session {
 
     pub fn established(&self) -> Instant {
         self.inner.established
+    }
+
+    /// For a session this side dialled: how long the QUIC handshake of
+    /// the attempt that came through took, from its first packet. About
+    /// one round trip plus the time to send the handshake on this link.
+    pub fn handshake_time(&self) -> Option<Duration> {
+        self.inner.handshake
     }
 
     pub fn remote_address(&self) -> SocketAddr {
@@ -816,5 +1227,190 @@ mod tests {
         assert_ne!(host_of(a), host_of(c));
         let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert_eq!(host_of(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn fresh_attempts_slow_down_while_the_peer_stays_silent() {
+        let r = Redial {
+            handshake: None,
+            min_wait: Duration::from_millis(500),
+            max_wait: Duration::from_secs(10),
+            give_up: Duration::from_secs(60),
+        };
+        let h = Duration::from_secs(2);
+        let waits: Vec<u64> = (0..34)
+            .step_by(4)
+            .map(|n| r.interval(h, n).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 1, 2, 2, 4, 4, 8, 8, 10]);
+        assert_eq!(r.interval(h, u32::MAX), Duration::from_secs(10));
+        assert_eq!(r.patience(h), Duration::from_millis(2250));
+        // Never below the shortest wait.
+        let h = Duration::from_millis(100);
+        assert_eq!(r.interval(h, 0), Duration::from_millis(500));
+        assert_eq!(r.patience(h), Duration::from_millis(500));
+    }
+
+    /// A dial whose first packets were lost, as on a link that was down,
+    /// comes through by a fresh attempt once the peer can be reached, not
+    /// after QUIC's own retransmission: three initial RTTs, 6 s here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_attempt_gets_through_once_the_peer_can_be_reached() {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        // The peer's address, where for now packets go unread.
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = hole.local_addr().unwrap();
+        let dialler = Transport::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            EndpointSettings::new(b"mm1".to_vec()),
+            Arc::new(SharedSecretTrust::new(a, mesh, secret)),
+            1,
+        )
+        .unwrap();
+        let mut link = LinkClass::Lan.settings();
+        link.initial_rtt = Duration::from_secs(2);
+        let redial = Redial {
+            handshake: Some(Duration::from_millis(600)),
+            min_wait: Duration::from_millis(100),
+            max_wait: Duration::from_secs(1),
+            give_up: Duration::from_secs(20),
+        };
+        let start = Instant::now();
+        let dial = tokio::spawn(async move {
+            let s = dialler.dial_with(addr, b, link, Some(redial)).await?;
+            Ok::<_, DialError>((s.peer(), s.handshake_time()))
+        });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // The peer comes up; what was sent before is gone with `hole`.
+        drop(hole);
+        let peer = Arc::new(
+            Transport::new(
+                std::net::UdpSocket::bind(addr).unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(b, mesh, secret)),
+                2,
+            )
+            .unwrap(),
+        );
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn({
+            let (peer, admitted) = (peer.clone(), admitted.clone());
+            async move {
+                while let Some(incoming) = peer.incoming().await {
+                    let (peer, admitted) = (peer.clone(), admitted.clone());
+                    tokio::spawn(async move {
+                        if let Ok(s) = peer.admit(incoming).await {
+                            lock(&admitted).push(s);
+                        }
+                    });
+                }
+            }
+        });
+        let (who, handshake) = tokio::time::timeout(Duration::from_secs(15), dial)
+            .await
+            .expect("dial returns")
+            .unwrap()
+            .expect("dial succeeds");
+        let took = start.elapsed();
+        assert_eq!(who, b);
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+        // The attempt that got through started after the peer came up.
+        assert!(handshake.unwrap() < Duration::from_secs(1), "{handshake:?}");
+    }
+
+    /// Answers authentication like [`crate::SharedSecretTrust`], a while
+    /// late: a slow link, or a lost packet that QUIC resends.
+    #[derive(Debug)]
+    struct SlowTrust(crate::SharedSecretTrust, Duration);
+
+    impl Authenticator for SlowTrust {
+        fn local_id(&self) -> PeerId {
+            self.0.local_id()
+        }
+
+        fn initiate<'a>(
+            &'a self,
+            conn: &'a Connection,
+            expected: PeerId,
+        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+            self.0.initiate(conn, expected)
+        }
+
+        fn respond<'a>(
+            &'a self,
+            conn: &'a Connection,
+        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.1).await;
+                self.0.respond(conn).await
+            })
+        }
+    }
+
+    /// An authentication that is merely slow is not cut off by the fresh
+    /// attempts of its dial once the peer has confirmed the handshake:
+    /// the peer may have registered it already.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_authentication_is_not_cut_off_by_fresh_attempts() {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let dialler = Transport::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            EndpointSettings::new(b"mm1".to_vec()),
+            Arc::new(SharedSecretTrust::new(a, mesh, secret)),
+            1,
+        )
+        .unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let slow = SlowTrust(SharedSecretTrust::new(b, mesh, secret), ms(1500));
+        let peer = Arc::new(
+            Transport::new(
+                socket,
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(slow),
+                2,
+            )
+            .unwrap(),
+        );
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn({
+            let (peer, admitted) = (peer.clone(), admitted.clone());
+            async move {
+                while let Some(incoming) = peer.incoming().await {
+                    let (peer, admitted) = (peer.clone(), admitted.clone());
+                    tokio::spawn(async move {
+                        if let Ok(s) = peer.admit(incoming).await {
+                            lock(&admitted).push(s);
+                        }
+                    });
+                }
+            }
+        });
+        // Fresh attempts every 100 ms while authentication takes 1.5 s.
+        let redial = Redial {
+            handshake: Some(ms(50)),
+            min_wait: ms(100),
+            max_wait: ms(100),
+            give_up: Duration::from_secs(20),
+        };
+        let s = tokio::time::timeout(
+            Duration::from_secs(10),
+            dialler.dial_with(addr, b, LinkClass::Lan.settings(), Some(redial)),
+        )
+        .await
+        .expect("dial returns")
+        .expect("dial succeeds");
+        tokio::time::sleep(ms(500)).await;
+        let admitted = lock(&admitted);
+        assert_eq!(admitted.len(), 1, "one attempt authenticated");
+        assert!(!s.is_closed() && !admitted[0].is_closed());
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
     }
 }
