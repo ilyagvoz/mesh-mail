@@ -82,6 +82,16 @@ pub struct NodeParams {
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
     pub max_streams: u32,
+    /// How often a node with a trust store asks again for missing operator
+    /// chain links and refreshes its chain alerts, besides after each
+    /// trust sync and each stored revocation (design v1.4 rows 23, 33).
+    pub trust_check_interval: Duration,
+    /// How often the §9.1 pruner runs over the trust store.
+    pub trust_prune_interval: Duration,
+    /// Bytes of objects asked for in one StateDelta page or GetObjects
+    /// answer: below the smallest `max_frame` (16 KiB) less 1 KiB of
+    /// framing, so a page crosses any link (§8.5).
+    pub trust_page_bytes: usize,
 }
 
 impl Default for NodeParams {
@@ -115,6 +125,9 @@ impl Default for NodeParams {
             status_answer_delay: Duration::ZERO,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
+            trust_check_interval: Duration::from_secs(60),
+            trust_prune_interval: Duration::from_secs(60 * 60),
+            trust_page_bytes: 12 * 1024,
         }
     }
 }
@@ -141,6 +154,8 @@ impl NodeParams {
             tick: Duration::from_millis(100),
             reclassify_interval: Duration::from_secs(5),
             dup_window: Duration::from_secs(3),
+            trust_check_interval: Duration::from_secs(2),
+            trust_prune_interval: Duration::from_secs(5),
             ..Self::default()
         }
     }

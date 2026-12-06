@@ -37,6 +37,10 @@ use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
 use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
+use crate::trust::{self, NodeTrust, TrustAlerts, TrustError};
+use mm_admission::ids::{Kid, Oid};
+use mm_admission::kit::JoinKit;
+use mm_admission::object::SignedObject;
 
 /// Runs a future in the background. The node spawns all its work through
 /// this, so a test harness can stop every task of a node at once.
@@ -95,6 +99,13 @@ pub struct NodeConfig {
     pub routes: Vec<(NodeId, Vec<NodeId>)>,
     /// Seed for jitter and backoff.
     pub seed: u64,
+    /// The node's trust store, when it admits allied nodes (`mm-admission`):
+    /// open it with [`NodeTrust::open`] and give its [`NodeTrust::set`] to
+    /// the node's `AlliedAuthenticator`. With one, every session first
+    /// syncs the trust set (design §9.4) and only then moves items; the
+    /// node fetches missing operator chain links, alerts on what it cannot
+    /// settle, and prunes what the store does not keep (rows 23 and 33).
+    pub trust: Option<NodeTrust>,
 }
 
 impl NodeConfig {
@@ -108,6 +119,7 @@ impl NodeConfig {
             peers: Vec::new(),
             routes: Vec::new(),
             seed: Rng::from_entropy().next_u64(),
+            trust: None,
         }
     }
 }
@@ -121,6 +133,9 @@ pub enum NodeError {
     Item(ItemError),
     Transport(TransportError),
     Io(std::io::Error),
+    Trust(TrustError),
+    /// The node runs without a trust store.
+    NoTrust,
 }
 
 impl fmt::Display for NodeError {
@@ -131,6 +146,8 @@ impl fmt::Display for NodeError {
             Self::Item(e) => write!(f, "{e}"),
             Self::Transport(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "{e}"),
+            Self::Trust(e) => write!(f, "{e}"),
+            Self::NoTrust => f.write_str("the node has no trust store"),
         }
     }
 }
@@ -140,6 +157,12 @@ impl std::error::Error for NodeError {}
 impl From<StoreError> for NodeError {
     fn from(e: StoreError) -> Self {
         Self::Store(e)
+    }
+}
+
+impl From<TrustError> for NodeError {
+    fn from(e: TrustError) -> Self {
+        Self::Trust(e)
     }
 }
 
@@ -332,6 +355,11 @@ struct Inner {
     spawn: Spawner,
     /// Wakes every sending loop: something was queued or changed state.
     queue_changed: Notify,
+    trust: Option<NodeTrust>,
+    /// Sessions whose trust sync is done (Ready, design §8.6), by id.
+    trust_ready: Mutex<HashMap<u64, Session>>,
+    /// Wakes the trust loop: ask for missing links, refresh alerts.
+    trust_wake: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -405,6 +433,9 @@ impl Node {
             stats: Stats::default(),
             spawn,
             queue_changed: Notify::new(),
+            trust: config.trust.clone(),
+            trust_ready: Mutex::new(HashMap::new()),
+            trust_wake: Notify::new(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -413,6 +444,9 @@ impl Node {
         };
         inner.go(accept_loop(inner.clone()));
         inner.go(housekeeping_loop(inner.clone()));
+        if inner.trust.is_some() {
+            inner.go(trust_loop(inner.clone()));
+        }
         for peer in config.peers {
             inner.add_peer(peer);
         }
@@ -524,6 +558,65 @@ impl NodeHandle {
         lock(&inner.router).set_route(dest, via);
         inner.queue_changed.notify_waiters();
         Ok(())
+    }
+
+    /// The node's trust store.
+    pub fn trust(&self) -> Result<NodeTrust, NodeError> {
+        self.get()?.trust.clone().ok_or(NodeError::NoTrust)
+    }
+
+    /// What the node alerts its operators about (design v1.4 rows 23 and
+    /// 33 (d)): chain links no Ready peer held, statements no fetch would
+    /// settle, and kit key 9 subjects still held back.
+    pub fn trust_alerts(&self) -> Result<TrustAlerts, NodeError> {
+        Ok(self.trust()?.alerts())
+    }
+
+    /// Stores one of the operator's own statements (a Revocation, say):
+    /// kept on disk, pushed to every Ready peer (design §9.4 "Eager
+    /// push"), and acted on like one that arrived by sync. Returns the oids
+    /// newly stored.
+    pub fn insert_trust(&self, obj: SignedObject) -> Result<Vec<Oid>, NodeError> {
+        let inner = self.get()?;
+        let nt = inner.trust.clone().ok_or(NodeError::NoTrust)?;
+        let stored = nt.insert(obj)?;
+        inner.after_trust_store(stored.clone(), None);
+        Ok(stored)
+    }
+
+    /// Fills kit keys 7 and 9 for a join kit this node exports (design
+    /// §6.7, v1.4 row 33 (c)); see [`NodeTrust::export_kit`]. Fails with
+    /// `mm_admission::Error::KitTooLarge` when the kit's own provenance
+    /// needs more than key 7's bound.
+    pub fn export_kit(&self, kit: &mut JoinKit) -> Result<(), NodeError> {
+        self.trust()?
+            .export_kit(kit)
+            .map_err(|e| NodeError::Trust(TrustError::Admission(e)))
+    }
+
+    /// Asks for missing chain links and refreshes the alerts now, rather
+    /// than at the next check.
+    pub fn check_trust(&self) -> Result<(), NodeError> {
+        let inner = self.get()?;
+        if inner.trust.is_none() {
+            return Err(NodeError::NoTrust);
+        }
+        inner.trust_wake.notify_one();
+        Ok(())
+    }
+
+    /// Neighbours whose session finished its trust sync (Ready).
+    pub fn trust_ready(&self) -> Result<Vec<NodeId>, NodeError> {
+        let inner = self.get()?;
+        let ready = lock(&inner.trust_ready);
+        let mut v: Vec<NodeId> = ready
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(Session::peer)
+            .collect();
+        v.sort();
+        v.dedup();
+        Ok(v)
     }
 
     /// Closes every connection.
@@ -728,8 +821,14 @@ impl Inner {
         let _ = self.store().requeue_handed_to(peer);
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
-        self.go(send_loop(self.clone(), s.clone()));
-        self.go(pull_loop(self.clone(), s));
+        if self.trust.is_some() {
+            // Syncing (design §8.6): no items move until the trust set is
+            // exchanged, so a revocation always arrives before data.
+            self.go(sync_then_flow(self.clone(), s));
+        } else {
+            self.go(send_loop(self.clone(), s.clone()));
+            self.go(pull_loop(self.clone(), s));
+        }
         dial_wake.notify_one();
         self.queue_changed.notify_waiters();
     }
@@ -1762,6 +1861,258 @@ impl From<StoreError> for FetchError {
     }
 }
 
+// ----- the trust store (design §6.8, §9; v1.4 rows 23 and 33) -----
+
+/// Why a trust sync with a peer did not finish.
+#[derive(Debug)]
+enum SyncError {
+    Call(CallError),
+    /// The peer answered something other than a StateDelta page.
+    Refused(u64),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call(e) => write!(f, "{e}"),
+            Self::Refused(st) => write!(f, "StateDelta answered status {st}"),
+        }
+    }
+}
+
+fn kid(peer: NodeId) -> Kid {
+    Kid(peer.0)
+}
+
+impl Inner {
+    /// Pulls the peer's log with StateDelta (op 2) from the bookmark kept
+    /// for it until `more` is false (design §9.2, §9.4 step 1). Returns
+    /// the oids newly stored.
+    async fn pull_trust(&self, nt: &NodeTrust, s: &Session) -> Result<Vec<Oid>, SyncError> {
+        let from = kid(s.peer());
+        let mut since = nt.bookmark(&from);
+        let mut stored = Vec::new();
+        loop {
+            let req = trust::delta_request(since, trust::class::ALL, self.params.trust_page_bytes);
+            let resp = s
+                .call(&req, prio::AUTH, self.params.request_timeout)
+                .await
+                .map_err(SyncError::Call)?;
+            if !resp.is_ok() {
+                return Err(SyncError::Refused(resp.status));
+            }
+            let page = trust::parse_delta(&resp).ok_or(SyncError::Refused(status::BAD_REQUEST))?;
+            for b in &page.objects {
+                // An object that does not verify is simply not stored.
+                if let Ok(new) = nt.insert_bytes(b, mm_admission::trust::Source::Peer(from)) {
+                    stored.extend(new);
+                }
+            }
+            let _ = nt.set_bookmark(&from, page.upto);
+            since = Some(page.upto);
+            if !page.more {
+                return Ok(stored);
+            }
+        }
+    }
+
+    /// After trust objects were newly stored: push them to every Ready
+    /// peer but the one they came from (design §9.4 "Eager push"), and when
+    /// one may change who is allied or which links are missing, close the
+    /// sessions of peers no longer allied (§8.6) and ask for links (row 23:
+    /// "on storing an operator Revocation").
+    fn after_trust_store(self: &Arc<Self>, stored: Vec<Oid>, from: Option<NodeId>) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        if stored.is_empty() {
+            return;
+        }
+        let standing = stored
+            .iter()
+            .any(|o| nt.object_type(o).is_some_and(trust::changes_standing));
+        let targets: Vec<Session> = lock(&self.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed() && Some(s.peer()) != from)
+            .cloned()
+            .collect();
+        if !targets.is_empty() {
+            for batch in pages(nt.encoded(&stored), self.params.trust_page_bytes) {
+                let req = trust::put_request(&batch);
+                for s in &targets {
+                    let (s, req) = (s.clone(), req.clone());
+                    let timeout = self.params.request_timeout;
+                    self.go(async move {
+                        let _ = s.call(&req, prio::AUTH, timeout).await;
+                    });
+                }
+            }
+        }
+        if standing {
+            self.enforce_trust();
+            self.trust_wake.notify_one();
+        }
+    }
+
+    /// Closes the session of every peer the trust set no longer finds
+    /// allied, with its code (0x11 revoked, 0x13 suspended, 0x10 else).
+    fn enforce_trust(&self) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let live: Vec<Session> = lock(&self.peers)
+            .values()
+            .flat_map(|p| p.sessions.iter().chain(&p.deferred))
+            .filter(|s| !s.is_closed())
+            .cloned()
+            .collect();
+        let mut peers: Vec<Kid> = live.iter().map(|s| kid(s.peer())).collect();
+        peers.sort();
+        peers.dedup();
+        for (k, code) in nt.not_allied(&peers, self.now()) {
+            for s in live.iter().filter(|s| kid(s.peer()) == k) {
+                tracing::info!(node = %self.name, peer = %s.peer(), code, "peer no longer allied: closing");
+                s.close(code, b"");
+            }
+        }
+    }
+
+    /// Serves a mesh-state request (ops 2, 4 and 5).
+    fn serve_trust(self: &Arc<Self>, peer: NodeId, req: &Request) -> Response {
+        let Some(nt) = &self.trust else {
+            return Response::error(status::UNKNOWN_OP);
+        };
+        match nt.serve(kid(peer), req, self.params.trust_page_bytes) {
+            Some(served) => {
+                self.after_trust_store(served.stored, Some(peer));
+                served.response
+            }
+            None => Response::error(status::UNKNOWN_OP),
+        }
+    }
+}
+
+/// Splits encoded objects into PutObjects batches of about `max_bytes`.
+fn pages(objects: Vec<Vec<u8>>, max_bytes: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut size = 0usize;
+    for o in objects {
+        let full = out.last().is_none_or(|b| {
+            !b.is_empty() && (size + o.len() > max_bytes || b.len() >= trust::MAX_PUT_OBJECTS)
+        });
+        if full {
+            out.push(Vec::new());
+            size = 0;
+        }
+        size += o.len();
+        if let Some(b) = out.last_mut() {
+            b.push(o);
+        }
+    }
+    out
+}
+
+/// Syncing, then Ready (design §8.6, §9.4): pulls the peer's trust set,
+/// acts on what it brought, ends kit key 9's hold for the subjects it
+/// brought Revocations of, and only then lets items flow.
+async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
+    let Some(nt) = inner.trust.clone() else {
+        return;
+    };
+    let peer = s.peer();
+    // A joiner's bundle that the authenticator stored as it admitted it.
+    if let Ok(new) = nt.sweep() {
+        inner.after_trust_store(new, Some(peer));
+    }
+    loop {
+        if s.is_closed() || !inner.is_current(&s) {
+            return;
+        }
+        match inner.pull_trust(&nt, &s).await {
+            Ok(stored) => {
+                inner.after_trust_store(stored, Some(peer));
+                break;
+            }
+            Err(SyncError::Call(e)) if e.is_connection_lost() => return,
+            Err(e) => {
+                tracing::debug!(node = %inner.name, %peer, "trust sync failed: {e}");
+                tokio::select! {
+                    _ = tokio::time::sleep(inner.params.tick * 5) => {}
+                    _ = s.closed() => return,
+                }
+            }
+        }
+    }
+    if s.is_closed() {
+        return;
+    }
+    lock(&inner.trust_ready).insert(s.id(), s.clone());
+    match nt.end_hold_after_sync() {
+        Ok(true) => {
+            tracing::info!(node = %inner.name, %peer, "kit key 9 hold ended for the subjects this sync brought");
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(node = %inner.name, "kit key 9 hold: {e}"),
+    }
+    tracing::debug!(node = %inner.name, %peer, "trust sync done: session ready");
+    // Row 23: ask for missing links after each trust sync.
+    inner.trust_wake.notify_one();
+    inner.go(send_loop(inner.clone(), s.clone()));
+    inner.go(pull_loop(inner.clone(), s));
+    inner.queue_changed.notify_waiters();
+}
+
+/// Asks Ready peers for missing chain links, refreshes the chain alerts and
+/// runs the §9.1 pruner: when woken (after a trust sync or a stored
+/// revocation) and every `trust_check_interval`.
+async fn trust_loop(inner: Arc<Inner>) {
+    let Some(nt) = inner.trust.clone() else {
+        return;
+    };
+    let mut last_prune = Instant::now();
+    loop {
+        tokio::select! {
+            _ = inner.trust_wake.notified() => {}
+            _ = tokio::time::sleep(inner.params.trust_check_interval) => {}
+        }
+        if let Ok(new) = nt.sweep() {
+            inner.after_trust_store(new, None);
+        }
+        let tau = inner.now();
+        let peers: Vec<(Kid, Session)> = lock(&inner.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(|s| (kid(s.peer()), s.clone()))
+            .collect();
+        let timeout = inner.params.request_timeout;
+        let stored = nt
+            .fetch_missing_links(tau, &peers, |s: &Session, ids: Vec<Oid>| {
+                let s = s.clone();
+                async move {
+                    let r = s
+                        .call(&trust::get_request(&ids), prio::AUTH, timeout)
+                        .await
+                        .ok()?;
+                    if !r.is_ok() {
+                        return None;
+                    }
+                    trust::parse_objects(&r)
+                }
+            })
+            .await;
+        inner.after_trust_store(stored, None);
+        nt.refresh_chain_alerts(tau);
+        if last_prune.elapsed() >= inner.params.trust_prune_interval {
+            last_prune = Instant::now();
+            match nt.prune(tau) {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(node = %inner.name, n, "pruned trust statements"),
+                Err(e) => tracing::warn!(node = %inner.name, "trust pruner: {e}"),
+            }
+        }
+    }
+}
+
 // ----- tasks -----
 
 async fn accept_loop(inner: Arc<Inner>) {
@@ -1965,6 +2316,7 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
             return;
         };
         p.sessions.retain(|e| e.id() != s.id());
+        lock(&inner.trust_ready).remove(&s.id());
         let lived = s.established().elapsed();
         p.contacts.push_back((Instant::now(), lived));
         while p.contacts.len() > 64 {
@@ -1998,6 +2350,10 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             };
             if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
+            } else if trust::is_trust_op(req.request.op) {
+                req.set_priority(prio::AUTH);
+                let resp = me.serve_trust(peer, &req.request);
+                let _ = req.respond(&resp).await;
             } else {
                 if req.request.op == op::STATUS {
                     // Status calls are small and also serve as the
