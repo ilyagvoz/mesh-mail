@@ -445,3 +445,92 @@ async fn timeouts_carry_the_seed_and_the_faults() {
     assert!(err.contains("a->b DOWN (profile)"), "{err}");
     assert!(err.contains("note: waiting for the impossible"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_stream_stays_intact_through_rapid_flapping() {
+    let (mesh, a) = mesh_with_echoes(18, &["b"]).await;
+    // About a third of a second of transfer, across a dozen outages.
+    mesh.net().set_profile_both(
+        "a",
+        "b",
+        LinkProfile::perfect()
+            .with_latency(ms(2))
+            .with_bandwidth(1_000_000),
+    );
+    mesh.net().schedule(
+        "a",
+        "b",
+        Schedule::Flap {
+            up: ms(15),
+            down: ms(10),
+            jitter: ms(5),
+        },
+    );
+    let mut tcp = TcpStream::connect(a.peer("b", Proto::Tcp).unwrap())
+        .await
+        .unwrap();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+    let (mut r, mut w) = tcp.split();
+    let mut back = vec![0u8; data.len()];
+    let send = async { w.write_all(&data).await.unwrap() };
+    let recv = async { r.read_exact(&mut back).await.unwrap() };
+    tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(send, recv) })
+        .await
+        .expect("stream finishes");
+    mesh.net().stop_schedule("a", "b");
+    assert!(back == data, "no byte lost, duplicated or reordered");
+    let s = mesh.net().stats("a", "b");
+    assert_eq!(s.dropped(), 0, "streams never drop: {s:?}");
+    let flaps = mesh
+        .net()
+        .log()
+        .events()
+        .filter(|e| e.link == Some(LinkId::new("a", "b")))
+        .filter(|e| matches!(e.kind, FaultKind::LinkDown { .. }))
+        .count();
+    assert!(flaps >= 3, "the stream crossed outages: {flaps}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_capacity_stalls_tcp_until_capacity_returns() {
+    let (mesh, a) = mesh_with_echoes(19, &["b"]).await;
+    mesh.net()
+        .set_profile("a", "b", LinkProfile::perfect().with_bandwidth(0));
+    let mut tcp = TcpStream::connect(a.peer("b", Proto::Tcp).unwrap())
+        .await
+        .unwrap();
+    tcp.write_all(b"wait").await.unwrap();
+    let mut buf = [0u8; 4];
+    let stalled = tokio::time::timeout(ms(300), tcp.read_exact(&mut buf)).await;
+    assert!(stalled.is_err(), "nothing crosses a zero-capacity link");
+    mesh.net()
+        .update_profile("a", "b", |p| p.bandwidth_bytes_per_sec = Some(100_000));
+    tokio::time::timeout(ms(2000), tcp.read_exact(&mut buf))
+        .await
+        .expect("flows once capacity returns")
+        .unwrap();
+    assert_eq!(&buf, b"wait");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_back_datagrams_do_not_delay_tcp_on_the_same_link() {
+    let (mesh, a) = mesh_with_echoes(20, &["b"]).await;
+    mesh.net().set_profile(
+        "a",
+        "b",
+        LinkProfile::perfect().with_reorder(1.0, Duration::from_secs(5)),
+    );
+    let sock = client_socket().await;
+    sock.send_to(b"slow", a.peer("b", Proto::Udp).unwrap())
+        .await
+        .unwrap();
+    let mut tcp = TcpStream::connect(a.peer("b", Proto::Tcp).unwrap())
+        .await
+        .unwrap();
+    tcp.write_all(b"fast").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(ms(1000), tcp.read_exact(&mut buf))
+        .await
+        .expect("TCP is not queued behind the held-back datagram")
+        .unwrap();
+}

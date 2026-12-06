@@ -31,6 +31,12 @@ use crate::net::FaultNet;
 
 const MAX_DATAGRAM: usize = 65_536;
 
+/// A UDP flow with no traffic either way for this long is forgotten, and
+/// its upstream socket closed, so relays don't pile up sockets and tasks for
+/// sources that went away. A flow that speaks again gets a new upstream
+/// port, as after a NAT rebinding. Well above QUIC's default idle timeout.
+pub const UDP_FLOW_IDLE: Duration = Duration::from_secs(120);
+
 /// Bind a loopback UDP socket without awaiting, so callers can stay sync.
 pub(crate) fn bind_udp_std() -> io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -162,10 +168,9 @@ struct Tasks(Mutex<Vec<AbortHandle>>);
 
 impl Tasks {
     fn add<T: 'static>(&self, handle: &JoinHandle<T>) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(handle.abort_handle());
+        let mut tasks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(handle.abort_handle());
     }
 }
 
@@ -190,8 +195,31 @@ impl Drop for Tasks {
 pub struct UdpRelay {
     addr: SocketAddr,
     target: watch::Sender<Option<SocketAddr>>,
+    flows: Flows,
     _tasks: Arc<Tasks>,
 }
+
+/// One source's flow: its upstream socket and when it last carried traffic.
+#[derive(Debug)]
+struct Flow {
+    socket: Arc<UdpSocket>,
+    last_active: Mutex<Instant>,
+}
+
+impl Flow {
+    fn touch(&self) {
+        *self.last_active.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+}
+
+type Flows = Arc<Mutex<HashMap<SocketAddr, Arc<Flow>>>>;
 
 impl UdpRelay {
     /// Start a relay carrying `from -> to` over `net`, forwarding to
@@ -201,6 +229,17 @@ impl UdpRelay {
         from: &str,
         to: &str,
         target: Option<SocketAddr>,
+    ) -> io::Result<Self> {
+        Self::start_with_idle(net, from, to, target, UDP_FLOW_IDLE)
+    }
+
+    /// [`start`](Self::start), forgetting flows idle for `flow_idle`.
+    pub fn start_with_idle(
+        net: &FaultNet,
+        from: &str,
+        to: &str,
+        target: Option<SocketAddr>,
+        flow_idle: Duration,
     ) -> io::Result<Self> {
         let socket = Arc::new(UdpSocket::from_std(bind_udp_std()?)?);
         let addr = socket.local_addr()?;
@@ -224,11 +263,12 @@ impl UdpRelay {
             rev_rx,
         )));
 
+        let flows: Flows = Arc::default();
         let main = {
             let net = net.clone();
             let tasks_for_flows = Arc::downgrade(&tasks);
+            let flows = flows.clone();
             async move {
-                let mut flows: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
                 let mut buf = vec![0u8; MAX_DATAGRAM];
                 let mut seq = 0u64;
                 loop {
@@ -241,29 +281,47 @@ impl UdpRelay {
                             continue;
                         }
                     };
-                    let upstream = match flows.get(&src) {
-                        Some(u) => u.clone(),
+                    // Looked up and touched under the lock, so an expiring
+                    // flow is either kept alive or gone, never half-used.
+                    let existing = flows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&src)
+                        .inspect(|f| f.touch())
+                        .cloned();
+                    let flow = match existing {
+                        Some(f) => f,
                         None => {
                             let Ok(u) = bind_udp_std().and_then(UdpSocket::from_std) else {
                                 continue;
                             };
-                            let u = Arc::new(u);
-                            flows.insert(src, u.clone());
-                            let flow = tokio::spawn(upstream_loop(
+                            let f = Arc::new(Flow {
+                                socket: Arc::new(u),
+                                last_active: Mutex::new(Instant::now()),
+                            });
+                            flows
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(src, f.clone());
+                            let task = tokio::spawn(upstream_loop(
                                 net.clone(),
                                 rev.clone(),
-                                u.clone(),
+                                f.clone(),
+                                flows.clone(),
+                                flow_idle,
                                 socket.clone(),
                                 src,
                                 rev_tx.clone(),
                             ));
                             match tasks_for_flows.upgrade() {
-                                Some(t) => t.add(&flow),
+                                Some(t) => t.add(&task),
                                 None => return,
                             }
-                            u
+                            f
                         }
                     };
+                    flow.touch();
+                    let upstream = flow.socket.clone();
                     let listener = target_rx.borrow().is_some();
                     shape_datagram(
                         &net,
@@ -282,8 +340,14 @@ impl UdpRelay {
         Ok(Self {
             addr,
             target: target_tx,
+            flows,
             _tasks: tasks,
         })
+    }
+
+    /// How many source flows the relay is carrying.
+    pub fn flow_count(&self) -> usize {
+        self.flows.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// The address `from` sends to.
@@ -297,11 +361,15 @@ impl UdpRelay {
     }
 }
 
-/// Carries one flow's replies from the far end back to the flow's source.
+/// Carries one flow's replies from the far end back to the flow's source,
+/// and forgets the flow once it has been idle for `idle`.
+#[allow(clippy::too_many_arguments)]
 async fn upstream_loop(
     net: FaultNet,
     rev: LinkId,
-    upstream: Arc<UdpSocket>,
+    flow: Arc<Flow>,
+    flows: Flows,
+    idle: Duration,
     listen: Arc<UdpSocket>,
     src: SocketAddr,
     tx: mpsc::UnboundedSender<Scheduled>,
@@ -309,14 +377,28 @@ async fn upstream_loop(
     let mut buf = vec![0u8; MAX_DATAGRAM];
     let mut seq = 0u64;
     loop {
-        let n = match upstream.recv_from(&mut buf).await {
-            Ok((n, _)) => n,
-            Err(e) if transient(&e) => continue,
+        let wait = idle
+            .saturating_sub(flow.idle_for())
+            .max(Duration::from_millis(1));
+        let n = match tokio::time::timeout(wait, flow.socket.recv_from(&mut buf)).await {
             Err(_) => {
+                let mut map = flows.lock().unwrap_or_else(|e| e.into_inner());
+                if flow.idle_for() >= idle {
+                    if map.get(&src).is_some_and(|f| Arc::ptr_eq(f, &flow)) {
+                        map.remove(&src);
+                    }
+                    return;
+                }
+                continue;
+            }
+            Ok(Ok((n, _))) => n,
+            Ok(Err(e)) if transient(&e) => continue,
+            Ok(Err(_)) => {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }
         };
+        flow.touch();
         shape_datagram(
             &net,
             &rev,
@@ -403,7 +485,7 @@ async fn relay_connection(
 ) {
     let rev = fwd.reverse();
     // Like a SYN on a cut cable: nothing happens until the link is back.
-    net.wait_up(&fwd).await;
+    net.wait_passable(&fwd).await;
     let Some(dest) = *target.borrow_and_update() else {
         return; // nothing listening: refused
     };
@@ -455,9 +537,9 @@ async fn pump(net: FaultNet, link: LinkId, mut r: OwnedReadHalf, mut w: OwnedWri
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                net.wait_up(&link).await;
+                net.wait_passable(&link).await;
                 let Ok(admitted) = net.admit(&link, n, true, true) else {
-                    continue; // unreachable for streams, which never drop
+                    unreachable!("stream chunks are never dropped");
                 };
                 let item = (
                     Instant::from_std(admitted.at),
@@ -480,7 +562,7 @@ async fn pump(net: FaultNet, link: LinkId, mut r: OwnedReadHalf, mut w: OwnedWri
         while let Some((at, ordinal, data)) = rx.recv().await {
             tokio::time::sleep_until(at).await;
             // Nothing crosses a cut cable; the stream resumes when it heals.
-            net.wait_up(&link).await;
+            net.wait_passable(&link).await;
             if w.write_all(&data).await.is_err() {
                 return;
             }
@@ -518,6 +600,36 @@ mod tests {
         assert_eq!(&buf[..n], b"again");
         assert_eq!(net.stats("a", "b").packets_out, 2);
         assert_eq!(net.stats("b", "a").packets_out, 1);
+    }
+
+    #[tokio::test]
+    async fn idle_udp_flows_are_forgotten_and_come_back() {
+        let net = FaultNet::new(Seed(1));
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpRelay::start_with_idle(
+            &net,
+            "a",
+            "b",
+            Some(server.local_addr().unwrap()),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let mut buf = [0u8; 16];
+        for i in 0..3u8 {
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.send_to(&[i], relay.local_addr()).await.unwrap();
+            let (_, from) = server.recv_from(&mut buf).await.unwrap();
+            server.send_to(&[i], from).await.unwrap();
+            client.recv_from(&mut buf).await.unwrap();
+            assert_eq!(buf[0], i);
+        }
+        assert_eq!(relay.flow_count(), 3);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(relay.flow_count(), 0, "idle flows are dropped");
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"z", relay.local_addr()).await.unwrap();
+        server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(relay.flow_count(), 1, "and a new one starts on demand");
     }
 
     #[tokio::test]

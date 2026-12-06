@@ -76,8 +76,6 @@ pub(crate) struct Shaper {
     in_bad_state: bool,
     /// When the capped "wire" next falls idle.
     wire_free_at: Option<Instant>,
-    /// Latest delivery so far, to keep streams in order.
-    last_delivery: Option<Instant>,
 }
 
 impl Shaper {
@@ -87,7 +85,6 @@ impl Shaper {
             retransmit_rng: Rng::new(seed ^ 0x7463_7072_6574_7278),
             in_bad_state: false,
             wire_free_at: None,
-            last_delivery: None,
         }
     }
 
@@ -121,8 +118,10 @@ impl Shaper {
     }
 
     /// Decide the fate of a `len`-byte packet arriving at `now`. `ordered`
-    /// is true for TCP streams: loss becomes retransmission delay, and
-    /// deliveries never overtake one another.
+    /// is true for TCP streams: loss becomes retransmission delay. Order
+    /// within a stream is the caller's to keep (the relay writes each
+    /// stream's chunks first in, first out), so streams sharing a link block
+    /// only behind their own retransmissions, never each other's.
     pub fn on_packet(
         &mut self,
         profile: &LinkProfile,
@@ -151,6 +150,9 @@ impl Shaper {
         // Bottleneck queue: tail drop when full (datagrams only; a TCP
         // sender is paced by the relay instead).
         let departs = match profile.bandwidth_bytes_per_sec {
+            // A zero-capacity link carries nothing. The TCP relay waits for
+            // capacity before it gets here; a datagram is lost.
+            Some(0) if !ordered => return Verdict::Drop(DropReason::QueueFull),
             Some(rate) if rate > 0 => {
                 if !ordered
                     && let Some(limit) = profile.effective_queue_limit()
@@ -166,8 +168,9 @@ impl Shaper {
             _ => now,
         };
 
-        let jitter = jitter_offset(profile, d.jitter);
-        let mut at = apply_offset(departs + profile.latency, jitter);
+        // Jitter varies the propagation delay only, never below zero, so a
+        // packet still spends its full time on the capped wire.
+        let mut at = departs + propagation(profile, d.jitter);
 
         if ordered {
             // A lost segment is resent after a retransmission timeout, with
@@ -184,10 +187,6 @@ impl Shaper {
                         .loss
                         .max(profile.burst_loss.map_or(0.0, |b| b.average_loss()));
             }
-            if let Some(last) = self.last_delivery {
-                at = at.max(last);
-            }
-            self.last_delivery = Some(at);
             return Verdict::Deliver(Delivery {
                 at,
                 duplicate_at: None,
@@ -207,13 +206,8 @@ impl Shaper {
         if reordered {
             at += profile.reorder_delay;
         }
-        let duplicate_at = (d.duplicate < profile.duplicate).then(|| {
-            apply_offset(
-                departs + profile.latency,
-                jitter_offset(profile, d.duplicate_jitter),
-            )
-        });
-        self.last_delivery = Some(self.last_delivery.map_or(at, |l| l.max(at)));
+        let duplicate_at = (d.duplicate < profile.duplicate)
+            .then(|| departs + propagation(profile, d.duplicate_jitter));
         Verdict::Deliver(Delivery {
             at,
             duplicate_at,
@@ -223,21 +217,12 @@ impl Shaper {
     }
 }
 
-/// Signed jitter in nanoseconds, uniform in `[-jitter, +jitter]`.
-fn jitter_offset(profile: &LinkProfile, u: f64) -> i128 {
-    let j = profile.jitter.as_nanos() as f64;
-    ((u * 2.0 - 1.0) * j) as i128
-}
-
-/// Add a signed offset, never going earlier than `base - latency` would
-/// allow (a packet can't arrive before it was sent).
-fn apply_offset(base: Instant, offset_nanos: i128) -> Instant {
-    if offset_nanos >= 0 {
-        base + Duration::from_nanos(offset_nanos as u64)
-    } else {
-        base.checked_sub(Duration::from_nanos((-offset_nanos) as u64))
-            .unwrap_or(base)
-    }
+/// Latency varied uniformly by up to the jitter either way (`u` in
+/// `[0, 1)`), and never below zero.
+fn propagation(profile: &LinkProfile, u: f64) -> Duration {
+    let base = profile.latency.as_secs_f64();
+    let offset = (u * 2.0 - 1.0) * profile.jitter.as_secs_f64();
+    Duration::from_secs_f64((base + offset).max(0.0))
 }
 
 /// A TCP-like retransmission timeout: twice the round trip plus four times
@@ -398,20 +383,48 @@ mod tests {
     }
 
     #[test]
+    fn jitter_beyond_latency_never_skips_the_wire() {
+        // 1 KB/s, no latency, 10 s of jitter: still a second on the wire.
+        let p = LinkProfile::perfect()
+            .with_bandwidth(1000)
+            .with_jitter(Duration::from_secs(10));
+        for seed in 0..50 {
+            let mut s = Shaper::new(seed);
+            let t0 = Instant::now();
+            let Verdict::Deliver(d) = s.on_packet(&p, t0, 1000, false) else {
+                panic!()
+            };
+            assert!(d.at >= t0 + Duration::from_secs(1), "seed {seed}");
+            assert!(
+                d.duplicate_at
+                    .is_none_or(|a| a >= t0 + Duration::from_secs(1))
+            );
+        }
+    }
+
+    #[test]
+    fn zero_capacity_carries_no_datagrams() {
+        let p = LinkProfile::perfect().with_bandwidth(0);
+        let v = run(&p, 1, 10, 100, ms(1));
+        assert!(v.iter().all(|v| *v == Verdict::Drop(DropReason::QueueFull)));
+    }
+
+    #[test]
     fn tcp_turns_loss_into_ordered_delay() {
         let p = LinkProfile::perfect().with_latency(ms(20)).with_loss(0.3);
         let mut s = Shaper::new(8);
         let t0 = Instant::now();
-        let mut last = t0;
         let mut retransmitted = 0;
         for i in 0..500u32 {
-            let Verdict::Deliver(d) = s.on_packet(&p, t0 + ms(1) * i, 1000, true) else {
+            let sent = t0 + ms(1) * i;
+            let Verdict::Deliver(d) = s.on_packet(&p, sent, 1000, true) else {
                 panic!("TCP never drops")
             };
-            assert!(d.at >= last, "stream stays in order");
             assert!(d.duplicate_at.is_none() && !d.reordered);
-            last = d.at;
-            retransmitted += usize::from(d.retransmits > 0);
+            if d.retransmits > 0 {
+                assert!(d.at >= sent + ms(20) + ms(200), "waits at least one RTO");
+                retransmitted += 1;
+            }
         }
         assert!((100..200).contains(&retransmitted), "{retransmitted}");
     }

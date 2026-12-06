@@ -438,10 +438,18 @@ impl FaultNet {
         self.inner.changed.subscribe()
     }
 
-    /// Wait until `id` is up.
-    pub(crate) async fn wait_up(&self, id: &LinkId) {
+    /// Whether a stream can move bytes over `id`: up, and with capacity.
+    fn is_passable(&self, id: &LinkId) -> bool {
+        let mut state = self.lock();
+        self.link_mut(&mut state, id);
+        let link = &state.links[id];
+        Self::effective_up(&state, id, link) && link.profile.bandwidth_bytes_per_sec != Some(0)
+    }
+
+    /// Wait until a stream can move bytes over `id`.
+    pub(crate) async fn wait_passable(&self, id: &LinkId) {
         let mut rx = self.subscribe();
-        while !self.is_link_up(id) {
+        while !self.is_passable(id) {
             if rx.changed().await.is_err() {
                 // The network is gone; nothing will ever come up.
                 std::future::pending::<()>().await;
@@ -487,9 +495,11 @@ impl FaultNet {
         link.stats.packets_in += 1;
         link.stats.bytes_in += len as u64;
         let link = &state.links[id];
+        // A stream chunk is never dropped: if the link went down since the
+        // relay checked, the writer holds the chunk until it is back.
         let verdict = if !listener {
             Verdict::Drop(DropReason::NoListener)
-        } else if !Self::effective_up(&state, id, link) {
+        } else if !ordered && !Self::effective_up(&state, id, link) {
             Verdict::Drop(DropReason::LinkDown)
         } else {
             let link = state.links.get_mut(id).expect("created above");
