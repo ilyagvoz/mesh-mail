@@ -87,7 +87,7 @@ pub struct NodeParams {
     /// the last.
     pub redial_min_wait: Duration,
     /// While the peer stays silent, the wait between fresh attempts
-    /// doubles every eighth attempt, up to this.
+    /// doubles after every attempt, up to this.
     pub redial_max_wait: Duration,
 }
 

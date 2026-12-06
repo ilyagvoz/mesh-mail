@@ -258,9 +258,14 @@ struct Peer {
     /// Recent contact windows: when each ended and how long it lasted.
     contacts: VecDeque<(Instant, Duration)>,
     dialer: bool,
-    /// How long the QUIC handshake took on the last session this node
-    /// dialled to the peer: what a dial expects (see [`Inner::dial_plan`]).
+    /// How long the QUIC handshake took on the last session with the
+    /// peer, whichever end dialled: what a dial expects (see
+    /// [`Inner::dial_plan`]).
     handshake: Option<Duration>,
+    /// How long one connection attempt keeps the link to the peer busy,
+    /// as the last session with it showed (see [`Peer::learn_airtime`]),
+    /// with that session's id.
+    airtime: Option<(u64, Duration)>,
 }
 
 impl Peer {
@@ -279,6 +284,7 @@ impl Peer {
             contacts: VecDeque::new(),
             dialer: false,
             handshake: None,
+            airtime: None,
         }
     }
 
@@ -309,6 +315,24 @@ impl Peer {
             .set_failures(self.failures_at_up.saturating_add(1));
         self.failures_at_up = self.backoff.failures();
         true
+    }
+
+    /// Learns from session `id`, whose handshake took `handshake` and
+    /// whose round trip is now `rtt`, how long one connection attempt
+    /// keeps the link busy: the difference. Both include the link's
+    /// delay, but the handshake also carries a full-size datagram each
+    /// way, while the round trips of a quiet session are of small
+    /// packets. On a link whose bandwidth is the bottleneck the
+    /// difference is about the airtime of the two datagrams; elsewhere it
+    /// is about nothing. The round trip only falls as a session settles,
+    /// so the largest value a session gives is kept, until another
+    /// session's replaces it.
+    fn learn_airtime(&mut self, id: u64, handshake: Duration, rtt: Duration) {
+        let est = handshake.saturating_sub(rtt);
+        self.airtime = Some(match self.airtime {
+            Some((old, a)) if old == id => (id, a.max(est)),
+            _ => (id, est),
+        });
     }
 
     /// A session is up, or one waits for a decision: no dial.
@@ -616,23 +640,31 @@ impl Inner {
     /// remembered, the node's overrides, and its remembered RTT), and when
     /// to start fresh attempts.
     ///
-    /// A handshake is expected to take what the last one this node
-    /// measured to the peer took (see [`Transport::dial_with`] for how a
+    /// A handshake is expected to take what the last one with the peer
+    /// took, whichever end dialled (see [`Transport::dial_with`] for how a
     /// dial times its fresh attempts by it). On an intermittent link an
     /// attempt then gets through within about one and a half handshakes
     /// of the link coming back, where QUIC's own retransmission would wait
-    /// three round trips and then double. Without such a measurement
-    /// (first contact, or only sessions the peer dialled) the dial starts
-    /// no fresh attempts: a round trip alone says nothing of the link's
-    /// bandwidth, and on a slow link fresh attempts at that pace would
-    /// crowd each other out. Neither do the round trips a handshake
-    /// measures, as each packet's time on the wire is in them: where the
-    /// operator gave the link's rate, attempts keep to an eighth of it.
+    /// three round trips and then double. Without one (first contact) the
+    /// dial goes by the first handshake it measures itself: a remembered
+    /// round trip alone says nothing of the link's bandwidth.
+    ///
+    /// On a slow link fresh attempts at that pace would crowd each other
+    /// out, and the round trips a handshake measures do not show it, as
+    /// each packet's time on the wire is in them. So attempts keep to an
+    /// eighth of the link's rate where the operator gave it, and else to
+    /// an eighth of what the last session showed one attempt to take (see
+    /// [`Peer::learn_airtime`]); and no fresh attempt joins an
+    /// authentication that still hears from the peer.
     fn dial_plan(&self, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
-        let (rate, handshake) = lock(&self.peers)
-            .get(&peer)
-            .map_or((None, None), |p| (p.link_rate_kbps, p.handshake));
+        let (rate, handshake, learned) =
+            lock(&self.peers)
+                .get(&peer)
+                .map_or((None, None, Duration::ZERO), |p| {
+                    let learned = p.airtime.map_or(Duration::ZERO, |(_, a)| a);
+                    (p.link_rate_kbps, p.handshake, learned)
+                });
         let srtt = row.srtt_ms.map(Duration::from_millis);
         let class = LinkClass::classify(&mm_net::LinkEstimate {
             srtt,
@@ -643,7 +675,10 @@ impl Inner {
         let expected = handshake.map(|h| h.max(link.initial_rtt));
         let redial = Redial {
             handshake: expected,
-            min_wait: self.params.redial_min_wait.max(attempt_airtime(rate) * 8),
+            min_wait: self
+                .params
+                .redial_min_wait
+                .max(attempt_airtime(rate).max(learned) * 8),
             max_wait: self.params.redial_max_wait,
             give_up: self.dial_limit(&link),
         };
@@ -657,9 +692,17 @@ impl Inner {
             + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
     }
 
+    /// See [`Peer::learn_airtime`].
+    fn learn_airtime(&self, s: &Session) {
+        if let Some(p) = lock(&self.peers).get_mut(&s.peer()) {
+            p.learn_airtime(s.id(), s.handshake_time(), s.rtt());
+        }
+    }
+
     /// Re-classifies a session from live measurements (design §14.1) and
     /// remembers the RTT for the next dial.
     fn reclassify(&self, s: &Session) {
+        self.learn_airtime(s);
         let mut est = s.estimate();
         let (rate, backoff) = lock(&self.peers)
             .get(&s.peer())
@@ -788,9 +831,7 @@ impl Inner {
                 return;
             }
             p.session_up();
-            if let Some(t) = s.handshake_time() {
-                p.handshake = Some(t);
-            }
+            p.handshake = Some(s.handshake_time());
             let mut losers = std::mem::take(&mut p.sessions);
             losers.extend(superseded);
             p.sessions.push(s.clone());
@@ -2059,6 +2100,7 @@ async fn defer_to_peer(inner: Arc<Inner>, new: Session, old: Session) {
 async fn watch_close(inner: Arc<Inner>, s: Session) {
     let reason = s.closed().await;
     add(&inner.stats.sessions_closed, 1);
+    inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
@@ -2317,9 +2359,10 @@ mod tests {
         assert!(matches!(r, Err(NodeError::IdMismatch)), "{r:?}");
     }
 
-    /// Fresh attempts (see [`Inner::dial_plan`]) need a handshake this
-    /// node measured, not a remembered round trip, and keep to an eighth
-    /// of a link whose rate is known.
+    /// Fresh attempts (see [`Inner::dial_plan`]) need a measured
+    /// handshake, not a remembered round trip, and keep to an eighth of a
+    /// link whose rate is known, or else of what the last session showed
+    /// an attempt to take.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fresh_attempts_need_a_measured_handshake_and_keep_to_the_rate() {
         let dir = tempfile::tempdir().unwrap();
@@ -2357,6 +2400,33 @@ mod tests {
         lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, Duration::from_millis(8 * 2133));
+
+        // No rate: a session whose handshake took 2.6 s, and whose round
+        // trip came down to 0.7 s as it settled, showed 1.9 s.
+        let ms = Duration::from_millis;
+        {
+            let mut peers = lock(&inner.peers);
+            let p = peers.get_mut(&b).unwrap();
+            p.link_rate_kbps = None;
+            for rtt in [2500, 700, 900] {
+                p.learn_airtime(7, ms(2600), ms(rtt));
+            }
+        }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, ms(8 * 1900));
+        // A rate known as well: the longer of the two.
+        lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, ms(8 * 2133));
+        // The next session's measure replaces it, smaller or not.
+        {
+            let mut peers = lock(&inner.peers);
+            let p = peers.get_mut(&b).unwrap();
+            p.link_rate_kbps = None;
+            p.learn_airtime(8, ms(300), ms(280));
+        }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, params.redial_min_wait);
         node.shutdown();
     }
 }
