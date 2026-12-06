@@ -191,6 +191,7 @@ fn thief_self_revocation(s: &Story, last_good: Oid) -> SignedObject {
         next: 7,
         head: Some(s.end.oid()),
         last_hlc: hlc(T0 + DAY),
+        ..Chain::new()
     };
     mint::revoke_chained(
         key,
@@ -390,6 +391,7 @@ fn probe_effective_plays_no_part() {
         next: 4,
         head: Some(e1.oid()),
         last_hlc: hlc(T0) + 1,
+        ..Chain::new()
     };
     let r = mint::revoke_chained(
         key,
@@ -839,6 +841,7 @@ fn probe_an_excluded_fork_burns_no_quota() {
         next: 2,
         head: Some(m.nodes["n1"].cert.oid()),
         last_hlc: 0,
+        ..Chain::new()
     };
     let fork = mint::endorse(&m.ops["op1"].key, &mut forked, m.mesh, &x, 3, at + 5).unwrap();
     insert(&mut t, &fork);
@@ -1121,7 +1124,7 @@ fn a_pending_admission_of_anything_but_a_nodecert_is_refused() {
     let op1 = &m.ops["op1"].key;
     let make = |subject: &SignedObject| {
         let mut chain = m.ops["op1"].chain.clone();
-        mint::sign_chained(
+        sign_unchecked(
             op1,
             &mut chain,
             m.mesh,
@@ -1132,7 +1135,6 @@ fn a_pending_admission_of_anything_but_a_nodecert_is_refused() {
                 message: String::new(),
             }),
         )
-        .unwrap()
     };
     let good = make(&m.nodes["n4"].cert);
     assert!(Statement::parse(good, Some(&m.mesh)).is_ok());
@@ -1162,7 +1164,7 @@ fn a_pending_admission_is_a_chain_link() {
     assert_eq!(t.judge(TAU, SYNCED).node(&s.n4.kid()), NodeStatus::Revoked);
     // In a kit's key 7, as part of op3's run.
     let mut kit = s.m.kit_for("n1", &["n3"]);
-    kit.revocations = full.revocation_set();
+    kit.set_revocations(full.revocation_set());
     assert!(kit.revocations.iter().any(|o| o.oid() == s.fourth.oid()));
     let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
     let joined = kit.trust_set().unwrap();
@@ -1289,7 +1291,7 @@ fn key_7_carries_a_run_only_down_to_what_the_kit_carries() {
     let has = |set: &[SignedObject], o: &SignedObject| set.iter().any(|x| x.oid() == o.oid());
     let tau = T0 + 5 * DAY;
     for (contacts, carried) in [(vec!["n2"], vec![]), (vec!["n3"], vec![n3_cert.oid()])] {
-        let set = full.revocation_set_for(&carried);
+        let set = full.revocation_set_for(&carried).unwrap().objects;
         for o in [&x, &rev, &retire] {
             assert!(has(&set, o), "{o:?}");
         }
@@ -1311,20 +1313,24 @@ fn key_7_carries_a_run_only_down_to_what_the_kit_carries() {
 }
 
 /// Two retired operators, each with a run of large PendingAdmissions:
-/// together past 512 KiB, so key 7 leaves out the run of the older
-/// retirement, whole; the joiner fetches it after it joins and holds back
-/// meanwhile the node it decides.
+/// together past 512 KiB. Key 7 carries a run only for what the kit
+/// carries, and a kit carries nothing of a key that its NodeCert,
+/// endorsements and contacts do not rely on, so every run in key 7 is one
+/// the kit cannot leave out. Row 27 (g) left out the oldest run; row 33 (c)
+/// fails the export instead, naming the largest group, and a kit that
+/// relies on one run alone fits, with the other key's Revocation and its
+/// `last_good`.
 #[test]
-fn key_7_stays_within_512_kib_leaving_out_the_oldest_run() {
+fn key_7_past_512_kib_fails_the_export_when_the_kit_relies_on_every_run() {
     let mut m = Mesh::new(2702);
     let subject = m.nodes["n4"].cert.clone();
     let note = "x".repeat(10_000);
     let mut runs: Vec<Vec<SignedObject>> = Vec::new();
     let mut retirements = Vec::new();
-    for (i, op) in ["op1", "op2"].into_iter().enumerate() {
+    for (i, (op, len)) in [("op1", 30), ("op2", 25)].into_iter().enumerate() {
         let o = m.ops.get_mut(op).unwrap();
         let mut run = Vec::new();
-        for k in 0..25 {
+        for k in 0..len {
             run.push(
                 mint::pending_admission(
                     &o.key,
@@ -1361,43 +1367,47 @@ fn key_7_stays_within_512_kib_leaving_out_the_oldest_run() {
     for o in runs.iter().flatten().chain(&retirements) {
         insert(&mut full, o);
     }
-    let carried = [m.nodes["n1"].cert.oid(), m.nodes["n2"].cert.oid()];
-    let set = full.revocation_set_for(&carried);
-    let bytes: usize = set.iter().map(|o| cbor::encode(&o.embed()).len()).sum();
-    assert!(bytes <= KIT_REVOCATIONS_MAX_BYTES, "{bytes} bytes");
-    let has = |o: &SignedObject| set.iter().any(|x| x.oid() == o.oid());
-    assert!(retirements.iter().all(has));
-    assert!(
-        !runs[0].iter().any(has),
-        "op1 retired first: its run is left out"
-    );
-    assert!(runs[1].iter().all(has));
-    // The joiner holds n1 back and fetches op1's run, link by link.
-    let tau = T0 + 5 * DAY;
-    let mut kit = m.kit_for("n3", &["n1", "n2"]);
-    kit.revocations = set;
-    let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
-    let mut joined = kit.trust_set().unwrap();
-    let n1 = m.nodes["n1"].key.kid();
-    assert!(!joined.judge(tau, SYNCED).node(&n1).is_allied());
-    assert_eq!(
-        joined.missing_links(tau),
-        vec![runs[0].last().unwrap().oid()]
-    );
-    // The run, then op1's endorsement of n4's op4 NodeCert below it.
-    let mut rounds = 0;
-    loop {
-        let missing = joined.missing_links(tau);
-        if missing.is_empty() {
-            break;
+    // Contacts n1 and n2: the kit relies on both runs.
+    let op1 = m.ops["op1"].key.kid();
+    match m.kit_for("n3", &["n1", "n2"]).fill_revocations(&full) {
+        Err(mm_admission::Error::KitTooLarge {
+            subject,
+            len,
+            limit,
+        }) => {
+            assert_eq!(subject, op1, "the largest group");
+            assert_eq!(limit, KIT_REVOCATIONS_MAX_BYTES);
+            assert!(len > limit);
         }
-        for oid in missing {
-            insert(&mut joined, &full.get(&oid).unwrap().obj);
-        }
-        rounds += 1;
+        other => panic!("{other:?}"),
     }
-    assert_eq!(rounds, runs[0].len() + 1);
-    assert!(joined.judge(tau, SYNCED).node(&n1).is_allied());
+    // Contact n2 alone: op2's run, and op1's Revocation without its run.
+    let mut kit = m.kit_for("n3", &["n2"]);
+    kit.fill_revocations(&full).unwrap();
+    let bytes: usize = kit
+        .revocations
+        .iter()
+        .map(|o| cbor::encode(&o.embed()).len())
+        .sum();
+    assert!(bytes <= KIT_REVOCATIONS_MAX_BYTES, "{bytes} bytes");
+    assert!(kit.withheld.is_empty());
+    let has = |o: &SignedObject| kit.revocations.iter().any(|x| x.oid() == o.oid());
+    assert!(retirements.iter().all(has));
+    assert!(runs[1].iter().all(has));
+    // op1's `last_good` travels as its walk's head; nothing below it.
+    let (head, below) = runs[0].split_last().unwrap();
+    assert!(has(head));
+    assert!(!below.iter().any(has));
+    let tau = T0 + 5 * DAY;
+    let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
+    let joined = kit.trust_set().unwrap();
+    assert!(joined.missing_links(tau).is_empty());
+    assert!(
+        joined
+            .judge(tau, SYNCED)
+            .node(&m.nodes["n2"].key.kid())
+            .is_allied()
+    );
 }
 
 // ---------------------------------------------------------------------------

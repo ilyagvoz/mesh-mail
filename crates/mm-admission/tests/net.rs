@@ -316,7 +316,7 @@ async fn revoked_node_dials_a_newer_node(seed: u64, full_kit: bool) {
     kit5.revocations = if full_kit {
         let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
         t.insert(rev.clone()).unwrap();
-        t.revocation_set()
+        t.revocation_set().objects
     } else {
         vec![rev.clone()]
     };

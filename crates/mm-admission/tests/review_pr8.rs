@@ -604,7 +604,7 @@ fn kit_key_7_carries_the_certificates_that_resolve_each_revocation() {
     let mut m = Mesh::new(seed(813));
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
     assert!(t.insert(op4_revokes_n4(&m)).unwrap().is_stored());
-    let set = t.revocation_set();
+    let set = t.revocation_set().objects;
     assert!(set.iter().any(|o| o.oid() == m.nodes["n4"].cert.oid()));
     m.add_node(
         "n5",
