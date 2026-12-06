@@ -1069,12 +1069,11 @@ impl Inner {
 
     // ----- pulling chunks -----
 
-    /// Fetches whatever is missing of `root` from the session's peer,
-    /// resuming at the byte where an earlier attempt stopped. `Ok(true)`
-    /// once the whole object is held.
-    /// Fetches `object`'s manifest and missing chunks from `s`. Its count
+    /// Fetches whatever is missing of `object` from the session's peer,
+    /// resuming at the byte where an earlier attempt stopped. Its count
     /// and chunk size come from the item; a manifest served with others is
-    /// refused. Ok(false): no progress for now (try later or elsewhere).
+    /// refused. `Ok(true)` once the whole object is held; `Ok(false)`: no
+    /// progress for now (try later, or from another holder).
     async fn fetch_root(&self, s: &Session, object: &ChunkRef) -> Result<bool, FetchError> {
         let root = object.root;
         loop {
@@ -1219,6 +1218,10 @@ impl Inner {
                 Err(e) => {
                     tracing::debug!(node = %self.name, %peer, "chunk fetch failed: {e}");
                     complete = false;
+                    // Not the source: do not ask it again at once.
+                    if let Some(lacks) = lacks.as_deref_mut() {
+                        lacks.insert(object.root, Instant::now());
+                    }
                 }
             }
         }
