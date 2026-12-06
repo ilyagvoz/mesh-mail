@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mm-core",
+    "crates/mm-crypto",
+    "crates/mm-net",
+    "crates/mm-node",
+    "crates/mm-client",
+    "crates/mm-desktop",
+    "crates/mm-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+repository = "https://github.com/ilyagvoz/mesh-mail"
+
+[workspace.dependencies]
+mm-core = { path = "crates/mm-core" }
+mm-crypto = { path = "crates/mm-crypto" }
+mm-net = { path = "crates/mm-net" }
+mm-node = { path = "crates/mm-node" }
+mm-client = { path = "crates/mm-client" }
+mm-testkit = { path = "crates/mm-testkit" }
+
+# Software renderer (tiny-skia) keeps CI builds lean; enable "wgpu" when the
+# desktop app needs GPU rendering. Winit loads X11/Wayland/xkbcommon at run
+# time, so no system -dev packages are needed to build.
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "x11",
+    "wayland",
+    "thread-pool",
+    "crisp",
+    "web-colors",
+] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+# Keep debug builds small; dependencies get light optimisation so the
+# desktop app and multi-node tests stay usable in debug.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
