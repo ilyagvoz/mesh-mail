@@ -893,12 +893,13 @@ impl Client {
         if claimed == 0 {
             return Ok(false);
         }
-        // After status 9 on part of a message, the variants that already
-        // went out (or were refused for good) are not sent again.
+        // After status 9 on part of a message, the variants still waiting,
+        // already sent or refused for good keep their recipients: only the
+        // withdrawn ones are sealed again.
         let covered: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT recipients FROM submissions
-                 WHERE outbox_id = ?1 AND state IN ('submitted', 'failed')",
+                 WHERE outbox_id = ?1 AND state IN ('sealed', 'submitted', 'failed')",
             )?;
             let rows = stmt
                 .query_map([outbox_id], |r| r.get::<_, Vec<u8>>(0))?
@@ -1187,13 +1188,22 @@ impl Client {
                 }
                 Err(NodeError::StaleKeys { records }) => {
                     self.add_directory_records(&records)?;
-                    self.reseal(outbox_id)?;
+                    self.reseal(outbox_id, &msg_id_bytes)?;
                     if let Err(e) = self.try_seal(outbox_id) {
                         self.store.conn.execute(
                             "UPDATE outbox SET error = ?2 WHERE id = ?1",
                             params![outbox_id, format!("not sealed yet: {e}")],
                         )?;
                     }
+                }
+                // Status 12: the node already holds this submission (§8.5),
+                // say after a lost reply. Stop resending; its receipt comes
+                // through the log.
+                Err(NodeError::Status { code: 12, .. }) => {
+                    let tx = self.store.conn.transaction()?;
+                    mark_submitted(&tx, &msg_id_bytes, outbox_id, &[])?;
+                    tx.commit()?;
+                    done += 1;
                 }
                 Err(NodeError::Status { code, detail }) if permanent_submit_status(code) => {
                     let why = format!("refused by your server (status {code}): {detail}");
@@ -1244,18 +1254,24 @@ impl Client {
     }
 
     /// Status 9 (stale key): a recipient's keys changed after sealing.
-    /// Every variant not yet sent is withdrawn and the item goes back to
-    /// waiting for keys, so the next pass seals it again to the current
-    /// keys. Variants that already went out keep their content ids and are
-    /// not sent again (see `try_seal`).
-    fn reseal(&mut self, outbox_id: i64) -> Result<(), ClientError> {
+    /// The refused variant and the variants never tried are withdrawn and
+    /// the item goes back to waiting for keys, so the next pass seals them
+    /// again to the current keys. A variant tried before keeps its content
+    /// id and is resent byte for byte, since the node may already hold it
+    /// (a lost reply); if its keys changed too, it gets its own status 9.
+    /// Variants that went out are not sent again (see `try_seal`).
+    fn reseal(&mut self, outbox_id: i64, refused: &[u8]) -> Result<(), ClientError> {
         let tx = self
             .store
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
-            "DELETE FROM submissions WHERE outbox_id = ?1 AND state = 'sealed'",
-            [outbox_id],
+            // Only the refused variant and variants never sent: one sent
+            // before may already be held by the node (a lost reply, or a
+            // resend answered 12), so it keeps its content id.
+            "DELETE FROM submissions WHERE outbox_id = ?1 AND state = 'sealed'
+                 AND (msg_id = ?2 OR attempts = 0)",
+            params![outbox_id, refused],
         )?;
         let gone_out: i64 = tx.query_row(
             "SELECT count(*) FROM submissions WHERE outbox_id = ?1",
@@ -1481,7 +1497,8 @@ impl Client {
         for (id, receipt) in queued {
             let receipt: OutgoingReceipt = from_cbor(&receipt)?;
             match self.node.send_receipt(&receipt) {
-                Ok(_stamp) => {
+                // Status 12: the node already holds it.
+                Ok(_) | Err(NodeError::Status { code: 12, .. }) => {
                     self.store
                         .conn
                         .execute("DELETE FROM send_queue WHERE id = ?1", [id])?;

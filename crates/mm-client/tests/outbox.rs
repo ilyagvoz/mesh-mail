@@ -220,3 +220,95 @@ fn stale_keys_on_the_visible_variant_of_a_bcc_message() {
 fn stale_keys_on_the_bcc_variant_after_the_visible_one_went_out() {
     stale_keys_on_a_bcc_message(true);
 }
+
+/// Sends To bob, Bcc carol and dave through a list of Submit faults and
+/// counts how many copies each recipient got.
+fn bcc_run(faults: &[Fault]) -> (usize, usize, usize, String) {
+    let node = FakeNode::new();
+    for u in ["alice@north", "bob@south", "carol@east", "dave@west"] {
+        node.add_user(u);
+        node.simulate_devices(u);
+    }
+    let clock = ManualClock::new(T0);
+    let alice = Device::new("alice@north", &clock);
+    let mut a = alice.open(&node);
+    let message = |subject: &str| Draft {
+        bcc: "carol@east, dave@west".into(),
+        ..draft("bob@south", subject, "x")
+    };
+    // Keys held first, so the next message seals at once.
+    a.send(&message("warm")).unwrap();
+    settle(&mut a);
+    for f in faults {
+        node.inject(Op::Submit, *f);
+    }
+    let id = a.send(&message("probe")).unwrap();
+    for _ in 0..12 {
+        let _ = a.sync_now();
+        clock.advance_ms(3_600_000);
+    }
+    let sent = a.message(id).unwrap();
+    let detail = format!("{:?} {:?}", sent.outbox, sent.recipients);
+    let copies = |who: &str| {
+        let device = Device::new(who, &clock);
+        let mut c = device.open(&node);
+        settle(&mut c);
+        c.list(Folder::Inbox)
+            .unwrap()
+            .iter()
+            .filter(|m| m.subject == "probe")
+            .count()
+    };
+    (
+        copies("bob@south"),
+        copies("carol@east"),
+        copies("dave@west"),
+        detail,
+    )
+}
+
+/// From the Tester's probes: status 9 mixed with lost replies, "already
+/// held" (12), busy and other refusals. Each recipient gets the message
+/// once (bob none when the server refuses his copy for good).
+#[test]
+fn stale_keys_in_any_fault_mix_deliver_each_recipient_once() {
+    use Fault::*;
+    let cases: Vec<(&str, Vec<Fault>)> = vec![
+        ("9 on visible", vec![StaleKeys]),
+        ("9 on first bcc", vec![Pass, StaleKeys]),
+        ("9 on last bcc", vec![Pass, Pass, StaleKeys]),
+        ("9 twice", vec![StaleKeys, StaleKeys]),
+        ("9 then lost reply", vec![StaleKeys, LoseReply]),
+        (
+            "lost reply, resend ok, 9 on a bcc",
+            vec![LoseReply, Pass, StaleKeys],
+        ),
+        (
+            "bcc lost reply, then 9 on the next bcc",
+            vec![Pass, LoseReply, Pass, StaleKeys],
+        ),
+        (
+            "bcc lost reply, resend answered 12, 9 on the next bcc",
+            vec![Pass, LoseReply, Refuse { code: 12 }, StaleKeys],
+        ),
+        (
+            "bcc lost reply, resend answered 15, 9 on the next bcc",
+            vec![Pass, LoseReply, Refuse { code: 15 }, StaleKeys],
+        ),
+        ("busy then 9", vec![Busy { retry_after_ms: 10 }, StaleKeys]),
+        ("15 then 9", vec![Refuse { code: 15 }, StaleKeys]),
+        (
+            "22 on visible, then 9 on a bcc",
+            vec![Refuse { code: 22 }, StaleKeys],
+        ),
+    ];
+    let mut off = Vec::new();
+    for (name, faults) in cases {
+        let (b, c, d, detail) = bcc_run(&faults);
+        let want_bob = usize::from(!name.starts_with("22"));
+        if (b, c, d) != (want_bob, 1, 1) {
+            off.push(format!("{name}: bob {b}, carol {c}, dave {d} ({detail})"));
+        }
+    }
+    assert!(off.is_empty(), "{off:#?}");
+}
