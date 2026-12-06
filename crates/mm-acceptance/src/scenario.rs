@@ -1,6 +1,7 @@
 //! The acceptance run of design §19.3, phase by phase, scoring each check.
 //!
-//! Phases: genesis, mail under faults, heal and verify, joiner, rogues. A
+//! Phases: genesis, mail under faults, heal and verify, the cheating cases,
+//! joiner, rogues. A
 //! phase runs only if the parts its checks need are built; a check whose
 //! parts are missing stays "not built", and one whose prerequisite check
 //! failed fails too, without running.
@@ -114,6 +115,7 @@ pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
     let mut run = Run::new(system.clone(), cfg.clone(), board);
     run.genesis().await;
     run.mail().await;
+    run.cheats().await;
     run.joiner().await;
     run.rogues().await;
     run.mesh.shutdown().await;
@@ -160,6 +162,47 @@ impl ExpMsg {
     fn involves_node(&self, node: &str, homes: &BTreeMap<String, String>) -> bool {
         self.rcpts.iter().any(|r| r.home == node)
             || homes.get(&self.sender_addr).is_some_and(|h| h == node)
+    }
+}
+
+/// A cheating case of §19.3 step 7, run on its own after the mail phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cheat {
+    /// A sender escrows a junk K2.
+    JunkK2,
+    /// A home node releases a wrong K2.
+    WrongRelease,
+    /// A device sends a false code-5 rejection.
+    FalseRejection,
+}
+
+impl Cheat {
+    const ALL: [Self; 3] = [Self::JunkK2, Self::WrongRelease, Self::FalseRejection];
+
+    fn check(self) -> CheckId {
+        match self {
+            Self::JunkK2 => CheckId::JunkK2Refused,
+            Self::WrongRelease => CheckId::WrongReleaseBlamed,
+            Self::FalseRejection => CheckId::FalseRejectionRefuted,
+        }
+    }
+
+    /// (label, sender device, recipient user). Each crosses nodes; the
+    /// wrong release is N1's, for its user a2.
+    fn mail(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::JunkK2 => ("junk K2", "A2", "c2"),
+            Self::WrongRelease => ("wrong release", "C1", "a2"),
+            Self::FalseRejection => ("false rejection", "A2", "c1"),
+        }
+    }
+
+    /// The status-3 reason code the recipient device sends.
+    fn code(self) -> u8 {
+        match self {
+            Self::JunkK2 | Self::FalseRejection => 5,
+            Self::WrongRelease => 4,
+        }
     }
 }
 
@@ -953,6 +996,7 @@ impl Run {
                 attachments,
                 want_read_receipt: true,
                 junk_wrap_for: junk.map(addr),
+                junk_k2_for: None,
             };
             let rcpts: Vec<(String, bool)> = to
                 .iter()
@@ -1043,8 +1087,15 @@ impl Run {
             for r in m.normal_rcpts() {
                 match self.verdict(m, r).await {
                     Ok(v) => {
-                        if !(v.valid && v.delivered && v.could_open && v.displayed) {
+                        let clean =
+                            v.valid && v.delivered && v.could_open && v.displayed && !v.rejected;
+                        if !clean {
                             p.push(format!("{}, for {}: verdict {v:?}", m.label, r.user));
+                        } else if !v.read_time_attested {
+                            p.push(format!(
+                                "{}, for {}: read time only the device's claim, not attested",
+                                m.label, r.user
+                            ));
                         }
                     }
                     Err(e) => p.push(format!("{}, for {}: {e}", m.label, r.user)),
@@ -1061,13 +1112,11 @@ impl Run {
             for r in m.rcpts.iter().filter(|r| r.junk) {
                 seen = true;
                 match self.verdict(m, r).await {
-                    Ok(v) if v.could_open => {
-                        p.push(format!("verifier says {} could open the junk wrap", r.user));
+                    Ok(v) => {
+                        if let Err(e) = check_standing_rejection(&v, Party::Sender) {
+                            p.push(format!("junk wrap for {}: {e}", r.user));
+                        }
                     }
-                    Ok(v) if !v.valid || !v.rejected => {
-                        p.push(format!("verifier shows no valid, stamped rejection: {v:?}"));
-                    }
-                    Ok(_) => {}
                     Err(e) => p.push(format!("junk wrap evidence: {e}")),
                 }
             }
@@ -1092,6 +1141,119 @@ impl Run {
         evidence
             .verify(&bundle)
             .map_err(|e| format!("verifier error: {e}"))
+    }
+
+    // ---- phase 4: the cheating cases of §19.3 step 7 -------------------------
+
+    async fn cheats(&mut self) {
+        for cheat in Cheat::ALL {
+            let check = cheat.check();
+            if self.ready(check) {
+                let r = self.cheat(cheat).await;
+                self.board.set(check, outcome(r));
+            }
+        }
+    }
+
+    /// One cheating case on the healed mesh: send one message, cheat as the
+    /// case says, wait for the stamped rejection to reach the sender, then
+    /// ask the verifier.
+    async fn cheat(&mut self, cheat: Cheat) -> Result<(), String> {
+        let client = self.sys.client.clone().ok_or("no client")?;
+        let (label, sender, to) = cheat.mail();
+        let r = self.rcpt(to, false);
+        self.ensure_client(sender)?;
+        for d in &r.devices {
+            self.ensure_client(d)?;
+        }
+        if cheat == Cheat::WrongRelease {
+            let node = self.sys.node.clone().ok_or("no node")?;
+            let spec = lock(self.nodes.get(&r.home).ok_or("unknown node")?).clone();
+            node.arm_wrong_release(&spec, &r.addr)
+                .map_err(|e| format!("arming {}'s wrong release: {e}", r.home))?;
+        }
+        let draft = Draft {
+            to: vec![r.addr.clone()],
+            subject: label.to_string(),
+            body: format!("{label}\nmm-accept-cheat-{:016x}\n", self.rng.next_u64()).into_bytes(),
+            want_read_receipt: true,
+            junk_k2_for: (cheat == Cheat::JunkK2).then(|| r.addr.clone()),
+            ..Draft::default()
+        };
+        let spec = self.clients[sender].clone();
+        let send_deadline = Instant::now() + self.bound(Duration::from_secs(60));
+        let id = loop {
+            match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
+                Ok(Ok(id)) => break id,
+                _ if Instant::now() < send_deadline => sleep(POLL).await,
+                Ok(Err(e)) => return Err(format!("sending {label}: {e}")),
+                Err(_) => return Err(format!("sending {label} timed out")),
+            }
+        };
+        let m = ExpMsg {
+            label: label.to_string(),
+            id,
+            sender_device: sender.to_string(),
+            sender_addr: spec.address.clone(),
+            markers: markers_of(&draft),
+            draft,
+            rcpts: vec![r.clone()],
+        };
+        let bound = self.bound(heal_bound(std::slice::from_ref(&m)));
+        let deadline = Instant::now() + bound;
+        if cheat == Cheat::FalseRejection {
+            // The device lies only about a message it holds and could open.
+            let dev = &r.devices[0];
+            loop {
+                let shown = self
+                    .inspect_client(dev)
+                    .await
+                    .is_ok_and(|v| v.inbox.iter().any(|x| x.msg == m.id));
+                if shown {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "{label}: the good message never showed on {dev} within {}s",
+                        bound.as_secs()
+                    ));
+                }
+                sleep(POLL).await;
+            }
+            let lied = timeout(
+                INSPECT_TIMEOUT,
+                client.send_false_rejection(&self.clients[dev], &m.id),
+            )
+            .await;
+            match lied {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("{dev} could not send the false rejection: {e}")),
+                Err(_) => return Err(format!("{dev} timed out sending the false rejection")),
+            }
+        }
+        let code = cheat.code();
+        let receipt = loop {
+            let got = match self.inspect_client(sender).await {
+                Ok(v) => {
+                    let one = BTreeMap::from([(sender.to_string(), v)]);
+                    let rs = sent_receipts(&one, &m).unwrap_or_default();
+                    check_rejection_receipt(rs, &r.addr, code)
+                }
+                Err(e) => Err(e),
+            };
+            if got.is_ok() || Instant::now() >= deadline {
+                break got;
+            }
+            sleep(POLL).await;
+        };
+        receipt.map_err(|e| format!("{label}: {e} from {} within {}s", r.user, bound.as_secs()))?;
+        let v = self.verdict(&m, &r).await?;
+        match cheat {
+            Cheat::JunkK2 => check_standing_rejection(&v, Party::Sender),
+            Cheat::WrongRelease => check_standing_rejection(&v, Party::HomeNode),
+            Cheat::FalseRejection => check_refuted_rejection(&v),
+        }
+        .map_err(|e| format!("{label}: {e}"))
     }
 
     // ---- phase 5: the joiner ----------------------------------------------
@@ -1711,11 +1873,8 @@ fn check_junk_receipt(
         for r in m.rcpts.iter().filter(|r| r.junk) {
             seen = true;
             let rs = sent_receipts(clients, m).unwrap_or_default();
-            let ok = has_receipt(rs, ReceiptKind::ReadReceipt, Some(&r.addr), None, |x| {
-                x.stamped && x.status == Some(3)
-            });
-            if !ok {
-                p.push(format!("no stamped status-3 receipt from {}", r.user));
+            if let Err(e) = check_rejection_receipt(rs, &r.addr, 2) {
+                p.push(format!("junk wrap: {e} from {}", r.user));
             }
         }
     }
@@ -1723,6 +1882,63 @@ fn check_junk_receipt(
         p.push("no junk-wrap message was sent");
     }
     p.result()
+}
+
+/// A verified, linked, stamped status-3 ReadReceipt for `addr` with reason
+/// `code` is in the sender's receipts.
+fn check_rejection_receipt(rs: &[Receipt], addr: &str, code: u8) -> Result<(), String> {
+    let stamped_3 = |x: &Receipt| x.stamped && x.status == Some(3);
+    if has_receipt(rs, ReceiptKind::ReadReceipt, Some(addr), None, |x| {
+        stamped_3(x) && x.code == Some(code)
+    }) {
+        return Ok(());
+    }
+    let codes: Vec<String> = rs
+        .iter()
+        .filter(|x| {
+            x.kind == ReceiptKind::ReadReceipt
+                && x.recipient.as_deref() == Some(addr)
+                && stamped_3(x)
+        })
+        .map(|x| x.code.map_or("none".to_string(), |c| c.to_string()))
+        .collect();
+    if codes.is_empty() {
+        Err("no stamped status-3 receipt".into())
+    } else {
+        Err(format!(
+            "stamped status-3 receipt with code {}, not {code} (or not verified and linked)",
+            codes.join(", ")
+        ))
+    }
+}
+
+/// The verifier shows a valid bundle whose rejection stands and points to
+/// `party`, and refuses to say the device could open the message.
+fn check_standing_rejection(v: &Verdict, party: Party) -> Result<(), String> {
+    if v.could_open {
+        return Err(format!("verifier says the device could open it: {v:?}"));
+    }
+    if !(v.valid && v.rejected) {
+        return Err(format!("verifier shows no valid, stamped rejection: {v:?}"));
+    }
+    if v.refuted || v.blames != Some(party) {
+        return Err(format!(
+            "the rejection should stand and point to the {party:?}: {v:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The verifier shows the rejection as refuted, and the message as one the
+/// device could open.
+fn check_refuted_rejection(v: &Verdict) -> Result<(), String> {
+    if !(v.valid && v.rejected) {
+        return Err(format!("verifier shows no valid, stamped rejection: {v:?}"));
+    }
+    if !(v.refuted && v.could_open && v.blames.is_none()) {
+        return Err(format!("the rejection should show as refuted: {v:?}"));
+    }
+    Ok(())
 }
 
 fn check_converged(nodes: &BTreeMap<String, NodeView>) -> Result<(), String> {

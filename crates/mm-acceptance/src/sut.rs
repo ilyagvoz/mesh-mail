@@ -57,10 +57,18 @@ pub enum Part {
     CrashPoint,
     /// Feature: a client honours [`Draft::junk_wrap_for`] (design §19.3 step 7).
     JunkWrap,
+    /// Feature: a client honours [`Draft::junk_k2_for`] (design §19.3 step 7).
+    JunkK2,
+    /// Feature: a node implements [`NodeImpl::arm_wrong_release`] (design
+    /// §19.3 step 7).
+    WrongRelease,
+    /// Feature: a client implements [`ClientImpl::send_false_rejection`]
+    /// (design §19.3 step 7).
+    FalseRejection,
 }
 
 impl Part {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::Admin,
         Self::Node,
         Self::Client,
@@ -71,6 +79,9 @@ impl Part {
         Self::DiskFull,
         Self::CrashPoint,
         Self::JunkWrap,
+        Self::JunkK2,
+        Self::WrongRelease,
+        Self::FalseRejection,
     ];
 
     pub fn key(self) -> &'static str {
@@ -85,6 +96,9 @@ impl Part {
             Self::DiskFull => "disk_full",
             Self::CrashPoint => "crash_point",
             Self::JunkWrap => "junk_wrap",
+            Self::JunkK2 => "junk_k2",
+            Self::WrongRelease => "wrong_release",
+            Self::FalseRejection => "false_rejection",
         }
     }
 
@@ -92,7 +106,14 @@ impl Part {
     pub fn is_feature(self) -> bool {
         matches!(
             self,
-            Self::Beacons | Self::ClockSkew | Self::DiskFull | Self::CrashPoint | Self::JunkWrap
+            Self::Beacons
+                | Self::ClockSkew
+                | Self::DiskFull
+                | Self::CrashPoint
+                | Self::JunkWrap
+                | Self::JunkK2
+                | Self::WrongRelease
+                | Self::FalseRejection
         )
     }
 }
@@ -321,6 +342,15 @@ pub trait NodeImpl: Send + Sync {
         let _ = (spec, full);
         Err("disk-full control not built".into())
     }
+
+    /// Test hook ([`Part::WrongRelease`]): the next K2 this node releases
+    /// for `mailbox` (a mail address) is a wrong one, as a cheating home node
+    /// would hand over (design §19.3 step 7). The recipient device must
+    /// reject the message with code 4.
+    fn arm_wrong_release(&self, spec: &NodeSpec, mailbox: &str) -> Result<(), Error> {
+        let _ = (spec, mailbox);
+        Err("wrong-release hook not built".into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -367,8 +397,13 @@ pub struct Draft {
     pub attachments: Vec<(String, Vec<u8>)>,
     pub want_read_receipt: bool,
     /// Test hook ([`Part::JunkWrap`]): seal a junk wrap for this recipient
-    /// address, as a cheating sender would.
+    /// address, as a cheating sender would. The device must reject it with
+    /// code 2.
     pub junk_wrap_for: Option<String>,
+    /// Test hook ([`Part::JunkK2`]): for this recipient address, wrap K1 and
+    /// `kw` correctly but escrow a junk K2, as a cheating sender would. The
+    /// device must reject it with code 5.
+    pub junk_k2_for: Option<String>,
 }
 
 /// A message as a recipient device holds it.
@@ -425,6 +460,10 @@ pub struct Receipt {
     /// ReadReceipt status (1 displayed, 2 certified open, 3 rejected, 4
     /// declined).
     pub status: Option<u8>,
+    /// The reason code of a status-3 ReadReceipt (design §11.5: 2 the wrap
+    /// does not open, 4 the granted K2 does not match `h2`, 5 `kw` does not
+    /// open, ...).
+    pub code: Option<u8>,
 }
 
 /// A message as its sender's device holds it.
@@ -465,10 +504,36 @@ pub trait ClientImpl: Send + Sync {
         msg: &MsgId,
         recipient: &str,
     ) -> BoxFut<'_, Result<Vec<u8>, Error>>;
+
+    /// Test hook ([`Part::FalseRejection`]): send a stamped status-3
+    /// ReadReceipt with code 5 for a message this device received and could
+    /// open, as a lying device would (design §19.3 step 7). The run calls it
+    /// once the message shows in the device's inbox.
+    fn send_false_rejection(
+        &self,
+        spec: &ClientSpec,
+        msg: &MsgId,
+    ) -> BoxFut<'_, Result<(), Error>> {
+        let _ = (spec, msg);
+        Box::pin(std::future::ready(Err::<(), Error>(
+            "false-rejection hook not built".into(),
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Evidence
+
+/// Whom a standing rejection points to (design §11.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Party {
+    /// The sender: a junk wrap, a junk escrowed key, a failed re-seal.
+    Sender,
+    /// The recipient's home node: the grant check failed.
+    HomeNode,
+    /// A dispute between the recipient and its home node.
+    Dispute,
+}
 
 /// What the evidence verifier concluded about one message and recipient.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -477,12 +542,22 @@ pub struct Verdict {
     pub valid: bool,
     /// Accept, Delivery and Release receipts prove delivery.
     pub delivered: bool,
-    /// The wrap re-check matched: the recipient's device could open it.
+    /// The recipient's device could open it: the re-seal check, the grant
+    /// check and the content checks all pass (design §11.7).
     pub could_open: bool,
-    /// A stamped ReadReceipt proves display.
+    /// A stamped status-1 ReadReceipt proves display.
     pub displayed: bool,
-    /// A stamped status-3 rejection is present (and not refuted).
+    /// The read time is attested: the bundle disclosed the capsule's key and
+    /// nonce (evidence key 8) and the capsule holds exactly the signed
+    /// receipt. False when the read time is only the device's claim.
+    pub read_time_attested: bool,
+    /// A well-formed, stamped status-3 rejection is present, refuted or not.
     pub rejected: bool,
+    /// The rejection is shown as refuted: the checks its code names pass.
+    pub refuted: bool,
+    /// Whom a standing rejection points to; `None` when there is no
+    /// rejection or it is refuted.
+    pub blames: Option<Party>,
 }
 
 pub trait EvidenceVerifier: Send + Sync {

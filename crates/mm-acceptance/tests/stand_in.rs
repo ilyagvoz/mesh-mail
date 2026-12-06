@@ -26,6 +26,15 @@ struct Flaws {
     leak_attachments: bool,
     rogue_gets_data: bool,
     forged_signature: bool,
+    /// Devices give every rejection reason code 3.
+    wrong_reason_codes: bool,
+    /// The verifier swaps sender and home node when it blames.
+    verifier_blames_wrong: bool,
+    /// The verifier believes a false rejection.
+    verifier_trusts_false_rejection: bool,
+    /// The sender keeps no capsule keys, so read times stay the device's
+    /// claim.
+    read_time_unattested: bool,
 }
 
 #[derive(Default)]
@@ -68,6 +77,12 @@ struct World {
     drafts: BTreeMap<MsgId, (String, Draft)>,
     next_id: u64,
     rogues: BTreeMap<String, RogueReport>,
+    /// (home node, mailbox) whose next release is a wrong K2.
+    wrong_release_armed: BTreeSet<(String, String)>,
+    /// (message, mailbox) that got a wrong K2.
+    wrong_released: BTreeSet<(MsgId, String)>,
+    /// (message, mailbox) a device falsely rejected.
+    false_rejected: BTreeSet<(MsgId, String)>,
 }
 
 impl World {
@@ -115,7 +130,17 @@ fn receipt(kind: ReceiptKind, rcpt: Option<&str>, device: Option<&str>) -> Recei
         linked: true,
         stamped: false,
         status: None,
+        code: None,
     }
+}
+
+/// A stamped status-3 ReadReceipt with reason `code`.
+fn rejection(rcpt: &str, device: &str, code: u8, flaws: Flaws) -> Receipt {
+    let mut r = receipt(ReceiptKind::ReadReceipt, Some(rcpt), Some(device));
+    r.stamped = true;
+    r.status = Some(3);
+    r.code = Some(if flaws.wrong_reason_codes { 3 } else { code });
+    r
 }
 
 #[derive(Clone, Default)]
@@ -210,6 +235,9 @@ impl StandIn {
                     w.nodes.get_mut(&home).unwrap().busy += 1;
                     continue;
                 }
+                if w.wrong_release_armed.remove(&(home.clone(), addr.clone())) {
+                    w.wrong_released.insert((msg.clone(), addr.clone()));
+                }
                 let h = w.nodes.get_mut(&home).unwrap();
                 let times = if flaws.file_twice { 2 } else { 1 };
                 for _ in 0..times {
@@ -303,11 +331,22 @@ impl StandIn {
                 .unwrap()
                 .address
                 .clone();
-            if draft.junk_wrap_for.as_deref() == Some(spec.address.as_str()) {
-                let mut r = receipt(ReceiptKind::ReadReceipt, Some(&spec.address), Some(device));
-                r.stamped = true;
-                r.status = Some(3);
-                w.receipt_to_sender(&msg, r);
+            let flaws = w.flaws;
+            let me = spec.address.as_str();
+            if draft.junk_wrap_for.as_deref() == Some(me) {
+                // K1 does not open: rejected before delivery.
+                w.receipt_to_sender(&msg, rejection(me, device, 2, flaws));
+                continue;
+            }
+            let junk_k2 = draft.junk_k2_for.as_deref() == Some(me);
+            let wrong_k2 = w.wrong_released.contains(&(msg.clone(), me.to_string()));
+            if junk_k2 || wrong_k2 {
+                // Delivered and released, but the key does not work.
+                for kind in [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt] {
+                    w.receipt_to_sender(&msg, receipt(kind, Some(me), Some(device)));
+                }
+                let code = if wrong_k2 { 4 } else { 5 };
+                w.receipt_to_sender(&msg, rejection(me, device, code, flaws));
                 continue;
             }
             let forged = w.flaws.forged_signature;
@@ -414,6 +453,13 @@ impl NodeImpl for StandIn {
             .disk_full = full;
         Ok(())
     }
+
+    fn arm_wrong_release(&self, spec: &NodeSpec, mailbox: &str) -> Result<(), Error> {
+        self.w()
+            .wrong_release_armed
+            .insert((spec.name.clone(), mailbox.to_string()));
+        Ok(())
+    }
 }
 
 impl ClientImpl for StandIn {
@@ -467,6 +513,24 @@ impl ClientImpl for StandIn {
         })
     }
 
+    fn send_false_rejection(
+        &self,
+        spec: &ClientSpec,
+        msg: &MsgId,
+    ) -> BoxFut<'_, Result<(), Error>> {
+        let (device, addr, msg) = (spec.name.clone(), spec.address.clone(), msg.clone());
+        Box::pin(async move {
+            let mut w = self.w();
+            if !w.clients[&device].inbox.iter().any(|r| r.msg == msg) {
+                return Err("no such message".into());
+            }
+            let r = rejection(&addr, &device, 5, w.flaws);
+            w.false_rejected.insert((msg.clone(), addr));
+            w.receipt_to_sender(&msg, r);
+            Ok(())
+        })
+    }
+
     fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>> {
         let device = spec.name.clone();
         Box::pin(async move {
@@ -507,29 +571,77 @@ impl ClientImpl for StandIn {
                         && (status.is_none() || r.status == status)
                 })
             };
-            let junk = w.drafts[&msg].1.junk_wrap_for.as_deref() == Some(recipient.as_str());
+            // The stand-in's verdict, worked out here and carried in the
+            // bundle: which cheat, if any, this message and recipient saw.
+            let flaws = w.flaws;
+            let draft = &w.drafts[&msg].1;
+            let key = (msg.clone(), recipient.clone());
+            let sender_cheated = draft.junk_wrap_for.as_deref() == Some(recipient.as_str())
+                || draft.junk_k2_for.as_deref() == Some(recipient.as_str());
+            let node_cheated = w.wrong_released.contains(&key);
+            let device_lied = w.false_rejected.contains(&key);
+            let displayed = has(ReceiptKind::ReadReceipt, Some(1));
+            let rejected = has(ReceiptKind::ReadReceipt, Some(3));
+            let mut could_open = !sender_cheated && !node_cheated;
+            let mut refuted = rejected && could_open;
+            let mut blames = match (sender_cheated, node_cheated) {
+                (true, _) => 1,
+                (_, true) => 2,
+                _ => 0,
+            };
+            if flaws.verifier_blames_wrong && blames != 0 {
+                blames = 3 - blames;
+            }
+            if device_lied && flaws.verifier_trusts_false_rejection {
+                (could_open, refuted, blames) = (false, false, 1);
+            }
             let flags = [
-                has(ReceiptKind::AcceptReceipt, None) && has(ReceiptKind::DeliveryReceipt, None),
-                !junk,
-                has(ReceiptKind::ReadReceipt, Some(1)),
-                has(ReceiptKind::ReadReceipt, Some(3)),
+                1,
+                u8::from(
+                    has(ReceiptKind::AcceptReceipt, None)
+                        && has(ReceiptKind::DeliveryReceipt, None),
+                ),
+                u8::from(could_open),
+                u8::from(displayed),
+                u8::from(displayed && !flaws.read_time_unattested),
+                u8::from(rejected),
+                u8::from(refuted),
+                if rejected { blames } else { 0 },
             ];
-            Ok(flags.iter().map(|b| u8::from(*b)).collect())
+            Ok(flags.to_vec())
         })
     }
 }
 
 impl EvidenceVerifier for StandIn {
     fn verify(&self, bundle: &[u8]) -> Result<Verdict, Error> {
-        let [delivered, could_open, displayed, rejected] = bundle else {
+        let [
+            valid,
+            delivered,
+            could_open,
+            displayed,
+            attested,
+            rejected,
+            refuted,
+            blames,
+        ] = bundle
+        else {
             return Err("bad bundle".into());
         };
         Ok(Verdict {
-            valid: true,
+            valid: *valid == 1,
             delivered: *delivered == 1,
             could_open: *could_open == 1,
             displayed: *displayed == 1,
+            read_time_attested: *attested == 1,
             rejected: *rejected == 1,
+            refuted: *refuted == 1,
+            blames: match blames {
+                1 => Some(Party::Sender),
+                2 => Some(Party::HomeNode),
+                3 => Some(Party::Dispute),
+                _ => None,
+            },
         })
     }
 }
@@ -605,7 +717,7 @@ async fn nothing_built_scores_all_not_built() {
     assert_eq!(
         board.line(),
         format!(
-            "acceptance: 0 of 19 pass, 0 fail, 19 not built (mode smoke, seed {})",
+            "acceptance: 0 of 22 pass, 0 fail, 22 not built (mode smoke, seed {})",
             board.seed
         )
     );
@@ -647,7 +759,7 @@ async fn a_failed_genesis_blocks_everything_after_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_flaw_fails_its_own_checks() {
     let parts = Part::ALL;
-    let cases: [(&str, Flaws, &[CheckId]); 6] = [
+    let cases: [(&str, Flaws, &[CheckId]); 10] = [
         (
             "twice",
             Flaws {
@@ -711,6 +823,47 @@ async fn each_flaw_fails_its_own_checks() {
                 CheckId::RogueStolenKit,
                 CheckId::RogueStolenKitAndKey,
             ],
+        ),
+        (
+            "wrong-codes",
+            Flaws {
+                wrong_reason_codes: true,
+                ..Flaws::default()
+            },
+            &[
+                CheckId::JunkWrapRefused,
+                CheckId::JunkK2Refused,
+                CheckId::WrongReleaseBlamed,
+                CheckId::FalseRejectionRefuted,
+            ],
+        ),
+        (
+            "blames-wrong",
+            Flaws {
+                verifier_blames_wrong: true,
+                ..Flaws::default()
+            },
+            &[
+                CheckId::JunkWrapRefused,
+                CheckId::JunkK2Refused,
+                CheckId::WrongReleaseBlamed,
+            ],
+        ),
+        (
+            "trusts-liar",
+            Flaws {
+                verifier_trusts_false_rejection: true,
+                ..Flaws::default()
+            },
+            &[CheckId::FalseRejectionRefuted],
+        ),
+        (
+            "read-time-claimed",
+            Flaws {
+                read_time_unattested: true,
+                ..Flaws::default()
+            },
+            &[CheckId::EvidenceVerifies],
         ),
     ];
     let mut tasks = tokio::task::JoinSet::new();

@@ -28,6 +28,9 @@ pub enum CheckId {
     ClockSkew,
     DiskFull,
     JunkWrapRefused,
+    JunkK2Refused,
+    WrongReleaseBlamed,
+    FalseRejectionRefuted,
     JoinerJoins,
     JoinerMail,
     RogueNoCert,
@@ -37,7 +40,7 @@ pub enum CheckId {
 }
 
 impl CheckId {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 22] = [
         Self::Genesis,
         Self::MailDelivered,
         Self::EndToEndEncrypted,
@@ -51,6 +54,9 @@ impl CheckId {
         Self::ClockSkew,
         Self::DiskFull,
         Self::JunkWrapRefused,
+        Self::JunkK2Refused,
+        Self::WrongReleaseBlamed,
+        Self::FalseRejectionRefuted,
         Self::JoinerJoins,
         Self::JoinerMail,
         Self::RogueNoCert,
@@ -75,6 +81,9 @@ impl CheckId {
             Self::ClockSkew => "clock_skew",
             Self::DiskFull => "disk_full",
             Self::JunkWrapRefused => "junk_wrap_refused",
+            Self::JunkK2Refused => "junk_k2_refused",
+            Self::WrongReleaseBlamed => "wrong_release_blamed_on_node",
+            Self::FalseRejectionRefuted => "false_rejection_refuted",
             Self::JoinerJoins => "joiner_joins",
             Self::JoinerMail => "joiner_mail",
             Self::RogueNoCert => "rogue_a_no_cert",
@@ -120,8 +129,9 @@ impl CheckId {
                  ReadReceipt with its node's Stamp, in the sender's client."
             }
             Self::EvidenceVerifies => {
-                "The evidence verifier, wrap re-check included, passes on an exported \
-                 bundle for every message and recipient."
+                "The evidence verifier, re-seal and grant checks included, passes on an \
+                 exported bundle for every message and recipient, and reports the read \
+                 time of every displayed message as attested (capsule keys included)."
             }
             Self::Converged => {
                 "After healing, origin copies are deleted and every node's mesh-state \
@@ -137,8 +147,24 @@ impl CheckId {
             }
             Self::DiskFull => "A node whose disk fills answers busy and loses nothing.",
             Self::JunkWrapRefused => {
-                "A sender's junk wrap draws a stamped status-3 receipt from the \
-                 recipient device, and the verifier refuses to say it could be opened."
+                "A sender's junk wrap draws a stamped status-3 receipt with code 2 from \
+                 the recipient device; the verifier refuses to say it could be opened, \
+                 and the rejection stands and points to the sender."
+            }
+            Self::JunkK2Refused => {
+                "A sender that wraps K1 and kw correctly but escrows a junk K2 draws a \
+                 stamped status-3 receipt with code 5; the verifier refuses to say it \
+                 could be opened, and the rejection stands and points to the sender."
+            }
+            Self::WrongReleaseBlamed => {
+                "A home node that releases a wrong K2 draws a stamped status-3 receipt \
+                 with code 4 from its user's device; the verifier refuses to say it \
+                 could be opened, and the rejection stands and points to the node."
+            }
+            Self::FalseRejectionRefuted => {
+                "A device that sends a stamped code-5 rejection for a good message is \
+                 shown as refuted: the verifier says it could be opened and blames no \
+                 one else."
             }
             Self::JoinerJoins => {
                 "N4, with a valid admission and only stale kit addresses, finds N2 by \
@@ -184,6 +210,9 @@ impl CheckId {
             Self::ClockSkew => &[Admin, Node, Client, ClockSkew],
             Self::DiskFull => &[Admin, Node, Client, DiskFull],
             Self::JunkWrapRefused => &[Admin, Node, Client, Evidence, JunkWrap],
+            Self::JunkK2Refused => &[Admin, Node, Client, Evidence, JunkK2],
+            Self::WrongReleaseBlamed => &[Admin, Node, Client, Evidence, WrongRelease],
+            Self::FalseRejectionRefuted => &[Admin, Node, Client, Evidence, FalseRejection],
             Self::JoinerJoins => &[Admin, Node, Beacons],
             Self::JoinerMail => &[Admin, Node, Client, Beacons],
             Self::RogueNoCert
@@ -413,10 +442,10 @@ mod tests {
     #[test]
     fn a_new_board_is_all_not_built() {
         let b = Scoreboard::new(7, "ci");
-        assert_eq!(b.not_built(), 19);
+        assert_eq!(b.not_built(), 22);
         assert_eq!(
             b.line(),
-            "acceptance: 0 of 19 pass, 0 fail, 19 not built (mode ci, seed 7)"
+            "acceptance: 0 of 22 pass, 0 fail, 22 not built (mode ci, seed 7)"
         );
     }
 
@@ -428,10 +457,10 @@ mod tests {
             CheckId::MailDelivered,
             Outcome::Fail("2 of 30 \"lost\"\nline".into()),
         );
-        assert_eq!((b.passed(), b.failed(), b.not_built()), (1, 1, 17));
+        assert_eq!((b.passed(), b.failed(), b.not_built()), (1, 1, 20));
         let j = b.to_json();
         assert!(j.starts_with("{\"version\":1,\"seed\":1,\"mode\":\"ci\""));
-        assert!(j.contains("\"pass\":1,\"fail\":1,\"not_built\":17,\"total\":19"));
+        assert!(j.contains("\"pass\":1,\"fail\":1,\"not_built\":20,\"total\":22"));
         assert!(j.contains(r#""key":"genesis","status":"pass""#));
         assert!(j.contains(r#""detail":"2 of 30 \"lost\"\nline""#));
         assert!(j.contains(r#""missing":["admin","node","client"]"#));

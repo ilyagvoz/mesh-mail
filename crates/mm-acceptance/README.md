@@ -6,7 +6,7 @@ one named check that reports **pass**, **fail** or **not built yet**, so every
 round can say how far the mesh has come in one line:
 
 ```text
-acceptance: 0 of 19 pass, 0 fail, 19 not built (mode ci, seed 19)
+acceptance: 0 of 22 pass, 0 fail, 22 not built (mode ci, seed 19)
 ```
 
 The same result goes to `target/acceptance/score.json` for later tasks to
@@ -40,12 +40,15 @@ fails does, with the board in the panic message.
 | `send_receipts` | Signed, linked Submit and SubmissionReceipt for every message | admin, node, client |
 | `delivery_receipts` | AcceptReceipt per recipient; DeliveryReceipt and ReleaseReceipt per recipient device (user a1 has two devices) | admin, node, client |
 | `read_receipts` | A stamped ReadReceipt per recipient once a device displays the message | admin, node, client |
-| `evidence_verifies` | The evidence verifier, wrap re-check included, passes for every message and recipient | + evidence |
+| `evidence_verifies` | The evidence verifier, re-seal and grant checks included, passes for every message and recipient, with no rejection, and reports every displayed message's read time as attested (capsule keys included) | + evidence |
 | `converged` | Origin copies deleted; every node's mesh-state fingerprint equal | admin, node, client |
 | `crash_safe` | N2 crashes between commit and receipt; nothing lost or duplicated | + crash_point |
 | `clock_skew` | N3, a day ahead, reports loose or unsynced time; its users' mail still flows | + clock_skew |
 | `disk_full` | N1's disk fills; it answers busy and loses nothing | + disk_full |
-| `junk_wrap_refused` | A junk wrap draws a stamped status-3 receipt; the verifier won't say it could be opened | + evidence, junk_wrap |
+| `junk_wrap_refused` | A junk wrap draws a stamped status-3 receipt with code 2; the verifier won't say it could be opened, and the rejection stands and points to the sender | + evidence, junk_wrap |
+| `junk_k2_refused` | A sender that wraps K1 and `kw` correctly but escrows a junk K2 draws a stamped code-5 rejection; not openable, stands, points to the sender | + evidence, junk_k2 |
+| `wrong_release_blamed_on_node` | A home node that releases a wrong K2 draws a stamped code-4 rejection; not openable, stands, points to the home node | + evidence, wrong_release |
+| `false_rejection_refuted` | A device's false code-5 rejection of a good message shows as refuted: openable, blaming no one else | + evidence, false_rejection |
 | `joiner_joins` | N4, with stale kit addresses, finds N2 by LAN beacon while the N1–N3 link is down, and becomes allied in N1, N2 and N3's views in time | admin, node, beacons |
 | `joiner_mail` | A user on N4 and a user on N1 exchange mail with every receipt | + client |
 | `rogue_a_no_cert` | Rogue with no NodeCert: every session closed with 0x10, zero application bytes, no beacon read, nothing stored, refusals logged | admin, node, beacons, rogue |
@@ -74,7 +77,12 @@ the rogues share a fast LAN segment with N2.
 3. Heal, then wait (bounded by T = bytes / slowest bandwidth + 50 × RTT)
    until every copy shows, display each once per recipient, and wait for
    every receipt; then score.
-4. Joiner, then the four rogues in turn.
+4. The cheating cases, one at a time on the healed mesh, each one message:
+   a2 to c2 with a junk K2 escrowed; c1 to a2 after N1 is armed to release
+   a wrong K2; a2 to c1, after which C1 sends a false code-5 rejection. Each
+   waits for the stamped rejection in the sender's client, then asks the
+   verifier.
+5. Joiner, then the four rogues in turn.
 
 ## Plugging a piece in
 
@@ -84,14 +92,17 @@ The run drives Mesh Mail only through the seams in `src/sut.rs`:
 | --- | --- | --- |
 | `admin` | `Admin::found(&Plan) -> Founding`: steward ceremony, Charter, operator certs, node certs, the joiner's endorsed kit, accounts and devices, rogue credentials, as opaque bytes | mm-crypto, node admin CLI |
 | `node` | `NodeImpl::run(ctx, NodeSpec)` and `inspect -> NodeView` (allied view, fingerprint, origin copies, filings, time state, refusals, busy count, first contact) | mm-node, mm-net, mm-sync |
-| `client` | `ClientImpl::run`, `send(Draft)`, `display`, `inspect -> ClientView` (inbox and sent mail with receipts), `export_evidence` | mm-client |
-| `evidence` | `EvidenceVerifier::verify(bundle) -> Verdict` | mm-client |
+| `client` | `ClientImpl::run`, `send(Draft)`, `display`, `inspect -> ClientView` (inbox and sent mail with receipts, each with its status-3 reason code in `Receipt::code`), `export_evidence` | mm-client |
+| `evidence` | `EvidenceVerifier::verify(bundle) -> Verdict`: valid, delivered, could open (re-seal, grant and content checks), displayed, read time attested, rejected, refuted, and whom a standing rejection points to (`Party`: sender, home node, dispute) | mm-client |
 | `rogue` | `RogueImpl::run(ctx, RogueSpec)` and `report` (sessions with close codes and application bytes, beacons seen and verified) | built on mm-net |
 | `beacons` | feature: nodes beacon and listen on `NodeSpec::lan`, and join in joiner mode | mm-discovery |
 | `clock_skew` | feature: nodes honour `NodeSpec::clock_offset_ms` and report `NodeView::time` | node |
 | `disk_full` | feature: `NodeImpl::set_disk_full` and `NodeView::busy_answers` | node |
 | `crash_point` | feature: honour `NodeSpec::crash_at` and report `NodeView::crash_point_reached` | node |
-| `junk_wrap` | feature: honour `Draft::junk_wrap_for` | client |
+| `junk_wrap` | feature: honour `Draft::junk_wrap_for` (a cheating sender's junk wrap) | client |
+| `junk_k2` | feature: honour `Draft::junk_k2_for` (a cheating sender's junk escrowed K2) | client |
+| `wrong_release` | feature: `NodeImpl::arm_wrong_release(spec, mailbox)`: the node's next K2 release for that mailbox is wrong | node |
+| `false_rejection` | feature: `ClientImpl::send_false_rejection(spec, msg)`: the device sends a stamped code-5 rejection for a message it opened | client |
 
 To plug one in: write an adapter in this crate that implements the trait by
 calling the real crate, add the crate to `[dependencies]`, and register it in
@@ -120,8 +131,10 @@ Rules for adapters, so the faults are real:
 
 `tests/stand_in.rs` runs the whole scenario, in a short `smoke` mode,
 against an in-memory stand-in that implements every seam and moves mail only
-while the harness's links are up. An honest stand-in scores 19 of 19; a
+while the harness's links are up. An honest stand-in scores 22 of 22; a
 stand-in that files twice, withholds read receipts, leaks plaintext to disk,
-forges a signature or lets a rogue in fails exactly the checks it should;
+forges a signature, lets a rogue in, sends wrong reason codes, has its
+verifier blame the wrong party or believe a lying device, or leaves read
+times unattested fails exactly the checks it should;
 one that never allies fails genesis and blocks the rest; and missing parts
 leave only their checks unbuilt.
