@@ -1,0 +1,291 @@
+//! What a device or verifier must know about the mesh to judge a signer,
+//! and the certificate checks built on it (design §6.6, §6.8, §11.4
+//! check 4, §12.7).
+//!
+//! The [`Directory`] trait is the seam for the admission task: the allied
+//! rule over Charters, NodeCerts, endorsements and FROST-signed root
+//! statements, revocations and the UserCert chain all sit behind it. This
+//! crate supplies only [`StaticDirectory`], an in-memory table for tests
+//! and tools.
+
+use std::collections::HashMap;
+
+use mm_core::ids::{Kid, MailboxId, MeshId, NodeId};
+use mm_core::object::{ObjectType, SignedObject};
+use mm_core::params::Limits;
+use mm_core::types::{DeviceCert, KeyBundle, Message, UserCert};
+
+use crate::error::CryptoError;
+use crate::kem::KemPublicKey;
+use crate::sig::{self, PublicKey, Verified};
+
+/// The milliseconds part of an HLC (48-bit ms ‖ 16-bit counter, §13.1).
+pub fn hlc_ms(hlc: u64) -> u64 {
+    hlc >> 16
+}
+
+/// Mesh knowledge needed to judge signers at a point in time.
+pub trait Directory {
+    /// The signing key of `node` if it was an allied node at `hlc` (§6.6).
+    fn allied_node_key(&self, node: &NodeId, hlc: u64) -> Option<PublicKey>;
+
+    /// Whether `uik` was the current UIK of `mailbox` at `hlc`, or the
+    /// previous one within its overlap (§12.7).
+    fn uik_current(&self, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool;
+
+    /// Whether `kid` (a device key, UIK or key bundle) was revoked with
+    /// effect before `hlc`, counting only revocations whose time is before
+    /// `hlc` (§6.8).
+    fn revoked_before(&self, kid: &Kid, hlc: u64) -> bool;
+
+    /// Tolerance for certificate validity windows, in ms; `None` when the
+    /// clock is unsynced and `not_after` is not enforced (§13.3).
+    fn cert_tolerance_ms(&self) -> Option<u64> {
+        Some(3_600_000)
+    }
+}
+
+/// An in-memory [`Directory`].
+#[derive(Clone, Debug, Default)]
+pub struct StaticDirectory {
+    nodes: HashMap<NodeId, (PublicKey, u64, u64)>,
+    uiks: HashMap<MailboxId, Vec<(Kid, u64, u64)>>,
+    revoked: HashMap<Kid, u64>,
+    tolerance: Option<u64>,
+}
+
+impl StaticDirectory {
+    pub fn new() -> Self {
+        Self {
+            tolerance: Some(3_600_000),
+            ..Self::default()
+        }
+    }
+
+    /// `key`'s node is allied for HLCs in `[from, until)`.
+    pub fn ally(&mut self, key: PublicKey, from: u64, until: u64) -> &mut Self {
+        self.nodes.insert(key.kid(), (key, from, until));
+        self
+    }
+
+    /// `uik` is current for `mailbox` for HLCs in `[from, until)`.
+    pub fn set_uik(&mut self, mailbox: MailboxId, uik: Kid, from: u64, until: u64) -> &mut Self {
+        self.uiks
+            .entry(mailbox)
+            .or_default()
+            .push((uik, from, until));
+        self
+    }
+
+    /// `kid` is revoked from `at` on.
+    pub fn revoke(&mut self, kid: Kid, at: u64) -> &mut Self {
+        self.revoked.insert(kid, at);
+        self
+    }
+
+    pub fn set_tolerance(&mut self, tolerance: Option<u64>) -> &mut Self {
+        self.tolerance = tolerance;
+        self
+    }
+}
+
+impl Directory for StaticDirectory {
+    fn allied_node_key(&self, node: &NodeId, hlc: u64) -> Option<PublicKey> {
+        self.nodes
+            .get(node)
+            .filter(|(_, from, until)| (*from..*until).contains(&hlc))
+            .map(|(key, _, _)| *key)
+    }
+
+    fn uik_current(&self, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
+        self.uiks.get(mailbox).is_some_and(|v| {
+            v.iter()
+                .any(|(k, from, until)| k == uik && (*from..*until).contains(&hlc))
+        })
+    }
+
+    fn revoked_before(&self, kid: &Kid, hlc: u64) -> bool {
+        self.revoked.get(kid).is_some_and(|at| *at < hlc)
+    }
+
+    fn cert_tolerance_ms(&self) -> Option<u64> {
+        self.tolerance
+    }
+}
+
+/// A UserCert whose home-node signature checked.
+#[derive(Clone, Debug)]
+pub struct UserIdentity {
+    pub cert: Verified<UserCert>,
+    pub uik: PublicKey,
+    /// The home node that signed the certificate.
+    pub home: NodeId,
+}
+
+impl UserIdentity {
+    pub fn mailbox(&self) -> MailboxId {
+        self.cert.body().mailbox
+    }
+
+    pub fn uik_kid(&self) -> Kid {
+        self.uik.kid()
+    }
+}
+
+/// Checks a UserCert: signed by a node that was allied at its `hlc`, with a
+/// valid UIK.
+pub fn verify_user_cert(
+    obj: &SignedObject,
+    mesh: &MeshId,
+    dir: &dyn Directory,
+    limits: &Limits,
+) -> Result<UserIdentity, CryptoError> {
+    let header = obj.header(limits)?;
+    let key = dir
+        .allied_node_key(&header.signer, header.hlc)
+        .ok_or(CryptoError::Invalid(
+            "UserCert signer is not an allied node",
+        ))?;
+    let cert = sig::verify::<UserCert>(obj, &key, mesh, limits)?;
+    let uik = PublicKey::from_bytes(&cert.body().uik_pk)?;
+    Ok(UserIdentity {
+        home: header.signer,
+        uik,
+        cert,
+    })
+}
+
+/// A DeviceCert whose UIK signature checked.
+#[derive(Clone, Debug)]
+pub struct DeviceIdentity {
+    pub cert: Verified<DeviceCert>,
+    pub key: PublicKey,
+    pub kem: KemPublicKey,
+}
+
+impl DeviceIdentity {
+    pub fn kid(&self) -> Kid {
+        self.key.kid()
+    }
+
+    pub fn mailbox(&self) -> MailboxId {
+        self.cert.body().mailbox
+    }
+}
+
+/// Checks a DeviceCert under the UIK of `user`, for the same mailbox.
+pub fn verify_device_cert(
+    obj: &SignedObject,
+    user: &UserIdentity,
+    mesh: &MeshId,
+    limits: &Limits,
+) -> Result<DeviceIdentity, CryptoError> {
+    let cert = sig::verify::<DeviceCert>(obj, &user.uik, mesh, limits)?;
+    if cert.body().mailbox != user.mailbox() {
+        return Err(CryptoError::Mismatch("DeviceCert mailbox"));
+    }
+    let key = PublicKey::from_bytes(&cert.body().device_pk)?;
+    let kem = KemPublicKey(cert.body().kem_pk);
+    Ok(DeviceIdentity { cert, key, kem })
+}
+
+/// Checks a KeyBundle under the UIK of `user`.
+pub fn verify_key_bundle(
+    obj: &SignedObject,
+    user: &UserIdentity,
+    mesh: &MeshId,
+    limits: &Limits,
+) -> Result<Verified<KeyBundle>, CryptoError> {
+    sig::verify::<KeyBundle>(obj, &user.uik, mesh, limits)
+}
+
+/// Whether a device of `user` could sign at `hlc`: the UIK was current for
+/// the mailbox, neither the device nor the UIK was revoked before `hlc`, and
+/// `hlc` is inside the DeviceCert's validity window (with the directory's
+/// tolerance; `not_after` is skipped when unsynced).
+pub fn device_valid_at(
+    device: &DeviceIdentity,
+    user: &UserIdentity,
+    hlc: u64,
+    dir: &dyn Directory,
+) -> Result<(), CryptoError> {
+    if !dir.uik_current(&user.mailbox(), &user.uik_kid(), hlc) {
+        return Err(CryptoError::Invalid("UIK is not current for the mailbox"));
+    }
+    if dir.revoked_before(&device.kid(), hlc) || dir.revoked_before(&user.uik_kid(), hlc) {
+        return Err(CryptoError::Invalid("key revoked"));
+    }
+    let ms = hlc_ms(hlc);
+    let body = device.cert.body();
+    match dir.cert_tolerance_ms() {
+        Some(tol) => {
+            if ms.saturating_add(tol) < body.not_before || ms > body.not_after.saturating_add(tol) {
+                return Err(CryptoError::Invalid("DeviceCert not valid at that time"));
+            }
+        }
+        None => {
+            if ms < body.not_before {
+                return Err(CryptoError::Invalid("DeviceCert not yet valid"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sender of an opened Message, checked (§11.4 device check 4).
+#[derive(Clone, Debug)]
+pub struct SenderInfo {
+    pub message: Verified<Message>,
+    pub user: UserIdentity,
+    pub device: DeviceIdentity,
+}
+
+/// Which sender check failed, as the reject code the device would send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderFault {
+    /// Not a type-48 SignedObject of this mesh (code 7).
+    Format,
+    /// Certificates, current UIK, revocation, or `from` (code 8).
+    Certificates,
+    /// The Message signature (code 9).
+    Signature,
+}
+
+/// Checks a decrypted Message the way a recipient device does (§11.4 check
+/// 4 and the first half of check 5): type and mesh, the embedded UserCert
+/// and DeviceCert, the current-UIK and revocation rules at the envelope's
+/// `hlc`, the strict signature, then `from.uik`.
+pub fn verify_sender(
+    sm: &SignedObject,
+    mesh: &MeshId,
+    envelope_hlc: u64,
+    dir: &dyn Directory,
+    limits: &Limits,
+) -> Result<SenderInfo, SenderFault> {
+    if sm.t() != ObjectType::Message {
+        return Err(SenderFault::Format);
+    }
+    let statement = sm
+        .parse::<Message>(limits)
+        .map_err(|_| SenderFault::Format)?;
+    if statement.header.mesh != *mesh {
+        return Err(SenderFault::Format);
+    }
+    let body = &statement.body;
+    let user = verify_user_cert(&body.user_cert, mesh, dir, limits)
+        .map_err(|_| SenderFault::Certificates)?;
+    let device = verify_device_cert(&body.device_cert, &user, mesh, limits)
+        .map_err(|_| SenderFault::Certificates)?;
+    device_valid_at(&device, &user, envelope_hlc, dir).map_err(|_| SenderFault::Certificates)?;
+    let message = sig::verify::<Message>(sm, &device.key, mesh, limits)
+        .map_err(|_| SenderFault::Signature)?;
+    let from = &message.body().from;
+    if from.uik != user.uik_kid() || from.mailbox != user.mailbox() {
+        return Err(SenderFault::Certificates);
+    }
+    Ok(SenderInfo {
+        message,
+        user,
+        device,
+    })
+}

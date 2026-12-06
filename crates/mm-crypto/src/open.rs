@@ -1,0 +1,258 @@
+//! Opening mail on the recipient's device (design v1.2 §11.4): the checks
+//! before a DeliveryReceipt, the grant checks, and decryption with the
+//! sender checks. Each failure is the status-3 reason code the device sends.
+
+use mm_core::MessageId;
+use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
+use mm_core::object::SignedObject;
+use mm_core::params::Limits;
+use mm_core::types::{
+    AcceptReceipt, DeliveryReceipt, Grant, IncomingMail, RejectCode, ReleaseReceipt, Which,
+};
+
+use crate::body::{self, BodyError};
+use crate::grant::{self, NONCE_LEN};
+use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::node;
+use crate::sig::{self, PublicKey, Verified};
+use crate::trust::{self, Directory, SenderFault, SenderInfo};
+use crate::wrap::{self, Secret32, eq32};
+
+/// Who the device is.
+#[derive(Clone, Debug)]
+pub struct DeviceContext {
+    pub mesh: MeshId,
+    pub mailbox: MailboxId,
+    /// The user's current UIK.
+    pub uik: Kid,
+    /// This device's signing key id.
+    pub device: Kid,
+    pub device_kem: KemPublicKey,
+    /// The home node's signing key.
+    pub home_key: PublicKey,
+    pub limits: Limits,
+}
+
+/// A mail entry that passed the checks before delivery.
+pub struct Accepted {
+    pub accept: Verified<AcceptReceipt>,
+    k1: Secret32,
+}
+
+impl std::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accepted")
+            .field("accept", &self.accept.oid())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Accepted {
+    pub fn msg_id(&self) -> MessageId {
+        self.accept.body().msg_id
+    }
+}
+
+/// Device check 1: the AcceptReceipt verifies and names this mailbox,
+/// `msg_id` recomputes, the wrap hash matches, `h3` agrees with
+/// `k3_required` (else code 1); the MEK of `mek_epoch` is held (else
+/// code 3); K1 opens (else code 2).
+pub fn check_entry(
+    ctx: &DeviceContext,
+    entry: &IncomingMail,
+    mek: Option<&KemSecretKey>,
+) -> Result<Accepted, RejectCode> {
+    let accept = sig::verify::<AcceptReceipt>(&entry.accept, &ctx.home_key, &ctx.mesh, &ctx.limits)
+        .map_err(|_| RejectCode::EntryInvalid)?;
+    let a = accept.body();
+    let wrap_ok = wrap::check_wrap_lengths(&entry.enc1, &entry.ct1).is_ok()
+        && eq32(
+            &wrap::wrap_hash(
+                &entry.enc1,
+                &entry.ct1,
+                &entry.kw,
+                &entry.h2,
+                entry.h3.as_ref(),
+            ),
+            &a.wrap_hash,
+        );
+    if a.mailbox != ctx.mailbox
+        || node::check_msg_id(
+            &entry.body_salt,
+            &entry.key_commit,
+            &entry.sealed_body,
+            &a.msg_id,
+        )
+        .is_err()
+        || !wrap_ok
+        || entry.h3.is_some() != entry.k3_required
+    {
+        return Err(RejectCode::EntryInvalid);
+    }
+    let mek = mek.ok_or(RejectCode::MekNotHeld)?;
+    let k1 = wrap::open_k1(
+        mek,
+        &ctx.mesh,
+        &ctx.mailbox,
+        &a.msg_id,
+        &entry.enc1,
+        &entry.ct1,
+    )
+    .map_err(|_| RejectCode::K1DoesNotOpen)?;
+    Ok(Accepted { accept, k1 })
+}
+
+/// The DeliveryReceipt body the device signs once check 1 passed.
+pub fn delivery_receipt(accepted: &Accepted, nonce: [u8; NONCE_LEN]) -> DeliveryReceipt {
+    let a = accepted.accept.body();
+    DeliveryReceipt {
+        msg_id: a.msg_id,
+        accept: accepted.accept.oid(),
+        mailbox: a.mailbox,
+        wrap_hash: a.wrap_hash,
+        nonce,
+    }
+}
+
+/// Checks a grant (§11.4 decryption step 1, §11.5 step 2) and returns the
+/// released key. Beyond the design's checks (the nonce and `h2`/`h3`), the
+/// device also checks the ReleaseReceipt that comes with the grant: signed
+/// by its home node, naming `predecessor`, this message, mailbox, device
+/// and wrap hash, with a `grant_hash` that is the hash of this grant; and
+/// that the grant is the deterministic one for the released key. Without
+/// these, a home node could hand over the right key in a grant that does
+/// not match its ReleaseReceipt, and so void its user's delivery evidence
+/// unnoticed. Any failure is code 4.
+pub fn check_grant(
+    ctx: &DeviceContext,
+    device_kem: &KemSecretKey,
+    entry: &IncomingMail,
+    delivery: &Verified<DeliveryReceipt>,
+    predecessor: Oid,
+    which: Which,
+    g: &Grant,
+) -> Result<Secret32, RejectCode> {
+    let d = delivery.body();
+    let fault = RejectCode::GrantMismatch;
+    if g.msg_id != d.msg_id || g.mailbox != ctx.mailbox || g.which != which {
+        return Err(fault);
+    }
+    let sealed = mm_core::types::Sealed {
+        enc: g.enc.clone(),
+        ct: g.ct.clone(),
+    };
+    let (k, nonce) = grant::open_grant(
+        device_kem,
+        &sealed,
+        &ctx.mesh,
+        &ctx.device,
+        &d.msg_id,
+        which,
+    )
+    .map_err(|_| fault)?;
+    if nonce != d.nonce {
+        return Err(fault);
+    }
+    let expected = match which {
+        Which::K2 => Some(entry.h2),
+        Which::K3 => entry.h3,
+    };
+    let got = match which {
+        Which::K2 => wrap::h2(&k),
+        Which::K3 => wrap::h3(&k),
+    };
+    if !expected.is_some_and(|h| eq32(&h, &got)) {
+        return Err(fault);
+    }
+    let release = sig::verify::<ReleaseReceipt>(&g.release, &ctx.home_key, &ctx.mesh, &ctx.limits)
+        .map_err(|_| fault)?;
+    let r = release.body();
+    let gh = grant::grant_hash(&sealed);
+    let recomputed = grant::seal_grant(
+        &k,
+        &nonce,
+        which,
+        &ctx.device,
+        &ctx.device_kem,
+        &ctx.mesh,
+        &d.msg_id,
+    )
+    .map_err(|_| fault)?;
+    if r.predecessor != predecessor
+        || r.msg_id != d.msg_id
+        || r.mailbox != ctx.mailbox
+        || r.device != ctx.device
+        || r.wrap_hash != d.wrap_hash
+        || r.which != which
+        || !eq32(&r.grant_hash, &gh)
+        || recomputed != sealed
+    {
+        return Err(fault);
+    }
+    Ok(k)
+}
+
+/// An opened, verified message.
+#[derive(Debug)]
+pub struct Opened {
+    pub sender: SenderInfo,
+    /// The inner Message's SignedObject.
+    pub message: SignedObject,
+}
+
+impl Opened {
+    pub fn message_oid(&self) -> Oid {
+        self.message.oid()
+    }
+}
+
+/// Decrypts and checks a message with its key halves (§11.4 decryption
+/// steps 1–5): `kw` (code 5), `key_commit` (6), the body (7), the sender
+/// (7, 8, 9), `from` (8) and that this user is a recipient (10).
+pub fn open_mail(
+    ctx: &DeviceContext,
+    entry: &IncomingMail,
+    accepted: &Accepted,
+    k2: &[u8; 32],
+    k3: Option<&[u8; 32]>,
+    dir: &dyn Directory,
+) -> Result<Opened, RejectCode> {
+    let msg_id = accepted.msg_id();
+    if entry.k3_required && k3.is_none() {
+        return Err(RejectCode::GrantMismatch);
+    }
+    let k3 = if entry.k3_required { k3 } else { None };
+    let kwk = wrap::kw_key(&msg_id, &ctx.mailbox, &accepted.k1, k2, k3);
+    let cek = wrap::open_kw(&kwk, &msg_id, &ctx.mailbox, &entry.kw)
+        .map_err(|_| RejectCode::KwDoesNotOpen)?;
+    let sm = body::open_body(
+        &cek,
+        &entry.body_salt,
+        &entry.key_commit,
+        &entry.sealed_body,
+        &ctx.limits,
+    )
+    .map_err(|e| match e {
+        BodyError::KeyCommit => RejectCode::KeyCommitMismatch,
+        BodyError::Content(_) => RejectCode::BodyInvalid,
+    })?;
+    let envelope_hlc = accepted.accept.body().envelope_hlc;
+    let sender = trust::verify_sender(&sm, &ctx.mesh, envelope_hlc, dir, &ctx.limits).map_err(
+        |f| match f {
+            SenderFault::Format => RejectCode::BodyInvalid,
+            SenderFault::Certificates => RejectCode::SenderCertInvalid,
+            SenderFault::Signature => RejectCode::BadSignature,
+        },
+    )?;
+    let m = sender.message.body();
+    if !m
+        .all_recipients()
+        .any(|r| r.uik == ctx.uik && r.mailbox == ctx.mailbox)
+    {
+        return Err(RejectCode::NotAddressed);
+    }
+    Ok(Opened {
+        sender,
+        message: sm,
+    })
+}

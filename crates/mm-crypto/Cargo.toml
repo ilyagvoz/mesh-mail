@@ -1,11 +1,37 @@
 [package]
 name = "mm-crypto"
-description = "Keys, encryption, signatures and receipts for Mesh Mail"
+description = "Keys, end-to-end encryption, signatures and signed receipts for Mesh Mail (protocol suite 1)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+
+[features]
+default = []
+# Suite 2 (HPKE with the X-Wing hybrid post-quantum KEM). Off by default and
+# off in every test Charter: only the seam exists in this build.
+suite2 = []
+
+[dependencies]
+mm-core.workspace = true
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+# >= 5.1.0 for the AVX-512 backend advisory (design 4.5).
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+zstd = { version = "0.14.5", default-features = false }
+
+[dev-dependencies]
+hex = "0.4.3"
+# An independent HPKE implementation, used only to cross-check ours.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
+proptest = "1.12"
 
 [lints]
 workspace = true

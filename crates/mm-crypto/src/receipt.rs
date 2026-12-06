@@ -1,0 +1,215 @@
+//! Read receipts and read-receipt capsules (design v1.2 §11.5).
+
+use mm_core::MessageId;
+use mm_core::ids::{MailboxId, MeshId, Oid, sha256};
+use mm_core::object::{ObjectType, SignedObject};
+use mm_core::params::Limits;
+use mm_core::types::{ReadReceipt, ReadStatus, RejectCode, Sealed};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::CryptoError;
+use crate::hpke::{self, N_ENC, aead_open};
+use crate::info;
+use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::pad;
+use crate::rng::SecureRng;
+
+/// A status-3 rejection. Codes 1–3 come before any DeliveryReceipt and must
+/// have no `delivery`; codes 4–10 must have one (§11.5).
+pub fn rejection(
+    msg_id: MessageId,
+    accept: Oid,
+    delivery: Option<Oid>,
+    message: Option<Oid>,
+    code: RejectCode,
+) -> Result<ReadReceipt, CryptoError> {
+    if code.before_delivery() != delivery.is_none() {
+        return Err(CryptoError::Invalid(
+            "codes 1-3 have no DeliveryReceipt, codes 4-10 have one",
+        ));
+    }
+    Ok(ReadReceipt {
+        msg_id,
+        message,
+        delivery,
+        status: ReadStatus::Rejected,
+        reason: Some(code as u64),
+        accept: Some(accept),
+    })
+}
+
+/// A status-1 receipt: the message was displayed.
+pub fn displayed(msg_id: MessageId, message: Oid, delivery: Oid) -> ReadReceipt {
+    ReadReceipt {
+        msg_id,
+        message: Some(message),
+        delivery: Some(delivery),
+        status: ReadStatus::Displayed,
+        reason: None,
+        accept: None,
+    }
+}
+
+/// A status-2 receipt: the device opens a certified message.
+pub fn certified_open(msg_id: MessageId, delivery: Oid) -> ReadReceipt {
+    ReadReceipt {
+        msg_id,
+        message: None,
+        delivery: Some(delivery),
+        status: ReadStatus::CertifiedOpen,
+        reason: None,
+        accept: None,
+    }
+}
+
+/// A status-4 receipt: the device declines a certified message.
+pub fn declined(msg_id: MessageId, delivery: Oid) -> ReadReceipt {
+    ReadReceipt {
+        status: ReadStatus::Declined,
+        ..certified_open(msg_id, delivery)
+    }
+}
+
+/// The key and nonce that open exactly one capsule: the key and base nonce
+/// of its single-shot HPKE context (§11.5, evidence key 8).
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct CapsuleKey {
+    pub key: [u8; 32],
+    pub nonce: [u8; 12],
+}
+
+impl std::fmt::Debug for CapsuleKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CapsuleKey(..)")
+    }
+}
+
+/// `SHA-256(capsule)`, the Stamp's digest of a capsule; also the digest of
+/// a status-3 receipt sent in clear (of its SignedObject bytes).
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    sha256(&[bytes])
+}
+
+/// Seals a status-1 receipt to the sender's current MEK. The capsule bytes
+/// are `enc ‖ ct`.
+pub fn seal_capsule(
+    rng: &mut impl SecureRng,
+    sender_mek: &KemPublicKey,
+    mesh: &MeshId,
+    sender_mailbox: &MailboxId,
+    msg_id: &MessageId,
+    receipt: &SignedObject,
+) -> Result<Vec<u8>, CryptoError> {
+    if receipt.t() != ObjectType::ReadReceipt {
+        return Err(CryptoError::Invalid("a capsule holds a ReadReceipt"));
+    }
+    let padded = pad::pad512(&receipt.to_bytes());
+    let sealed = hpke::seal(
+        rng,
+        sender_mek,
+        &info::rcpt(mesh, sender_mailbox, msg_id),
+        b"",
+        &padded,
+    )?;
+    Ok([sealed.enc, sealed.ct].concat())
+}
+
+fn split(capsule: &[u8]) -> Result<Sealed, CryptoError> {
+    if capsule.len() < N_ENC + hpke::N_TAG + pad::CAPSULE_BLOCK {
+        return Err(CryptoError::DecryptFailed);
+    }
+    let (enc, ct) = capsule.split_at(N_ENC);
+    Ok(Sealed {
+        enc: enc.to_vec(),
+        ct: ct.to_vec(),
+    })
+}
+
+fn decode_inner(padded: &[u8], limits: &Limits) -> Result<SignedObject, CryptoError> {
+    let inner = pad::unpad512(padded)?;
+    let obj = SignedObject::decode(inner, limits)?;
+    if obj.t() != ObjectType::ReadReceipt {
+        return Err(CryptoError::Invalid("a capsule holds a ReadReceipt"));
+    }
+    Ok(obj)
+}
+
+/// Opens a capsule with the sender's MEK, returning the receipt and the key
+/// and nonce to keep for evidence.
+pub fn open_capsule(
+    mek: &KemSecretKey,
+    mesh: &MeshId,
+    sender_mailbox: &MailboxId,
+    msg_id: &MessageId,
+    capsule: &[u8],
+    limits: &Limits,
+) -> Result<(SignedObject, CapsuleKey), CryptoError> {
+    let sealed = split(capsule)?;
+    let mut ctx =
+        hpke::setup_receiver(mek, &sealed.enc, &info::rcpt(mesh, sender_mailbox, msg_id))?;
+    let key = CapsuleKey {
+        key: *ctx.key(),
+        nonce: *ctx.base_nonce(),
+    };
+    let padded = ctx.open(b"", &sealed.ct)?;
+    Ok((decode_inner(&padded, limits)?, key))
+}
+
+/// Opens a capsule with a disclosed key and nonce (the verifier, §11.7).
+pub fn open_capsule_with_key(
+    key: &CapsuleKey,
+    capsule: &[u8],
+    limits: &Limits,
+) -> Result<SignedObject, CryptoError> {
+    let sealed = split(capsule)?;
+    let padded = aead_open(&key.key, &key.nonce, b"", &sealed.ct)?;
+    decode_inner(&padded, limits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::SeededRng;
+
+    #[test]
+    fn rejection_pairing() {
+        let (mid, a, d) = (MessageId([1; 32]), Oid([2; 32]), Oid([3; 32]));
+        assert!(
+            rejection(mid, a, None, None, RejectCode::K1DoesNotOpen)
+                .unwrap()
+                .is_well_formed()
+        );
+        assert!(rejection(mid, a, Some(d), None, RejectCode::K1DoesNotOpen).is_err());
+        assert!(
+            rejection(mid, a, Some(d), None, RejectCode::KwDoesNotOpen)
+                .unwrap()
+                .is_well_formed()
+        );
+        assert!(rejection(mid, a, None, None, RejectCode::KwDoesNotOpen).is_err());
+        assert!(displayed(mid, a, d).is_well_formed());
+        assert!(certified_open(mid, d).is_well_formed());
+        assert!(declined(mid, d).is_well_formed());
+    }
+
+    #[test]
+    fn capsule_round_trip() {
+        let mut rng = SeededRng::from_u64(8);
+        let limits = Limits::default();
+        let mek = KemSecretKey::generate(&mut rng);
+        let (mesh, mb, mid) = (MeshId([1; 32]), MailboxId([2; 16]), MessageId([3; 32]));
+        let receipt = SignedObject::from_parts(ObjectType::ReadReceipt, vec![0xa0; 280], [5; 64]);
+        let capsule =
+            seal_capsule(&mut rng, &mek.public_key(), &mesh, &mb, &mid, &receipt).unwrap();
+        assert_eq!(capsule.len(), 32 + 512 + 16);
+        let (got, key) = open_capsule(&mek, &mesh, &mb, &mid, &capsule, &limits).unwrap();
+        assert_eq!(got, receipt);
+        assert_eq!(
+            open_capsule_with_key(&key, &capsule, &limits).unwrap(),
+            receipt
+        );
+        // The key opens only this capsule.
+        let other = seal_capsule(&mut rng, &mek.public_key(), &mesh, &mb, &mid, &receipt).unwrap();
+        assert!(open_capsule_with_key(&key, &other, &limits).is_err());
+        assert!(open_capsule(&mek, &mesh, &mb, &MessageId([4; 32]), &capsule, &limits).is_err());
+    }
+}
