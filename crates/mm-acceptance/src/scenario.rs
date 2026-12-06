@@ -1328,16 +1328,21 @@ impl Run {
         if bytes > 0 {
             p.push(format!("the rogue received {bytes} application bytes"));
         }
-        if !variant.has_discovery_key() {
-            if report.beacons_seen == 0 {
-                p.push("the rogue heard no beacon, so the beacon test proved nothing");
+        // Every rogue listens (19.3 step 6); hearing nothing proves nothing.
+        if report.beacons_seen == 0 {
+            p.push("the rogue heard no beacon, so the beacon test proved nothing");
+        }
+        if variant.has_discovery_key() {
+            // Rogue (d) must really be the stronger attacker: one that can
+            // read beacons, and is refused all the same.
+            if report.beacons_seen > 0 && report.beacons_verified == 0 {
+                p.push("the rogue holds the discovery key but verified no beacon");
             }
-            if report.beacons_verified > 0 {
-                p.push(format!(
-                    "the rogue verified {} beacon(s)",
-                    report.beacons_verified
-                ));
-            }
+        } else if report.beacons_verified > 0 {
+            p.push(format!(
+                "the rogue verified {} beacon(s)",
+                report.beacons_verified
+            ));
         }
         p.result()
     }

@@ -51,7 +51,7 @@ fails does, with the board in the panic message.
 | `rogue_a_no_cert` | Rogue with no NodeCert: every session closed with 0x10, zero application bytes, no beacon read, nothing stored, refusals logged | admin, node, beacons, rogue |
 | `rogue_b_uncertified_operator` | The same, for a NodeCert from an uncertified operator with random endorsements | as above |
 | `rogue_c_stolen_kit` | The same, holding N4's join kit with its own key | as above |
-| `rogue_d_stolen_kit_and_disc_key` | Refused the same way, holding N4's kit and the discovery key (it may read beacons) | as above |
+| `rogue_d_stolen_kit_and_disc_key` | Refused the same way, holding N4's kit and the discovery key (it must be able to read beacons, and is refused anyway) | as above |
 
 The keys are stable: never rename one. A check whose prerequisite failed
 (`genesis` for nearly all; `joiner_joins` for `joiner_mail`) fails as

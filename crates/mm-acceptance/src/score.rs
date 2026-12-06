@@ -159,8 +159,9 @@ impl CheckId {
                  way."
             }
             Self::RogueStolenKitAndKey => {
-                "Rogue (d), holding N4's kit and the discovery key but its own key, is \
-                 refused, receives nothing and leaves nothing stored."
+                "Rogue (d), holding N4's kit and the discovery key but its own key, \
+                 reads beacons yet is refused, receives nothing and leaves nothing \
+                 stored."
             }
         }
     }
