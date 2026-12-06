@@ -1559,11 +1559,17 @@ pub fn verify(
                 {
                     return Err("names a DeliveryReceipt of another device");
                 }
+                // An embedded ReleaseReceipt is its home node's statement
+                // when it verifies under the key of the node that signed
+                // the AcceptReceipt, whatever `hlc` it claims: the device
+                // checks only the signature (§11.4), and a receipt dated
+                // outside the node's allied window still counts against
+                // that node (design v1.4 row 18). It gives no time.
+                let home_key = c.dir.allied_node_key(&home, a.header().hlc);
                 for obj in rb.releases.iter().flatten() {
-                    let rel = c
-                        .dir
-                        .allied_node_key(&home, obj.header(limits).map_or(0, |h| h.hlc))
-                        .and_then(|k| sig::verify::<ReleaseReceipt>(obj, &k, mesh, limits).ok())
+                    let rel = home_key
+                        .as_ref()
+                        .and_then(|k| sig::verify::<ReleaseReceipt>(obj, k, mesh, limits).ok())
                         .ok_or("embeds a ReleaseReceipt its home node did not sign")?;
                     let b = rel.body();
                     if b.mailbox != mailbox || b.device != kid || b.msg_id != msg_id {
@@ -1666,7 +1672,15 @@ pub fn verify(
                     release2.push(r);
                 }
             }
-            let delivered_at = release2.iter().map(|r| r.header().hlc).min();
+            // Only a receipt dated inside the node's allied window gives a
+            // time (design v1.4 row 18): the earliest such which-2 receipt,
+            // else the DeliveryReceipt's own.
+            let in_window = |h: u64| c.dir.allied_node_key(&home, h).is_some();
+            let delivered_at = release2
+                .iter()
+                .map(|r| r.header().hlc)
+                .filter(|h| in_window(*h))
+                .min();
             let attested = delivered_at.unwrap_or(d.header().hlc);
             // The device's certificates valid at the delivery: any one of
             // them makes the device valid, and both grants are checked
@@ -1718,7 +1732,8 @@ pub fn verify(
                 node_wrong |=
                     grant_check(k3, Which::K3, db, &kid, &certs, &emb3, mesh).failed() || equivocal;
                 // The open counts once its grant checked, at the first
-                // which-3 release by which the device was still valid: the
+                // which-3 release, dated inside the node's allied window
+                // (row 18), by which the device was still valid: the
                 // status-2 signer is judged at that attested time.
                 let at = check
                     .passed()
@@ -1726,6 +1741,7 @@ pub fn verify(
                         release3
                             .iter()
                             .map(|r| r.header().hlc)
+                            .filter(|h| in_window(*h))
                             .filter(|h| c.device_valid(&kid, &mailbox, &home, *h))
                             .min()
                     })

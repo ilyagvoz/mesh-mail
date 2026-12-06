@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 
-use mm_core::MessageId;
 use mm_core::cbor;
 use mm_core::ids::Eid;
 use mm_core::ids::{self, Kid, MailboxId, MeshId, NodeId};
@@ -19,9 +18,10 @@ use mm_core::object::SignedObject;
 use mm_core::params::Limits;
 use mm_core::types::mail::recipient_list_value;
 use mm_core::types::{
-    AttachmentInfo, RecipientEntry, Sealed, SelfCopy, Submission, SubmissionDest, SubmissionDests,
-    Submit,
+    AttachmentInfo, Message, RecipientEntry, Sealed, SelfCopy, Submission, SubmissionDest,
+    SubmissionDests, Submit,
 };
+use mm_core::{FormatError, MessageId};
 use zeroize::Zeroizing;
 
 use crate::body::{self, SealedBody};
@@ -276,6 +276,7 @@ pub fn seal_message(
     if recipients.is_empty() {
         return Err(CryptoError::Invalid("no recipients"));
     }
+    check_own_message(sm, mesh, limits)?;
     let mut mailboxes: Vec<MailboxId> = recipients.iter().map(|r| r.mailbox).collect();
     mailboxes.sort();
     if mailboxes.windows(2).any(|w| w[0] == w[1]) {
@@ -331,6 +332,41 @@ pub fn seal_message(
         wrap_hashes,
         secrets,
     })
+}
+
+/// §11.3 step 1 (design v1.4 row 19): decodes the device's own signed
+/// Message `sm` under the mesh's limits, as every recipient's device will
+/// after opening the body (§11.4 checks 3 and 4), and refuses what a
+/// recipient would refuse with code 7. The origin bounds only ciphertext
+/// (Submit key 20), so without this check an honest sender could seal a
+/// Message, say with a compressed attachment whose plaintext `size` sums
+/// above `max_message_bytes`, that every recipient rejects and that then
+/// stands against the sender. A refusal over a size limit is
+/// [`CryptoError::TooLarge`]: the client asks the user to split the message.
+pub fn check_own_message(
+    sm: &SignedObject,
+    mesh: &MeshId,
+    limits: &Limits,
+) -> Result<(), CryptoError> {
+    let bytes = Zeroizing::new(sm.to_bytes());
+    if bytes.len() > limits.max_message_bytes {
+        return Err(CryptoError::TooLarge(
+            "message larger than max_message_bytes (split the message)",
+        ));
+    }
+    let decoded = SignedObject::decode_message(&bytes, limits)?;
+    let statement = decoded.parse::<Message>(limits).map_err(|e| match e {
+        FormatError::Invalid { key: 26, why } if why.contains("max_message_bytes") => {
+            CryptoError::TooLarge(
+                "attachments larger than max_message_bytes in total (split the message)",
+            )
+        }
+        e => CryptoError::Format(e),
+    })?;
+    if statement.header.mesh != *mesh {
+        return Err(CryptoError::WrongMesh);
+    }
+    Ok(())
 }
 
 /// The Submit body for a sealed message (§11.3 step 9): `dests` names one
