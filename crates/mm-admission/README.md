@@ -32,10 +32,20 @@ capped at 12 KiB, auth frames at 16 KiB and a joiner's bundle at 33
 objects. A mode-4 bundle is judged through an overlay that stores nothing;
 it is absorbed only once the joiner is admitted.
 
+Revocations that wait for their signer (a node's self-revocation, or its
+operator's, before its NodeCert is held) are never evicted, are bounded
+per sending peer (`Source`, 4096 each; kit and local ones unbounded), and
+are applied in the overlay before a mode-4 bundle is judged. When the
+bundle resolves one, the revocation and the certificates that resolved it
+are kept even though the session is refused (design v1.4 row 14). A join
+kit's key 7 carries each such revocation with its resolving certificates
+(`TrustSet::revocation_set`), so a new node holds none waiting.
+
 ## Tests
 
-`cargo test -p mm-admission` runs in about 6 s, most of it the QUIC test's
-refusal delays.
+`cargo test -p mm-admission` runs in about 4 s. The raw-quinn refusal test
+(`tests/quic_refusal.rs`, about 5 s of refusal waits) runs on request:
+`cargo test -p mm-admission --features slow-tests`.
 
 - `tests/admission.rs`: every rogue variant (no certificate, self-signed,
   too few endorsements, endorsements by non-operators, expired, not yet
@@ -48,7 +58,16 @@ refusal delays.
   and lifts, unsynced clocks, malformed statements.
 - `tests/net.rs`: the authenticator over mm-net's TLS and `Transport`:
   allies and the joiner admitted, a rogue refused, a revoked node closed
-  with 0x11.
+  with 0x11, §19.3 rogue (e) (a revoked node dialing a node that joined
+  after its revocation, with and without the kit's resolving
+  certificates), and the §8.4 dialer (mode 4 until the peer holds the
+  NodeCert, then mode 1; one retry in mode 4 after a 0x10).
+- `tests/review_pr8.rs`: the Architect's review probes as regression
+  tests: waiting revocations applied before the mode-4 judgement and kept
+  on refusal (A), never flushed by junk and bounded per peer (B), renewals
+  that renew nothing counted under the quota (C), a falling hlc as a fork
+  (D), revoked or forked operator keys unable to revoke nodes (E), kit
+  key 7, and the session rogue variants (H).
 - `tests/quic_refusal.rs`: a real quinn server running the `Responder`.
   Each rogue gets `0x10`, an empty reason, no application byte and nothing
   stored; the joiner is accepted.
@@ -60,14 +79,19 @@ refusal delays.
 `net::AlliedAuthenticator` implements `mm_net::Authenticator` (from #5) and
 replaces the test-only `SharedSecretTrust`; mm-net itself is unchanged.
 `AlliedAuthenticator::from_bootstrap` builds one from a node's bootstrap
-file: a root-endorsed node dials in mode 1, a joiner with its kit's bundle
-in mode 4.
+file. As the dialer it follows §8.4: mode 4 (the full bundle) toward a peer
+until it has seen its current NodeCert held there (a mode-4 AuthAccept from
+that peer, or `note_cert_held` when trust sync shows the `oid`), then
+mode 1. Any refusal in mode 1, or a renewal (`set_bundle`), puts the peer
+back to mode 4; after a 0x10 in mode 1, `net::dial` retries once, at once,
+in mode 4. That retry is not a failure for the node's backoff.
 
 - `respond(conn)` reads the first frame's raw bytes on the first
   bidirectional stream, takes the exporters `EXPORTER-MM1-initiator` and
   `-responder` with context mesh_id, and calls `Responder::respond`
   against the live trust set. Admitted: it stores the joiner's bundle,
-  sends AuthAccept, and returns the peer. Refused: it returns
+  judges the peer again, sends AuthAccept, and returns the peer. Refused:
+  it keeps any revocation the bundle resolved, and returns
   `AuthError::Refused` (or `Status` with 0x11, 0x12, 0x13 for an
   identified node), holds the stream open, and mm-net's session waits its
   random 200–800 ms, counts the refusal against the source address and
@@ -89,16 +113,15 @@ encodings and domain-separation strings are the same, so no test vector
 changes. `TrustSet` can then implement #4's `Directory` trait
 (`allied_node_key`, `revoked_before`).
 
-## Design gaps (raised with the Architect)
+## Design
 
-- Mode 1 with a NodeCert the responder lacks: fetching it would reveal the
-  responder's identity to an unauthenticated peer, so it is refused; a new
-  node uses mode 4 with its kit's bundle.
-- Join-kit contacts need their own endorsements to be judged; the kit
-  carries them under key 3.
-- Expired, revoked and suspended nodes get `0x12`, `0x11`, `0x13` as the
-  design says; every other refusal is `0x10`.
-- Requalification (`dependent_grace`) is moot under rule 3 as written.
+Built to `protocol.md` v1.4, including change-log rows 13 to 15 (mode-1
+refusal and the dialer's mode rule; waiting revocations and kit key 7; the
+renewal, fork and operator-revocation rules). Expired, revoked and
+suspended nodes get `0x12`, `0x11`, `0x13`; every other refusal is `0x10`.
+Two points the design leaves for its next revision are not built: `0x11`
+only for the initiator's own revoked key, and `last_good` alone deciding
+an operator revocation's reach.
 
 ## Not built yet
 

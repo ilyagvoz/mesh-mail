@@ -10,6 +10,17 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Slow suites run on request only, never in CI:
+#   cargo test -p mm-admission --locked --features slow-tests
+slow-tests = []
+
+# The raw-quinn refusal test (about 5 s of refusal waits). tests/net.rs
+# covers the same refusals through mm-net's Transport in CI.
+[[test]]
+name = "quic_refusal"
+required-features = ["slow-tests"]
+
 [dependencies]
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }

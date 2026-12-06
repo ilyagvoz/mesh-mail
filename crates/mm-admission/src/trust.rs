@@ -25,9 +25,46 @@ use crate::object::{
 use crate::params::{Params, SUSPEND_QUOTA_WINDOW};
 use crate::sig::PublicKey;
 
-/// Most objects held as pending (signer not known yet). Older ones are
-/// dropped first; they are fetched again by id when needed (§9.1).
+/// Most objects held as pending (signer not known yet), revocations and
+/// suspension votes apart. Older ones are dropped first; they are fetched
+/// again by id when needed (§9.1).
 pub const MAX_PENDING: usize = 1024;
+
+/// Most pending objects from one signer key, so one key cannot crowd out
+/// the others.
+pub const MAX_PENDING_PER_SIGNER: usize = 16;
+
+/// Most revocations and suspension votes waiting for their signer that one
+/// peer may have sent (§6.6 "Revocations waiting for their signer"). They
+/// only ever remove trust, so none is ever evicted: a peer past its bound
+/// has its new ones refused, and nothing can flush one already waiting.
+/// Those from a kit or the node itself are not bounded.
+pub const MAX_PENDING_REVOCATIONS_PER_PEER: usize = 4096;
+
+/// Where an object came from, for the bound on waiting revocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// The node itself (its operator's tools, its own state).
+    Local,
+    /// A join kit.
+    Kit,
+    /// An allied peer, by node id.
+    Peer(NodeId),
+}
+
+/// A revocation or suspension vote waiting for its signer.
+#[derive(Clone, Debug)]
+struct Waiting {
+    obj: SignedObject,
+    senders: Vec<Source>,
+}
+
+/// What [`TrustSet::admit`] did with one object.
+enum Admit {
+    Done(Inserted),
+    /// Its signer is not known yet.
+    Unresolved(Kid),
+}
 
 /// The evaluating node's clock state (design §13.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,7 +366,17 @@ impl<'a> View<'a> {
 pub struct TrustSet {
     mesh: MeshId,
     index: Index,
-    pending: VecDeque<SignedObject>,
+    /// Pending objects, each with its signer's key id.
+    pending: VecDeque<(Kid, SignedObject)>,
+    /// Revocations and suspension votes waiting for their signer: never
+    /// evicted.
+    pending_revocations: Vec<Waiting>,
+}
+
+/// Objects that only remove trust: a pending one is never evicted, and a
+/// joiner's bundle is judged against them (§6.8).
+fn removes_trust(t: ObjectType) -> bool {
+    matches!(t, ObjectType::Revocation | ObjectType::SuspensionVote)
 }
 
 impl TrustSet {
@@ -345,6 +392,7 @@ impl TrustSet {
             mesh,
             index: Index::default(),
             pending: VecDeque::new(),
+            pending_revocations: Vec::new(),
         };
         let key = View {
             layers: [Some(&t.index), None],
@@ -374,8 +422,9 @@ impl TrustSet {
         self.index.stmts.is_empty()
     }
 
+    /// Objects held as pending, revocations and suspension votes included.
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.pending_revocations.len()
     }
 
     pub fn contains(&self, oid: &Oid) -> bool {
@@ -393,19 +442,29 @@ impl TrustSet {
     }
 
     /// Verifies and stores one object (design §3.3 order: structure, mesh,
-    /// signer, strict signature, then type rules).
+    /// signer, strict signature, then type rules), from the node itself.
     pub fn insert(&mut self, obj: SignedObject) -> Result<Inserted> {
-        let r = self.insert_one(obj)?;
-        if let Inserted::Stored { oid, t, .. } = r {
-            let also = self.retry_pending();
-            return Ok(Inserted::Stored { oid, t, also });
-        }
-        Ok(r)
+        self.insert_from(obj, Source::Local)
     }
 
-    fn insert_one(&mut self, obj: SignedObject) -> Result<Inserted> {
+    /// As [`Self::insert`], recording where the object came from.
+    pub fn insert_from(&mut self, obj: SignedObject, from: Source) -> Result<Inserted> {
+        match self.admit(obj.clone())? {
+            Admit::Done(Inserted::Stored { oid, t, .. }) => {
+                let also = self.retry_pending();
+                Ok(Inserted::Stored { oid, t, also })
+            }
+            Admit::Done(r) => Ok(r),
+            Admit::Unresolved(signer) => {
+                self.hold(obj, signer, from)?;
+                Ok(Inserted::Pending)
+            }
+        }
+    }
+
+    fn admit(&mut self, obj: SignedObject) -> Result<Admit> {
         if self.index.stmts.contains_key(&obj.oid()) {
-            return Ok(Inserted::Duplicate);
+            return Ok(Admit::Done(Inserted::Duplicate));
         }
         let limit = self.params_now().max_object_bytes as usize;
         if obj.body().len() > limit {
@@ -414,52 +473,103 @@ impl TrustSet {
                 limit,
             });
         }
-        let s = Statement::parse(obj.clone(), Some(&self.mesh))?;
+        let s = Statement::parse(obj, Some(&self.mesh))?;
         if let Body::PeerRecord(p) = &s.body
             && let Some(old) = self.index.peer_records.get(&s.header.signer)
             && let Some(Body::PeerRecord(o)) = self.get(old).map(|s| &s.body)
             && o.seq >= p.seq
         {
-            return Ok(Inserted::Stale);
+            return Ok(Admit::Done(Inserted::Stale));
         }
         match self.view().signer_key(&s, &self.mesh)? {
-            None => {
-                if !self.pending.iter().any(|p| p.oid() == obj.oid()) {
-                    if self.pending.len() >= MAX_PENDING {
-                        self.pending.pop_front();
-                    }
-                    self.pending.push_back(obj);
-                }
-                Ok(Inserted::Pending)
-            }
+            None => Ok(Admit::Unresolved(s.header.signer)),
             Some(key) => {
                 s.obj.verify(&key)?;
                 let t = s.obj.object_type();
                 let oid = self.index.add(s);
-                Ok(Inserted::Stored {
+                Ok(Admit::Done(Inserted::Stored {
                     oid,
                     t,
                     also: Vec::new(),
-                })
+                }))
             }
         }
+    }
+
+    /// Holds an object whose signer is not known yet.
+    fn hold(&mut self, obj: SignedObject, signer: Kid, from: Source) -> Result<()> {
+        let oid = obj.oid();
+        if removes_trust(obj.object_type()) {
+            if let Some(w) = self
+                .pending_revocations
+                .iter_mut()
+                .find(|w| w.obj.oid() == oid)
+            {
+                if !w.senders.contains(&from) {
+                    w.senders.push(from);
+                }
+                return Ok(());
+            }
+            if let Source::Peer(_) = from {
+                let sent = self
+                    .pending_revocations
+                    .iter()
+                    .filter(|w| w.senders.contains(&from))
+                    .count();
+                if sent >= MAX_PENDING_REVOCATIONS_PER_PEER {
+                    return Err(Error::Invalid(
+                        "peer is past its bound of waiting revocations",
+                    ));
+                }
+            }
+            self.pending_revocations.push(Waiting {
+                obj,
+                senders: vec![from],
+            });
+            return Ok(());
+        }
+        if self.pending.iter().any(|(_, p)| p.oid() == oid) {
+            return Ok(());
+        }
+        let mine: Vec<usize> = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, (k, _))| *k == signer)
+            .map(|(i, _)| i)
+            .collect();
+        if mine.len() >= MAX_PENDING_PER_SIGNER {
+            self.pending.remove(mine[0]);
+        } else if self.pending.len() >= MAX_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((signer, obj));
+        Ok(())
     }
 
     fn retry_pending(&mut self) -> Vec<Oid> {
         let mut unlocked = Vec::new();
         loop {
             let mut progress = false;
-            let waiting: Vec<SignedObject> = self.pending.drain(..).collect();
-            for obj in waiting {
-                match self.insert_one(obj.clone()) {
-                    Ok(Inserted::Stored { oid, .. }) => {
+            for w in std::mem::take(&mut self.pending_revocations) {
+                match self.admit(w.obj.clone()) {
+                    Ok(Admit::Done(Inserted::Stored { oid, .. })) => {
                         unlocked.push(oid);
                         progress = true;
                     }
-                    Ok(Inserted::Pending) => {}
-                    // Duplicates, stale records and objects that turned out
-                    // invalid are dropped.
-                    Ok(_) | Err(_) => {}
+                    Ok(Admit::Unresolved(_)) => self.pending_revocations.push(w),
+                    // Duplicates and objects that turned out invalid go.
+                    Ok(Admit::Done(_)) | Err(_) => {}
+                }
+            }
+            for (signer, obj) in std::mem::take(&mut self.pending) {
+                match self.admit(obj.clone()) {
+                    Ok(Admit::Done(Inserted::Stored { oid, .. })) => {
+                        unlocked.push(oid);
+                        progress = true;
+                    }
+                    Ok(Admit::Unresolved(_)) => self.pending.push_back((signer, obj)),
+                    Ok(Admit::Done(_)) | Err(_) => {}
                 }
             }
             if !progress {
@@ -559,6 +669,65 @@ impl TrustSet {
         v
     }
 
+    /// The revocation and suspension sets for a join kit (§6.7 key 7):
+    /// every stored Revocation and SuspensionVote, each one not signed by
+    /// the root preceded by the NodeCert or OperatorCert that names its
+    /// signer, so the joiner can check every revocation at once.
+    pub fn revocation_set(&self) -> Vec<SignedObject> {
+        let view = self.view();
+        let mut out: Vec<SignedObject> = Vec::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut push = |o: &SignedObject, out: &mut Vec<SignedObject>| {
+            if seen.insert(o.oid()) {
+                out.push(o.clone());
+            }
+        };
+        for oid in &self.index.order {
+            let Some(s) = self.index.stmts.get(oid) else {
+                continue;
+            };
+            let signer = s.header.signer;
+            let op_cert = || view.op_certs(&signer).into_iter().next();
+            let resolvers: Vec<&Statement> = match &s.body {
+                Body::Revocation(_) | Body::SuspensionVote(_) | Body::SuspensionLift(_)
+                    if view.root_key(&signer).is_some() =>
+                {
+                    Vec::new()
+                }
+                // Signed by the node itself: its NodeCert.
+                Body::Revocation(r) if r.subject_kind == revoke::NODE && signer == r.subject => {
+                    view.node_certs(&r.subject).into_iter().take(1).collect()
+                }
+                // Signed by its operator: the OperatorCert, if any, and the
+                // NodeCert of the node that the operator signed.
+                Body::Revocation(r) if r.subject_kind == revoke::NODE => op_cert()
+                    .into_iter()
+                    .chain(
+                        view.node_certs(&r.subject)
+                            .into_iter()
+                            .find(|c| c.header.signer == signer),
+                    )
+                    .collect(),
+                // An operator's own revocation, or a vote: its OperatorCert,
+                // or else a NodeCert it signed.
+                Body::Revocation(_) | Body::SuspensionVote(_) => op_cert()
+                    .or_else(|| {
+                        view.chain(&signer)
+                            .into_iter()
+                            .find(|c| matches!(c.body, Body::NodeCert(_)))
+                    })
+                    .into_iter()
+                    .collect(),
+                _ => continue,
+            };
+            for c in resolvers {
+                push(&c.obj, &mut out);
+            }
+            push(&s.obj, &mut out);
+        }
+        out
+    }
+
     /// Checks a joiner's bundle (§8.3 mode 4) against this set without
     /// storing anything: NodeCert, Endorsements and OperatorCerts only, each
     /// verified under keys this set (or the bundle's own verified
@@ -599,7 +768,28 @@ impl TrustSet {
                 extra.add(s);
             }
         }
-        Overlay { base: self, extra }
+        // A revocation or suspension vote that waits for a signer the bundle
+        // names counts now: the bundle cannot be judged without it (§6.6
+        // rule 4, §6.8 "a Revocation counts as soon as it is valid").
+        let mut resolved = Vec::new();
+        for w in &self.pending_revocations {
+            let Ok(s) = Statement::parse(w.obj.clone(), Some(&self.mesh)) else {
+                continue;
+            };
+            let view = View {
+                layers: [Some(&self.index), Some(&extra)],
+            };
+            if let Ok(Some(key)) = view.signer_key(&s, &self.mesh)
+                && s.obj.verify(&key).is_ok()
+            {
+                resolved.push(extra.add(s));
+            }
+        }
+        Overlay {
+            base: self,
+            extra,
+            resolved,
+        }
     }
 
     /// Stores the objects an [`Overlay`] verified (after the joiner was found
@@ -622,6 +812,8 @@ impl TrustSet {
 pub struct Overlay<'a> {
     base: &'a TrustSet,
     extra: Index,
+    /// Waiting revocations and votes that the bundle resolved.
+    resolved: Vec<Oid>,
 }
 
 impl Overlay<'_> {
@@ -638,6 +830,25 @@ impl Overlay<'_> {
 
     /// The bundle objects that verified, to store once the joiner is
     /// admitted.
+    /// What to store even when the session is refused (§6.6): every waiting
+    /// revocation or vote the bundle resolved, with the bundle's verified
+    /// certificates that resolved it. Empty when none was resolved.
+    pub fn resolved_objects(&self) -> Vec<SignedObject> {
+        if self.resolved.is_empty() {
+            return Vec::new();
+        }
+        self.extra
+            .order
+            .iter()
+            .filter_map(|o| self.extra.stmts.get(o))
+            .filter(|s| {
+                matches!(s.body, Body::NodeCert(_) | Body::OperatorCert(_))
+                    || self.resolved.contains(&s.oid())
+            })
+            .map(|s| s.obj.clone())
+            .collect()
+    }
+
     pub fn verified_objects(&self) -> Vec<SignedObject> {
         self.extra
             .order
@@ -943,11 +1154,16 @@ impl<'a> Judge<'a> {
         }
     }
 
-    /// The lowest `cseq` at which a key's chain holds two statements.
+    /// The lowest `cseq` from which a key's chain stops counting: where it
+    /// holds two statements at one position, or where `hlc` falls below the
+    /// statement it follows (§3.2 "within one chain hlc MUST NOT decrease";
+    /// both are evidence of a misused key).
     fn chain_fork_at(&self, signer: &Kid) -> Option<u64> {
         let mut seen: HashMap<u64, Oid> = HashMap::new();
         let mut fork: Option<u64> = None;
-        for s in self.view.chain(signer) {
+        let mut mark = |c: u64| fork = Some(fork.map_or(c, |f: u64| f.min(c)));
+        let chain = self.view.chain(signer);
+        for s in &chain {
             if s.header.signer != *signer {
                 continue;
             }
@@ -955,7 +1171,13 @@ impl<'a> Judge<'a> {
             if let Some(o) = seen.insert(p.cseq, s.oid())
                 && o != s.oid()
             {
-                fork = Some(fork.map_or(p.cseq, |f: u64| f.min(p.cseq)));
+                mark(p.cseq);
+            }
+            if let Some(prev) = p.cprev.and_then(|o| self.view.get(&o))
+                && prev.header.signer == *signer
+                && prev.header.hlc > s.header.hlc
+            {
+                mark(p.cseq);
             }
         }
         fork
@@ -1125,34 +1347,74 @@ impl<'a> Judge<'a> {
             .view
             .chain(&e.header.signer)
             .into_iter()
-            .filter(|s| matches!(&s.body, Body::Endorsement(x) if x.kind == endorse_kind::ADMIT))
+            .filter(|s| self.counts_as_admit(s))
             .filter(|s| s.header.chain.is_some_and(|p| p.cseq < pos.cseq))
-            .filter(|s| {
-                let sh = s.header.hlc_ms();
-                sh <= h && sh.saturating_add(self.params.quota_window) > h
-            })
+            // Every earlier one in the chain whose time is within the
+            // window, whatever its order by hlc.
+            .filter(|s| s.header.hlc_ms().saturating_add(self.params.quota_window) > h)
             .count() as u64;
         earlier < self.params.endorse_quota
     }
 
-    /// Whether `node` is revoked: by its own key, the operator key that
-    /// signed one of its NodeCerts, or a counting root statement.
+    /// Whether a NodeCert renews a held NodeCert of the same key: only then
+    /// are its kind-2 endorsements outside the quota (§6.5, §6.6 rule 3).
+    fn renews_held(&self, n: &NodeCert) -> bool {
+        n.renews.is_some_and(|prev| {
+            matches!(
+                self.view.get(&prev).map(|p| &p.body),
+                Some(Body::NodeCert(old)) if old.node_pk == n.node_pk
+            )
+        })
+    }
+
+    /// Whether an endorsement is listed under the quota: kind 1, or kind 2
+    /// whose subject renews no held NodeCert of the same key.
+    fn counts_as_admit(&self, s: &Statement) -> bool {
+        match &s.body {
+            Body::Endorsement(e) if e.kind == endorse_kind::ADMIT => true,
+            Body::Endorsement(e) if e.kind == endorse_kind::RENEW => {
+                match self.view.get(&e.subject).map(|c| &c.body) {
+                    Some(Body::NodeCert(n)) => !self.renews_held(n),
+                    // Its subject is not held: it cannot be judged, and
+                    // counts against the quota.
+                    _ => true,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `node` is revoked by its own key or a counting root
+    /// statement. Revocations by an operator are judged per NodeCert
+    /// ([`Self::revoked_by_operator`]).
     fn node_revoked(&self, node: &NodeId) -> bool {
-        let ops: BTreeSet<Kid> = self
-            .view
-            .node_certs(node)
-            .iter()
-            .map(|s| s.header.signer)
-            .collect();
         self.view
             .revocations(node)
             .into_iter()
             .any(|s| match &s.body {
                 Body::Revocation(r) => {
                     r.subject_kind == revoke::NODE
-                        && (s.header.signer == *node
-                            || ops.contains(&s.header.signer)
-                            || self.root_counts(s))
+                        && (s.header.signer == *node || self.root_counts(s))
+                }
+                _ => false,
+            })
+    }
+
+    /// Whether the operator that signed NodeCert `cert` revoked the node,
+    /// in a statement that still counts in its chain (§6.8: the operator key
+    /// "that signed its current NodeCert"; a revoked or forked key's later
+    /// statements do not count).
+    fn revoked_by_operator(&self, node: &NodeId, cert: &Statement) -> bool {
+        let op = cert.header.signer;
+        self.view
+            .revocations(node)
+            .into_iter()
+            .any(|s| match &s.body {
+                Body::Revocation(r) => {
+                    r.subject_kind == revoke::NODE
+                        && s.header.signer == op
+                        && s.header.signer != *node
+                        && self.op_counts(s)
                 }
                 _ => false,
             })
@@ -1198,6 +1460,9 @@ impl<'a> Judge<'a> {
             return NodeStatus::NotAllied("NodeCert lifetime over node_cert_max_life");
         }
         let operator = s.header.signer;
+        if self.revoked_by_operator(node, s) {
+            return NodeStatus::Revoked;
+        }
         if !self.op_counts(s) {
             // Its operator's revocation (or a fork) excludes it.
             return if self.operator_revocations(&operator).is_empty() {
@@ -1206,6 +1471,7 @@ impl<'a> Judge<'a> {
                 NodeStatus::Revoked
             };
         }
+        let renews_held = self.renews_held(n);
         // Endorsements that count, by distinct operator.
         let mut root_e: Option<Oid> = None;
         let mut by_op: BTreeMap<Kid, Voucher> = BTreeMap::new();
@@ -1216,11 +1482,13 @@ impl<'a> Judge<'a> {
             if en.subject_node != *node {
                 continue;
             }
-            let kind_ok = en.kind == endorse_kind::ADMIT
-                || (en.kind == endorse_kind::RENEW && n.renews.is_some());
-            if !kind_ok {
-                continue;
-            }
+            // A renewal that renews no held NodeCert of the same key counts
+            // as an admission, under the quota (§6.6 rule 3).
+            let as_admit = match en.kind {
+                endorse_kind::ADMIT => true,
+                endorse_kind::RENEW => !renews_held,
+                _ => continue,
+            };
             if self.root.keys.contains_key(&e.header.signer) {
                 if self.root_counts(e) {
                     root_e = Some(e.oid());
@@ -1235,7 +1503,7 @@ impl<'a> Judge<'a> {
             else {
                 continue;
             };
-            if en.kind == endorse_kind::ADMIT && !self.within_endorse_quota(e) {
+            if as_admit && !self.within_endorse_quota(e) {
                 continue;
             }
             let v = Voucher {

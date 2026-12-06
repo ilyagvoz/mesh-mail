@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::beacon::DiscKey;
 use crate::cbor::{self, Value};
 use crate::error::{Error, Result};
-use crate::object::{Body, MAX_OBJECT_BYTES, SignedObject, Statement};
+use crate::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject, Statement};
 use crate::sig::{PublicKey, SigningKey};
 use crate::trust::{ClockState, NodeStatus, Provenance, TrustSet};
 
@@ -44,6 +44,10 @@ pub struct JoinKit {
     /// The discovery key. A kit handed to someone who must not read beacons
     /// can leave it out.
     pub disc_key: Option<DiscKey>,
+    /// The current revocation and suspension sets (§6.7 key 7). Each
+    /// Revocation not signed by the root comes with the NodeCert or
+    /// OperatorCert that names its signer, so the joiner can check it at
+    /// once: build it with [`TrustSet::revocation_set`].
     pub revocations: Vec<SignedObject>,
 }
 
@@ -153,7 +157,22 @@ impl JoinKit {
             operator_certs: read_objs(f.get(4))?,
             contacts,
             disc_key,
-            revocations: read_objs(f.get(7))?,
+            revocations: {
+                let r = read_objs(f.get(7))?;
+                if r.iter().any(|o| {
+                    !matches!(
+                        o.object_type(),
+                        ObjectType::Revocation
+                            | ObjectType::SuspensionVote
+                            | ObjectType::SuspensionLift
+                            | ObjectType::NodeCert
+                            | ObjectType::OperatorCert
+                    )
+                }) {
+                    return Err(Error::Malformed("kit revocations hold another type"));
+                }
+                r
+            },
         })
     }
 
@@ -185,7 +204,7 @@ impl JoinKit {
         for o in self.objects().into_iter().skip(1) {
             // Objects that do not verify are simply not stored; the check
             // below decides whether the kit is usable.
-            let _ = t.insert(o);
+            let _ = t.insert_from(o, crate::trust::Source::Kit);
         }
         Ok(t)
     }

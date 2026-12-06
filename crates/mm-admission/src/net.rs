@@ -9,9 +9,16 @@
 //! [`AuthError::Status`] (an identified node that is revoked, expired or
 //! suspended); mm-net's session then waits its random delay, counts the
 //! refusal against the source address and closes with that code.
+//!
+//! As the dialer it follows §8.4: it presents its whole admission bundle
+//! (mode 4) to a peer until it knows that peer holds its NodeCert, and only
+//! then its NodeCert's id (mode 1). A peer that refuses a mode-1 AuthInit
+//! with 0x10 may simply lack the NodeCert, so the dialer falls back to
+//! mode 4 toward it and retries once ([`dial`]).
 
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mm_net::auth::{AuthError, Authenticated, Authenticator, BoxFuture};
@@ -21,12 +28,12 @@ use quinn::{Connection, RecvStream, SendStream};
 use crate::Result;
 use crate::auth::{
     Admitted, Creds, DialTarget, EXPORTER_INITIATOR, EXPORTER_RESPONDER, HandshakeKey, Initiator,
-    MAX_AUTH_FRAME, Responder,
+    MAX_AUTH_FRAME, Mode, Responder,
 };
 use crate::cbor::Value;
-use crate::ids::{Kid, MeshId};
+use crate::ids::{Kid, MeshId, Oid};
 use crate::kit::NodeBootstrap;
-use crate::object::SignedObject;
+use crate::object::{Body, ObjectType, SignedObject, Statement};
 use crate::rng::OsRng;
 use crate::sig::{Signer, SigningKey};
 use crate::trust::{ClockState, TrustSet};
@@ -49,9 +56,36 @@ pub fn system_clock() -> Clock {
 pub struct AlliedAuthenticator {
     identity: SigningKey,
     handshake: Vec<HandshakeKey>,
-    creds: Creds,
+    /// This node's admission bundle (NodeCert, its endorsements and the
+    /// endorsers' OperatorCerts: the mode-4 credentials) and its NodeCert's
+    /// id (the mode-1 credentials).
+    creds: RwLock<OwnCreds>,
+    /// Peers known to hold this node's current NodeCert: dialled in mode 1.
+    holds_cert: Mutex<HashSet<PeerId>>,
     trust: Arc<RwLock<TrustSet>>,
     clock: Clock,
+}
+
+#[derive(Debug)]
+struct OwnCreds {
+    bundle: Vec<SignedObject>,
+    cert: Option<Oid>,
+}
+
+impl OwnCreds {
+    fn new(me: Kid, mesh: &MeshId, bundle: Vec<SignedObject>) -> Self {
+        let cert = bundle
+            .iter()
+            .filter(|o| o.object_type() == ObjectType::NodeCert)
+            .find(|o| {
+                matches!(
+                    Statement::parse((*o).clone(), Some(mesh)).map(|s| s.body),
+                    Ok(Body::NodeCert(n)) if n.node_id() == me
+                )
+            })
+            .map(SignedObject::oid);
+        Self { bundle, cert }
+    }
 }
 
 impl fmt::Debug for AlliedAuthenticator {
@@ -63,45 +97,39 @@ impl fmt::Debug for AlliedAuthenticator {
 }
 
 impl AlliedAuthenticator {
-    /// `creds` is what this node presents when it dials: its NodeCert's id
-    /// (mode 1) once the mesh knows it, else its admission bundle (mode 4).
+    /// `bundle` is this node's admission bundle (for a joiner, its kit's
+    /// [`crate::kit::JoinKit::bundle`]); its NodeCert for `identity` gives
+    /// the mode-1 credentials.
     pub fn new(
         identity: SigningKey,
         handshake: Vec<HandshakeKey>,
-        creds: Creds,
+        bundle: Vec<SignedObject>,
         trust: Arc<RwLock<TrustSet>>,
         clock: Clock,
     ) -> Self {
+        let mesh = trust
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mesh_id();
+        let creds = RwLock::new(OwnCreds::new(identity.kid(), &mesh, bundle));
         Self {
             identity,
             handshake,
             creds,
+            holds_cert: Mutex::default(),
             trust,
             clock,
         }
     }
 
-    /// From a node's bootstrap file. A root-endorsed node (a genesis node)
-    /// dials in mode 1; any other dials with its kit's bundle in mode 4, which
-    /// every allied node can judge without having heard of it.
+    /// From a node's bootstrap file.
     pub fn from_bootstrap(boot: &NodeBootstrap, clock: Clock) -> Result<Self> {
         let mut trust = boot.kit.trust_set()?;
         trust.insert(boot.node_keys.clone())?;
-        let identity = boot.identity();
-        let (tau, state) = clock();
-        let root_endorsed = match trust.judge(tau, state).node(&identity.kid()) {
-            crate::NodeStatus::Allied(p) => p.root_endorsement.is_some(),
-            _ => false,
-        };
-        let creds = if root_endorsed {
-            Creds::Cert(boot.kit.node_cert.oid())
-        } else {
-            Creds::Bundle(boot.kit.bundle())
-        };
         Ok(Self::new(
-            identity,
+            boot.identity(),
             vec![boot.handshake()],
-            creds,
+            boot.kit.bundle(),
             Arc::new(RwLock::new(trust)),
             clock,
         ))
@@ -112,9 +140,48 @@ impl AlliedAuthenticator {
         self.trust.clone()
     }
 
-    /// Switches to mode 1, e.g. once this node's NodeCert has spread.
-    pub fn present_cert(&mut self, node_cert: &SignedObject) {
-        self.creds = Creds::Cert(node_cert.oid());
+    /// Records that `peer` holds this node's current NodeCert (its trust
+    /// sync shows the `oid`, §9): later dials to it use mode 1.
+    pub fn note_cert_held(&self, peer: PeerId) {
+        if self.own().cert.is_some() {
+            self.holds().insert(peer);
+        }
+    }
+
+    /// A new bundle, after a renewal: every peer is dialled in mode 4 again
+    /// until it is seen to hold the new NodeCert (§8.4).
+    pub fn set_bundle(&self, bundle: Vec<SignedObject>) {
+        *self.creds.write().unwrap_or_else(PoisonError::into_inner) =
+            OwnCreds::new(self.identity.kid(), &self.mesh(), bundle);
+        self.holds().clear();
+    }
+
+    /// The mode the next dial to `peer` uses (§8.4).
+    pub fn mode_toward(&self, peer: &PeerId) -> Mode {
+        if self.own().cert.is_some() && self.holds().contains(peer) {
+            Mode::NodeToNode
+        } else {
+            Mode::Joining
+        }
+    }
+
+    fn own(&self) -> std::sync::RwLockReadGuard<'_, OwnCreds> {
+        self.creds.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn holds(&self) -> std::sync::MutexGuard<'_, HashSet<PeerId>> {
+        self.holds_cert
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn creds_toward(&self, peer: &PeerId) -> Creds {
+        let mode = self.mode_toward(peer);
+        let own = self.own();
+        match (mode, own.cert) {
+            (Mode::NodeToNode, Some(oid)) => Creds::Cert(oid),
+            _ => Creds::Bundle(own.bundle.clone()),
+        }
     }
 
     fn mesh(&self) -> MeshId {
@@ -145,10 +212,24 @@ impl AlliedAuthenticator {
             hello: hello(),
         }
         .respond(&init, e_i, e_r, &mut OsRng);
+        drop(trust);
         match judged {
             Ok(a) => Ok(a),
-            Err(r) if r.code == u64::from(mm_net::rpc::close::REFUSED) => Err(refused(r.reason)),
-            Err(r) => Err(AuthError::Status(r.code as u32)),
+            Err(r) => {
+                if !r.store.is_empty() {
+                    // Revocations the bundle resolved are kept, with the
+                    // certificates that resolved them, even on refusal.
+                    self.trust
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .absorb(r.store);
+                }
+                if r.code == u64::from(mm_net::rpc::close::REFUSED) {
+                    Err(refused(r.reason))
+                } else {
+                    Err(AuthError::Status(r.code as u32))
+                }
+            }
         }
     }
 }
@@ -163,6 +244,40 @@ fn hold_until_closed(conn: &Connection, send: SendStream, recv: RecvStream) {
         let _held = (send, recv);
         conn.closed().await;
     });
+}
+
+/// The refusal reason after a mode-1 AuthInit was refused with 0x10: the
+/// next dial uses mode 4.
+pub const RETRY_IN_MODE_4: &str = "refused in mode 1; retry once in mode 4";
+
+fn close_code(conn: &Connection) -> Option<u32> {
+    match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(c)) => {
+            u32::try_from(c.error_code.into_inner()).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Dials `addr` through `transport` (whose authenticator is `auth`), and
+/// when a mode-1 attempt is refused with 0x10, retries once, at once, in
+/// mode 4 (§8.4). The caller's backoff does not count that retry.
+pub async fn dial(
+    transport: &mm_net::Transport,
+    auth: &AlliedAuthenticator,
+    addr: std::net::SocketAddr,
+    expected: PeerId,
+    link: mm_net::LinkSettings,
+) -> std::result::Result<mm_net::Session, mm_net::session::DialError> {
+    let first = auth.mode_toward(&expected);
+    match transport.dial(addr, expected, link).await {
+        Err(mm_net::session::DialError::Auth(AuthError::Refused(why)))
+            if first == Mode::NodeToNode && why == RETRY_IN_MODE_4 =>
+        {
+            transport.dial(addr, expected, link).await
+        }
+        r => r,
+    }
 }
 
 fn hello() -> Value {
@@ -237,10 +352,12 @@ impl Authenticator for AlliedAuthenticator {
                 DialTarget::from_trust(&trust, &Kid(expected.0), tau, clock)
             }
             .ok_or_else(|| refused("the expected node is not allied here"))?;
+            let creds = self.creds_toward(&expected);
+            let mode = creds.mode();
             let (bytes, state) = Initiator {
                 mesh,
                 identity: &self.identity,
-                creds: self.creds.clone(),
+                creds,
                 target,
                 hello: hello(),
             }
@@ -250,10 +367,40 @@ impl Authenticator for AlliedAuthenticator {
             let _ = send.set_priority(mm_net::rpc::prio::AUTH);
             write_raw_frame(&mut send, &bytes).await?;
             let _ = send.finish();
-            let accept = read_raw_frame(&mut recv, MAX_AUTH_FRAME).await?;
+            let accept = match read_raw_frame(&mut recv, MAX_AUTH_FRAME).await {
+                Ok(a) => a,
+                Err(e) => {
+                    // §8.4: any refusal in mode 1 puts this peer back to
+                    // mode 4. A 0x10 may mean it lacks this node's NodeCert:
+                    // the caller retries once, at once, in mode 4. 0x11 to
+                    // 0x13 are never retried in another mode.
+                    if mode == Mode::NodeToNode {
+                        match close_code(conn) {
+                            Some(c) if c == mm_net::rpc::close::REFUSED => {
+                                self.holds().remove(&expected);
+                                return Err(refused(RETRY_IN_MODE_4));
+                            }
+                            Some(c)
+                                if (mm_net::rpc::close::REVOKED
+                                    ..=mm_net::rpc::close::SUSPENDED)
+                                    .contains(&c) =>
+                            {
+                                self.holds().remove(&expected);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             let accepted = state.finish(&accept, &e_r).map_err(|r| refused(r.reason))?;
             if accepted.responder.0 != expected.0 {
                 return Err(refused("responder is not the expected node"));
+            }
+            if mode == Mode::Joining {
+                // The responder stored the bundle when it admitted us (§6.7
+                // step 5), so it holds the NodeCert now.
+                self.note_cert_held(expected);
             }
             Ok(Authenticated { peer: expected })
         })
@@ -276,10 +423,20 @@ impl Authenticator for AlliedAuthenticator {
                 }
             };
             if !admitted.to_store.is_empty() {
-                self.trust
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .absorb(admitted.to_store);
+                // Storing the bundle can unlock objects that were waiting
+                // for it; judge the peer again before anything is sent.
+                let (tau, clock) = (self.clock)();
+                let mut trust = self.trust.write().unwrap_or_else(PoisonError::into_inner);
+                trust.absorb(admitted.to_store);
+                if let Some(code) = trust.judge(tau, clock).node(&admitted.peer).refusal_code() {
+                    drop(trust);
+                    hold_until_closed(conn, send, recv);
+                    return Err(if code == u64::from(mm_net::rpc::close::REFUSED) {
+                        refused("not allied once its bundle was stored")
+                    } else {
+                        AuthError::Status(code as u32)
+                    });
+                }
             }
             let _ = send.set_priority(mm_net::rpc::prio::AUTH);
             write_raw_frame(&mut send, &admitted.accept).await?;

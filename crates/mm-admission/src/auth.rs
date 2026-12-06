@@ -119,10 +119,14 @@ impl HandshakeKey {
 
 /// Why authentication failed. `reason` is for the local log only: the peer
 /// sees nothing but the close code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub code: u64,
     pub reason: &'static str,
+    /// Objects to store although the session is refused: waiting
+    /// revocations that the presented bundle resolved, with the
+    /// certificates that resolved them (§6.6). Usually empty.
+    pub store: Vec<SignedObject>,
 }
 
 impl Refusal {
@@ -130,6 +134,7 @@ impl Refusal {
         Self {
             code: CLOSE_REFUSED,
             reason,
+            store: Vec::new(),
         }
     }
 }
@@ -152,7 +157,7 @@ pub enum Creds {
 }
 
 impl Creds {
-    fn mode(&self) -> Mode {
+    pub fn mode(&self) -> Mode {
         match self {
             Self::Cert(_) => Mode::NodeToNode,
             Self::Bundle(_) => Mode::Joining,
@@ -539,7 +544,7 @@ impl Responder<'_> {
         let creds = creds
             .as_array()
             .ok_or(Refusal::generic("creds is not an array"))?;
-        let (status, to_store) = match mode {
+        let (status, to_store, resolved) = match mode {
             Mode::NodeToNode => {
                 let [oid] = creds else {
                     return Err(Refusal::generic("mode 1 creds"));
@@ -556,7 +561,7 @@ impl Responder<'_> {
                     _ => return Err(Refusal::generic("NodeCert unknown or not the initiator's")),
                 }
                 let status = self.trust.judge(self.tau_ms, self.clock).node(&peer);
-                (status, Vec::new())
+                (status, Vec::new(), Vec::new())
             }
             Mode::Joining => {
                 if creds.is_empty() || creds.len() > MAX_BUNDLE {
@@ -568,19 +573,31 @@ impl Responder<'_> {
                     .map(|c| SignedObject::from_value(c, limit))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| Refusal::generic("bundle object"))?;
+                // Judged with every waiting revocation the bundle resolves
+                // applied first (§8.3 step 2, §6.6).
                 let overlay = self.trust.overlay(&objs);
                 let status = overlay.judge(self.tau_ms, self.clock).node(&peer);
-                (status, overlay.verified_objects())
+                (
+                    status,
+                    overlay.verified_objects(),
+                    overlay.resolved_objects(),
+                )
             }
         };
         let provenance = match status {
             NodeStatus::Allied(p) => *p,
             // No NodeCert held for this key, or not allied: 0x10.
-            NodeStatus::NotAllied(why) => return Err(Refusal::generic(why)),
+            NodeStatus::NotAllied(why) => {
+                return Err(Refusal {
+                    store: resolved,
+                    ..Refusal::generic(why)
+                });
+            }
             other => {
                 return Err(Refusal {
                     code: other.refusal_code().unwrap_or(CLOSE_REFUSED),
                     reason: "proven key whose status forbids service",
+                    store: resolved,
                 });
             }
         };
