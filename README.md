@@ -23,6 +23,7 @@ for Windows, macOS and Linux.
 | --- | --- |
 | `crates/mm-core` | Message types (ids, addresses, envelopes) and storage traits |
 | `crates/mm-crypto` | Keys, end-to-end encryption, signatures and receipts |
+| `crates/mm-admission` | Allied-node admission: charter, root chain, node certificates, quorum endorsements, revocation, and the session check that refuses rogues |
 | `crates/mm-net` | QUIC transport between nodes and clients, peer discovery and admission |
 | `crates/mm-node` | The server node binary (`mm-node`) |
 | `crates/mm-client` | Client library with the offline mailbox; the apps build on it |
@@ -60,8 +61,10 @@ builds fast; the `wgpu` feature can be switched on in the workspace
 
 ## CI
 
-GitHub Actions runs format, lint and tests on Linux, macOS and Windows for
-every pull request and for `main` (`.github/workflows/ci.yml`). Superseded
-runs on the same branch are cancelled to save minutes.
+GitHub Actions runs format, lint and the fast tests on Linux only, within a
+hard 4-minute limit, for every pull request and for `main`
+(`.github/workflows/ci.yml`). Superseded runs are cancelled. Slow suites,
+the desktop app and macOS and Windows testing run locally: see
+[CLAUDE.md](CLAUDE.md) for the rule and the commands.
 
 No licence file: this is a private repository. Add one before publishing.
