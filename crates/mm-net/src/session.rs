@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -44,9 +44,14 @@ pub struct EndpointSettings {
     pub auth_timeout_min: Duration,
     /// Refusals delay a random time in this range before closing.
     pub refusal_delay: (Duration, Duration),
-    /// More than this many refusals a minute from one source address...
+    /// More than this many refusals a minute from one source address (IP
+    /// and port)...
     pub refusals_per_minute: usize,
-    /// ...and that address is ignored for this long.
+    /// ...or more than this many from one host, whatever its ports (an IPv4
+    /// address, or an IPv6 /64, which one machine can hold whole), so a
+    /// peer cannot step around the limit by changing its source port...
+    pub refusals_per_minute_per_host: usize,
+    /// ...and that address, or that host, is ignored for this long.
     pub refusal_block: Duration,
 }
 
@@ -62,6 +67,7 @@ impl EndpointSettings {
             auth_timeout_min: Duration::from_secs(10),
             refusal_delay: (Duration::from_millis(200), Duration::from_millis(800)),
             refusals_per_minute: 5,
+            refusals_per_minute_per_host: 20,
             refusal_block: Duration::from_secs(600),
         }
     }
@@ -180,10 +186,31 @@ fn write_err(e: io::Error) -> CallError {
     CallError::Stream(e.to_string())
 }
 
+/// Where refusals are counted (design §8.3 "per source address"): each
+/// whole socket address, and each host. Peers behind one NAT or relay host
+/// share an IP, so the host gets a higher bound than one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Source {
+    Addr(SocketAddr),
+    Host(IpAddr),
+}
+
+/// The host part of an address: an IPv4 address (also when mapped into
+/// IPv6), or the /64 prefix of an IPv6 address.
+fn host_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6((u128::from(v6) & !((1u128 << 64) - 1)).into()),
+        },
+    }
+}
+
 #[derive(Debug, Default)]
 struct Abuse {
-    refusals: HashMap<SocketAddr, VecDeque<Instant>>,
-    blocked: HashMap<SocketAddr, Instant>,
+    refusals: HashMap<Source, VecDeque<Instant>>,
+    blocked: HashMap<Source, Instant>,
     last_prune: Option<Instant>,
 }
 
@@ -195,6 +222,50 @@ const ABUSE_SWEEP_AT: usize = 4096;
 const ABUSE_MAX_SOURCES: usize = 65_536;
 
 impl Abuse {
+    fn sources(addr: SocketAddr) -> [Source; 2] {
+        [Source::Addr(addr), Source::Host(host_of(addr.ip()))]
+    }
+
+    /// Whether connections from `addr` are dropped now: the address or its
+    /// host is blocked.
+    fn is_blocked(&mut self, addr: SocketAddr, now: Instant) -> bool {
+        let mut blocked = false;
+        for src in Self::sources(addr) {
+            match self.blocked.get(&src) {
+                Some(until) if *until > now => blocked = true,
+                Some(_) => {
+                    self.blocked.remove(&src);
+                }
+                None => {}
+            }
+        }
+        blocked
+    }
+
+    /// Counts one refusal against `addr` and its host, and blocks whichever
+    /// is past its bound for the last minute.
+    fn record(&mut self, addr: SocketAddr, now: Instant, settings: &EndpointSettings) {
+        for src in Self::sources(addr) {
+            let bound = match src {
+                Source::Addr(_) => settings.refusals_per_minute,
+                Source::Host(_) => settings.refusals_per_minute_per_host,
+            };
+            let times = self.refusals.entry(src).or_default();
+            times.push_back(now);
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+            {
+                times.pop_front();
+            }
+            if times.len() > bound {
+                times.clear();
+                self.blocked.insert(src, now + settings.refusal_block);
+            }
+        }
+        self.sweep(now);
+    }
+
     /// Keeps the tables small: sources with no refusal in the last minute
     /// and blocks that have run out are dropped.
     fn sweep(&mut self, now: Instant) {
@@ -348,42 +419,21 @@ impl Transport {
     }
 
     fn is_blocked(&self, addr: SocketAddr) -> bool {
-        let mut abuse = lock(&self.abuse);
-        match abuse.blocked.get(&addr) {
-            Some(until) if *until > Instant::now() => true,
-            Some(_) => {
-                abuse.blocked.remove(&addr);
-                false
-            }
-            None => false,
-        }
+        lock(&self.abuse).is_blocked(addr, Instant::now())
     }
 
     fn record_refusal(&self, addr: SocketAddr) {
-        let now = Instant::now();
-        let mut abuse = lock(&self.abuse);
-        let times = abuse.refusals.entry(addr).or_default();
-        times.push_back(now);
-        while times
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
-        {
-            times.pop_front();
-        }
-        if times.len() > self.settings.refusals_per_minute {
-            times.clear();
-            abuse
-                .blocked
-                .insert(addr, now + self.settings.refusal_block);
-        }
-        abuse.sweep(now);
+        lock(&self.abuse).record(addr, Instant::now(), &self.settings);
     }
 
     /// Handshakes and authenticates an incoming connection. A peer that
     /// fails authentication gets the generic refusal, after a random
-    /// delay, and nothing else. Source addresses are counted as the whole
-    /// socket address (IP and port): peers behind one NAT or relay host
-    /// share an IP, so blocking by IP alone would block the innocent.
+    /// delay, and nothing else. Refusals are counted per socket address
+    /// (IP and port) and, with a higher bound, per host: peers behind one
+    /// NAT or relay host share an IP, so a low bound by IP alone would
+    /// block the innocent, while a bound by port alone is stepped around
+    /// by changing the source port. A close for a proven key's status
+    /// (0x11 to 0x13) counts too, without the delay.
     pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Session, AdmitError> {
         let addr = incoming.remote_address();
         if self.is_blocked(addr) {
@@ -407,6 +457,7 @@ impl Transport {
                 link,
             )),
             Err(AuthError::Status(code)) => {
+                self.record_refusal(addr);
                 conn.close(VarInt::from_u32(code), b"");
                 Err(AdmitError::Auth(AuthError::Status(code)))
             }
@@ -692,10 +743,14 @@ mod tests {
         let mut abuse = Abuse::default();
         for port in 0..(ABUSE_SWEEP_AT as u16 + 10) {
             let addr = SocketAddr::from(([10, 0, 0, 1], port));
-            abuse.refusals.entry(addr).or_default().push_back(start);
+            abuse
+                .refusals
+                .entry(Source::Addr(addr))
+                .or_default()
+                .push_back(start);
         }
         abuse.blocked.insert(
-            SocketAddr::from(([10, 0, 0, 2], 1)),
+            Source::Addr(SocketAddr::from(([10, 0, 0, 2], 1))),
             start + Duration::from_secs(1),
         );
         // Within the minute nothing is stale.
@@ -708,5 +763,58 @@ mod tests {
         abuse.sweep(start + Duration::from_secs(62));
         assert!(abuse.refusals.is_empty());
         assert!(abuse.blocked.is_empty());
+    }
+
+    #[test]
+    fn changing_the_source_port_does_not_escape_the_refusal_limit() {
+        let settings = EndpointSettings::new(b"mm1".to_vec());
+        let start = Instant::now();
+        let mut abuse = Abuse::default();
+        // A fresh source port for every attempt: no one address passes its
+        // bound of 5, but the host passes its bound of 20.
+        let per_host = settings.refusals_per_minute_per_host;
+        for i in 0..=per_host {
+            let addr = SocketAddr::from(([198, 51, 100, 7], 40_000 + i as u16));
+            let now = start + Duration::from_millis(100 * i as u64);
+            assert!(!abuse.is_blocked(addr, now), "attempt {i} still served");
+            abuse.record(addr, now, &settings);
+        }
+        let later = start + Duration::from_secs(5);
+        let new_port = SocketAddr::from(([198, 51, 100, 7], 50_000));
+        assert!(abuse.is_blocked(new_port, later), "the host is blocked");
+        // Another host is not.
+        let other = SocketAddr::from(([198, 51, 100, 8], 50_000));
+        assert!(!abuse.is_blocked(other, later));
+        // The block runs out.
+        let after = start + settings.refusal_block + Duration::from_secs(10);
+        assert!(!abuse.is_blocked(new_port, after));
+    }
+
+    #[test]
+    fn one_address_is_still_blocked_after_five_refusals() {
+        let settings = EndpointSettings::new(b"mm1".to_vec());
+        let start = Instant::now();
+        let mut abuse = Abuse::default();
+        let addr = SocketAddr::from(([198, 51, 100, 9], 4000));
+        for i in 0..=settings.refusals_per_minute {
+            assert!(!abuse.is_blocked(addr, start));
+            abuse.record(addr, start + Duration::from_secs(i as u64), &settings);
+        }
+        let now = start + Duration::from_secs(7);
+        assert!(abuse.is_blocked(addr, now));
+        // A neighbour behind the same NAT, on another port, is still served.
+        let neighbour = SocketAddr::from(([198, 51, 100, 9], 4001));
+        assert!(!abuse.is_blocked(neighbour, now));
+    }
+
+    #[test]
+    fn an_ipv6_host_is_its_slash_64() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(host_of(a), host_of(b));
+        assert_ne!(host_of(a), host_of(c));
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(host_of(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
     }
 }
