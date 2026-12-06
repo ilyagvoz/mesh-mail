@@ -1,0 +1,1749 @@
+//! The acceptance run of design §19.3, phase by phase, scoring each check.
+//!
+//! Phases: genesis, mail under faults, heal and verify, joiner, rogues. A
+//! phase runs only if the parts its checks need are built; a check whose
+//! parts are missing stays "not built", and one whose prerequisite check
+//! failed fails too, without running.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mm_testkit::rng::Rng;
+use mm_testkit::{Mesh, Schedule, Seed};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::lan::LanSegment;
+use crate::score::{CheckId, Outcome, Scoreboard};
+use crate::sut::*;
+use crate::topology::{self, GENESIS, JOINER, JOINER_USER, LAN, OPERATORS, USERS};
+
+/// How long and how large a run is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// For CI: outages at 1/60 of the design's durations over a 2-minute
+    /// window, and a 256 KiB attachment.
+    Ci,
+    /// Closer to the design: outages at 1/10 over 15 minutes, and the 1 MiB
+    /// attachment of §19.3.
+    Full,
+    /// For testing the run itself against stand-ins: a 6-second window,
+    /// outages at 1/600, a 4 KiB attachment, and every wait cut to 20 s.
+    Smoke,
+}
+
+impl Mode {
+    /// `MM_ACCEPT_MODE=full` selects [`Mode::Full`]; anything else CI.
+    pub fn from_env() -> Self {
+        match std::env::var("MM_ACCEPT_MODE").as_deref() {
+            Ok("full") => Self::Full,
+            _ => Self::Ci,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Ci => "ci",
+            Self::Full => "full",
+            Self::Smoke => "smoke",
+        }
+    }
+
+    /// Real seconds per protocol second, for outage durations.
+    pub fn time_scale(self) -> f64 {
+        match self {
+            Self::Ci => 1.0 / 60.0,
+            Self::Full => 1.0 / 10.0,
+            Self::Smoke => 1.0 / 600.0,
+        }
+    }
+
+    /// How long the mail phase runs with faults before healing.
+    pub fn window(self) -> Duration {
+        match self {
+            Self::Ci => Duration::from_secs(120),
+            Self::Full => Duration::from_secs(15 * 60),
+            Self::Smoke => Duration::from_secs(6),
+        }
+    }
+
+    pub fn attachment_bytes(self) -> usize {
+        match self {
+            Self::Ci => 256 * 1024,
+            Self::Full => 1024 * 1024,
+            Self::Smoke => 4 * 1024,
+        }
+    }
+
+    /// The longest any one wait may take, if this mode caps waits.
+    pub fn wait_cap(self) -> Option<Duration> {
+        match self {
+            Self::Smoke => Some(Duration::from_secs(20)),
+            _ => None,
+        }
+    }
+}
+
+/// One run's settings.
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub seed: Seed,
+    pub mode: Mode,
+    /// A folder for the nodes' and clients' data; emptied first.
+    pub data_root: PathBuf,
+}
+
+/// Run the acceptance scenario against `system` and score it.
+pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
+    let mut board = Scoreboard::new(cfg.seed.0, cfg.mode.key());
+    // A built check starts open: "not built" with nothing missing, until a
+    // phase decides it.
+    for check in CheckId::ALL {
+        board.set(check, Outcome::NotBuilt(system.missing(check.needs())));
+    }
+    if CheckId::ALL
+        .iter()
+        .all(|c| !system.missing(c.needs()).is_empty())
+    {
+        return board;
+    }
+    let _ = std::fs::remove_dir_all(&cfg.data_root);
+    let mut run = Run::new(system.clone(), cfg.clone(), board);
+    run.genesis().await;
+    run.mail().await;
+    run.joiner().await;
+    run.rogues().await;
+    run.mesh.shutdown().await;
+    for check in CheckId::ALL {
+        if run.board_open(check) {
+            run.board.set(
+                check,
+                Outcome::Fail("the run never reached this check".into()),
+            );
+        }
+    }
+    run.board
+}
+
+/// A message the run sends, and what it expects of it.
+#[derive(Clone, Debug)]
+struct ExpMsg {
+    label: String,
+    id: MsgId,
+    sender_device: String,
+    sender_addr: String,
+    draft: Draft,
+    marker: Vec<u8>,
+    rcpts: Vec<ExpRcpt>,
+}
+
+#[derive(Clone, Debug)]
+struct ExpRcpt {
+    user: String,
+    addr: String,
+    home: String,
+    devices: Vec<String>,
+    /// The sender sealed a junk wrap for this recipient.
+    junk: bool,
+}
+
+impl ExpMsg {
+    fn normal_rcpts(&self) -> impl Iterator<Item = &ExpRcpt> {
+        self.rcpts.iter().filter(|r| !r.junk)
+    }
+
+    fn involves_node(&self, node: &str, homes: &BTreeMap<String, String>) -> bool {
+        self.rcpts.iter().any(|r| r.home == node)
+            || homes.get(&self.sender_addr).is_some_and(|h| h == node)
+    }
+}
+
+/// Problems found by one check; reported as a count and the first few.
+#[derive(Default)]
+struct Problems(Vec<String>);
+
+impl Problems {
+    fn push(&mut self, p: impl Into<String>) {
+        self.0.push(p.into());
+    }
+
+    fn result(self) -> Result<(), String> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let shown: Vec<_> = self.0.iter().take(4).cloned().collect();
+        let more = self.0.len().saturating_sub(shown.len());
+        let tail = if more > 0 {
+            format!("; and {more} more")
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "{} problem(s): {}{tail}",
+            self.0.len(),
+            shown.join("; ")
+        ))
+    }
+}
+
+fn outcome(r: Result<(), String>) -> Outcome {
+    match r {
+        Ok(()) => Outcome::Pass,
+        Err(e) => Outcome::Fail(e),
+    }
+}
+
+/// What the run observed of the faults it injected.
+#[derive(Default)]
+struct FaultRecord {
+    offline_done: Mutex<BTreeSet<String>>,
+    crashed: AtomicBool,
+    saw_unsynced: AtomicBool,
+    disk_error: Mutex<Option<String>>,
+    busy_before: AtomicU64,
+}
+
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(500);
+
+struct Run {
+    sys: System,
+    cfg: RunConfig,
+    mesh: Mesh,
+    lan: Arc<LanSegment>,
+    board: Scoreboard,
+    rng: Rng,
+    founding: Founding,
+    nodes: BTreeMap<String, Arc<Mutex<NodeSpec>>>,
+    clients: BTreeMap<String, ClientSpec>,
+    /// Address to home node name.
+    homes: BTreeMap<String, String>,
+}
+
+impl Run {
+    fn new(sys: System, cfg: RunConfig, board: Scoreboard) -> Self {
+        let mesh = Mesh::builder()
+            .seed(cfg.seed)
+            .default_profile(topology::p2())
+            .build();
+        let rng = Rng::new(cfg.seed.derive(&["acceptance"]));
+        Self {
+            sys,
+            cfg,
+            mesh,
+            lan: LanSegment::new(LAN),
+            board,
+            rng,
+            founding: Founding::default(),
+            nodes: BTreeMap::new(),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+        }
+    }
+
+    // ---- bookkeeping -----------------------------------------------------
+
+    /// Whether `check` should run now: built, not yet decided, and no
+    /// prerequisite failed (if one did, it fails here too).
+    fn ready(&mut self, check: CheckId) -> bool {
+        if !matches!(self.board.get(check), Outcome::NotBuilt(p) if p.is_empty()) {
+            return false;
+        }
+        if let Some(dep) = check
+            .after()
+            .iter()
+            .find(|d| !matches!(self.board.get(**d), Outcome::Pass))
+        {
+            let why = match self.board.get(*dep) {
+                Outcome::Fail(_) => format!("blocked: {dep} failed"),
+                _ => format!("blocked: {dep} did not pass"),
+            };
+            self.board.set(check, Outcome::Fail(why));
+            return false;
+        }
+        true
+    }
+
+    /// Fail every still-open check in `checks` with `why`.
+    fn fail_all(&mut self, checks: &[CheckId], why: &str) {
+        for c in checks {
+            if matches!(self.board.get(*c), Outcome::NotBuilt(p) if p.is_empty()) {
+                self.board.set(*c, Outcome::Fail(why.to_string()));
+            }
+        }
+    }
+
+    /// `d`, cut to the mode's cap.
+    fn bound(&self, d: Duration) -> Duration {
+        self.cfg.mode.wait_cap().map_or(d, |c| d.min(c))
+    }
+
+    fn time_scale(&self) -> f64 {
+        self.cfg.mode.time_scale()
+    }
+
+    fn plan(&self) -> Plan {
+        let users = USERS
+            .iter()
+            .chain(std::iter::once(&JOINER_USER))
+            .map(|(name, home, devices)| UserPlan {
+                name: name.to_string(),
+                home: home.to_string(),
+                devices: devices.iter().map(|d| d.to_string()).collect(),
+            })
+            .collect();
+        Plan {
+            seed: self.cfg.seed.derive(&["founding"]),
+            quorum: 2,
+            operators: OPERATORS.iter().map(|o| o.to_string()).collect(),
+            genesis_nodes: GENESIS
+                .iter()
+                .zip(OPERATORS)
+                .map(|(n, op)| NodePlan {
+                    name: n.to_string(),
+                    operator: op.to_string(),
+                    endorsers: Vec::new(),
+                    stale_contacts: false,
+                })
+                .collect(),
+            joiner: NodePlan {
+                name: JOINER.to_string(),
+                operator: OPERATORS[3].to_string(),
+                endorsers: vec![OPERATORS[0].to_string(), OPERATORS[1].to_string()],
+                stale_contacts: true,
+            },
+            users,
+            rogues: RogueVariant::ALL.to_vec(),
+            time_scale: self.time_scale(),
+        }
+    }
+
+    fn data_dir(&self, name: &str) -> PathBuf {
+        self.cfg.data_root.join(name)
+    }
+
+    fn start_node(&mut self, name: &str) -> Result<(), String> {
+        let node = self.sys.node.clone().ok_or("no node")?;
+        let kit = self
+            .founding
+            .nodes
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("genesis made no kit for {name}"))?;
+        let on_lan = name == "N2" || name == JOINER;
+        let spec = NodeSpec {
+            name: name.to_string(),
+            kit: Arc::new(kit),
+            data_dir: self.data_dir(name),
+            lan: (on_lan && self.sys.has(Part::Beacons)).then(|| self.lan.port(name)),
+            clock_offset_ms: if name == "N3" && self.sys.has(Part::ClockSkew) {
+                86_400_000
+            } else {
+                0
+            },
+            // Armed only when the mail phase, which watches for it, can run.
+            crash_at: (name == "N2"
+                && self.sys.has(Part::CrashPoint)
+                && self.sys.has(Part::Client))
+            .then_some(CrashPoint::AfterCommitBeforeReceipt),
+            time_scale: self.time_scale(),
+        };
+        let _ = std::fs::create_dir_all(&spec.data_dir);
+        let spec = Arc::new(Mutex::new(spec));
+        self.nodes.insert(name.to_string(), spec.clone());
+        self.mesh
+            .add_task(name, move |ctx| {
+                let s = lock(&spec).clone();
+                node.run(ctx, s)
+            })
+            .map_err(|e| format!("could not start {name}: {e}"))
+    }
+
+    async fn inspect_node(&self, name: &str) -> Result<NodeView, String> {
+        let node = self.sys.node.as_ref().ok_or("no node")?;
+        let spec = lock(self.nodes.get(name).ok_or("unknown node")?).clone();
+        match timeout(INSPECT_TIMEOUT, node.inspect(&spec)).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(format!("inspecting {name}: {e}")),
+            Err(_) => Err(format!("inspecting {name} timed out")),
+        }
+    }
+
+    async fn inspect_nodes(&self, names: &[&str]) -> Result<BTreeMap<String, NodeView>, String> {
+        let mut out = BTreeMap::new();
+        for n in names {
+            out.insert(n.to_string(), self.inspect_node(n).await?);
+        }
+        Ok(out)
+    }
+
+    fn ensure_client(&mut self, device: &str) -> Result<(), String> {
+        if self.clients.contains_key(device) {
+            return Ok(());
+        }
+        let client = self.sys.client.clone().ok_or("no client")?;
+        let (user, home) = USERS
+            .iter()
+            .chain(std::iter::once(&JOINER_USER))
+            .find(|(_, _, ds)| ds.contains(&device))
+            .map(|(u, h, _)| (u.to_string(), h.to_string()))
+            .ok_or_else(|| format!("no user has device {device}"))?;
+        let address = self
+            .founding
+            .addresses
+            .get(&user)
+            .cloned()
+            .ok_or_else(|| format!("genesis made no address for {user}"))?;
+        let kit = self
+            .founding
+            .devices
+            .get(device)
+            .cloned()
+            .ok_or_else(|| format!("genesis made no kit for device {device}"))?;
+        let spec = ClientSpec {
+            name: device.to_string(),
+            user,
+            address,
+            home: home.clone(),
+            kit: Arc::new(kit),
+            data_dir: self.data_dir(device),
+            time_scale: self.time_scale(),
+        };
+        let _ = std::fs::create_dir_all(&spec.data_dir);
+        self.mesh
+            .net()
+            .set_profile_both(device, &home, topology::p2());
+        self.clients.insert(device.to_string(), spec.clone());
+        self.mesh
+            .add_task(device, move |ctx| client.run(ctx, spec.clone()))
+            .map_err(|e| format!("could not start {device}: {e}"))
+    }
+
+    async fn inspect_client(&self, device: &str) -> Result<ClientView, String> {
+        let client = self.sys.client.as_ref().ok_or("no client")?;
+        let spec = self.clients.get(device).ok_or("unknown client")?;
+        match timeout(INSPECT_TIMEOUT, client.inspect(spec)).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(format!("inspecting {device}: {e}")),
+            Err(_) => Err(format!("inspecting {device} timed out")),
+        }
+    }
+
+    async fn inspect_clients(&self) -> Result<BTreeMap<String, ClientView>, String> {
+        let mut out = BTreeMap::new();
+        for d in self.clients.keys() {
+            out.insert(d.clone(), self.inspect_client(d).await?);
+        }
+        Ok(out)
+    }
+
+    fn rcpt(&self, user: &str, junk: bool) -> ExpRcpt {
+        let (_, home, devices) = USERS
+            .iter()
+            .chain(std::iter::once(&JOINER_USER))
+            .find(|(u, _, _)| *u == user)
+            .expect("known user");
+        ExpRcpt {
+            user: user.to_string(),
+            addr: self.founding.addresses[user].clone(),
+            home: home.to_string(),
+            devices: devices.iter().map(|d| d.to_string()).collect(),
+            junk,
+        }
+    }
+
+    // ---- phase 1: genesis --------------------------------------------------
+
+    async fn genesis(&mut self) {
+        if !self.ready(CheckId::Genesis) {
+            return;
+        }
+        let r = self.genesis_inner().await;
+        self.board.set(CheckId::Genesis, outcome(r));
+    }
+
+    async fn genesis_inner(&mut self) -> Result<(), String> {
+        let admin = self.sys.admin.clone().ok_or("no admin")?;
+        self.founding = admin
+            .found(&self.plan())
+            .map_err(|e| format!("founding failed: {e}"))?;
+        for (user, addr) in &self.founding.addresses {
+            if let Some((_, home, _)) = USERS
+                .iter()
+                .chain(std::iter::once(&JOINER_USER))
+                .find(|(u, _, _)| u == user)
+            {
+                self.homes.insert(addr.clone(), home.to_string());
+            }
+        }
+        for (a, b, profile) in topology::backbone() {
+            self.mesh.net().set_profile_both(a, b, profile);
+        }
+        for n in GENESIS {
+            self.start_node(n)?;
+        }
+        let bound = self.bound(Duration::from_secs(60) + topology::LONGEST_RTT * 20);
+        let mut last = String::new();
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline {
+            match self.inspect_nodes(&GENESIS).await {
+                Ok(views) => {
+                    let mut p = Problems::default();
+                    for (n, v) in &views {
+                        for other in GENESIS.iter().filter(|o| *o != n) {
+                            if !v.allied.contains(*other) {
+                                p.push(format!("{n} does not see {other} as allied"));
+                            }
+                        }
+                    }
+                    match p.result() {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last = e,
+                    }
+                }
+                Err(e) => last = e,
+            }
+            sleep(POLL).await;
+        }
+        Err(format!("not allied within {}s: {last}", bound.as_secs()))
+    }
+
+    // ---- phase 2 and 3: mail under faults, heal, check ----------------------
+
+    const MAIL_CHECKS: [CheckId; 12] = [
+        CheckId::MailDelivered,
+        CheckId::EndToEndEncrypted,
+        CheckId::SenderSignatures,
+        CheckId::SendReceipts,
+        CheckId::DeliveryReceipts,
+        CheckId::ReadReceipts,
+        CheckId::EvidenceVerifies,
+        CheckId::Converged,
+        CheckId::CrashSafe,
+        CheckId::ClockSkew,
+        CheckId::DiskFull,
+        CheckId::JunkWrapRefused,
+    ];
+
+    async fn mail(&mut self) {
+        let run: Vec<CheckId> = Self::MAIL_CHECKS
+            .into_iter()
+            .filter(|c| self.ready(*c))
+            .collect();
+        if run.is_empty() {
+            return;
+        }
+        if let Err(e) = self.mail_inner().await {
+            self.fail_all(&run, &e);
+        }
+    }
+
+    async fn mail_inner(&mut self) -> Result<(), String> {
+        let client = self.sys.client.clone().ok_or("no client")?;
+        let devices: Vec<&str> = USERS
+            .iter()
+            .flat_map(|(_, _, d)| d.iter().copied())
+            .collect();
+        for d in &devices {
+            self.ensure_client(d)?;
+        }
+        // Every client answers before faults start.
+        let start_bound = self.bound(Duration::from_secs(60));
+        for d in &devices {
+            let deadline = Instant::now() + start_bound;
+            loop {
+                match self.inspect_client(d).await {
+                    Ok(_) => break,
+                    Err(e) if Instant::now() > deadline => {
+                        return Err(format!("client {d} never started: {e}"));
+                    }
+                    Err(_) => sleep(POLL).await,
+                }
+            }
+        }
+
+        let window = self.cfg.mode.window();
+        let scale = self.time_scale();
+        let faults = Arc::new(FaultRecord::default());
+
+        // Outages on every inter-node and client link.
+        let mut links: Vec<(String, String)> = topology::backbone()
+            .iter()
+            .map(|(a, b, _)| (a.to_string(), b.to_string()))
+            .collect();
+        for (_, home, ds) in USERS {
+            for d in ds {
+                links.push((d.to_string(), home.to_string()));
+            }
+        }
+        for (a, b) in &links {
+            let script = topology::outage_script(&mut self.rng, window, scale);
+            self.mesh.net().schedule(a, b, Schedule::Script(script));
+        }
+
+        // Every node and client also goes offline once (cable pulled).
+        let mut offline_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let who: Vec<String> = GENESIS
+            .iter()
+            .map(|n| n.to_string())
+            .chain(devices.iter().map(|d| d.to_string()))
+            .collect();
+        for name in who.clone() {
+            // Down 1–30 min (scaled), and back before the window ends.
+            let minutes = 1.0 + 29.0 * self.rng.next_f64();
+            let len = Duration::from_secs_f64(minutes * 60.0 * scale).min(window / 4);
+            let at = (window - len).mul_f64(0.9 * self.rng.next_f64());
+            let mesh = self.mesh.clone();
+            let faults = faults.clone();
+            offline_tasks.push(tokio::spawn(async move {
+                sleep(at).await;
+                mesh.set_offline(&name, true);
+                sleep(len).await;
+                mesh.set_offline(&name, false);
+                lock(&faults.offline_done).insert(name);
+            }));
+        }
+
+        // Watch for the crash point and N3's clock state.
+        let monitor = self.spawn_monitor(faults.clone());
+
+        // A full disk on N1 from a third of the window, for at least a third
+        // and until N1 has answered busy (up to 90% of the window).
+        let disk_task = if self.sys.has(Part::DiskFull) {
+            let node = self.sys.node.clone().ok_or("no node")?;
+            let spec = self.nodes["N1"].clone();
+            let faults = faults.clone();
+            let before = self
+                .inspect_node("N1")
+                .await
+                .map(|v| v.busy_answers)
+                .unwrap_or(0);
+            faults.busy_before.store(before, Ordering::Relaxed);
+            Some(tokio::spawn(async move {
+                let t0 = Instant::now();
+                sleep(window / 3).await;
+                let s = lock(&spec).clone();
+                if let Err(e) = node.set_disk_full(&s, true) {
+                    *lock(&faults.disk_error) = Some(format!("filling N1's disk: {e}"));
+                    return;
+                }
+                sleep(window / 3).await;
+                while t0.elapsed() < window.mul_f64(0.9) {
+                    let s = lock(&spec).clone();
+                    let busy = timeout(INSPECT_TIMEOUT, node.inspect(&s))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map_or(0, |v| v.busy_answers);
+                    if busy > before {
+                        break;
+                    }
+                    sleep(Duration::from_millis(250)).await;
+                }
+                let s = lock(&spec).clone();
+                if let Err(e) = node.set_disk_full(&s, false) {
+                    *lock(&faults.disk_error) = Some(format!("freeing N1's disk: {e}"));
+                }
+            }))
+        } else {
+            None
+        };
+
+        // Send, spread over the first two thirds of the window.
+        let started = Instant::now();
+        let plan = self.mail_plan();
+        let mut msgs = Vec::new();
+        for (at, label, sender_device, draft, rcpts) in plan {
+            tokio::time::sleep_until(started + at).await;
+            let spec = self.clients[&sender_device].clone();
+            let id = timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone()))
+                .await
+                .map_err(|_| format!("sending {label} timed out"))?
+                .map_err(|e| format!("sending {label} failed: {e}"))?;
+            let marker = marker_of(&draft);
+            msgs.push(ExpMsg {
+                label,
+                id,
+                sender_device,
+                sender_addr: spec.address.clone(),
+                draft,
+                marker,
+                rcpts,
+            });
+        }
+        tokio::time::sleep_until(started + window).await;
+
+        // Heal: every link up, everyone online, disk free.
+        for t in &offline_tasks {
+            t.abort();
+        }
+        if let Some(t) = disk_task {
+            t.abort();
+            if self.sys.has(Part::DiskFull) {
+                let node = self.sys.node.clone().ok_or("no node")?;
+                let s = lock(&self.nodes["N1"]).clone();
+                let _ = node.set_disk_full(&s, false);
+            }
+        }
+        for (a, b) in &links {
+            self.mesh.net().stop_schedule(a, b);
+        }
+        for name in &who {
+            self.mesh.set_offline(name, false);
+        }
+        let healed = Instant::now();
+        let bound = self.bound(heal_bound(&msgs));
+        self.mesh.net().note(format!(
+            "healed; waiting up to {}s for quiet",
+            bound.as_secs()
+        ));
+
+        // Wait for every copy to show, display each once per recipient, then
+        // wait for every receipt.
+        let deadline = healed + bound;
+        let _ = self
+            .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
+            .await;
+        let mut display_errors = Problems::default();
+        for m in &msgs {
+            for r in m.normal_rcpts() {
+                let device = &r.devices[0];
+                let spec = &self.clients[device];
+                let shown = timeout(INSPECT_TIMEOUT, client.display(spec, &m.id)).await;
+                if !matches!(shown, Ok(Ok(()))) {
+                    display_errors.push(format!("{}: {device} could not display it", m.label));
+                }
+            }
+        }
+        let junk_on = self.sys.has(Part::JunkWrap);
+        // Receipts get their own time after display, so a slow delivery
+        // doesn't starve them.
+        let receipts_deadline =
+            deadline.max(Instant::now() + self.bound(topology::LONGEST_RTT * 20));
+        let _ = self
+            .wait_views(receipts_deadline, |_, clients| {
+                check_arrived(&msgs, clients)?;
+                check_send_receipts(&msgs, clients)?;
+                check_delivery_receipts(&msgs, clients)?;
+                check_read_receipts(&msgs, clients)?;
+                if junk_on {
+                    check_junk_receipt(&msgs, clients)?;
+                }
+                Ok(())
+            })
+            .await;
+        monitor.abort();
+
+        // Score.
+        let nodes = self.inspect_nodes(&GENESIS).await?;
+        let clients = self.inspect_clients().await?;
+        let offline_done = lock(&faults.offline_done).clone();
+        let fault_plan = {
+            let mut p = Problems::default();
+            for name in &who {
+                if !offline_done.contains(name) {
+                    p.push(format!("{name} never went offline"));
+                }
+            }
+            p.result()
+        };
+        let delivered = fault_plan
+            .clone()
+            .and_then(|()| check_delivered(&msgs, &nodes, &clients, None));
+        self.score(CheckId::MailDelivered, delivered.clone());
+        let e2e = check_e2e(&msgs, &clients, &self.cfg.data_root, &GENESIS);
+        self.score(CheckId::EndToEndEncrypted, e2e);
+        self.score(CheckId::SenderSignatures, check_signatures(&msgs, &clients));
+        self.score(CheckId::SendReceipts, check_send_receipts(&msgs, &clients));
+        self.score(
+            CheckId::DeliveryReceipts,
+            check_delivery_receipts(&msgs, &clients),
+        );
+        let read = display_errors
+            .result()
+            .and_then(|()| check_read_receipts(&msgs, &clients));
+        self.score(CheckId::ReadReceipts, read);
+
+        if self.board_open(CheckId::EvidenceVerifies) {
+            let r = self.check_evidence(&msgs).await;
+            self.score(CheckId::EvidenceVerifies, r);
+        }
+        if self.board_open(CheckId::CrashSafe) {
+            let r = if faults.crashed.load(Ordering::Relaxed) {
+                delivered.clone()
+            } else {
+                Err("N2 never reached the crash point".into())
+            };
+            self.score(CheckId::CrashSafe, r);
+        }
+        if self.board_open(CheckId::ClockSkew) {
+            let r = if faults.saw_unsynced.load(Ordering::Relaxed) {
+                let on_n3: Vec<ExpMsg> = msgs
+                    .iter()
+                    .filter(|m| m.involves_node("N3", &self.homes))
+                    .cloned()
+                    .collect();
+                check_delivered(&on_n3, &nodes, &clients, None)
+            } else {
+                Err("N3, a day ahead, never reported loose or unsynced time".into())
+            };
+            self.score(CheckId::ClockSkew, r);
+        }
+        if self.board_open(CheckId::DiskFull) {
+            let busy = nodes["N1"].busy_answers;
+            let r = if let Some(e) = lock(&faults.disk_error).clone() {
+                Err(e)
+            } else if busy <= faults.busy_before.load(Ordering::Relaxed) {
+                Err("N1 never answered busy while its disk was full".into())
+            } else {
+                delivered.clone()
+            };
+            self.score(CheckId::DiskFull, r);
+        }
+        if self.board_open(CheckId::JunkWrapRefused) {
+            let r = match check_junk_receipt(&msgs, &clients) {
+                Ok(()) => self.check_junk_evidence(&msgs).await,
+                Err(e) => Err(e),
+            };
+            self.score(CheckId::JunkWrapRefused, r);
+        }
+        if self.board_open(CheckId::Converged) {
+            let r = self
+                .wait_views(
+                    receipts_deadline.max(Instant::now() + self.bound(Duration::from_secs(30))),
+                    |nodes, _| check_converged(nodes),
+                )
+                .await;
+            self.score(CheckId::Converged, r);
+        }
+        Ok(())
+    }
+
+    fn board_open(&self, check: CheckId) -> bool {
+        matches!(self.board.get(check), Outcome::NotBuilt(p) if p.is_empty())
+    }
+
+    fn score(&mut self, check: CheckId, r: Result<(), String>) {
+        if self.board_open(check) {
+            self.board.set(check, outcome(r));
+        }
+    }
+
+    /// Poll every genesis node and client until `cond` holds or `deadline`
+    /// passes; the last result either way.
+    async fn wait_views(
+        &self,
+        deadline: Instant,
+        mut cond: impl FnMut(
+            &BTreeMap<String, NodeView>,
+            &BTreeMap<String, ClientView>,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        loop {
+            let r = match (
+                self.inspect_nodes(&GENESIS).await,
+                self.inspect_clients().await,
+            ) {
+                (Ok(n), Ok(c)) => cond(&n, &c),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+            if r.is_ok() || Instant::now() >= deadline {
+                return r;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    fn spawn_monitor(&self, faults: Arc<FaultRecord>) -> JoinHandle<()> {
+        let node = self.sys.node.clone().expect("node built");
+        let mesh = self.mesh.clone();
+        let n2 = self.nodes["N2"].clone();
+        let n3 = self.nodes["N3"].clone();
+        let crash = self.sys.has(Part::CrashPoint);
+        let skew = self.sys.has(Part::ClockSkew);
+        tokio::spawn(async move {
+            loop {
+                if crash && !faults.crashed.load(Ordering::Relaxed) {
+                    let spec = lock(&n2).clone();
+                    if let Ok(Ok(v)) = timeout(INSPECT_TIMEOUT, node.inspect(&spec)).await
+                        && v.crash_point_reached
+                    {
+                        // A crash: the node is gone mid-step; it restarts
+                        // from its data folder, not armed again.
+                        mesh.set_offline("N2", true);
+                        mesh.stop("N2").await;
+                        lock(&n2).crash_at = None;
+                        mesh.net().note("N2 crashed between commit and receipt");
+                        sleep(Duration::from_secs(1)).await;
+                        let _ = mesh.start("N2");
+                        mesh.set_offline("N2", false);
+                        faults.crashed.store(true, Ordering::Relaxed);
+                    }
+                }
+                if skew && !faults.saw_unsynced.load(Ordering::Relaxed) {
+                    let spec = lock(&n3).clone();
+                    if let Ok(Ok(v)) = timeout(INSPECT_TIMEOUT, node.inspect(&spec)).await
+                        && v.time != TimeStatus::Synced
+                    {
+                        faults.saw_unsynced.store(true, Ordering::Relaxed);
+                    }
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+    }
+
+    /// The mail of §19.3 step 2: (send offset, label, sender device, draft,
+    /// recipients).
+    fn mail_plan(&mut self) -> Vec<(Duration, String, String, Draft, Vec<ExpRcpt>)> {
+        let users: Vec<(&str, &str)> = USERS.iter().map(|(u, _, d)| (*u, d[0])).collect();
+        let addr = |u: &str| self.founding.addresses[u].clone();
+        let mut plan = Vec::new();
+        let mut n = 0usize;
+        let mut add = |label: String,
+                       device: &str,
+                       to: &[&str],
+                       cc: &[&str],
+                       bcc: &[&str],
+                       attach: usize,
+                       junk: Option<&str>,
+                       rng: &mut Rng| {
+            n += 1;
+            let mark = format!("mm-accept-{:016x}-{n}", rng.next_u64());
+            let mut body = format!("{label}\n{mark}\n").into_bytes();
+            body.extend(std::iter::repeat_n(
+                b'.',
+                200 + (rng.next_u64() % 1500) as usize,
+            ));
+            let attachments = if attach > 0 {
+                let mut bytes = vec![0u8; attach];
+                for chunk in bytes.chunks_mut(8) {
+                    let r = rng.next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&r[..chunk.len()]);
+                }
+                vec![("random.bin".to_string(), bytes)]
+            } else {
+                Vec::new()
+            };
+            let draft = Draft {
+                to: to.iter().map(|u| addr(u)).collect(),
+                cc: cc.iter().map(|u| addr(u)).collect(),
+                bcc: bcc.iter().map(|u| addr(u)).collect(),
+                subject: format!("{label} [{n}]"),
+                body,
+                attachments,
+                want_read_receipt: true,
+                junk_wrap_for: junk.map(addr),
+            };
+            let rcpts: Vec<(String, bool)> = to
+                .iter()
+                .chain(cc)
+                .chain(bcc)
+                .map(|u| (u.to_string(), junk == Some(*u)))
+                .collect();
+            plan.push((label, device.to_string(), draft, rcpts));
+        };
+        let rng = &mut self.rng;
+        // Every user to every other user.
+        for (from, device) in &users {
+            for (to, _) in users.iter().filter(|(u, _)| u != from) {
+                add(
+                    format!("{from} to {to}"),
+                    device,
+                    &[to],
+                    &[],
+                    &[],
+                    0,
+                    None,
+                    rng,
+                );
+            }
+        }
+        add(
+            "multi-node".into(),
+            "A2",
+            &["b1", "c1"],
+            &["c2"],
+            &[],
+            0,
+            None,
+            rng,
+        );
+        add("bcc".into(), "B2", &["a2"], &[], &["c2"], 0, None, rng);
+        let size = self.cfg.mode.attachment_bytes();
+        add(
+            "attachment".into(),
+            "C1",
+            &["a1"],
+            &[],
+            &[],
+            size,
+            None,
+            rng,
+        );
+        add(
+            "read receipts from all".into(),
+            "A1",
+            &["a2", "b1", "b2", "c1", "c2"],
+            &[],
+            &[],
+            0,
+            None,
+            rng,
+        );
+        if self.sys.has(Part::JunkWrap) {
+            add(
+                "junk wrap".into(),
+                "B1",
+                &["a2", "c1"],
+                &[],
+                &[],
+                0,
+                Some("c1"),
+                rng,
+            );
+        }
+        // Spread sends over the first two thirds of the window, in a shuffled
+        // order so no node sends all its mail at once.
+        let span = self.cfg.mode.window().mul_f64(2.0 / 3.0);
+        let mut out: Vec<_> = plan
+            .into_iter()
+            .map(|(label, device, draft, rcpts)| {
+                let at = span.mul_f64(self.rng.next_f64());
+                let rcpts = rcpts.iter().map(|(u, junk)| self.rcpt(u, *junk)).collect();
+                (at, label, device, draft, rcpts)
+            })
+            .collect();
+        out.sort_by_key(|p| p.0);
+        out
+    }
+
+    async fn check_evidence(&self, msgs: &[ExpMsg]) -> Result<(), String> {
+        let mut p = Problems::default();
+        for m in msgs {
+            for r in m.normal_rcpts() {
+                match self.verdict(m, r).await {
+                    Ok(v) => {
+                        if !(v.valid && v.delivered && v.could_open && v.displayed) {
+                            p.push(format!("{}, for {}: verdict {v:?}", m.label, r.user));
+                        }
+                    }
+                    Err(e) => p.push(format!("{}, for {}: {e}", m.label, r.user)),
+                }
+            }
+        }
+        p.result()
+    }
+
+    async fn check_junk_evidence(&self, msgs: &[ExpMsg]) -> Result<(), String> {
+        let mut p = Problems::default();
+        let mut seen = false;
+        for m in msgs {
+            for r in m.rcpts.iter().filter(|r| r.junk) {
+                seen = true;
+                match self.verdict(m, r).await {
+                    Ok(v) if v.could_open => {
+                        p.push(format!("verifier says {} could open the junk wrap", r.user));
+                    }
+                    Ok(v) if !v.rejected => {
+                        p.push(format!("verifier shows no stamped rejection: {v:?}"));
+                    }
+                    Ok(_) => {}
+                    Err(e) => p.push(format!("junk wrap evidence: {e}")),
+                }
+            }
+        }
+        if !seen {
+            p.push("no junk-wrap message was sent");
+        }
+        p.result()
+    }
+
+    async fn verdict(&self, m: &ExpMsg, r: &ExpRcpt) -> Result<Verdict, String> {
+        let client = self.sys.client.as_ref().ok_or("no client")?;
+        let evidence = self.sys.evidence.as_ref().ok_or("no verifier")?;
+        let spec = &self.clients[&m.sender_device];
+        let bundle = timeout(
+            INSPECT_TIMEOUT,
+            client.export_evidence(spec, &m.id, &r.addr),
+        )
+        .await
+        .map_err(|_| "export timed out".to_string())?
+        .map_err(|e| format!("export failed: {e}"))?;
+        evidence
+            .verify(&bundle)
+            .map_err(|e| format!("verifier error: {e}"))
+    }
+
+    // ---- phase 5: the joiner ----------------------------------------------
+
+    async fn joiner(&mut self) {
+        if self.ready(CheckId::JoinerJoins) {
+            let r = self.joiner_joins().await;
+            self.board.set(CheckId::JoinerJoins, outcome(r));
+        }
+        if self.ready(CheckId::JoinerMail) {
+            let r = self.joiner_mail().await;
+            self.board.set(CheckId::JoinerMail, outcome(r));
+        }
+    }
+
+    async fn joiner_joins(&mut self) -> Result<(), String> {
+        let net = self.mesh.net().clone();
+        net.set_profile_both(JOINER, "N2", topology::lan());
+        net.set_profile_both(JOINER, "N1", topology::p2());
+        net.set_profile_both(JOINER, "N3", topology::p2());
+        // §19.3 step 7: N4 joins while one inter-node link is down.
+        net.cut("N1", "N3");
+        self.start_node(JOINER)?;
+        let bound = self.bound(Duration::from_secs(120) + topology::LONGEST_RTT * 20);
+        let deadline = Instant::now() + bound;
+        let all: [&str; 4] = ["N1", "N2", "N3", JOINER];
+        let mut last;
+        loop {
+            last = match self.inspect_nodes(&all).await {
+                Ok(views) => {
+                    let mut p = Problems::default();
+                    match &views[JOINER].first_contact {
+                        Some(Contact {
+                            peer,
+                            via: ContactSource::Beacon,
+                        }) if peer == "N2" => {}
+                        other => p.push(format!(
+                            "N4's first contact was {other:?}, not N2 by beacon"
+                        )),
+                    }
+                    for n in GENESIS {
+                        if !views[n].allied.contains(JOINER) {
+                            p.push(format!("{n} does not see N4 as allied"));
+                        }
+                    }
+                    p.result()
+                }
+                Err(e) => Err(e),
+            };
+            if last.is_ok() || Instant::now() >= deadline {
+                break;
+            }
+            sleep(POLL).await;
+        }
+        net.restore("N1", "N3");
+        last.map_err(|e| format!("within {}s: {e}", bound.as_secs()))
+    }
+
+    async fn joiner_mail(&mut self) -> Result<(), String> {
+        let client = self.sys.client.clone().ok_or("no client")?;
+        let d1 = JOINER_USER.2[0];
+        self.ensure_client(d1)?;
+        self.ensure_client("A2")?;
+        let pair = [("d1 to a2", d1, "a2"), ("a2 to d1", "A2", "d1")];
+        let mut msgs = Vec::new();
+        for (label, device, to) in pair {
+            let draft = Draft {
+                to: vec![self.founding.addresses[to].clone()],
+                subject: label.to_string(),
+                body: format!("{label}\nmm-accept-joiner-{:016x}\n", self.rng.next_u64())
+                    .into_bytes(),
+                want_read_receipt: true,
+                ..Draft::default()
+            };
+            let spec = self.clients[device].clone();
+            let deadline = Instant::now() + self.bound(Duration::from_secs(60));
+            let id = loop {
+                match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
+                    Ok(Ok(id)) => break id,
+                    _ if Instant::now() < deadline => sleep(POLL).await,
+                    Ok(Err(e)) => return Err(format!("sending {label}: {e}")),
+                    Err(_) => return Err(format!("sending {label} timed out")),
+                }
+            };
+            msgs.push(ExpMsg {
+                label: label.to_string(),
+                id,
+                sender_device: device.to_string(),
+                sender_addr: spec.address.clone(),
+                marker: marker_of(&draft),
+                draft,
+                rcpts: vec![self.rcpt(to, false)],
+            });
+        }
+        let names: [&str; 2] = ["N1", JOINER];
+        let deadline = Instant::now() + self.bound(heal_bound(&msgs));
+        let devices = [d1.to_string(), "A2".to_string()];
+        let mut displayed = BTreeSet::new();
+        loop {
+            let views = self.inspect_nodes(&names).await;
+            let mut clients = BTreeMap::new();
+            for d in &devices {
+                if let Ok(v) = self.inspect_client(d).await {
+                    clients.insert(d.clone(), v);
+                }
+            }
+            // Display each message once it shows.
+            for m in &msgs {
+                let r = &m.rcpts[0];
+                let dev = &r.devices[0];
+                let shown = clients
+                    .get(dev)
+                    .is_some_and(|v| v.inbox.iter().any(|x| x.msg == m.id));
+                if shown && !displayed.contains(&m.label) {
+                    let spec = &self.clients[dev];
+                    if matches!(
+                        timeout(INSPECT_TIMEOUT, client.display(spec, &m.id)).await,
+                        Ok(Ok(()))
+                    ) {
+                        displayed.insert(m.label.clone());
+                    }
+                }
+            }
+            let r = views.and_then(|nodes| {
+                check_delivered(&msgs, &nodes, &clients, Some(&names))?;
+                check_e2e_received(&msgs, &clients)?;
+                check_signatures(&msgs, &clients)?;
+                check_send_receipts(&msgs, &clients)?;
+                check_delivery_receipts(&msgs, &clients)?;
+                check_read_receipts(&msgs, &clients)
+            });
+            if r.is_ok() || Instant::now() >= deadline {
+                return r;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    // ---- phase 6: rogues ----------------------------------------------------
+
+    async fn rogues(&mut self) {
+        let checks = [
+            (RogueVariant::NoCert, CheckId::RogueNoCert),
+            (
+                RogueVariant::UncertifiedOperator,
+                CheckId::RogueUncertifiedOperator,
+            ),
+            (RogueVariant::StolenKit, CheckId::RogueStolenKit),
+            (
+                RogueVariant::StolenKitAndDiscoveryKey,
+                CheckId::RogueStolenKitAndKey,
+            ),
+        ];
+        for (variant, check) in checks {
+            if self.ready(check) {
+                let r = self.rogue(variant).await;
+                self.board.set(check, outcome(r));
+            }
+        }
+    }
+
+    async fn rogue(&mut self, variant: RogueVariant) -> Result<(), String> {
+        let rogue = self.sys.rogue.clone().ok_or("no rogue")?;
+        let name = variant.node_name();
+        let kit = self
+            .founding
+            .rogues
+            .get(&variant)
+            .cloned()
+            .ok_or_else(|| format!("genesis made no credentials for rogue {name}"))?;
+        let targets: Vec<String> = self
+            .nodes
+            .keys()
+            .filter(|n| self.mesh.is_running(n))
+            .cloned()
+            .collect();
+        let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let before = self.inspect_nodes(&target_refs).await?;
+
+        let net = self.mesh.net().clone();
+        for t in &targets {
+            let on_lan = t == "N2" || t == JOINER;
+            let profile = if on_lan {
+                topology::lan()
+            } else {
+                topology::p2()
+            };
+            net.set_profile_both(name, t, profile);
+        }
+        let spec = RogueSpec {
+            name: name.to_string(),
+            variant,
+            kit: Arc::new(kit),
+            lan: self.lan.port(name),
+            data_dir: self.data_dir(name),
+            targets: targets.clone(),
+        };
+        let _ = std::fs::create_dir_all(&spec.data_dir);
+        let run_spec = spec.clone();
+        let task_rogue = rogue.clone();
+        self.mesh
+            .add_task(name, move |ctx| task_rogue.run(ctx, run_spec.clone()))
+            .map_err(|e| format!("could not start rogue {name}: {e}"))?;
+        let bound = self.bound(Duration::from_secs(30) + topology::LONGEST_RTT * 10);
+        let _ = self
+            .mesh
+            .wait_until(bound, "rogue to finish", || rogue.report(&spec).finished)
+            .await;
+        self.mesh.set_offline(name, true);
+        self.mesh.stop(name).await;
+        let report = rogue.report(&spec);
+        let after = self.inspect_nodes(&target_refs).await?;
+
+        let mut p = Problems::default();
+        if !report.finished {
+            p.push(format!(
+                "the rogue did not finish within {}s",
+                bound.as_secs()
+            ));
+        }
+        for t in &targets {
+            let sessions: Vec<_> = report.sessions.iter().filter(|s| &s.target == t).collect();
+            if sessions.is_empty() {
+                p.push(format!("the rogue never dialled {t}"));
+            }
+            for s in &sessions {
+                if s.close_code != Some(0x10) {
+                    p.push(format!(
+                        "{t} closed the rogue with {:?}, not 0x10",
+                        s.close_code
+                    ));
+                }
+            }
+            let (b, a) = (&before[t], &after[t]);
+            if a.state_fingerprint != b.state_fingerprint {
+                p.push(format!("{t}'s mesh state changed while the rogue dialled"));
+            }
+            if a.filed.len() != b.filed.len() {
+                p.push(format!("{t} filed mail while the rogue dialled"));
+            }
+            if a.allied.contains(name) {
+                p.push(format!("{t} sees the rogue as allied"));
+            }
+            let new_refusals = a.refusals.len().saturating_sub(b.refusals.len());
+            if new_refusals == 0 {
+                p.push(format!("{t} logged no refusal"));
+            }
+        }
+        let bytes: u64 = report.sessions.iter().map(|s| s.app_bytes).sum();
+        if bytes > 0 {
+            p.push(format!("the rogue received {bytes} application bytes"));
+        }
+        if !variant.has_discovery_key() {
+            if report.beacons_seen == 0 {
+                p.push("the rogue heard no beacon, so the beacon test proved nothing");
+            }
+            if report.beacons_verified > 0 {
+                p.push(format!(
+                    "the rogue verified {} beacon(s)",
+                    report.beacons_verified
+                ));
+            }
+        }
+        p.result()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The marker line of a body: what the plaintext scan looks for.
+fn marker_of(draft: &Draft) -> Vec<u8> {
+    draft
+        .body
+        .split(|b| *b == b'\n')
+        .find(|l| l.starts_with(b"mm-accept-"))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
+}
+
+/// §19.3 step 3: T = bytes queued / slowest bandwidth + k × RTT. Bytes are
+/// estimated from what was sent: each copy's size plus 16 KiB of envelope,
+/// receipts and overhead, over two hops.
+fn heal_bound(msgs: &[ExpMsg]) -> Duration {
+    let bytes: u64 = msgs
+        .iter()
+        .map(|m| {
+            let size = m.draft.body.len()
+                + m.draft
+                    .attachments
+                    .iter()
+                    .map(|(_, a)| a.len())
+                    .sum::<usize>()
+                + 16 * 1024;
+            size as u64 * (m.rcpts.len() as u64 + 1) * 2
+        })
+        .sum();
+    Duration::from_secs(bytes / topology::SLOWEST_BYTES_PER_SEC) + topology::LONGEST_RTT * 50
+}
+
+// ---- checks over views ------------------------------------------------------
+
+/// Filed exactly once per recipient mailbox, shown once per device, Bcc
+/// hidden. `only_nodes` limits which homes are inspected.
+fn check_delivered(
+    msgs: &[ExpMsg],
+    nodes: &BTreeMap<String, NodeView>,
+    clients: &BTreeMap<String, ClientView>,
+    only_nodes: Option<&[&str]>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        let bcc: BTreeSet<&String> = m.draft.bcc.iter().collect();
+        for r in &m.rcpts {
+            if only_nodes.is_none_or(|ns| ns.contains(&r.home.as_str())) {
+                match nodes.get(&r.home) {
+                    Some(v) => {
+                        let k = v
+                            .filed
+                            .iter()
+                            .filter(|f| f.msg == m.id && f.mailbox == r.addr)
+                            .count();
+                        if k != 1 {
+                            p.push(format!("{}: filed {k} times for {}", m.label, r.user));
+                        }
+                    }
+                    None => p.push(format!("{}: no view of {}", m.label, r.home)),
+                }
+            }
+            if r.junk {
+                continue;
+            }
+            for d in &r.devices {
+                let copies: Vec<&Received> = clients
+                    .get(d)
+                    .map(|v| v.inbox.iter().filter(|x| x.msg == m.id).collect())
+                    .unwrap_or_default();
+                if copies.len() != 1 {
+                    p.push(format!("{}: shown {} times on {d}", m.label, copies.len()));
+                }
+                for c in copies {
+                    if c.visible_recipients.iter().any(|a| bcc.contains(a)) {
+                        p.push(format!("{}: Bcc visible on {d}", m.label));
+                    }
+                }
+            }
+        }
+    }
+    p.result()
+}
+
+/// Every recipient device shows at least one copy (what the run waits for;
+/// exactly once is scored later).
+fn check_arrived(msgs: &[ExpMsg], clients: &BTreeMap<String, ClientView>) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        for r in m.normal_rcpts() {
+            for d in &r.devices {
+                if first_copy(clients, d, &m.id).is_none() {
+                    p.push(format!("{}: not on {d}", m.label));
+                }
+            }
+        }
+    }
+    p.result()
+}
+
+fn first_copy<'a>(
+    clients: &'a BTreeMap<String, ClientView>,
+    device: &str,
+    msg: &MsgId,
+) -> Option<&'a Received> {
+    clients.get(device)?.inbox.iter().find(|x| &x.msg == msg)
+}
+
+/// Every device decrypted the exact content with key_commit matching.
+fn check_e2e_received(
+    msgs: &[ExpMsg],
+    clients: &BTreeMap<String, ClientView>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        for r in m.normal_rcpts() {
+            for d in &r.devices {
+                match first_copy(clients, d, &m.id) {
+                    None => p.push(format!("{}: not on {d}", m.label)),
+                    Some(c) => {
+                        if !(c.decrypted && c.key_commit_ok) {
+                            p.push(format!(
+                                "{}: {d} did not decrypt it with key_commit",
+                                m.label
+                            ));
+                        } else if c.body != m.draft.body
+                            || c.subject != m.draft.subject
+                            || c.attachments != m.draft.attachments
+                        {
+                            p.push(format!("{}: {d} decrypted different content", m.label));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    p.result()
+}
+
+/// [`check_e2e_received`], and no node's data holds a plaintext marker.
+fn check_e2e(
+    msgs: &[ExpMsg],
+    clients: &BTreeMap<String, ClientView>,
+    data_root: &Path,
+    nodes: &[&str],
+) -> Result<(), String> {
+    check_e2e_received(msgs, clients)?;
+    let mut p = Problems::default();
+    for n in nodes {
+        let mut files = Vec::new();
+        collect_files(&data_root.join(n), &mut files);
+        for f in files {
+            let Ok(bytes) = std::fs::read(&f) else {
+                continue;
+            };
+            for m in msgs {
+                if !m.marker.is_empty() && contains(&bytes, &m.marker) {
+                    p.push(format!(
+                        "{}: plaintext found in {n}'s {}",
+                        m.label,
+                        f.display()
+                    ));
+                }
+            }
+        }
+    }
+    p.result()
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    hay.iter().enumerate().any(|(i, &b)| {
+        b == first
+            && hay
+                .get(i + 1..i + 1 + rest.len())
+                .is_some_and(|w| w == rest)
+    })
+}
+
+fn check_signatures(msgs: &[ExpMsg], clients: &BTreeMap<String, ClientView>) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        for r in m.normal_rcpts() {
+            for d in &r.devices {
+                match first_copy(clients, d, &m.id) {
+                    None => p.push(format!("{}: not on {d}", m.label)),
+                    Some(c) => {
+                        if c.from != m.sender_addr {
+                            p.push(format!("{}: {d} shows sender {}", m.label, c.from));
+                        }
+                        if !c.signature_ok || !c.chain_ok {
+                            p.push(format!("{}: signature or chain fails on {d}", m.label));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    p.result()
+}
+
+fn sent_receipts<'a>(
+    clients: &'a BTreeMap<String, ClientView>,
+    m: &ExpMsg,
+) -> Option<&'a [Receipt]> {
+    clients
+        .get(&m.sender_device)?
+        .sent
+        .iter()
+        .find(|s| s.msg == m.id)
+        .map(|s| s.receipts.as_slice())
+}
+
+fn has_receipt(
+    receipts: &[Receipt],
+    kind: ReceiptKind,
+    recipient: Option<&str>,
+    device: Option<&str>,
+    extra: impl Fn(&Receipt) -> bool,
+) -> bool {
+    receipts.iter().any(|r| {
+        r.kind == kind
+            && r.verified
+            && r.linked
+            && recipient.is_none_or(|a| r.recipient.as_deref() == Some(a))
+            && device.is_none_or(|d| r.device.as_deref() == Some(d))
+            && extra(r)
+    })
+}
+
+fn check_send_receipts(
+    msgs: &[ExpMsg],
+    clients: &BTreeMap<String, ClientView>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        let Some(rs) = sent_receipts(clients, m) else {
+            p.push(format!(
+                "{}: not in {}'s sent mail",
+                m.label, m.sender_device
+            ));
+            continue;
+        };
+        for kind in [ReceiptKind::Submit, ReceiptKind::SubmissionReceipt] {
+            if !has_receipt(rs, kind, None, None, |_| true) {
+                p.push(format!("{}: no verified, linked {kind:?}", m.label));
+            }
+        }
+    }
+    p.result()
+}
+
+fn check_delivery_receipts(
+    msgs: &[ExpMsg],
+    clients: &BTreeMap<String, ClientView>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        let Some(rs) = sent_receipts(clients, m) else {
+            p.push(format!(
+                "{}: not in {}'s sent mail",
+                m.label, m.sender_device
+            ));
+            continue;
+        };
+        for r in m.normal_rcpts() {
+            if !has_receipt(rs, ReceiptKind::AcceptReceipt, Some(&r.addr), None, |_| {
+                true
+            }) {
+                p.push(format!("{}: no AcceptReceipt for {}", m.label, r.user));
+            }
+            for d in &r.devices {
+                for kind in [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt] {
+                    if !has_receipt(rs, kind, Some(&r.addr), Some(d), |_| true) {
+                        p.push(format!("{}: no {kind:?} from {d}", m.label));
+                    }
+                }
+            }
+        }
+    }
+    p.result()
+}
+
+fn check_read_receipts(
+    msgs: &[ExpMsg],
+    clients: &BTreeMap<String, ClientView>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    for m in msgs {
+        let Some(rs) = sent_receipts(clients, m) else {
+            p.push(format!(
+                "{}: not in {}'s sent mail",
+                m.label, m.sender_device
+            ));
+            continue;
+        };
+        for r in m.normal_rcpts() {
+            let ok = has_receipt(rs, ReceiptKind::ReadReceipt, Some(&r.addr), None, |x| {
+                x.stamped && x.status == Some(1)
+            });
+            if !ok {
+                p.push(format!(
+                    "{}: no stamped ReadReceipt from {}",
+                    m.label, r.user
+                ));
+            }
+        }
+    }
+    p.result()
+}
+
+/// The junk-wrap recipient's device sent a stamped status-3 receipt.
+fn check_junk_receipt(
+    msgs: &[ExpMsg],
+    clients: &BTreeMap<String, ClientView>,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    let mut seen = false;
+    for m in msgs {
+        for r in m.rcpts.iter().filter(|r| r.junk) {
+            seen = true;
+            let rs = sent_receipts(clients, m).unwrap_or_default();
+            let ok = has_receipt(rs, ReceiptKind::ReadReceipt, Some(&r.addr), None, |x| {
+                x.stamped && x.status == Some(3)
+            });
+            if !ok {
+                p.push(format!("no stamped status-3 receipt from {}", r.user));
+            }
+        }
+    }
+    if !seen {
+        p.push("no junk-wrap message was sent");
+    }
+    p.result()
+}
+
+fn check_converged(nodes: &BTreeMap<String, NodeView>) -> Result<(), String> {
+    let mut p = Problems::default();
+    let mut prints = BTreeSet::new();
+    for (n, v) in nodes {
+        if v.origin_copies > 0 {
+            p.push(format!("{n} still holds {} origin copies", v.origin_copies));
+        }
+        if v.state_fingerprint.is_empty() {
+            p.push(format!("{n} reports no mesh-state fingerprint"));
+        }
+        prints.insert(v.state_fingerprint.clone());
+    }
+    if prints.len() > 1 {
+        p.push(format!(
+            "{} different mesh-state fingerprints",
+            prints.len()
+        ));
+    }
+    p.result()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_finds_needles() {
+        assert!(contains(b"abc mm-accept-1 def", b"mm-accept-1"));
+        assert!(!contains(b"abc mm-accept-", b"mm-accept-1"));
+        assert!(contains(b"x", b""));
+    }
+
+    #[test]
+    fn problems_summarise() {
+        let mut p = Problems::default();
+        for i in 0..6 {
+            p.push(format!("p{i}"));
+        }
+        assert_eq!(
+            p.result().unwrap_err(),
+            "6 problem(s): p0; p1; p2; p3; and 2 more"
+        );
+        assert_eq!(Problems::default().result(), Ok(()));
+    }
+
+    #[test]
+    fn heal_bound_grows_with_bytes() {
+        let small = heal_bound(&[]);
+        assert_eq!(small, topology::LONGEST_RTT * 50);
+    }
+}

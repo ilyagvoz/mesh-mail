@@ -1301,6 +1301,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-acceptance"
+version = "0.1.0"
+dependencies = [
+ "mm-testkit",
+ "tokio",
+]
+
+[[package]]
 name = "mm-client"
 version = "0.1.0"
 dependencies = [
