@@ -20,7 +20,9 @@
 //! (e) as settled after the look at pull request #30, with that look's
 //! smaller findings, and the last builds the Charter in force in chain
 //! order, as settled after the look at pull request #32, with that look's
-//! two untested edges: each of their tests fails with its rule reverted.
+//! two untested edges, and the two gaps in the root's Charter tool that the
+//! look at pull request #34 found: each of their tests fails with its rule
+//! reverted.
 
 mod common;
 
@@ -3500,6 +3502,129 @@ fn the_roots_tool_refuses_a_charter_dated_before_the_one_it_follows() {
     assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
     assert_eq!(chain, before);
     assert_eq!(counting.1.get(), 1, "only c3 was signed");
+}
+
+/// The root's tool refuses to sign a next Charter with a key that the
+/// Charter before it does not name, before any signing round and leaving
+/// the chain as it was: a stranger's key after genesis, and the old root
+/// key after a handover has named a new one. Every node refuses such a
+/// Charter ("Charter not signed by the previous root key"), so the tool
+/// refuses it too (from the Architect's look at pull request #34).
+#[test]
+fn the_roots_tool_refuses_a_key_the_charter_before_does_not_name() {
+    let mut m = Mesh::new(33_140);
+    // A stranger's key after genesis.
+    let stranger = SigningKey::generate(&mut m.rng);
+    let counting = Counting(&stranger, std::cell::Cell::new(0));
+    let mut chain = Chain::new();
+    let r = mint::next_charter(
+        &counting,
+        &mut chain,
+        m.mesh,
+        &m.genesis,
+        None,
+        None,
+        hlc(T0 + DAY),
+    );
+    assert!(matches!(r, Err(Error::NotAuthorised(_))), "{r:?}");
+    assert_eq!(chain, Chain::new(), "the refused Charter took no position");
+    assert_eq!(counting.1.get(), 0, "nothing was signed");
+    // Nodes refuse the same Charter signed outside the tool, for the same
+    // reason: the tool's rule is theirs.
+    let Body::Charter(mut ch) =
+        mm_admission::object::Statement::parse(m.genesis.clone(), Some(&m.mesh))
+            .unwrap()
+            .body
+    else {
+        unreachable!()
+    };
+    ch.version += 1;
+    ch.prev = Some(m.genesis.oid());
+    let forged = sign_unchecked(
+        &stranger,
+        &mut Chain::new(),
+        m.mesh,
+        hlc(T0 + DAY),
+        Body::Charter(ch),
+    );
+    let mut t = m.trust(&["n1"]);
+    let r = t.insert(forged);
+    assert!(matches!(r, Err(Error::NotAuthorised(_))), "{r:?}");
+
+    // After a handover: c2 names a new key, so the old root key may sign
+    // no Charter after it.
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.genesis,
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 20 * DAY),
+    )
+    .unwrap();
+    let at = charter_hlc(&m, &c2);
+    let old = Counting(&signer, std::cell::Cell::new(0));
+    let before = m.root_chain.clone();
+    let r = mint::next_charter(&old, &mut m.root_chain, m.mesh, &c2, None, None, at + 1);
+    assert!(matches!(r, Err(Error::NotAuthorised(_))), "{r:?}");
+    assert_eq!(m.root_chain, before, "the old key's chain is untouched");
+    assert_eq!(old.1.get(), 0, "the stewards signed nothing");
+    // The key c2 names signs, and nodes take it.
+    let c3 = mint::next_charter(
+        &new_root,
+        &mut Chain::new(),
+        m.mesh,
+        &c2,
+        None,
+        None,
+        at + 1,
+    )
+    .unwrap();
+    insert(&mut t, &c2);
+    insert(&mut t, &c3);
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).charter(), c3.oid());
+}
+
+/// The tool's date check compares the full HLC, counter bits included, not
+/// whole milliseconds: with the Charter before it dated at counter 5 of a
+/// millisecond, a Charter dated earlier in that same millisecond is
+/// refused, before any signing round. One dated exactly at it is signed
+/// (from the Architect's look at pull request #34).
+#[test]
+fn the_roots_tool_compares_the_whole_hlc_not_milliseconds() {
+    let mut m = Mesh::new(33_141);
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.genesis,
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 20 * DAY) + 5,
+    )
+    .unwrap();
+    let at = charter_hlc(&m, &c2);
+    assert_eq!(at & 0xffff, 5, "c2's counter bits are not zero");
+    let counting = Counting(&new_root, std::cell::Cell::new(0));
+    let mut chain = Chain::new();
+    for earlier in [at - 1, at - 5] {
+        assert_eq!(earlier >> 16, at >> 16, "the same millisecond");
+        let r = mint::next_charter(&counting, &mut chain, m.mesh, &c2, None, None, earlier);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{earlier}: {r:?}");
+        assert_eq!(chain, Chain::new(), "the refused Charter took no position");
+        assert_eq!(counting.1.get(), 0, "the stewards signed nothing");
+    }
+    let c3 = mint::next_charter(&counting, &mut chain, m.mesh, &c2, None, None, at).unwrap();
+    assert_eq!(counting.1.get(), 1);
+    let mut t = m.trust(&["n1"]);
+    insert(&mut t, &c2);
+    insert(&mut t, &c3);
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).charter(), c3.oid());
 }
 
 /// §6.8's test as of a Revocation's date across a root-key change, the
