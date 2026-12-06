@@ -8,11 +8,14 @@
 //!   by the mesh root; the joiner by the plan's endorsers. A node adapter
 //!   reads it with `NodeBootstrap::decode`, builds its trust set from the
 //!   kit and authenticates every session with `mm_admission::Responder`.
-//! - `rogues`: a [`RogueCreds`] per variant (a)–(d).
-//! - `devices`: a [`DeviceKit`] per device: the account's keys and mailbox
-//!   id. The UserCert, DeviceCert and key bundles are the identity layer's
-//!   types (crypto core); the client and node adapters issue them at
-//!   enrolment.
+//! - `rogues`: a [`RogueCreds`] per variant (a)–(e). For (e) the mesh
+//!   also holds, in every node's kit, its operator's Revocation of R5 as
+//!   kit key 7 carries it (design §6.7).
+//! - `devices`: a [`DeviceKit`] per device: the account's keys, its MEK
+//!   seeds (two for a user in `Plan::two_meks`) and mailbox id. The
+//!   UserCert, DeviceCert and key bundles are the identity layer's types
+//!   (crypto core); the client and node adapters issue them at enrolment,
+//!   one KeyBundle per MEK seed.
 //!
 //! The root is a 3-of-5 FROST key from a trusted dealer, which design
 //! §19.3 allows for the test mesh. Keys come from the run's seed; validity
@@ -27,11 +30,12 @@ use mm_admission::cbor::{self, Value};
 use mm_admission::ids::{Kid, MeshId, Oid};
 use mm_admission::kit::{Contact, JoinKit, NodeBootstrap};
 use mm_admission::mint::{self, Chain, CharterSpec};
-use mm_admission::object::{PeerAddr, PeerRecord, SignedObject, rights};
+use mm_admission::object::{PeerAddr, PeerRecord, Revocation, SignedObject, revoke, rights};
 use mm_admission::params::Params;
 use mm_admission::rng::{Rng, SeededRng};
 use mm_admission::root::ThresholdRoot;
 use mm_admission::sig::{Signer, SigningKey};
+use mm_admission::trust::TrustSet;
 use zeroize::Zeroizing;
 
 use crate::sut::{Admin, Error, Founding, NodePlan, Plan, RogueVariant};
@@ -54,12 +58,17 @@ pub struct RogueCreds {
     pub variant: RogueVariant,
     pub mesh: MeshId,
     /// Its own node key: no variant holds an allied node's private key.
+    /// (e)'s key was allied until its operator revoked it.
     pub identity_seed: [u8; 32],
     /// (b): its forged bundle (NodeCert from an uncertified operator,
     /// endorsements and OperatorCerts by random keys). (c), (d): the
-    /// joiner's bundle, stolen.
+    /// joiner's bundle, stolen. (e): its own complete bundle (NodeCert,
+    /// a quorum's endorsements, OperatorCerts), as minted before the
+    /// revocation.
     pub bundle: Vec<SignedObject>,
     /// (c), (d): the joiner's kit (for (c) without the discovery key).
+    /// (e): its own kit as exported before its revocation (contacts, no
+    /// discovery key, no revocations).
     pub kit: Option<JoinKit>,
     /// (d) only.
     pub disc_key: Option<DiscKey>,
@@ -102,6 +111,7 @@ impl RogueCreds {
             2 => RogueVariant::UncertifiedOperator,
             3 => RogueVariant::StolenKit,
             4 => RogueVariant::StolenKitAndDiscoveryKey,
+            5 => RogueVariant::RevokedViaJoiner,
             _ => return Err("rogue variant".into()),
         };
         let bundle = f
@@ -141,6 +151,7 @@ fn variant_code(v: RogueVariant) -> u64 {
         RogueVariant::UncertifiedOperator => 2,
         RogueVariant::StolenKit => 3,
         RogueVariant::StolenKitAndDiscoveryKey => 4,
+        RogueVariant::RevokedViaJoiner => 5,
     }
 }
 
@@ -158,6 +169,10 @@ pub struct DeviceKit {
     pub uik_seed: Zeroizing<[u8; 32]>,
     pub device_seed: Zeroizing<[u8; 32]>,
     pub device_kem_seed: Zeroizing<[u8; 32]>,
+    /// The user's current MEKs, one seed each, the same on every device of
+    /// the user: one, or two for a user in `Plan::two_meks` (two current
+    /// KeyBundles, as after a rotation, design v1.3 §19.3 step 7).
+    pub mek_seeds: Vec<Zeroizing<[u8; 32]>>,
 }
 
 impl DeviceKit {
@@ -174,6 +189,10 @@ impl DeviceKit {
             (8, Value::bytes(*self.uik_seed)),
             (9, Value::bytes(*self.device_seed)),
             (10, Value::bytes(*self.device_kem_seed)),
+            (
+                11,
+                Value::Array(self.mek_seeds.iter().map(|s| Value::bytes(**s)).collect()),
+            ),
         ]))
     }
 
@@ -191,6 +210,16 @@ impl DeviceKit {
             uik_seed: Zeroizing::new(f.array_n(8)?),
             device_seed: Zeroizing::new(f.array_n(9)?),
             device_kem_seed: Zeroizing::new(f.array_n(10)?),
+            mek_seeds: f
+                .array(11)?
+                .iter()
+                .map(|v| {
+                    v.as_bytes()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .map(Zeroizing::new)
+                        .ok_or_else(|| Error::from("MEK seed"))
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
         })
     }
 }
@@ -345,6 +374,64 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
     }
     let joiner = mint_node(&plan.joiner, false, &mut rng, plan.joiner.stale_contacts)?;
 
+    // Rogue (e), design v1.4 §19.3 step 6: R5, a node of the joiner's
+    // operator that a quorum (the joiner's endorsers) vouched for, whom its
+    // operator revoked before the joiner's kit was exported. Its own key,
+    // NodeCert and endorsements are real; the operator's Revocation counts
+    // (§6.8: the revoker signed a NodeCert of R5, earlier in its chain, that
+    // a quorum endorsed before the Revocation), so every node that holds
+    // it judges R5 Revoked and refuses it with 0x11.
+    let revoked_node = if plan.rogues.contains(&RogueVariant::RevokedViaJoiner) {
+        let np = NodePlan {
+            name: RogueVariant::RevokedViaJoiner.node_name().into(),
+            operator: plan.joiner.operator.clone(),
+            endorsers: plan.joiner.endorsers.clone(),
+            stale_contacts: false,
+        };
+        let r5 = mint_node(&np, false, &mut rng, false)?;
+        let (op_key, op_chain, _) = ops.get_mut(&np.operator).ok_or("unknown operator")?;
+        let revocation = mint::revoke_chained(
+            op_key,
+            op_chain,
+            mesh,
+            Revocation {
+                subject: r5.key.kid(),
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: now.saturating_sub(HOUR),
+                last_good: None,
+                evidence: Vec::new(),
+            },
+            mint::hlc(now.saturating_sub(HOUR) + 1),
+        )?;
+        Some((r5, revocation))
+    } else {
+        None
+    };
+    // Kit key 7 as a node's kit export builds it (design §6.7): every
+    // Revocation, each after the certificates that resolve its signer and,
+    // for an operator's Revocation of a node, that node's NodeCerts the
+    // operator signed with their endorsements.
+    let revocations = match &revoked_node {
+        Some((r5, revocation)) => {
+            let mut t = TrustSet::new(genesis.clone())?;
+            for o in op_certs
+                .iter()
+                .chain(std::iter::once(&r5.cert))
+                .chain(&r5.endorsements)
+                .chain(std::iter::once(revocation))
+            {
+                t.insert(o.clone())?;
+            }
+            let set = t.revocation_set();
+            if !set.iter().any(|o| o.oid() == revocation.oid()) {
+                return Err("R5's revocation is not in the revocation set".into());
+            }
+            set
+        }
+        None => Vec::new(),
+    };
+
     let kit_for = |me: &Minted, contacts: &[&Minted]| -> JoinKit {
         let mut endorsements = me.endorsements.clone();
         for c in contacts {
@@ -364,7 +451,7 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
                 })
                 .collect(),
             disc_key: Some(disc.clone()),
-            revocations: Vec::new(),
+            revocations: revocations.clone(),
             renewals: Vec::new(),
         }
     };
@@ -403,6 +490,11 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
     );
 
     // Users and devices.
+    for u in &plan.two_meks {
+        if !plan.users.iter().any(|p| &p.name == u) {
+            return Err(format!("two_meks names {u}, who is not a user of the plan").into());
+        }
+    }
     let home_ids: BTreeMap<String, Kid> = genesis_nodes
         .iter()
         .map(|(n, m)| (n.clone(), m.key.kid()))
@@ -416,6 +508,12 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
         founding.addresses.insert(u.name.clone(), address.clone());
         let uik_seed = rng.array::<32>();
         let mailbox_id = rng.array::<16>();
+        let meks = if plan.two_meks.contains(&u.name) {
+            2
+        } else {
+            1
+        };
+        let mek_seeds: Vec<[u8; 32]> = (0..meks).map(|_| rng.array::<32>()).collect();
         for d in &u.devices {
             let kit = DeviceKit {
                 device: d.clone(),
@@ -428,6 +526,7 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
                 uik_seed: Zeroizing::new(uik_seed),
                 device_seed: Zeroizing::new(rng.array::<32>()),
                 device_kem_seed: Zeroizing::new(rng.array::<32>()),
+                mek_seeds: mek_seeds.iter().copied().map(Zeroizing::new).collect(),
             };
             founding.devices.insert(d.clone(), kit.encode());
         }
@@ -501,6 +600,23 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
                     disc_key: with_key.then(|| disc.clone()),
                 }
             }
+            RogueVariant::RevokedViaJoiner => {
+                let (r5, _) = revoked_node.as_ref().ok_or("R5 was not minted")?;
+                // Its kit as exported while it was allied: contacts, and
+                // neither the discovery key (it reads no beacons, as
+                // `has_discovery_key` says) nor the later revocation.
+                let mut kit = kit_for(r5, &all_genesis);
+                kit.disc_key = None;
+                kit.revocations = Vec::new();
+                RogueCreds {
+                    variant: *v,
+                    mesh,
+                    identity_seed: *r5.key.to_seed(),
+                    bundle: kit.bundle(),
+                    kit: Some(kit),
+                    disc_key: None,
+                }
+            }
         };
         founding.rogues.insert(*v, creds.encode());
     }
@@ -511,7 +627,8 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
 mod tests {
     use super::*;
     use crate::sut::UserPlan;
-    use mm_admission::auth::{Creds, DialTarget, Initiator, Responder};
+    use mm_admission::auth::{CLOSE_REVOKED, Creds, DialTarget, Initiator, Responder};
+    use mm_admission::object::ObjectType;
     use mm_admission::trust::ClockState;
 
     fn plan() -> Plan {
@@ -545,6 +662,7 @@ mod tests {
             ],
             rogues: RogueVariant::ALL.to_vec(),
             time_scale: 1.0,
+            two_meks: vec!["a1".into()],
         }
     }
 
@@ -556,13 +674,14 @@ mod tests {
 
     /// The admission checks of §19.3 steps 1, 5 and 6, at the trust layer:
     /// every genesis node allied in every view, the joiner admitted by its
-    /// kit, and every rogue variant refused with 0x10.
+    /// kit, and every rogue variant refused with its code: 0x10, or 0x11
+    /// for (e), whose operator revoked it.
     #[test]
     fn founding_admits_the_mesh_and_the_joiner_and_refuses_every_rogue() {
         let p = plan();
         let f = found_at(&p, NOW).unwrap();
         assert_eq!(f.nodes.len(), 4);
-        assert_eq!(f.rogues.len(), 4);
+        assert_eq!(f.rogues.len(), 5);
         assert_eq!(f.devices.len(), 3);
         assert_eq!(f.addresses["a1"], "a1@n1");
 
@@ -623,7 +742,7 @@ mod tests {
             .expect("joiner admitted");
         assert_eq!(a.peer, n4_key.kid());
 
-        // Every rogue variant is refused with 0x10.
+        // Every rogue variant is refused with its code (0x11 for (e)).
         let stolen_target = target(&n4.kit);
         for (v, b) in &f.rogues {
             let creds = RogueCreds::decode(b).unwrap();
@@ -645,9 +764,161 @@ mod tests {
             let (bytes, _) = init.auth_init(&[3; 32], &mut rng).unwrap();
             let before = t2.len();
             let r = resp.respond(&bytes, &[3; 32], &[4; 32], &mut rng);
-            assert_eq!(r.map(|_| ()).unwrap_err().code, 0x10, "{v:?}");
+            assert_eq!(r.map(|_| ()).unwrap_err().code, v.refusal_code(), "{v:?}");
             assert_eq!(t2.len(), before);
         }
+    }
+
+    /// One responder of the run, as its node starts: its kit's trust set and
+    /// its own NodeKeys.
+    fn trust_of(b: &NodeBootstrap) -> mm_admission::trust::TrustSet {
+        let mut t = b.kit.trust_set().unwrap();
+        t.insert(b.node_keys.clone()).unwrap();
+        t
+    }
+
+    /// R5's dial of `to` with `creds`: the close code it gets.
+    fn r5_dial(
+        to: &NodeBootstrap,
+        trust: &mm_admission::trust::TrustSet,
+        r5: &RogueCreds,
+        creds: Creds,
+        rng: &mut SeededRng,
+    ) -> u64 {
+        let key = to.identity();
+        let hs = to.handshake();
+        let resp = Responder {
+            identity: &key,
+            handshake: std::slice::from_ref(&hs),
+            trust,
+            tau_ms: NOW,
+            clock: ClockState::Synced,
+            hello: hello(),
+        };
+        // R5 learned the target's keys as an allied node would (from a
+        // PeerRecord or the target's own view of itself).
+        let target = DialTarget::from_trust(trust, &key.kid(), NOW, ClockState::Synced).unwrap();
+        let r5_key = r5.identity();
+        let init = Initiator {
+            mesh: trust.mesh_id(),
+            identity: &r5_key,
+            creds,
+            target,
+            hello: hello(),
+        };
+        let (bytes, _) = init.auth_init(&[5; 32], rng).unwrap();
+        let before = trust.len();
+        let r = resp.respond(&bytes, &[5; 32], &[6; 32], rng);
+        assert_eq!(trust.len(), before, "nothing stored from R5");
+        r.map(|_| ()).expect_err("R5 refused").code
+    }
+
+    /// Rogue (e), design v1.4 §19.3 step 6: R5's bundle is real (its own
+    /// key, its NodeCert, a quorum's endorsements), and without the
+    /// revocation it would be allied. Every node's kit carries its
+    /// operator's Revocation as kit key 7 does (§6.7), so the joiner, dialled
+    /// first in joiner mode, and every genesis node refuse it with 0x11 in
+    /// either mode.
+    #[test]
+    fn rogue_e_is_revoked_everywhere() {
+        let f = found_at(&plan(), NOW).unwrap();
+        let r5 = RogueCreds::decode(&f.rogues[&RogueVariant::RevokedViaJoiner]).unwrap();
+        assert_eq!(r5.variant, RogueVariant::RevokedViaJoiner);
+        assert!(r5.disc_key.is_none());
+        let kit = r5.kit.as_ref().expect("R5's own kit");
+        assert!(kit.disc_key.is_none() && kit.revocations.is_empty());
+        // Its own kit, from before the revocation, made it allied.
+        kit.check(&r5.identity().public_key(), NOW, ClockState::Synced)
+            .expect("R5 was allied before its revocation");
+        assert_eq!(r5.bundle, kit.bundle());
+
+        let boots: BTreeMap<String, NodeBootstrap> = f
+            .nodes
+            .iter()
+            .map(|(n, b)| (n.clone(), NodeBootstrap::decode(b).unwrap()))
+            .collect();
+        let mut rng = SeededRng::new(11);
+        let cert = r5.bundle[0].oid();
+        for n in ["N4", "N1", "N2", "N3"] {
+            let b = &boots[n];
+            let t = trust_of(b);
+            assert_eq!(
+                t.judge(NOW, ClockState::Synced)
+                    .node(&r5.identity().kid())
+                    .refusal_code(),
+                Some(CLOSE_REVOKED),
+                "{n} judges R5 revoked"
+            );
+            let joining = r5_dial(b, &t, &r5, Creds::Bundle(r5.bundle.clone()), &mut rng);
+            assert_eq!(joining, CLOSE_REVOKED, "{n}, joiner mode");
+            let node = r5_dial(b, &t, &r5, Creds::Cert(cert), &mut rng);
+            assert_eq!(node, CLOSE_REVOKED, "{n}, node-to-node mode");
+        }
+    }
+
+    /// §19.3 step 6 (e) as its text reads: N4's kit carries the Revocation
+    /// and its signer's OperatorCert but not R5's NodeCert or endorsements
+    /// (kit key 7 since row 22 carries them; this is the older, thinner
+    /// kit). The Revocation cannot count until R5 presents its bundle; mode
+    /// 4 must apply it before it judges (row 14), so R5 still gets 0x11.
+    #[test]
+    fn rogue_e_is_revoked_by_a_joiner_whose_kit_lacks_its_endorsements() {
+        let f = found_at(&plan(), NOW).unwrap();
+        let r5 = RogueCreds::decode(&f.rogues[&RogueVariant::RevokedViaJoiner]).unwrap();
+        let mut n4 = NodeBootstrap::decode(&f.nodes["N4"]).unwrap();
+        let before = n4.kit.revocations.len();
+        n4.kit.revocations.retain(|o| {
+            matches!(
+                mint::type_of(o),
+                ObjectType::Revocation | ObjectType::OperatorCert
+            )
+        });
+        assert!(n4.kit.revocations.len() < before, "R5's bundle left out");
+        assert!(
+            n4.kit
+                .revocations
+                .iter()
+                .any(|o| mint::type_of(o) == ObjectType::Revocation),
+            "the Revocation stays"
+        );
+        n4.kit
+            .check(&n4.identity().public_key(), NOW, ClockState::Synced)
+            .expect("N4 still allied by its thinner kit");
+        let t = trust_of(&n4);
+        assert!(
+            !t.judge(NOW, ClockState::Synced)
+                .node(&r5.identity().kid())
+                .is_allied()
+        );
+        let mut rng = SeededRng::new(12);
+        let code = r5_dial(&n4, &t, &r5, Creds::Bundle(r5.bundle.clone()), &mut rng);
+        assert_eq!(code, CLOSE_REVOKED);
+    }
+
+    /// `Plan::two_meks`: those users get two MEK seeds, the same on each of
+    /// their devices; everyone else one. A name that is no user is refused.
+    #[test]
+    fn two_meks_gives_those_users_two_mek_seeds_on_every_device() {
+        let f = found_at(&plan(), NOW).unwrap();
+        let a1 = DeviceKit::decode(&f.devices["A1"]).unwrap();
+        let a1b = DeviceKit::decode(&f.devices["A1b"]).unwrap();
+        let d1 = DeviceKit::decode(&f.devices["D1"]).unwrap();
+        assert_eq!(a1.mek_seeds.len(), 2);
+        assert_ne!(*a1.mek_seeds[0], *a1.mek_seeds[1], "two distinct MEKs");
+        let seeds = |k: &DeviceKit| k.mek_seeds.iter().map(|s| **s).collect::<Vec<_>>();
+        assert_eq!(seeds(&a1), seeds(&a1b), "both private keys on every device");
+        assert_eq!(d1.mek_seeds.len(), 1);
+        assert!(!seeds(&a1).contains(&*d1.mek_seeds[0]));
+
+        let mut p = plan();
+        p.two_meks = Vec::new();
+        let f = found_at(&p, NOW).unwrap();
+        assert_eq!(
+            DeviceKit::decode(&f.devices["A1"]).unwrap().mek_seeds.len(),
+            1
+        );
+        p.two_meks = vec!["nobody".into()];
+        assert!(found_at(&p, NOW).is_err());
     }
 
     #[test]

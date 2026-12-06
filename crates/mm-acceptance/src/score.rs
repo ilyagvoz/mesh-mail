@@ -23,6 +23,7 @@ pub enum CheckId {
     DeliveryReceipts,
     ReadReceipts,
     EvidenceVerifies,
+    EvidenceAfterRenewal,
     Converged,
     CrashSafe,
     ClockSkew,
@@ -31,16 +32,27 @@ pub enum CheckId {
     JunkK2Refused,
     WrongReleaseBlamed,
     FalseRejectionRefuted,
+    UncommittedJunkK2Bounced,
+    MislabelledMekBlamed,
+    SwappedK2Blamed,
+    TwoReleasesBlamed,
+    ForgedFromUnverified,
+    ReceiptsSealed,
+    LostAcceptanceResent,
+    FalseCode4Disputed,
+    ForeignReleaseNotCounted,
+    ListSwapBlamed,
     JoinerJoins,
     JoinerMail,
     RogueNoCert,
     RogueUncertifiedOperator,
     RogueStolenKit,
     RogueStolenKitAndKey,
+    RogueRevokedViaJoiner,
 }
 
 impl CheckId {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 34] = [
         Self::Genesis,
         Self::MailDelivered,
         Self::EndToEndEncrypted,
@@ -49,6 +61,7 @@ impl CheckId {
         Self::DeliveryReceipts,
         Self::ReadReceipts,
         Self::EvidenceVerifies,
+        Self::EvidenceAfterRenewal,
         Self::Converged,
         Self::CrashSafe,
         Self::ClockSkew,
@@ -57,12 +70,23 @@ impl CheckId {
         Self::JunkK2Refused,
         Self::WrongReleaseBlamed,
         Self::FalseRejectionRefuted,
+        Self::UncommittedJunkK2Bounced,
+        Self::MislabelledMekBlamed,
+        Self::SwappedK2Blamed,
+        Self::TwoReleasesBlamed,
+        Self::ForgedFromUnverified,
+        Self::ReceiptsSealed,
+        Self::LostAcceptanceResent,
+        Self::FalseCode4Disputed,
+        Self::ForeignReleaseNotCounted,
+        Self::ListSwapBlamed,
         Self::JoinerJoins,
         Self::JoinerMail,
         Self::RogueNoCert,
         Self::RogueUncertifiedOperator,
         Self::RogueStolenKit,
         Self::RogueStolenKitAndKey,
+        Self::RogueRevokedViaJoiner,
     ];
 
     /// The stable key used in the JSON file and in reports.
@@ -76,6 +100,7 @@ impl CheckId {
             Self::DeliveryReceipts => "delivery_receipts",
             Self::ReadReceipts => "read_receipts",
             Self::EvidenceVerifies => "evidence_verifies",
+            Self::EvidenceAfterRenewal => "evidence_survives_device_renewal",
             Self::Converged => "converged",
             Self::CrashSafe => "crash_safe",
             Self::ClockSkew => "clock_skew",
@@ -84,12 +109,23 @@ impl CheckId {
             Self::JunkK2Refused => "junk_k2_refused",
             Self::WrongReleaseBlamed => "wrong_release_blamed_on_node",
             Self::FalseRejectionRefuted => "false_rejection_refuted",
+            Self::UncommittedJunkK2Bounced => "uncommitted_junk_k2_bounced",
+            Self::MislabelledMekBlamed => "mislabelled_mek_blamed_on_sender",
+            Self::SwappedK2Blamed => "swapped_k2_blamed_on_node",
+            Self::TwoReleasesBlamed => "two_releases_blamed_on_node",
+            Self::ForgedFromUnverified => "forged_from_unverified",
+            Self::ReceiptsSealed => "relays_hold_no_receipt_in_clear",
+            Self::LostAcceptanceResent => "lost_acceptance_resent_by_relay",
+            Self::FalseCode4Disputed => "false_code4_disputed",
+            Self::ForeignReleaseNotCounted => "foreign_release_not_counted",
+            Self::ListSwapBlamed => "list_swap_blamed_on_sender_server",
             Self::JoinerJoins => "joiner_joins",
             Self::JoinerMail => "joiner_mail",
             Self::RogueNoCert => "rogue_a_no_cert",
             Self::RogueUncertifiedOperator => "rogue_b_uncertified_operator",
             Self::RogueStolenKit => "rogue_c_stolen_kit",
             Self::RogueStolenKitAndKey => "rogue_d_stolen_kit_and_disc_key",
+            Self::RogueRevokedViaJoiner => "rogue_e_revoked_via_joiner",
         }
     }
 
@@ -131,7 +167,19 @@ impl CheckId {
             Self::EvidenceVerifies => {
                 "The evidence verifier, re-seal and grant checks included, passes on an \
                  exported bundle for every message and recipient, and reports the read \
-                 time of every displayed message as attested (capsule keys included)."
+                 time of every displayed message as attested (capsule keys included); \
+                 each bundle carries every Envelope body, rebuilt on the sender's device \
+                 from its SubmissionReceipt, the list hashes and the committed wrap \
+                 hashes, and the origin and commitment checks pass."
+            }
+            Self::EvidenceAfterRenewal => {
+                "A2 renews its DeviceCert between a certified message's delivery and \
+                 its certified open, and the certificate it reports changes. The \
+                 evidence of mail delivered before, of the certified message and of \
+                 a message delivered after all verifies, and the verifier names the \
+                 certificate each grant used: the old one for earlier mail and both \
+                 grants of the certified message, the new one for later mail \
+                 (design v1.4 row 11)."
             }
             Self::Converged => {
                 "After healing, origin copies are deleted and every node's mesh-state \
@@ -148,14 +196,18 @@ impl CheckId {
             }
             Self::DiskFull => "A node whose disk fills answers busy and loses nothing.",
             Self::JunkWrapRefused => {
-                "A sender's junk wrap draws a stamped status-3 receipt with code 2 from \
-                 the recipient device; the verifier refuses to say it could be opened, \
-                 and the rejection stands and points to the sender."
+                "A sender's junk wrap, covered by its wrap commitment so the Envelope is \
+                 filed, draws a stamped status-3 receipt with code 2 from the recipient \
+                 device; the verifier refuses to say it could be opened, its origin and \
+                 commitment checks pass, and the rejection stands and points to the \
+                 sender."
             }
             Self::JunkK2Refused => {
-                "A sender that wraps K1 and kw correctly but escrows a junk K2 draws a \
-                 stamped status-3 receipt with code 5; the verifier refuses to say it \
-                 could be opened, and the rejection stands and points to the sender."
+                "A sender that wraps K1 and kw correctly but escrows a junk K2, covered \
+                 by its wrap commitment, has it filed and draws a stamped status-3 \
+                 receipt with code 5; the verifier refuses to say it could be opened, \
+                 its origin and commitment checks pass, and the rejection stands and \
+                 points to the sender."
             }
             Self::WrongReleaseBlamed => {
                 "A home node that releases a wrong K2 draws a stamped status-3 receipt \
@@ -166,6 +218,62 @@ impl CheckId {
                 "A device that sends a stamped code-5 rejection for a good message is \
                  shown as refuted: the verifier says it could be opened and blames no \
                  one else."
+            }
+            Self::UncommittedJunkK2Bounced => {
+                "A sender that escrows a junk K2 but commits to the honest wrap hash has \
+                 its Envelope refused with a signed Bounce, reason 13: nothing is filed, \
+                 no delivery is claimed and the message never shows."
+            }
+            Self::MislabelledMekBlamed => {
+                "A sender that seals K1 to one of the recipient's MEKs but names another \
+                 in the entry draws a stamped code-2 rejection; the verifier refuses to \
+                 say it could be opened, and the rejection stands and points to the \
+                 sender."
+            }
+            Self::SwappedK2Blamed => {
+                "A destination node that swaps the escrowed K2 when filing, and hashes \
+                 its swap into h2 and wrap_hash, draws a stamped code-5 rejection; the \
+                 verifier's commitment check flags the node, and the rejection stands \
+                 and points to the node, not the sender."
+            }
+            Self::TwoReleasesBlamed => {
+                "A home node that sends the origin a correct ReleaseReceipt but gives \
+                 the device a wrong grant with a second ReleaseReceipt draws a stamped \
+                 code-4 rejection; the verifier flags two releases, refuses to say the \
+                 device could open it, and the rejection stands and points to the node."
+            }
+            Self::ForgedFromUnverified => {
+                "A sender whose Message names another address and node in from, while \
+                 carrying its own certificates, is shown as unverified with code 8 under \
+                 its true address, draws a stamped code-8 rejection, and the verifier \
+                 agrees: the rejection stands and points to the sender."
+            }
+            Self::ReceiptsSealed => {
+                "No relay's stored ReceiptEnvelope holds, in clear, a mailbox id or \
+                 device kid, and a relayed acceptance for two recipients is padded to \
+                 the same size as one for one recipient (at least 1280 bytes)."
+            }
+            Self::LostAcceptanceResent => {
+                "An acceptance lost after the first relay forwarded it, by a node that \
+                 signed custody and then lost it, comes back when the origin re-sends: \
+                 that relay answers with its stored acceptance, the message is filed \
+                 once and accepted, and it is not bounced."
+            }
+            Self::FalseCode4Disputed => {
+                "A device that sends a false code 4 embedding the correct ReleaseReceipt \
+                 is shown as a dispute between recipient and node, never refuted and \
+                 never as could open, and its DeliveryReceipt still counts as delivery."
+            }
+            Self::ForeignReleaseNotCounted => {
+                "A device that embeds another delivery's genuine ReleaseReceipt in a \
+                 code-4 rejection has it listed as malformed and not counted: the \
+                 verifier says the device could open the message and blames no one."
+            }
+            Self::ListSwapBlamed => {
+                "An origin that swaps a sealed list and files a matching Sent-copy key 9 \
+                 makes user A's second device show 'your server changed this message', \
+                 and the verifier, from that device's file without key 9, points the \
+                 rejection to the sender's server."
             }
             Self::JoinerJoins => {
                 "N4, with a valid admission and only stale kit addresses, finds N2 by \
@@ -194,6 +302,12 @@ impl CheckId {
                  reads beacons yet is refused, receives nothing and leaves nothing \
                  stored."
             }
+            Self::RogueRevokedViaJoiner => {
+                "Rogue (e), a node with a complete bundle revoked by its own operator \
+                 before N4's kit was exported, dials N4 first and then every node: each \
+                 closes with 0x11 before AuthAccept, and it receives no AuthAccept and \
+                 no data and leaves nothing stored."
+            }
         }
     }
 
@@ -211,6 +325,7 @@ impl CheckId {
             | Self::ReadReceipts
             | Self::Converged => &[Admin, Node, Client],
             Self::EvidenceVerifies => &[Admin, Node, Client, Evidence],
+            Self::EvidenceAfterRenewal => &[Admin, Node, Client, Evidence, DeviceRenewal],
             Self::CrashSafe => &[Admin, Node, Client, CrashPoint],
             Self::ClockSkew => &[Admin, Node, Client, ClockSkew],
             Self::DiskFull => &[Admin, Node, Client, DiskFull],
@@ -218,12 +333,23 @@ impl CheckId {
             Self::JunkK2Refused => &[Admin, Node, Client, Evidence, JunkK2],
             Self::WrongReleaseBlamed => &[Admin, Node, Client, Evidence, WrongRelease],
             Self::FalseRejectionRefuted => &[Admin, Node, Client, Evidence, FalseRejection],
+            Self::UncommittedJunkK2Bounced => &[Admin, Node, Client, UncommittedJunkK2],
+            Self::MislabelledMekBlamed => &[Admin, Node, Client, Evidence, MislabelledMek],
+            Self::SwappedK2Blamed => &[Admin, Node, Client, Evidence, SwapK2],
+            Self::TwoReleasesBlamed => &[Admin, Node, Client, Evidence, TwoReleases],
+            Self::ForgedFromUnverified => &[Admin, Node, Client, Evidence, ForgedFrom],
+            Self::ReceiptsSealed => &[Admin, Node, Client],
+            Self::LostAcceptanceResent => &[Admin, Node, Client, LoseAcceptance],
+            Self::FalseCode4Disputed => &[Admin, Node, Client, Evidence, FalseCode4],
+            Self::ForeignReleaseNotCounted => &[Admin, Node, Client, Evidence, ForeignRelease],
+            Self::ListSwapBlamed => &[Admin, Node, Client, Evidence, SwapList],
             Self::JoinerJoins => &[Admin, Node, Beacons],
             Self::JoinerMail => &[Admin, Node, Client, Beacons],
             Self::RogueNoCert
             | Self::RogueUncertifiedOperator
             | Self::RogueStolenKit
-            | Self::RogueStolenKitAndKey => &[Admin, Node, Beacons, Rogue],
+            | Self::RogueStolenKitAndKey
+            | Self::RogueRevokedViaJoiner => &[Admin, Node, Beacons, Rogue],
         }
     }
 
@@ -231,7 +357,7 @@ impl CheckId {
     pub fn after(self) -> &'static [CheckId] {
         match self {
             Self::Genesis => &[],
-            Self::JoinerMail => &[Self::Genesis, Self::JoinerJoins],
+            Self::JoinerMail | Self::RogueRevokedViaJoiner => &[Self::Genesis, Self::JoinerJoins],
             _ => &[Self::Genesis],
         }
     }
@@ -447,10 +573,10 @@ mod tests {
     #[test]
     fn a_new_board_is_all_not_built() {
         let b = Scoreboard::new(7, "ci");
-        assert_eq!(b.not_built(), 22);
+        assert_eq!(b.not_built(), 34);
         assert_eq!(
             b.line(),
-            "acceptance: 0 of 22 pass, 0 fail, 22 not built (mode ci, seed 7)"
+            "acceptance: 0 of 34 pass, 0 fail, 34 not built (mode ci, seed 7)"
         );
     }
 
@@ -462,10 +588,10 @@ mod tests {
             CheckId::MailDelivered,
             Outcome::Fail("2 of 30 \"lost\"\nline".into()),
         );
-        assert_eq!((b.passed(), b.failed(), b.not_built()), (1, 1, 20));
+        assert_eq!((b.passed(), b.failed(), b.not_built()), (1, 1, 32));
         let j = b.to_json();
         assert!(j.starts_with("{\"version\":1,\"seed\":1,\"mode\":\"ci\""));
-        assert!(j.contains("\"pass\":1,\"fail\":1,\"not_built\":20,\"total\":22"));
+        assert!(j.contains("\"pass\":1,\"fail\":1,\"not_built\":32,\"total\":34"));
         assert!(j.contains(r#""key":"genesis","status":"pass""#));
         assert!(j.contains(r#""detail":"2 of 30 \"lost\"\nline""#));
         assert!(j.contains(r#""missing":["admin","node","client"]"#));
