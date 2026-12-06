@@ -18,13 +18,15 @@ use std::collections::BTreeSet;
 use common::{DAY, Mesh, SYNCED, T0, hlc};
 use mm_admission::ids::{Kid, Oid};
 use mm_admission::mint::{self, Chain};
-use mm_admission::object::{Revocation, SignedObject, revoke};
+use mm_admission::object::{ObjectType, Revocation, SignedObject, revoke};
 use mm_admission::sig::Signer;
-use mm_admission::trust::{HELD_BACK, NodeStatus, Source, TrustSet};
+use mm_admission::trust::{
+    ClockState, HELD_BACK, MAX_PENDING_REVOCATIONS_PER_PEER, NodeStatus, Source, TrustSet,
+};
 use mm_net::cbor::Value;
 use mm_net::rpc::{Request, status};
 use mm_node::trust::{self, NodeTrust, class};
-use trust_common::{FAR, TAU, revoke_n3, store, story};
+use trust_common::{AFTER_ROTATION, FAR, TAU, expired_junk, revoke_n3, rotated_root, store, story};
 
 fn held_back(st: &NodeStatus) -> bool {
     *st == NodeStatus::NotAllied(HELD_BACK)
@@ -87,7 +89,7 @@ fn key9_hold_ends_only_after_a_sync_that_brought_the_revocation() {
     let dir = tempfile::tempdir().unwrap();
     let nt = NodeTrust::open(dir.path(), kit_withholding_n3(&m)).unwrap();
     // A sync that brought nothing of n3's.
-    assert!(!nt.end_hold_after_sync().unwrap());
+    assert!(!nt.end_hold_after_sync(&[]).unwrap());
     assert_eq!(nt.withheld(), vec![n3]);
     assert_eq!(nt.alerts().withheld, vec![n3]);
     assert!(held_back(&nt.read().judge(T0, SYNCED).node(&n3)));
@@ -96,7 +98,7 @@ fn key9_hold_ends_only_after_a_sync_that_brought_the_revocation() {
         .insert_from(rev.clone(), Source::Peer(m.nodes["n1"].key.kid()))
         .unwrap();
     assert_eq!(stored, vec![rev.oid()]);
-    assert!(nt.end_hold_after_sync().unwrap());
+    assert!(nt.end_hold_after_sync(&stored).unwrap());
     assert!(nt.withheld().is_empty());
     assert!(nt.alerts().withheld.is_empty());
     assert_eq!(nt.read().judge(T0, SYNCED).node(&n3), NodeStatus::Revoked);
@@ -120,8 +122,8 @@ fn key9_hold_ends_per_subject() {
     kit.withheld = vec![n2, n3];
     let dir = tempfile::tempdir().unwrap();
     let nt = NodeTrust::open(dir.path(), kit.trust_set().unwrap()).unwrap();
-    nt.insert(rev).unwrap();
-    assert!(nt.end_hold_after_sync().unwrap());
+    let stored = nt.insert(rev).unwrap();
+    assert!(nt.end_hold_after_sync(&stored).unwrap());
     assert_eq!(nt.withheld(), vec![n2]);
     assert!(held_back(&nt.read().judge(T0, SYNCED).node(&n2)));
     drop(nt);
@@ -404,8 +406,13 @@ fn the_pruner_keeps_what_kept_links_names_and_deletes_the_rest() {
     let after = trust_oids(&nt.read(), &genesis);
     let want: BTreeSet<Oid> = before.intersection(&kept).copied().collect();
     assert_eq!(after, want);
-    // NodeKeys and PeerRecords follow their own rows: not deleted here.
-    assert_eq!(nt.delta(None, class::DIRECTORY, 1 << 20).objects.len(), 4);
+    // NodeKeys and PeerRecords follow their own rows: not deleted here
+    // (their rows stay, though the NodeKeys of a pruned NodeCert are no
+    // longer verified, held or served).
+    let rows = log_rows(dir.path());
+    for t in [ObjectType::NodeKeys, ObjectType::PeerRecord] {
+        assert_eq!(rows.iter().filter(|(.., c)| *c == t.code()).count(), 4);
+    }
     // Rebuilt with the same hold.
     assert_eq!(nt.withheld(), vec![s.m.nodes["n2"].key.kid()]);
     drop(nt);
@@ -558,4 +565,444 @@ fn a_waiting_revocation_survives_a_restart() {
     drop(nt);
     let nt = NodeTrust::open(dir.path(), TrustSet::new(m.genesis.clone()).unwrap()).unwrap();
     assert!(nt.contains(&rev.oid()));
+}
+
+// ---------------------------------------------------------------------------
+// The log's order and its reload (review of pull request #31).
+// ---------------------------------------------------------------------------
+
+/// The oid and `seq` of every log row, in `seq` order, read from the
+/// store's own file.
+fn log_rows(dir: &std::path::Path) -> Vec<(Oid, i64, u16)> {
+    let conn = rusqlite::Connection::open(dir.join("trust.db")).unwrap();
+    let mut q = conn
+        .prepare("SELECT oid, seq, t FROM log ORDER BY seq")
+        .unwrap();
+    q.query_map([], |r| {
+        let b: Vec<u8> = r.get(0)?;
+        Ok((Oid(b.try_into().unwrap()), r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+fn position(rows: &[(Oid, i64, u16)], oid: &Oid) -> usize {
+    rows.iter().position(|(o, ..)| o == oid).unwrap()
+}
+
+/// v is cut out by the new root's Revocation of op1. A restart from the
+/// store's own files keeps that Revocation, so v stays out, however often
+/// the store is reopened.
+#[test]
+fn a_restart_keeps_the_new_roots_revocation_and_v_out() {
+    let r = rotated_root(31_101);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), r.set).unwrap();
+    assert!(
+        !nt.read()
+            .judge(AFTER_ROTATION, SYNCED)
+            .node(&r.v)
+            .is_allied()
+    );
+    drop(nt);
+    for _ in 0..2 {
+        let nt = NodeTrust::open(dir.path(), r.m.trust(&["n1"])).unwrap();
+        assert!(
+            nt.contains(&r.root_rev.oid()),
+            "the root's Revocation was lost"
+        );
+        let st = nt.read().judge(AFTER_ROTATION, SYNCED).node(&r.v);
+        assert!(!st.is_allied(), "{st:?}");
+    }
+}
+
+/// The pruner rebuilds the set from the log as a restart does: its first
+/// pass keeps the new root's Revocation too, and so does a restart after it.
+#[test]
+fn the_first_prune_keeps_the_new_roots_revocation() {
+    let mut r = rotated_root(31_102);
+    let junk = expired_junk(&mut r.m);
+    assert!(r.set.insert(junk.clone()).unwrap().is_stored());
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), r.set).unwrap();
+    assert!(nt.prune(AFTER_ROTATION).unwrap() > 0);
+    assert!(!nt.contains(&junk.oid()));
+    assert!(nt.contains(&r.root_rev.oid()), "the prune lost it");
+    assert!(
+        !nt.read()
+            .judge(AFTER_ROTATION, SYNCED)
+            .node(&r.v)
+            .is_allied()
+    );
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), r.m.trust(&["n1"])).unwrap();
+    assert!(nt.contains(&r.root_rev.oid()));
+    assert!(!nt.contains(&junk.oid()));
+    assert!(
+        !nt.read()
+            .judge(AFTER_ROTATION, SYNCED)
+            .node(&r.v)
+            .is_allied()
+    );
+}
+
+/// The founded log is in the order the set stored its objects, so the
+/// Charter comes before the Revocation that rests on it, and a node that
+/// lags behind the new Charter, pulling the log in order, stores both.
+#[test]
+fn the_log_serves_each_object_after_what_it_rests_on() {
+    let r = rotated_root(31_103);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), r.set).unwrap();
+    let stored: Vec<Vec<u8>> = nt
+        .read()
+        .stored_objects()
+        .into_iter()
+        .map(SignedObject::encode)
+        .collect();
+    let d = nt.delta(None, class::ALL, 1 << 22);
+    assert_eq!(d.objects, stored);
+    let pos = |o: &SignedObject| d.objects.iter().position(|b| *b == o.encode()).unwrap();
+    assert!(pos(&r.charter) < pos(&r.root_rev));
+    let lagging = Mesh::new(31_103);
+    let mut lag = lagging.trust(&["n1", "n2", "n3", "n4"]);
+    let from = Source::Peer(lagging.nodes["n2"].key.kid());
+    for b in &d.objects {
+        let _ = lag.insert_bytes(b, from);
+    }
+    assert!(lag.contains(&r.charter.oid()));
+    assert!(
+        lag.contains(&r.root_rev.oid()),
+        "the lagging node refused it"
+    );
+    assert!(!lag.judge(AFTER_ROTATION, SYNCED).node(&r.v).is_allied());
+}
+
+/// A log whose rows are out of order (an older store's, say) still loads
+/// whole: the reload tries what it refused again until nothing more is
+/// stored. It then writes the log back in storage order, so peers pulling
+/// it meet the Charter first.
+#[test]
+fn a_log_out_of_order_still_loads_and_is_written_back_in_order() {
+    let r = rotated_root(31_104);
+    let dir = tempfile::tempdir().unwrap();
+    drop(NodeTrust::open(dir.path(), r.set).unwrap());
+    // Move the Charter's row to the end, behind the Revocation.
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("trust.db")).unwrap();
+        let c = r.charter.oid().0.to_vec();
+        let (t, bytes): (i64, Vec<u8>) = conn
+            .query_row("SELECT t, bytes FROM log WHERE oid = ?1", [&c], |q| {
+                Ok((q.get(0)?, q.get(1)?))
+            })
+            .unwrap();
+        conn.execute("DELETE FROM log WHERE oid = ?1", [&c])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO log (oid, t, bytes) VALUES (?1, ?2, ?3)",
+            rusqlite::params![c, t, bytes],
+        )
+        .unwrap();
+    }
+    let rows = log_rows(dir.path());
+    assert!(position(&rows, &r.root_rev.oid()) < position(&rows, &r.charter.oid()));
+    let nt = NodeTrust::open(dir.path(), r.m.trust(&["n1"])).unwrap();
+    assert!(
+        nt.contains(&r.root_rev.oid()),
+        "the reload refused it for good"
+    );
+    assert!(
+        !nt.read()
+            .judge(AFTER_ROTATION, SYNCED)
+            .node(&r.v)
+            .is_allied()
+    );
+    let rows = log_rows(dir.path());
+    assert!(position(&rows, &r.charter.oid()) < position(&rows, &r.root_rev.oid()));
+    let d = nt.delta(None, class::ALL, 1 << 22);
+    let pos = |o: &SignedObject| d.objects.iter().position(|b| *b == o.encode()).unwrap();
+    assert!(pos(&r.charter) < pos(&r.root_rev));
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), r.m.trust(&["n1"])).unwrap();
+    assert!(nt.contains(&r.root_rev.oid()));
+}
+
+/// A row a reload refuses for good (what it rests on is not in the log)
+/// is neither held nor served; once what it rests on is stored, it is
+/// stored too, acted on, and moved behind it in the log.
+#[test]
+fn a_row_refused_on_reload_is_stored_once_what_it_rests_on_arrives() {
+    let r = rotated_root(31_105);
+    let dir = tempfile::tempdir().unwrap();
+    drop(NodeTrust::open(dir.path(), r.set).unwrap());
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("trust.db")).unwrap();
+        conn.execute(
+            "DELETE FROM log WHERE oid = ?1",
+            [r.charter.oid().0.to_vec()],
+        )
+        .unwrap();
+    }
+    let nt = NodeTrust::open(dir.path(), r.m.trust(&["n1"])).unwrap();
+    assert!(!nt.contains(&r.root_rev.oid()));
+    let d = nt.delta(None, class::ALL, 1 << 22);
+    assert!(!d.objects.contains(&r.root_rev.encode()), "served unheld");
+    let stored = nt
+        .insert_from(r.charter.clone(), Source::Peer(r.m.nodes["n2"].key.kid()))
+        .unwrap();
+    assert_eq!(stored, vec![r.charter.oid(), r.root_rev.oid()]);
+    assert!(
+        !nt.read()
+            .judge(AFTER_ROTATION, SYNCED)
+            .node(&r.v)
+            .is_allied()
+    );
+    let rows = log_rows(dir.path());
+    assert!(position(&rows, &r.charter.oid()) < position(&rows, &r.root_rev.oid()));
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), r.m.trust(&["n1"])).unwrap();
+    assert!(nt.contains(&r.root_rev.oid()));
+}
+
+// ---------------------------------------------------------------------------
+// Storage a peer controls (review of pull request #31).
+// ---------------------------------------------------------------------------
+
+fn record(seq: u64) -> mm_admission::object::PeerRecord {
+    mm_admission::object::PeerRecord {
+        seq,
+        addrs: vec![],
+        links: vec![],
+        queue: None,
+        time: None,
+        disc_epoch: 0,
+        sw: String::new(),
+        elog: None,
+    }
+}
+
+/// A newer PeerRecord deletes the row of the one it supersedes: 50
+/// updates of one node's record leave the log, and what it serves, as it
+/// was, through a prune and a restart.
+#[test]
+fn a_superseded_peer_record_leaves_the_log() {
+    let m = Mesh::new(31_106);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let peer_rows = |dir: &std::path::Path| {
+        log_rows(dir)
+            .iter()
+            .filter(|(.., t)| *t == ObjectType::PeerRecord.code())
+            .count()
+    };
+    let rows = peer_rows(dir.path());
+    let served = nt.delta(None, class::PEERS, 1 << 22).objects.len();
+    assert_eq!(rows, 4);
+    let n1 = &m.nodes["n1"].key;
+    let mut last = None;
+    for seq in 100..150 {
+        let pr = mint::peer_record(n1, m.mesh, record(seq), hlc(T0) + seq).unwrap();
+        assert!(
+            !nt.insert_from(pr.clone(), Source::Local)
+                .unwrap()
+                .is_empty()
+        );
+        last = Some(pr);
+    }
+    let last = last.unwrap();
+    assert_eq!(peer_rows(dir.path()), rows);
+    assert_eq!(nt.delta(None, class::PEERS, 1 << 22).objects.len(), served);
+    nt.prune(T0 + DAY).unwrap();
+    assert_eq!(nt.delta(None, class::PEERS, 1 << 22).objects.len(), served);
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
+    assert_eq!(peer_rows(dir.path()), rows);
+    assert!(nt.contains(&last.oid()));
+    assert_eq!(nt.read().peer_record(&n1.kid()).unwrap().seq, 149);
+}
+
+/// A Revocation from a key nobody certifies: it waits for ever.
+fn waiting(m: &mut Mesh) -> SignedObject {
+    let k = mm_admission::sig::SigningKey::generate(&mut m.rng);
+    let subject = mm_admission::sig::SigningKey::generate(&mut m.rng).kid();
+    mint::revoke_chained(
+        &k,
+        &mut Chain::new(),
+        m.mesh,
+        Revocation {
+            subject,
+            subject_kind: revoke::NODE,
+            reason: revoke::MISBEHAVIOUR,
+            effective: T0,
+            last_good: None,
+            evidence: vec![],
+        },
+        hlc(T0),
+    )
+    .unwrap()
+}
+
+/// The per-peer bound on waiting revocations (§6.6) still counts after a
+/// restart and after a prune: the waiting rows keep their senders.
+#[test]
+fn the_bound_on_a_peers_waiting_revocations_survives_a_restart_and_a_prune() {
+    let mut m = Mesh::new(31_107);
+    let peer = m.nodes["n2"].key.kid();
+    let other = m.nodes["n3"].key.kid();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    let junk = expired_junk(&mut m);
+    assert!(t.insert(junk).unwrap().is_stored());
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), t).unwrap();
+    for _ in 0..MAX_PENDING_REVOCATIONS_PER_PEER {
+        let o = waiting(&mut m);
+        assert!(nt.insert_from(o, Source::Peer(peer)).unwrap().is_empty());
+    }
+    assert!(nt.insert_from(waiting(&mut m), Source::Peer(peer)).is_err());
+    // Another peer has its own bound; the node's own are not bounded.
+    assert!(nt.insert_from(waiting(&mut m), Source::Peer(other)).is_ok());
+    assert!(nt.insert_from(waiting(&mut m), Source::Local).is_ok());
+    let held = MAX_PENDING_REVOCATIONS_PER_PEER + 2;
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
+    assert_eq!(nt.read().pending_len(), held);
+    assert!(nt.insert_from(waiting(&mut m), Source::Peer(peer)).is_err());
+    assert!(nt.insert_from(waiting(&mut m), Source::Peer(other)).is_ok());
+    assert!(nt.prune(T0).unwrap() > 0);
+    assert_eq!(nt.read().pending_len(), held + 1);
+    assert!(nt.insert_from(waiting(&mut m), Source::Peer(peer)).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Kit key 9, the clock state, and the crash windows (review of #31).
+// ---------------------------------------------------------------------------
+
+/// Only a Revocation the sync itself served ends the hold: not a lone
+/// suspension vote, and not a Revocation the node held before.
+#[test]
+fn key9_hold_ends_only_on_a_revocation_the_sync_served() {
+    let mut m = Mesh::new(31_108);
+    let n3 = m.nodes["n3"].key.kid();
+    let rev = revoke_n3(&mut m);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), kit_withholding_n3(&m)).unwrap();
+    for c in m.op_certs() {
+        let _ = nt.insert(c);
+    }
+    let o = m.ops.get_mut("op1").unwrap();
+    let vote = mint::suspension_vote(
+        &o.key,
+        &mut o.chain,
+        m.mesh,
+        mm_admission::object::SuspensionVote {
+            subject: n3,
+            subject_kind: revoke::NODE,
+            reason: 2,
+            evidence: vec![],
+            note: String::new(),
+        },
+        hlc(T0),
+    )
+    .unwrap();
+    let stored = nt.insert(vote).unwrap();
+    assert!(!stored.is_empty());
+    // A sync that served one below-quorum vote and no Revocation.
+    assert!(!nt.end_hold_after_sync(&stored).unwrap());
+    assert!(held_back(&nt.read().judge(T0 + 1000, SYNCED).node(&n3)));
+    // A Revocation the node holds, but that this sync did not serve.
+    let stored = nt.insert(rev.clone()).unwrap();
+    assert_eq!(stored, vec![rev.oid()]);
+    assert!(!nt.end_hold_after_sync(&[]).unwrap());
+    assert_eq!(nt.withheld(), vec![n3]);
+    // A sync that served it, though the node held it already.
+    assert!(nt.end_hold_after_sync(&[rev.oid()]).unwrap());
+    assert!(nt.withheld().is_empty());
+    assert_eq!(nt.read().judge(T0, SYNCED).node(&n3), NodeStatus::Revoked);
+}
+
+/// Sessions are judged with the authenticator's clock state: with an
+/// Unsynced clock the handshake does not enforce validity windows (§13.3),
+/// so neither does the node, and a peer past its NodeCert's `not_after`
+/// is not closed (it would be refused and admitted in turn).
+#[test]
+fn sessions_are_judged_with_the_authenticators_clock_state() {
+    let m = Mesh::new(31_109);
+    let n1 = m.nodes["n1"].key.kid();
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let late = T0 + 400 * DAY;
+    assert_eq!(nt.clock_state(), SYNCED);
+    assert_eq!(nt.not_allied(&[n1], late).len(), 1);
+    nt.set_clock(std::sync::Arc::new(move || (late, ClockState::Unsynced)));
+    assert_eq!(nt.clock_state(), ClockState::Unsynced);
+    assert!(
+        nt.read()
+            .judge(late, ClockState::Unsynced)
+            .node(&n1)
+            .is_allied()
+    );
+    assert!(nt.not_allied(&[n1], late).is_empty());
+}
+
+/// The hold's end never reaches the disk ahead of the certificate that
+/// resolved the Revocation it rests on. op3's Revocation of n4 waits for a
+/// NodeCert of n4 by op3; the authenticator stores one behind the store's
+/// back (a joiner's bundle), which resolves it; the hold on n4 ends; the
+/// node crashes before any sweep. After the restart n4 stays revoked.
+#[test]
+fn the_holds_end_reaches_the_disk_only_with_what_resolved_it() {
+    let s = story(31_110);
+    let n4 = s.n4.kid();
+    let (moved, e1, e2) = (s.all[0].clone(), s.all[1].clone(), s.all[2].clone());
+    let mut t = s.m.trust(&["n1", "n2", "n3", "n4"]);
+    t.hold_withheld(&[n4]);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), t).unwrap();
+    let from = Source::Peer(kid_of("n2", &s.m));
+    assert!(nt.insert_from(s.rev.clone(), from).unwrap().is_empty());
+    let absorbed = nt.set().write().unwrap().absorb(vec![moved, e1, e2]);
+    assert!(absorbed.contains(&s.rev.oid()), "{absorbed:?}");
+    assert!(nt.end_hold_after_sync(&[s.rev.oid()]).unwrap());
+    assert!(!nt.read().judge(T0, SYNCED).node(&n4).is_allied());
+    // A crash: nothing else runs.
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), s.m.genesis_trust()).unwrap();
+    assert!(nt.withheld().is_empty());
+    assert!(nt.contains(&s.rev.oid()), "the Revocation waits again");
+    let st = nt.read().judge(T0, SYNCED).node(&n4);
+    assert!(!st.is_allied(), "{st:?}");
+}
+
+/// The pruner writes what the authenticator stored behind the store's
+/// back before it rebuilds the set from the log, under the same lock, so
+/// none of it is lost, now or after a restart.
+#[test]
+fn a_prune_keeps_what_the_authenticator_stored() {
+    let mut s = story(31_111);
+    let junk = expired_junk(&mut s.m);
+    let n4 = s.n4.kid();
+    let (moved, e1, e2) = (s.all[0].clone(), s.all[1].clone(), s.all[2].clone());
+    let mut t = s.m.trust(&["n1", "n2", "n3", "n4"]);
+    assert!(t.insert(junk).unwrap().is_stored());
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), t).unwrap();
+    assert!(nt.insert(s.rev.clone()).unwrap().is_empty());
+    let absorbed = nt
+        .set()
+        .write()
+        .unwrap()
+        .absorb(vec![moved.clone(), e1, e2]);
+    assert!(absorbed.contains(&s.rev.oid()));
+    assert!(nt.prune(T0).unwrap() > 0);
+    assert!(nt.contains(&moved.oid()) && nt.contains(&s.rev.oid()));
+    assert!(!nt.read().judge(T0, SYNCED).node(&n4).is_allied());
+    // The next sweep hands them to the node, to push and act on.
+    let swept = nt.sweep().unwrap();
+    assert!(swept.contains(&moved.oid()) && swept.contains(&s.rev.oid()));
+    assert!(nt.sweep().unwrap().is_empty());
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), s.m.genesis_trust()).unwrap();
+    assert!(nt.contains(&moved.oid()) && nt.contains(&s.rev.oid()));
+    assert!(!nt.read().judge(T0, SYNCED).node(&n4).is_allied());
 }

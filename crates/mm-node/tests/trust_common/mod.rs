@@ -2,9 +2,12 @@
 
 #![allow(dead_code)]
 
-use crate::common::{DAY, Mesh, T0, hlc};
-use mm_admission::mint;
+use crate::common::{DAY, Mesh, SYNCED, T0, hlc};
+use mm_admission::ids::Kid;
+use mm_admission::mint::{self, Chain};
 use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};
+use mm_admission::rng::SeededRng;
+use mm_admission::root::ThresholdRoot;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::TrustSet;
 
@@ -158,4 +161,99 @@ pub fn store(s: &Story, skip: &[&SignedObject]) -> TrustSet {
         assert!(t.insert(o.clone()).unwrap().is_stored(), "{o:?}");
     }
     t
+}
+
+/// The root key changes, and the new root revokes an operator: the story
+/// of the review of pull request #31.
+pub struct Rotated {
+    pub m: Mesh,
+    /// n1 to n4's objects, then op1's statement `good`, v's NodeCert and
+    /// its endorsements by op1 and op2, the new Charter and the new root's
+    /// Revocation of op1, stored in that order.
+    pub set: TrustSet,
+    /// op4's node, endorsed by op1 and op2 (quorum 2) after `good`.
+    pub v: Kid,
+    /// The Charter that changes the root key.
+    pub charter: SignedObject,
+    /// The new root's Revocation of op1 with `last_good` = `good`: op1's
+    /// endorsement of v no longer counts, so v is not allied.
+    pub root_rev: SignedObject,
+}
+
+/// Mesh time at which v is judged: after the Revocation took effect.
+pub const AFTER_ROTATION: u64 = T0 + 20 * DAY;
+
+pub fn rotated_root(seed: u64) -> Rotated {
+    let mut m = Mesh::new(seed);
+    let mesh = m.mesh;
+    let n1 = m.nodes["n1"].cert.clone();
+    let good = m.endorse("op1", &n1, hlc(T0));
+    let vkey = SigningKey::generate(&mut m.rng);
+    let v = vkey.kid();
+    let vcert = m.cert_for(&vkey, "v", "op4", (T0 - DAY, T0 + 300 * DAY), hlc(T0) + 10);
+    let e1 = m.endorse("op1", &vcert, hlc(T0) + 11);
+    let e2 = m.endorse("op2", &vcert, hlc(T0) + 12);
+    let new_root = ThresholdRoot::dkg(5, 3, &mut SeededRng::new(seed ^ 0x5a5a)).unwrap();
+    let old = m.root.signer(&[1, 2, 3]).unwrap();
+    let charter = mint::next_charter(
+        &old,
+        &mut m.root_chain,
+        mesh,
+        (m.genesis.oid(), &m.charter),
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 10 * DAY),
+    )
+    .unwrap();
+    let op1 = m.ops["op1"].key.kid();
+    let root_rev = mint::revoke_chained(
+        &new_root.signer(&[1, 2, 3]).unwrap(),
+        &mut Chain::new(),
+        mesh,
+        Revocation {
+            subject: op1,
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::COMPROMISE,
+            effective: T0 + 10 * DAY,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0 + 10 * DAY) + 1,
+    )
+    .unwrap();
+    let mut set = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [&good, &vcert, &e1, &e2] {
+        assert!(set.insert(o.clone()).unwrap().is_stored(), "{o:?}");
+    }
+    assert!(set.judge(T0 + 2 * DAY, SYNCED).node(&v).is_allied());
+    assert!(set.insert(charter.clone()).unwrap().is_stored());
+    assert!(set.insert(root_rev.clone()).unwrap().is_stored());
+    assert!(!set.judge(AFTER_ROTATION, SYNCED).node(&v).is_allied());
+    Rotated {
+        m,
+        set,
+        v,
+        charter,
+        root_rev,
+    }
+}
+
+/// A NodeCert by a fresh key, long expired and the lowest of its own
+/// chain: something the pruner drops at any time after T0.
+pub fn expired_junk(m: &mut Mesh) -> SignedObject {
+    let k = SigningKey::generate(&mut m.rng);
+    let nk = SigningKey::generate(&mut m.rng);
+    let req = mint::join_request(&nk, &m.mesh, &k.kid(), "junk", &mut m.rng);
+    mint::node_cert(
+        &k,
+        &mut Chain::new(),
+        m.mesh,
+        &req,
+        "junk",
+        3,
+        (T0 - 500 * DAY, T0 - 400 * DAY),
+        None,
+        hlc(T0 - 500 * DAY),
+    )
+    .unwrap()
 }

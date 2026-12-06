@@ -7,13 +7,26 @@
 //! and keeps it in `trust.db` beside the node's store:
 //!
 //! - every stored object in a local log (`log_epoch`, `seq`, §9.2), which
-//!   StateDelta (op 2) serves to peers and a restart reloads;
-//! - objects waiting for their signer, so a revocation that waits is not
-//!   lost by a restart;
+//!   StateDelta (op 2) serves to peers and a restart reloads. The log is
+//!   kept in the order the trust set stored its objects
+//!   ([`TrustSet::stored_objects`]), so each object comes after what it
+//!   rests on: a peer that pulls it, or this node reloading it, never meets
+//!   a root key's Revocation of an operator before the Charter that names
+//!   that key (refused outright, not held as pending). A reload replays
+//!   the log until a pass stores nothing more, and logs what stays
+//!   refused; a superseded PeerRecord's row is deleted;
+//! - objects waiting for their signer, with the peer that sent each, so a
+//!   revocation that waits is not lost by a restart and the per-peer bound
+//!   on waiting revocations still counts after one;
 //! - a bookmark per peer;
 //! - kit key 9's hold (row 33 (c)). It is not a stored object, so it is
 //!   kept on its own: a node restarted from its store still holds back the
 //!   nodes its kit named, until a trust sync brings their Revocations.
+//!
+//! Objects the authenticator stores behind the store's back (a joiner's
+//! bundle) are written by [`NodeTrust::sweep`], and by every step that
+//! decides from the whole set (the hold's end, the pruner) inside the same
+//! lock, so nothing it decides on is lost by a crash.
 //!
 //! What the node does with the store's answers:
 //!
@@ -31,14 +44,15 @@
 //!   holds back. An export whose required groups pass key 7's bound fails
 //!   with [`mm_admission::Error::KitTooLarge`].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use mm_admission::ids::{Kid, Oid};
+use mm_admission::ids::{Kid, NodeId, Oid};
 use mm_admission::kit::JoinKit;
+use mm_admission::net::Clock;
 use mm_admission::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject};
 use mm_admission::trust::{ChainAlert, ClockState, Inserted, MissingLink, Source, TrustSet};
 use mm_net::cbor::Value;
@@ -94,7 +108,8 @@ CREATE TABLE IF NOT EXISTS log (
 CREATE TABLE IF NOT EXISTS pending (
     oid BLOB PRIMARY KEY,
     removes_trust INTEGER NOT NULL,
-    bytes BLOB NOT NULL
+    bytes BLOB NOT NULL,
+    sender BLOB
 );
 CREATE TABLE IF NOT EXISTS bookmarks (
     peer BLOB PRIMARY KEY,
@@ -102,6 +117,27 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     seq INTEGER NOT NULL
 );
 ";
+
+/// Who sent a waiting object, as the `pending` table keeps it: NULL for
+/// the node itself, an empty blob for a join kit, a peer's node id.
+fn sender_to_sql(from: Source) -> Option<Vec<u8>> {
+    match from {
+        Source::Local => None,
+        Source::Kit => Some(Vec::new()),
+        Source::Peer(p) => Some(p.0.to_vec()),
+    }
+}
+
+fn sender_from_sql(b: Option<Vec<u8>>) -> Source {
+    match b {
+        None => Source::Local,
+        Some(b) if b.is_empty() => Source::Kit,
+        Some(b) => match <[u8; 32]>::try_from(b.as_slice()) {
+            Ok(k) => Source::Peer(Kid(k)),
+            Err(_) => Source::Local,
+        },
+    }
+}
 
 /// Why the trust store failed.
 #[derive(Debug)]
@@ -181,13 +217,84 @@ struct Shared {
     genesis: SignedObject,
     alerts: Mutex<TrustAlerts>,
     dir: PathBuf,
+    /// The authenticator's clock, so the node judges its sessions with the
+    /// same clock state as the handshake did (§13.3).
+    clock: RwLock<Option<Clock>>,
 }
 
 struct Db {
     conn: Connection,
-    /// The oids in the log, so a sweep for objects stored behind the
-    /// store's back (a mode-4 bundle the authenticator absorbed) is cheap.
+    /// The oids in the log that the trust set held when they were written
+    /// or reloaded, so a sweep for objects stored behind the store's back
+    /// (a mode-4 bundle the authenticator absorbed) is cheap. A row the set
+    /// does not hold (refused on reload, or waiting again) is left out: the
+    /// sweep writes it again, after what it rests on, once the set holds it.
     logged: HashSet<Oid>,
+    /// The logged PeerRecord of each node, so the row of one a newer
+    /// record supersedes is deleted.
+    peer_rows: HashMap<NodeId, Oid>,
+    /// Log rows a reload refused outright (`load_rows`): tried again each
+    /// time something new is stored.
+    refused: Vec<Vec<u8>>,
+    /// Objects a sweep inside another step wrote, for the next
+    /// [`NodeTrust::sweep`] to hand to the node (to push and act on).
+    unannounced: Vec<Oid>,
+}
+
+impl Db {
+    fn new(conn: Connection, set: &TrustSet, refused: Vec<Vec<u8>>) -> Result<Self, TrustError> {
+        let mut db = Self {
+            conn,
+            logged: HashSet::new(),
+            peer_rows: HashMap::new(),
+            refused,
+            unannounced: Vec::new(),
+        };
+        db.reindex(set)?;
+        Ok(db)
+    }
+
+    /// Takes `logged` and `peer_rows` from the log and what `set`, just
+    /// built from it, holds. Where the log is out of the set's storage
+    /// order (a row the reload took only in a later pass, or unlocked by a
+    /// later row), the log is written again from that row on, in storage
+    /// order, so peers pulling it meet each object after what it rests on;
+    /// and what the set holds that the log does not (a waiting row the
+    /// reload unlocked) is written too.
+    fn reindex(&mut self, set: &TrustSet) -> Result<(), TrustError> {
+        let rows: Vec<Oid> = {
+            let mut q = self.conn.prepare("SELECT oid FROM log ORDER BY seq")?;
+            q.query_map([], |r| r.get::<_, Vec<u8>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .iter()
+                .filter_map(|b| oid_from(b))
+                .filter(|o| set.contains(o))
+                .collect()
+        };
+        self.logged = rows.iter().copied().collect();
+        self.peer_rows = set
+            .stored_objects()
+            .into_iter()
+            .filter(|o| o.object_type() == ObjectType::PeerRecord)
+            .filter_map(|o| Some((set.get(&o.oid())?.header.signer, o.oid())))
+            .collect();
+        let order: Vec<Oid> = set
+            .stored_objects()
+            .into_iter()
+            .map(SignedObject::oid)
+            .filter(|o| self.logged.contains(o))
+            .collect();
+        if let Some(i) = rows.iter().zip(&order).position(|(a, b)| a != b) {
+            tracing::info!(
+                rows = order.len() - i,
+                "trust log rewritten in storage order"
+            );
+            record(self, set, &order[i..])?;
+        }
+        let swept = sweep_into(self, set)?;
+        self.unannounced.extend(swept);
+        Ok(())
+    }
 }
 
 impl fmt::Debug for NodeTrust {
@@ -262,12 +369,19 @@ impl NodeTrust {
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
         conn.execute_batch(SCHEMA)?;
+        // A store made before waiting objects kept their sender.
+        let has_sender = conn
+            .prepare("SELECT 1 FROM pragma_table_info('pending') WHERE name = 'sender'")?
+            .exists([])?;
+        if !has_sender {
+            conn.execute_batch("ALTER TABLE pending ADD COLUMN sender BLOB")?;
+        }
         let meta = |conn: &Connection, k: &str| -> rusqlite::Result<Option<Vec<u8>>> {
             conn.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))
                 .optional()
         };
         let mesh = initial.mesh_id();
-        let (set, epoch, genesis) =
+        let (set, epoch, genesis, refused) =
             match meta(&conn, "genesis")? {
                 None => {
                     let genesis = initial
@@ -281,14 +395,17 @@ impl NodeTrust {
                     "INSERT INTO meta (k, v) VALUES ('genesis', ?1), ('epoch', ?2), ('hold', ?3)",
                     params![genesis.encode(), epoch.to_vec(), kids_to_bytes(&initial.withheld())],
                 )?;
-                    for o in initial.objects() {
+                    // In the order the set stored them, never gossip order: a
+                    // reload, or a peer pulling this log, then meets every
+                    // object after what it rests on.
+                    for o in initial.stored_objects() {
                         tx.execute(
                             "INSERT OR IGNORE INTO log (oid, t, bytes) VALUES (?1, ?2, ?3)",
                             params![o.oid().0.to_vec(), o.object_type().code(), o.encode()],
                         )?;
                     }
                     tx.commit()?;
-                    (initial, epoch, genesis)
+                    (initial, epoch, genesis, Vec::new())
                 }
                 Some(g) => {
                     let genesis = SignedObject::decode(&g, MAX_OBJECT_BYTES)?;
@@ -300,18 +417,13 @@ impl NodeTrust {
                         .ok_or(TrustError::NoGenesis)?;
                     let hold = kids_from_bytes(&meta(&conn, "hold")?.unwrap_or_default());
                     let mut set = TrustSet::new(genesis.clone())?;
-                    load_rows(&conn, &mut set)?;
+                    let refused = load_rows(&conn, &mut set)?;
                     set.end_withheld();
                     set.hold_withheld(&hold);
-                    (set, epoch, genesis)
+                    (set, epoch, genesis, refused)
                 }
             };
-        let logged = {
-            let mut q = conn.prepare("SELECT oid FROM log")?;
-            q.query_map([], |r| r.get::<_, Vec<u8>>(0))?
-                .filter_map(|r| r.ok().and_then(|b| oid_from(&b)))
-                .collect()
-        };
+        let db = Db::new(conn, &set, refused)?;
         // The hold is alerted from the start, not only after a sync.
         let alerts = TrustAlerts {
             withheld: set.withheld(),
@@ -320,13 +432,37 @@ impl NodeTrust {
         Ok(Self {
             shared: Arc::new(Shared {
                 set: Arc::new(RwLock::new(set)),
-                db: Mutex::new(Db { conn, logged }),
+                db: Mutex::new(db),
                 epoch,
                 genesis,
                 alerts: Mutex::new(alerts),
                 dir: data_dir.to_path_buf(),
+                clock: RwLock::new(None),
             }),
         })
+    }
+
+    /// Judges sessions ([`Self::not_allied`]) with the clock state of
+    /// `clock`: give it the node's `AlliedAuthenticator`'s clock, so a
+    /// session is never closed for what the handshake does not enforce
+    /// (with an Unsynced clock, certificate validity windows, §13.3).
+    /// Without one, the store judges as Synced.
+    pub fn set_clock(&self, clock: Clock) {
+        *self
+            .shared
+            .clock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(clock);
+    }
+
+    /// The clock state sessions are judged with.
+    pub fn clock_state(&self) -> ClockState {
+        self.shared
+            .clock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(ClockState::Synced, |c| c().1)
     }
 
     /// The live trust set: hand it to the node's
@@ -398,8 +534,13 @@ impl NodeTrust {
     }
 
     /// Verifies and stores `obj`, keeping it on disk. Returns the oids
-    /// newly stored: the object and the waiting ones it unlocked. An
-    /// object that waits for its signer is kept on disk as waiting.
+    /// newly stored: the object and the waiting ones it unlocked (and any
+    /// log row a reload refused that it makes acceptable). An object that
+    /// waits for its signer is kept on disk as waiting, with its sender.
+    ///
+    /// A [`TrustError::Db`] means the trust set may hold what the disk does
+    /// not: a stored object is written by the next sweep, but a waiting one
+    /// is not, so the caller must not move a bookmark past it.
     pub fn insert_from(&self, obj: SignedObject, from: Source) -> Result<Vec<Oid>, TrustError> {
         let mut set = self.write();
         let r = set.insert_from(obj.clone(), from)?;
@@ -408,14 +549,24 @@ impl NodeTrust {
             Inserted::Stored { oid, also, .. } => {
                 let mut stored = vec![oid];
                 stored.extend(also);
+                stored.extend(retry_refused(&mut db, &mut set));
                 record(&mut db, &set, &stored)?;
                 Ok(stored)
             }
             Inserted::Pending => {
                 let removes = removes_trust(obj.object_type());
+                // The first sender is the one the set counts (a second
+                // copy of a waiting object adds nothing), so the row keeps
+                // the first too.
                 db.conn.execute(
-                    "INSERT OR IGNORE INTO pending (oid, removes_trust, bytes) VALUES (?1, ?2, ?3)",
-                    params![obj.oid().0.to_vec(), removes, obj.encode()],
+                    "INSERT OR IGNORE INTO pending (oid, removes_trust, bytes, sender)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        obj.oid().0.to_vec(),
+                        removes,
+                        obj.encode(),
+                        sender_to_sql(from)
+                    ],
                 )?;
                 if !removes {
                     db.conn.execute(
@@ -440,20 +591,16 @@ impl NodeTrust {
     /// Writes to disk every object the trust set holds that the log does
     /// not: those stored behind this store's back, as when the
     /// authenticator absorbs a joiner's bundle before it accepts (§6.7 step
-    /// 5). Returns their oids.
+    /// 5). Returns their oids, with those that a sweep inside another step
+    /// (the hold's end, the pruner) wrote since the last call, so the node
+    /// pushes and acts on each once.
     pub fn sweep(&self) -> Result<Vec<Oid>, TrustError> {
         let set = self.read();
         let mut db = self.db();
-        let new: Vec<Oid> = set
-            .objects()
-            .into_iter()
-            .map(SignedObject::oid)
-            .filter(|o| !db.logged.contains(o))
-            .collect();
-        if !new.is_empty() {
-            record(&mut db, &set, &new)?;
-        }
-        Ok(new)
+        let mut new = sweep_into(&mut db, &set)?;
+        let mut out = std::mem::take(&mut db.unannounced);
+        out.append(&mut new);
+        Ok(out)
     }
 
     /// The type of a stored object.
@@ -474,25 +621,27 @@ impl NodeTrust {
 
     /// StateDelta (op 2): stored objects of `classes` after `since` in log
     /// order, up to about `max_bytes` (at least one object). A `since`
-    /// with another `log_epoch` means from the start.
+    /// with another `log_epoch` means from the start. A row the trust set
+    /// does not hold (refused on reload, or waiting again) is not served.
     pub fn delta(&self, since: Option<([u8; 8], u64)>, classes: u64, max_bytes: usize) -> Delta {
         let epoch = self.shared.epoch;
         let mut after = match since {
             Some((e, s)) if e == epoch => s,
             _ => 0,
         };
+        let set = self.read();
         let db = self.db();
         let mut objects = Vec::new();
         let mut bytes = 0usize;
         loop {
-            let rows: Vec<(u64, u16, Vec<u8>)> = db
+            let rows: Vec<(u64, Vec<u8>, u16, Vec<u8>)> = db
                 .conn
                 .prepare_cached(
-                    "SELECT seq, t, bytes FROM log WHERE seq > ?1 ORDER BY seq LIMIT 128",
+                    "SELECT seq, oid, t, bytes FROM log WHERE seq > ?1 ORDER BY seq LIMIT 128",
                 )
                 .and_then(|mut q| {
                     q.query_map([after as i64], |r| {
-                        Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
+                        Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?))
                     })?
                     .collect()
                 })
@@ -504,10 +653,11 @@ impl NodeTrust {
                     more: false,
                 };
             }
-            for (seq, t, b) in rows {
+            for (seq, oid, t, b) in rows {
                 let wanted = ObjectType::from_code(u64::from(t))
                     .map(|t| class_of(t) & classes != 0)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && oid_from(&oid).is_some_and(|o| set.contains(&o));
                 if wanted {
                     if !objects.is_empty() && bytes + b.len() > max_bytes {
                         return Delta {
@@ -568,23 +718,32 @@ impl NodeTrust {
 
     // ----- kit key 9 (row 33 (c)) -----
 
-    /// After a complete trust sync: ends kit key 9's hold for every subject
-    /// whose Revocation (or suspension vote) the store now holds, and keeps
-    /// it, on disk too, for the rest. A sync with a peer that does not hold
-    /// them (another joiner) ends nothing. True if the hold changed.
-    pub fn end_hold_after_sync(&self) -> Result<bool, TrustError> {
+    /// After a complete trust sync that served `served` (every object the
+    /// peer's StateDelta pages carried, newly stored or already held): ends
+    /// kit key 9's hold for every subject of a Revocation among them that
+    /// the store holds, and keeps it, on disk too, for the rest. Only a
+    /// Revocation counts, and only one the sync itself served: a
+    /// suspension vote alone revokes nothing, and a Revocation the node
+    /// held before says nothing about whether this peer holds the group
+    /// the kit left out. A sync with a peer that does not hold them
+    /// (another joiner) ends nothing. True if the hold changed.
+    ///
+    /// Everything the set holds is written to disk first, under the same
+    /// lock: the hold's end must never reach the disk ahead of a
+    /// certificate that resolved one of those Revocations.
+    pub fn end_hold_after_sync(&self, served: &[Oid]) -> Result<bool, TrustError> {
         let mut set = self.write();
         let held = set.withheld();
         if held.is_empty() {
             return Ok(false);
         }
-        let brought: HashSet<Kid> = set
-            .objects()
-            .into_iter()
-            .filter(|o| removes_trust(o.object_type()))
-            .filter_map(|o| match set.get(&o.oid()).map(|s| &s.body) {
+        let mut db = self.db();
+        let swept = sweep_into(&mut db, &set)?;
+        db.unannounced.extend(swept);
+        let brought: HashSet<Kid> = served
+            .iter()
+            .filter_map(|o| match set.get(o).map(|s| &s.body) {
                 Some(Body::Revocation(r)) => Some(r.subject),
-                Some(Body::SuspensionVote(v)) => Some(v.subject),
                 _ => None,
             })
             .collect();
@@ -600,7 +759,7 @@ impl NodeTrust {
         if remaining.len() == held.len() {
             return Ok(false);
         }
-        self.db().conn.execute(
+        db.conn.execute(
             "UPDATE meta SET v = ?1 WHERE k = 'hold'",
             [kids_to_bytes(&remaining)],
         )?;
@@ -616,8 +775,12 @@ impl NodeTrust {
     /// follow their own rows and are not touched here. Returns how many
     /// were deleted.
     pub fn prune(&self, tau_ms: u64) -> Result<usize, TrustError> {
-        self.sweep()?;
         let mut set = self.write();
+        let mut db = self.db();
+        // Under the same lock: what the authenticator stored a moment ago
+        // must be on disk before the set is rebuilt from the disk.
+        let swept = sweep_into(&mut db, &set)?;
+        db.unannounced.extend(swept);
         let kept: HashSet<Oid> = set.kept_links(tau_ms).into_iter().collect();
         let genesis = self.shared.genesis.oid();
         let drop: Vec<Oid> = set
@@ -630,7 +793,6 @@ impl NodeTrust {
         if drop.is_empty() {
             return Ok(0);
         }
-        let mut db = self.db();
         {
             let tx = db
                 .conn
@@ -640,16 +802,15 @@ impl NodeTrust {
             }
             tx.commit()?;
         }
-        for o in &drop {
-            db.logged.remove(o);
-        }
         // The trust set has no removal: build it again from what is kept,
-        // in log order, with the waiting objects and the same hold.
+        // as a restart does, with the waiting objects (and their senders)
+        // and the same hold.
         let mut fresh = TrustSet::new(self.shared.genesis.clone())?;
-        load_rows(&db.conn, &mut fresh)?;
+        db.refused = load_rows(&db.conn, &mut fresh)?;
         fresh.end_withheld();
         fresh.hold_withheld(&set.withheld());
         *set = fresh;
+        db.reindex(&set)?;
         Ok(drop.len())
     }
 
@@ -751,10 +912,13 @@ impl NodeTrust {
 
     /// Which of `peers` are not allied at `tau_ms`, with the close code
     /// each gets (design §8.6: a revocation or suspension of a Ready peer
-    /// closes its session at once).
+    /// closes its session at once). Judged with [`Self::clock_state`], the
+    /// authenticator's, so a peer the handshake admits is not closed for
+    /// what it does not enforce.
     pub fn not_allied(&self, peers: &[Kid], tau_ms: u64) -> Vec<(Kid, u32)> {
+        let clock = self.clock_state();
         let set = self.read();
-        let j = set.judge(tau_ms, ClockState::Synced);
+        let j = set.judge(tau_ms, clock);
         peers
             .iter()
             .filter_map(|p| {
@@ -765,41 +929,141 @@ impl NodeTrust {
     }
 }
 
-/// Appends `oids`, which `set` holds, to the log, and takes them out of the
-/// waiting rows.
+/// Appends `oids`, which `set` holds, in that order, to the end of the log,
+/// and takes them out of the waiting rows. One already in the log (a row a
+/// reload refused, or that waited again, and that the set holds now) moves
+/// to the end, after what it rests on. A PeerRecord's row replaces the row
+/// of the record it supersedes.
 fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
+    let mut written = Vec::new();
+    let mut superseded = Vec::new();
+    let mut peer_rows = Vec::new();
     let tx = db
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     for oid in oids {
         let Some(s) = set.get(oid) else { continue };
+        let t = s.obj.object_type();
+        tx.execute("DELETE FROM log WHERE oid = ?1", [oid.0.to_vec()])?;
         tx.execute(
-            "INSERT OR IGNORE INTO log (oid, t, bytes) VALUES (?1, ?2, ?3)",
-            params![oid.0.to_vec(), s.obj.object_type().code(), s.obj.encode()],
+            "INSERT INTO log (oid, t, bytes) VALUES (?1, ?2, ?3)",
+            params![oid.0.to_vec(), t.code(), s.obj.encode()],
         )?;
         tx.execute("DELETE FROM pending WHERE oid = ?1", [oid.0.to_vec()])?;
+        written.push(*oid);
+        if t == ObjectType::PeerRecord {
+            let node = s.header.signer;
+            if let Some(old) = db.peer_rows.get(&node)
+                && old != oid
+                && !set.contains(old)
+            {
+                tx.execute("DELETE FROM log WHERE oid = ?1", [old.0.to_vec()])?;
+                superseded.push(*old);
+            }
+            peer_rows.push((node, *oid));
+        }
     }
     tx.commit()?;
-    db.logged.extend(oids.iter().copied());
+    db.logged.extend(written);
+    for o in &superseded {
+        db.logged.remove(o);
+    }
+    db.peer_rows.extend(peer_rows);
     Ok(())
 }
 
-/// Inserts the log, in order, then the waiting rows, into `set`.
-fn load_rows(conn: &Connection, set: &mut TrustSet) -> Result<(), TrustError> {
-    for sql in [
-        "SELECT bytes FROM log ORDER BY seq",
-        "SELECT bytes FROM pending ORDER BY rowid",
-    ] {
-        let mut q = conn.prepare(sql)?;
-        let rows: Vec<Vec<u8>> = q
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for b in rows {
-            // What no longer verifies (it should all) is simply not held.
-            let _ = set.insert_bytes(&b, Source::Local);
+/// Writes what `set` holds and the log does not, in the order the set
+/// stored it (see [`NodeTrust::sweep`]). Returns the oids written.
+fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
+    let new: Vec<Oid> = set
+        .stored_objects()
+        .into_iter()
+        .map(SignedObject::oid)
+        .filter(|o| !db.logged.contains(o))
+        .collect();
+    if !new.is_empty() {
+        record(db, set, &new)?;
+    }
+    Ok(new)
+}
+
+/// Tries again the log rows a reload refused, after something new was
+/// stored. Returns the oids newly stored (recorded with it, so they move to
+/// the end of the log).
+fn retry_refused(db: &mut Db, set: &mut TrustSet) -> Vec<Oid> {
+    if db.refused.is_empty() {
+        return Vec::new();
+    }
+    let (stored, refused) = replay(set, std::mem::take(&mut db.refused));
+    db.refused = refused;
+    stored
+}
+
+/// Inserts `rows` into `set` in order, then those refused again and again
+/// until a pass stores nothing more. Returns the oids stored and the rows
+/// still refused. A row that waits for its signer is not refused: the set
+/// holds it as pending and stores it when its signer comes.
+fn replay(set: &mut TrustSet, rows: Vec<Vec<u8>>) -> (Vec<Oid>, Vec<Vec<u8>>) {
+    let mut stored = Vec::new();
+    let mut rest = rows;
+    loop {
+        let mut progress = false;
+        let mut refused = Vec::new();
+        for b in rest {
+            match set.insert_bytes(&b, Source::Local) {
+                Ok(Inserted::Stored { oid, also, .. }) => {
+                    stored.push(oid);
+                    stored.extend(also);
+                    progress = true;
+                }
+                Ok(_) => {}
+                Err(_) => refused.push(b),
+            }
+        }
+        rest = refused;
+        if !progress || rest.is_empty() {
+            return (stored, rest);
         }
     }
-    Ok(())
+}
+
+/// Rebuilds `set` from the log, then the waiting rows (each with the
+/// sender that the per-peer bound counts). The log is replayed in `seq`
+/// order, then what was refused again and again until a pass stores
+/// nothing more, so a row that came before what it rests on (an older
+/// store's log, or a link the pruner dropped and a sync brought back) is
+/// not lost: most objects would wait for their signer anyway, but some
+/// are refused outright (an operator Revocation by a root key no held
+/// Charter names yet). Returns the rows that stay refused, each logged.
+fn load_rows(conn: &Connection, set: &mut TrustSet) -> Result<Vec<Vec<u8>>, TrustError> {
+    let log: Vec<Vec<u8>> = {
+        let mut q = conn.prepare("SELECT bytes FROM log ORDER BY seq")?;
+        q.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let (_, mut rest) = replay(set, log);
+    let waiting: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
+        let mut q = conn.prepare("SELECT bytes, sender FROM pending ORDER BY rowid")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut unlocked = false;
+    for (b, sender) in waiting {
+        // What no longer verifies (it should all) is simply not held.
+        unlocked |= set
+            .insert_bytes(&b, sender_from_sql(sender))
+            .is_ok_and(|r| r.is_stored());
+    }
+    if unlocked && !rest.is_empty() {
+        rest = replay(set, rest).1;
+    }
+    for b in &rest {
+        match SignedObject::decode(b, usize::MAX) {
+            Ok(o) => tracing::warn!(oid = %o.oid(), "trust log row refused on reload"),
+            Err(e) => tracing::warn!("trust log row unreadable on reload: {e}"),
+        }
+    }
+    Ok(rest)
 }
 
 // ----- the wire (design §8.5, ops 2, 4 and 5) -----
@@ -959,6 +1223,8 @@ impl NodeTrust {
                             Err(TrustError::Admission(mm_admission::Error::BadSignature)) => {
                                 status::INVALID_SIGNATURE
                             }
+                            // Our disk failed, not the object.
+                            Err(TrustError::Db(_) | TrustError::Io(_)) => status::INTERNAL,
                             Err(_) => status::INVALID_OBJECT,
                         })
                     })

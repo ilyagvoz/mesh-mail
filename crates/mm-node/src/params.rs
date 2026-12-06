@@ -92,6 +92,11 @@ pub struct NodeParams {
     /// answer: below the smallest `max_frame` (16 KiB) less 1 KiB of
     /// framing, so a page crosses any link (§8.5).
     pub trust_page_bytes: usize,
+    /// Most StateDelta pages one trust sync pulls before the session is
+    /// closed (a peer must not keep a session Syncing for ever, §9.4). The
+    /// bookmark keeps what was pulled, so an honest log larger than this
+    /// finishes over the next sessions.
+    pub trust_sync_max_pages: usize,
 }
 
 impl Default for NodeParams {
@@ -128,6 +133,7 @@ impl Default for NodeParams {
             trust_check_interval: Duration::from_secs(60),
             trust_prune_interval: Duration::from_secs(60 * 60),
             trust_page_bytes: 12 * 1024,
+            trust_sync_max_pages: 16 * 1024,
         }
     }
 }

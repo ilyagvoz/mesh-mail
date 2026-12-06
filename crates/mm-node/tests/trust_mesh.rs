@@ -136,6 +136,8 @@ fn start_with(
     clock: Arc<dyn Clock>,
 ) -> Running {
     let a = Arc::new(auth(m, name, nt.set()));
+    // The store judges sessions with the authenticator's clock state.
+    nt.set_clock(system_clock());
     let dir = nt.data_dir();
     let mut config = NodeConfig::new(name, peer_id(m, name), dir);
     config.mesh_id = m.mesh.0;
@@ -596,4 +598,325 @@ async fn the_node_prunes_on_its_own() {
     })
     .await;
     n1.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Review of pull request #31: sessions judged before Ready and on every
+// trust pass, no push to a peer the batch revokes, a sync that must end,
+// and a store error that keeps the bookmark.
+// ---------------------------------------------------------------------------
+
+/// A node clock a test can move.
+#[derive(Debug)]
+struct Settable(std::sync::atomic::AtomicU64);
+
+impl Clock for Settable {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A StateDelta answer.
+fn page(objects: Vec<Vec<u8>>, upto: ([u8; 8], u64), more: bool) -> Response {
+    Response::ok(Value::map([
+        (
+            0,
+            Value::Array(objects.into_iter().map(Value::bytes).collect()),
+        ),
+        (
+            1,
+            Value::map([(0, Value::bytes(upto.0.to_vec())), (1, Value::Uint(upto.1))]),
+        ),
+        (2, Value::Bool(more)),
+    ]))
+}
+
+/// Answers every request on a bare session `s` with `answer` (async, so a
+/// test can hold an answer back) until the session ends.
+fn fake<F, Fut>(s: &Session, answer: F) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send,
+{
+    let s = s.clone();
+    tokio::spawn(async move {
+        while let Ok(stream) = s.accept_stream().await {
+            let Ok(req) = stream.read(Duration::from_secs(5)).await else {
+                continue;
+            };
+            let resp = answer(req.request.clone()).await;
+            let _ = req.respond(&resp).await;
+        }
+    })
+}
+
+/// The close code a bare session was closed with by its peer.
+async fn close_code(s: &Session) -> Option<u32> {
+    let e = tokio::time::timeout(Duration::from_secs(20), s.closed())
+        .await
+        .expect("the session closes in time");
+    match e {
+        quinn::ConnectionError::ApplicationClosed(c) => {
+            u32::try_from(c.error_code.into_inner()).ok()
+        }
+        _ => None,
+    }
+}
+
+/// n3's Revocation is stored while its session syncs, with nothing that
+/// closes the session for it (as when it arrives while the session is held
+/// for a probe of the one it replaces): the session is judged again before
+/// it is Ready, so it never is, and is closed as revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_revoked_during_its_sync_never_becomes_ready() {
+    let mut m = Mesh::new(31_151);
+    let rev = revoke_n3(&mut m);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let n1 = start_with(
+        &m,
+        "n1",
+        nt.clone(),
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+    );
+    let addr = n1.handle.local_addr().unwrap();
+    let (tr, s) = dial(&m, "n3", "n1", addr).await.expect("n3 is allied");
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let server = fake(&s, {
+        let (asked, go) = (asked.clone(), go.clone());
+        move |req| {
+            let (asked, go) = (asked.clone(), go.clone());
+            async move {
+                if req.op != mm_node::trust::op::STATE_DELTA {
+                    return Response::error(status::INTERNAL);
+                }
+                let wait = go.notified();
+                asked.notify_one();
+                wait.await;
+                page(vec![], ([3; 8], 0), false)
+            }
+        }
+    });
+    asked.notified().await;
+    // Behind the node's back: no session is closed for it.
+    assert_eq!(nt.insert(rev).unwrap().len(), 1);
+    go.notify_one();
+    assert_eq!(close_code(&s).await, Some(mm_net::rpc::close::REVOKED));
+    assert_eq!(n1.handle.stats().unwrap().sessions_ready, 0);
+    assert!(n1.handle.trust_ready().unwrap().is_empty());
+    server.abort();
+    tr.shutdown();
+    n1.stop();
+}
+
+/// Nothing is stored, but n2's NodeCert passes its `not_after` on n1's
+/// clock while the session is Ready: the trust loop judges every session
+/// on each pass and closes it (§8.6), and no later session of n2's gets
+/// Ready either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_whose_cert_expires_while_ready_is_closed() {
+    let m = Mesh::new(31_152);
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(Settable(std::sync::atomic::AtomicU64::new(
+        SystemClock.now_ms(),
+    )));
+    let nt = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let mut params = NodeParams::for_tests();
+    // The pruner is not what this is about.
+    params.trust_prune_interval = Duration::from_secs(3600);
+    let n1 = start_with(&m, "n1", nt, vec![], params, clock.clone());
+    let n2 = start(
+        &m,
+        "n2",
+        &dir.path().join("n2"),
+        m.genesis_trust(),
+        vec![n1.addr(&m, "n1")],
+    );
+    let h1 = n1.handle.clone();
+    let p2 = peer_id(&m, "n2");
+    wait_for("n1 ready with n2", || {
+        h1.trust_ready().unwrap().contains(&p2)
+    })
+    .await;
+    clock
+        .0
+        .store(T0 + 400 * DAY, std::sync::atomic::Ordering::SeqCst);
+    wait_for("n2 cut off", || !h1.trust_ready().unwrap().contains(&p2)).await;
+    let ready = h1.stats().unwrap().sessions_ready;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(h1.stats().unwrap().sessions_ready, ready);
+    assert!(!h1.trust_ready().unwrap().contains(&p2));
+    n1.stop();
+    n2.stop();
+}
+
+/// A batch that revokes a Ready peer closes its session before the batch
+/// is pushed, so that peer is not sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_that_revokes_a_ready_peer_is_not_pushed_to_it() {
+    let mut m = Mesh::new(31_153);
+    let rev = revoke_n3(&mut m);
+    let dir = tempfile::tempdir().unwrap();
+    let n1 = start(&m, "n1", &dir.path().join("n1"), m.genesis_trust(), vec![]);
+    let n3 = start(
+        &m,
+        "n3",
+        &dir.path().join("n3"),
+        m.genesis_trust(),
+        vec![n1.addr(&m, "n1")],
+    );
+    let h1 = n1.handle.clone();
+    let p3 = peer_id(&m, "n3");
+    wait_for("n1 ready with n3", || {
+        h1.trust_ready().unwrap().contains(&p3)
+    })
+    .await;
+    let pushes = h1.stats().unwrap().trust_pushes;
+    h1.insert_trust(rev).unwrap();
+    assert_eq!(h1.stats().unwrap().trust_pushes, pushes);
+    wait_for("n3 cut off", || !h1.connected().unwrap().contains(&p3)).await;
+    n1.stop();
+    n3.stop();
+}
+
+/// A trust sync must end (§9.4): a peer whose page says `more` without
+/// moving on, and one that moves on for ever, have their sessions closed
+/// as protocol violations, never Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_that_does_not_end_is_refused() {
+    let m = Mesh::new(31_154);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let mut params = NodeParams::for_tests();
+    params.trust_sync_max_pages = 5;
+    let n1 = start_with(&m, "n1", nt, vec![], params, Arc::new(SystemClock));
+    let addr = n1.handle.local_addr().unwrap();
+
+    // n2 answers the same page again and again.
+    let (tr, s) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    let asks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let server = fake(&s, {
+        let asks = asks.clone();
+        move |_| {
+            asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { page(vec![], ([5; 8], 3), true) }
+        }
+    });
+    assert_eq!(
+        close_code(&s).await,
+        Some(mm_net::rpc::close::PROTOCOL_VIOLATION)
+    );
+    assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    server.abort();
+    tr.shutdown();
+
+    // n3 moves on with every page, for ever.
+    let (tr, s) = dial(&m, "n3", "n1", addr).await.expect("n3 is allied");
+    let asks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let server = fake(&s, {
+        let asks = asks.clone();
+        move |_| {
+            let n = asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { page(vec![], ([6; 8], n + 1), true) }
+        }
+    });
+    assert_eq!(
+        close_code(&s).await,
+        Some(mm_net::rpc::close::PROTOCOL_VIOLATION)
+    );
+    assert_eq!(asks.load(std::sync::atomic::Ordering::SeqCst), 5);
+    server.abort();
+    tr.shutdown();
+    assert_eq!(n1.handle.stats().unwrap().sessions_ready, 0);
+    n1.stop();
+}
+
+/// n1's own store fails (a write to its waiting rows is refused) while
+/// n2's page brings a Revocation that waits for its signer: the bookmark
+/// stays before the page, the page is pulled again once the store works,
+/// and the waiting Revocation survives a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_error_keeps_the_bookmark_before_a_waiting_revocation() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut m = Mesh::new(31_155);
+    let waiting = {
+        let k = SigningKey::generate(&mut m.rng);
+        let subject = SigningKey::generate(&mut m.rng).kid();
+        mint::revoke_chained(
+            &k,
+            &mut mint::Chain::new(),
+            m.mesh,
+            mm_admission::object::Revocation {
+                subject,
+                subject_kind: mm_admission::object::revoke::NODE,
+                reason: mm_admission::object::revoke::MISBEHAVIOUR,
+                effective: T0,
+                last_good: None,
+                evidence: vec![],
+            },
+            hlc(T0),
+        )
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("n1");
+    let nt = open(&m, "n1", &data, m.genesis_trust());
+    // The disk refuses every new waiting row until the test lifts it.
+    let db = rusqlite::Connection::open(data.join("trust.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse BEFORE INSERT ON pending
+         BEGIN SELECT RAISE(ABORT, 'the disk fails'); END;",
+    )
+    .unwrap();
+    let n1 = start_with(
+        &m,
+        "n1",
+        nt.clone(),
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+    );
+    let addr = n1.handle.local_addr().unwrap();
+    let (tr, s) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    let asks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let server = fake(&s, {
+        let (asks, w) = (asks.clone(), waiting.encode());
+        move |req| {
+            let (asks, w) = (asks.clone(), w.clone());
+            async move {
+                if req.op != mm_node::trust::op::STATE_DELTA {
+                    return Response::error(status::INTERNAL);
+                }
+                asks.fetch_add(1, SeqCst);
+                page(vec![w], ([4; 8], 1), false)
+            }
+        }
+    });
+    let a = asks.clone();
+    wait_for("the page asked for again", || a.load(SeqCst) >= 2).await;
+    let n2 = m.nodes["n2"].key.kid();
+    assert!(nt.bookmark(&n2).is_none());
+    assert!(n1.handle.trust_ready().unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    let h1 = n1.handle.clone();
+    let p2 = peer_id(&m, "n2");
+    wait_for("n1 ready with n2", || {
+        h1.trust_ready().unwrap().contains(&p2)
+    })
+    .await;
+    assert_eq!(nt.bookmark(&n2), Some(([4; 8], 1)));
+    server.abort();
+    s.close(0, b"");
+    tr.shutdown();
+    n1.stop();
+    drop(nt);
+    let nt = NodeTrust::open(&data, m.genesis_trust()).unwrap();
+    assert_eq!(
+        nt.read().pending_len(),
+        1,
+        "the waiting Revocation was lost"
+    );
 }
