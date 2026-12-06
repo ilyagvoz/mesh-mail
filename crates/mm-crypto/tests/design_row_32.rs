@@ -812,3 +812,112 @@ fn an_unsynced_verifier_keeps_to_not_before_alone() {
         assert_eq!(d.certified_grant, Some(want), "{case}");
     }
 }
+
+/// A certificate under an identity key of the mailbox that stopped counting
+/// before the acceptance (replaced, never revoked) is ruled out over the
+/// whole span: the node's own statements prove its release wrong, so the
+/// K3 grant fails and a code 4 embedding only the which-3 receipt stands
+/// against the node. Whoever holds the old key's private half could
+/// otherwise have the node seal to a KEM key of their own, keep the which-2
+/// receipt from the origin, and leave the check not made.
+#[test]
+fn a_certificate_under_an_identity_key_that_stopped_counting_fails() {
+    let mut s = story(3209, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+    let home = s.w.users[B].home;
+    let node_id = s.w.nodes[home].id();
+    let mb = s.w.users[B].mailbox;
+    let u0 = SigningKey::generate(&mut s.w.rng);
+    s.w.dir
+        .set_uik(node_id, mb, u0.kid(), 0, hlc(T0_MS - DAY_MS));
+    let user0 = s.w.sign_plain(
+        &s.w.nodes[home].signing,
+        UserCert {
+            local: s.w.users[B].local.clone(),
+            mailbox: mb,
+            uik_pk: u0.public_key().to_bytes(),
+            prev: None,
+            kind: UserCertKind::NewAccount,
+            rot_sig: None,
+            moved: None,
+        },
+    );
+    let kem = KemSecretKey::generate(&mut s.w.rng);
+    let cert = s.cert(&u0, &kem, T0_MS - 365 * DAY_MS, T0_MS + 365 * DAY_MS);
+    let open = s.open(T0_MS + HOUR_MS);
+    let g3 = s.release(
+        T0_MS + HOUR_MS + MIN_MS,
+        Which::K3,
+        &s.k3(),
+        open.oid(),
+        &cert,
+        &u0.public_key(),
+    );
+    let file = |more: &[SignedObject]| {
+        let mut f = s.file(more);
+        f.certificates.push(user0.clone());
+        f
+    };
+    let st = [open.clone(), g3.release.clone()];
+    let d = s.device(&file(&st));
+    assert_eq!(d.certified_grant, Some(Check::Failed(NOT_VALID)));
+    let mut with_rej = st.to_vec();
+    with_rej.extend(s.code4(T0_MS + HOUR_MS + 2 * MIN_MS, vec![g3.release.clone()]));
+    assert_eq!(
+        s.verdict(&file(&with_rej)),
+        Verdict::Stands(Blame::HomeNode)
+    );
+}
+
+/// The edges of the identity-key test: a UIK that stops counting exactly at
+/// the acceptance's hlc counts at no time in the span, so the release is
+/// ruled out; one that still counts at that hlc may have been current at an
+/// honest first release made then, so the check is not made.
+#[test]
+fn an_identity_key_replaced_inside_the_span_is_not_ruled_out() {
+    for (after, want, blame) in [
+        (0, Check::Failed(NOT_VALID), Blame::HomeNode),
+        (1, Check::NotChecked(UNDATED), Blame::Dispute),
+    ] {
+        let mut s = story(3210, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+        // The AcceptReceipt's own hlc starts the span.
+        let until = s.filed.entry.accept.header(&s.w.limits).unwrap().hlc + after;
+        let home = s.w.users[B].home;
+        let node_id = s.w.nodes[home].id();
+        let mb = s.w.users[B].mailbox;
+        let u0 = SigningKey::generate(&mut s.w.rng);
+        s.w.dir.set_uik(node_id, mb, u0.kid(), 0, until);
+        let user0 = s.w.sign_plain(
+            &s.w.nodes[home].signing,
+            UserCert {
+                local: s.w.users[B].local.clone(),
+                mailbox: mb,
+                uik_pk: u0.public_key().to_bytes(),
+                prev: None,
+                kind: UserCertKind::NewAccount,
+                rot_sig: None,
+                moved: None,
+            },
+        );
+        let kem = KemSecretKey::generate(&mut s.w.rng);
+        let cert = s.cert(&u0, &kem, T0_MS - 365 * DAY_MS, T0_MS + 365 * DAY_MS);
+        let open = s.open(T0_MS + HOUR_MS);
+        let g3 = s.release(
+            T0_MS + HOUR_MS + MIN_MS,
+            Which::K3,
+            &s.k3(),
+            open.oid(),
+            &cert,
+            &u0.public_key(),
+        );
+        let file = |more: &[SignedObject]| {
+            let mut f = s.file(more);
+            f.certificates.push(user0.clone());
+            f
+        };
+        let st = [open.clone(), g3.release.clone()];
+        assert_eq!(s.device(&file(&st)).certified_grant, Some(want));
+        let mut with_rej = st.to_vec();
+        with_rej.extend(s.code4(T0_MS + HOUR_MS + 2 * MIN_MS, vec![g3.release.clone()]));
+        assert_eq!(s.verdict(&file(&with_rej)), Verdict::Stands(blame));
+    }
+}

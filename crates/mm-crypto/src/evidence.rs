@@ -1119,9 +1119,9 @@ impl Checker<'_> {
     /// some time in `[from, to]` (the AcceptReceipt's `hlc` to the earliest
     /// which-3 receipt's: the node's HLC only grows, it files before it
     /// releases and K3 follows K2) is inside its window widened by the
-    /// tolerance, with neither key revoked before `from`. Whether its UIK
-    /// counts is not held against it here. `None` when the span rules it
-    /// out, or the node dated a release before its own acceptance.
+    /// tolerance, its UIK counts for the mailbox at some time in the span,
+    /// and neither key was revoked before `from`. `None` when the span
+    /// rules it out, or the node dated a release before its own acceptance.
     fn undated_cert(
         &self,
         g: &GrantCtx<'_>,
@@ -1148,6 +1148,9 @@ impl Checker<'_> {
                 && d.mailbox() == g.mailbox
                 && user.home == g.home
                 && in_span
+                && self
+                    .dir
+                    .uik_current_within(&g.home, &g.mailbox, &user.uik_kid(), from, to)
                 && !self.dir.revoked_before(&d.kid(), from)
                 && !self.dir.revoked_before(&user.uik_kid(), from))
             .then_some(d)
