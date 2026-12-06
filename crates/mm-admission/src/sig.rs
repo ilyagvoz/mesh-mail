@@ -68,6 +68,14 @@ pub trait Signer {
 
     fn sign_bytes(&self, msg: &[u8]) -> [u8; 64];
 
+    /// Signs, or says why it could not. Statements are signed through this
+    /// ([`crate::object::sign`]), so a signer that can fail, like the
+    /// stewards' FROST root, reports the failure instead of a signature
+    /// that verifies under nothing.
+    fn try_sign(&self, msg: &[u8]) -> Result<[u8; 64]> {
+        Ok(self.sign_bytes(msg))
+    }
+
     fn kid(&self) -> Kid {
         self.public_key().kid()
     }

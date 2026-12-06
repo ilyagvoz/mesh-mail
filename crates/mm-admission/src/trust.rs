@@ -13,6 +13,7 @@
 //! revocation that arrives late by gossip takes effect the moment it is
 //! inserted.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -863,7 +864,10 @@ impl Overlay<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeStatus {
     Allied(Box<Provenance>),
-    /// The node, or its admission through its operator, is revoked.
+    /// The node's own key is the subject of a counting Revocation: by the
+    /// root, by itself, or by the operator that signed the NodeCert being
+    /// judged, in a statement that still counts. Only this gives 0x11; a
+    /// NodeCert that its operator's revocation excludes is `NotAllied`.
     Revoked,
     /// It would be allied but its certificate is outside its validity.
     Expired,
@@ -979,6 +983,8 @@ pub struct Judge<'a> {
     root: RootView,
     params: Params,
     tol: u64,
+    /// Suspension answers by (subject, kind, at, votes before).
+    suspensions: RefCell<HashMap<(Kid, u64, u64, u64), bool>>,
 }
 
 impl std::fmt::Debug for Judge<'_> {
@@ -988,6 +994,34 @@ impl std::fmt::Debug for Judge<'_> {
             .field("clock", &self.clock)
             .finish_non_exhaustive()
     }
+}
+
+/// The lowest `cseq` from which a key's chain stops counting: where it
+/// holds two statements at one position, or where `hlc` falls below the
+/// statement it follows (§3.2 "within one chain hlc MUST NOT decrease";
+/// both are evidence of a misused key).
+fn chain_fork_at(view: &View<'_>, signer: &Kid) -> Option<u64> {
+    let mut seen: HashMap<u64, Oid> = HashMap::new();
+    let mut fork: Option<u64> = None;
+    let mut mark = |c: u64| fork = Some(fork.map_or(c, |f: u64| f.min(c)));
+    for s in view.chain(signer) {
+        if s.header.signer != *signer {
+            continue;
+        }
+        let Some(p) = s.header.chain else { continue };
+        if let Some(o) = seen.insert(p.cseq, s.oid())
+            && o != s.oid()
+        {
+            mark(p.cseq);
+        }
+        if let Some(prev) = p.cprev.and_then(|o| view.get(&o))
+            && prev.header.signer == *signer
+            && prev.header.hlc > s.header.hlc
+        {
+            mark(p.cseq);
+        }
+    }
+    fork
 }
 
 /// Walks `cprev` links back from `from` through held statements.
@@ -1022,6 +1056,7 @@ impl<'a> Judge<'a> {
             root,
             params,
             tol,
+            suspensions: RefCell::default(),
         }
     }
 
@@ -1057,6 +1092,18 @@ impl<'a> Judge<'a> {
                 })
                 .filter(|s| s.header.hlc_ms() <= tau.saturating_add(tol))
                 .collect();
+            // A fork in the current root key's chain, by two statements at
+            // one `cseq` (of any type) or a falling `hlc`, freezes the
+            // Charter there too, not only two Charters with one `prev`
+            // (§6.2): a Charter at or past the fork is not followed.
+            if let Some(f) = chain_fork_at(view, &key_of(&current))
+                && next
+                    .iter()
+                    .any(|s| s.header.chain.is_none_or(|c| c.cseq >= f))
+            {
+                frozen_at = Some(f);
+                break;
+            }
             match next.as_slice() {
                 [] => break,
                 [one] => {
@@ -1159,28 +1206,7 @@ impl<'a> Judge<'a> {
     /// statement it follows (§3.2 "within one chain hlc MUST NOT decrease";
     /// both are evidence of a misused key).
     fn chain_fork_at(&self, signer: &Kid) -> Option<u64> {
-        let mut seen: HashMap<u64, Oid> = HashMap::new();
-        let mut fork: Option<u64> = None;
-        let mut mark = |c: u64| fork = Some(fork.map_or(c, |f: u64| f.min(c)));
-        let chain = self.view.chain(signer);
-        for s in &chain {
-            if s.header.signer != *signer {
-                continue;
-            }
-            let Some(p) = s.header.chain else { continue };
-            if let Some(o) = seen.insert(p.cseq, s.oid())
-                && o != s.oid()
-            {
-                mark(p.cseq);
-            }
-            if let Some(prev) = p.cprev.and_then(|o| self.view.get(&o))
-                && prev.header.signer == *signer
-                && prev.header.hlc > s.header.hlc
-            {
-                mark(p.cseq);
-            }
-        }
-        fork
+        chain_fork_at(&self.view, signer)
     }
 
     /// Valid revocations of an operator key: signed by itself or by a
@@ -1268,6 +1294,26 @@ impl<'a> Judge<'a> {
 
     /// Whether `subject` is suspended at `at` (§6.8).
     fn suspended_at(&self, subject: &Kid, kind: u64, at: u64) -> bool {
+        self.suspended_by_votes_before(subject, kind, at, at.saturating_add(1))
+    }
+
+    /// Whether `subject` is suspended at `at` by votes whose `hlc` is below
+    /// `before`. A vote counts only from an operator certified when it
+    /// voted, and that includes not being suspended then (§6.6 rule 2,
+    /// §6.8): judged by votes strictly earlier than that vote, so the
+    /// question always moves back in time and two operators voting against
+    /// each other cannot loop. Results are kept for the life of the judge.
+    fn suspended_by_votes_before(&self, subject: &Kid, kind: u64, at: u64, before: u64) -> bool {
+        let key = (*subject, kind, at, before);
+        if let Some(r) = self.suspensions.borrow().get(&key) {
+            return *r;
+        }
+        let r = self.suspended_uncached(subject, kind, at, before);
+        self.suspensions.borrow_mut().insert(key, r);
+        r
+    }
+
+    fn suspended_uncached(&self, subject: &Kid, kind: u64, at: u64, before: u64) -> bool {
         let own_ops: BTreeSet<Kid> = if kind == revoke::NODE {
             self.view
                 .node_certs(subject)
@@ -1295,11 +1341,14 @@ impl<'a> Judge<'a> {
                 Body::SuspensionVote(v) => v.subject_kind == kind,
                 _ => false,
             })
+            .filter(|s| s.header.hlc_ms() < before)
             .filter(|s| self.in_time(s) && !lifted.contains(&s.oid()))
             .filter(|s| !own_ops.contains(&s.header.signer))
             .filter(|s| {
-                self.certification(&s.header.signer, s.header.hlc_ms(), rights::VOTE)
+                let h = s.header.hlc_ms();
+                self.certification(&s.header.signer, h, rights::VOTE)
                     .is_some()
+                    && !self.suspended_by_votes_before(&s.header.signer, revoke::OPERATOR, h, h)
             })
             .filter(|s| self.op_counts(s) && self.within_vote_quota(s))
             .map(|s| (s.header.hlc_ms(), s.header.signer))
@@ -1464,12 +1513,17 @@ impl<'a> Judge<'a> {
             return NodeStatus::Revoked;
         }
         if !self.op_counts(s) {
-            // Its operator's revocation (or a fork) excludes it.
-            return if self.operator_revocations(&operator).is_empty() {
-                NodeStatus::NotAllied("operator chain forked")
+            // Its operator's revocation (or a fork) excludes it. That is not
+            // a revocation of this node's own key, so it is NotAllied (0x10),
+            // never Revoked (0x11): otherwise whoever holds a revoked
+            // operator key could mint a NodeCert for a fresh key and learn,
+            // from 0x11, which node is at an address and that it holds the
+            // revocation (design §8.3, open item of v1.4).
+            return NodeStatus::NotAllied(if self.operator_revocations(&operator).is_empty() {
+                "operator chain forked"
             } else {
-                NodeStatus::Revoked
-            };
+                "NodeCert outside its revoked operator's last_good"
+            });
         }
         let renews_held = self.renews_held(n);
         // Endorsements that count, by distinct operator.

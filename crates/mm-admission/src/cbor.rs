@@ -18,8 +18,11 @@
 //! **Allocation is bounded by the bytes actually present.** A length or an
 //! element count is checked against the bytes left before anything is
 //! reserved: a byte string needs its length in bytes, and every array
-//! element or map entry needs at least one byte, so a 1 KiB input can never
-//! make the decoder reserve more than about 1 KiB of elements.
+//! element or map entry needs at least one byte. Arrays and maps reserve at
+//! most [`PREALLOC_ITEMS`] up front and grow only as items are decoded, so
+//! nested containers that each claim every byte left cannot make the
+//! decoder reserve that many elements once per level: what is reserved is
+//! proportional to the items actually read.
 
 use std::fmt;
 
@@ -27,6 +30,9 @@ use unicode_normalization::is_nfc;
 
 /// Deepest nesting of arrays and maps accepted (design §3.1).
 pub const MAX_DEPTH: usize = 16;
+
+/// Most elements an array or map reserves before its items are read.
+pub const PREALLOC_ITEMS: usize = 64;
 
 /// A decoded CBOR item, restricted to what the protocol allows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +106,21 @@ pub fn decode(bytes: &[u8], limit: usize) -> Result<Value, CborError> {
         return Err(CborError::TrailingBytes);
     }
     Ok(v)
+}
+
+/// A vector for a container that claims `n` items: at most
+/// [`PREALLOC_ITEMS`] reserved up front, the rest as items are read.
+fn reserve<T>(n: usize) -> Vec<T> {
+    let cap = n.min(PREALLOC_ITEMS);
+    #[cfg(test)]
+    RESERVED.with(|r| r.set(r.get() + cap));
+    Vec::with_capacity(cap)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Elements reserved up front on this thread, for the tests.
+    static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Reader<'a> {
@@ -206,7 +227,7 @@ impl Reader<'_> {
                     return Err(CborError::TooDeep);
                 }
                 let n = self.bounded(info, 1)?;
-                let mut items = Vec::with_capacity(n);
+                let mut items = reserve(n);
                 for _ in 0..n {
                     items.push(self.item(depth + 1)?);
                 }
@@ -218,7 +239,7 @@ impl Reader<'_> {
                 }
                 // A key and a value need at least two bytes.
                 let n = self.bounded(info, 2)?;
-                let mut entries: Vec<(u64, Value)> = Vec::with_capacity(n);
+                let mut entries: Vec<(u64, Value)> = reserve(n);
                 for _ in 0..n {
                     let kb = self.byte()?;
                     if kb >> 5 != 0 {
@@ -538,6 +559,36 @@ mod tests {
             decode(&[0u8; 10], 9),
             Err(CborError::TooLarge { len: 10, limit: 9 })
         );
+    }
+
+    /// The Architect's review of the admission pull request (finding J):
+    /// 16 nested arrays, each claiming as many elements as there are bytes
+    /// left in a 16 KiB frame, made every level reserve that many, about
+    /// 262 000 elements (8 MiB) for one frame. Now each level reserves at
+    /// most `PREALLOC_ITEMS` before its items are read.
+    #[test]
+    fn nested_containers_reserve_only_a_few_elements_each() {
+        let frame = 16 * 1024;
+        for head in [0x99u8, 0xb9] {
+            // An array (or a map) with a 2-byte count, at every level.
+            let mut b = Vec::with_capacity(frame);
+            for _ in 0..MAX_DEPTH {
+                let left = ((frame - b.len() - 3) / if head == 0xb9 { 2 } else { 1 }) as u16;
+                b.push(head);
+                b.extend_from_slice(&left.to_be_bytes());
+                if head == 0xb9 {
+                    b.push(0x00); // the key of the entry that holds the next map
+                }
+            }
+            b.resize(frame, 0x00);
+            RESERVED.with(|r| r.set(0));
+            assert!(decode(&b, frame).is_err());
+            let reserved = RESERVED.with(|r| r.get());
+            assert!(
+                reserved <= MAX_DEPTH * PREALLOC_ITEMS,
+                "{head:#x}: {reserved} elements reserved up front"
+            );
+        }
     }
 
     #[test]
