@@ -262,35 +262,54 @@ impl Limits {
         // Envelope fits `max_envelope_bytes`, so sending the body as
         // `message/x-mm1-body` always suffices. A Charter that breaks this
         // would let a sender seal a message no origin can carry.
-        if Self::envelope_floor(
-            limits.max_attachments,
-            limits.max_rcpts_sealed,
-            limits.min_padded_body,
-        )
-        .is_none_or(|floor| floor > limits.max_envelope_bytes)
+        if limits
+            .envelope_floor()
+            .is_none_or(|floor| floor > limits.max_envelope_bytes)
         {
             return Err(ParamError::Unusable(48));
         }
         Ok(limits)
     }
 
-    /// The bound design v1.4 row 29 puts on a Charter: 400 + 52 ×
-    /// `max_attachments` + `max_rcpts_sealed` + `min_padded_body` + 16,
-    /// the largest Envelope with that many of the widest attachment
-    /// references (52 bytes), the longest sealed list and the smallest
-    /// padded body with its tag (400 bytes bound the Envelope's other
-    /// fields, header and signature). `None` on overflow.
-    pub fn envelope_floor(
-        max_attachments: usize,
-        max_rcpts_sealed: usize,
-        min_padded_body: usize,
-    ) -> Option<usize> {
-        max_attachments
-            .checked_mul(52)?
+    /// The bound design v1.4 row 29 puts on a Charter: 400 +
+    /// [`Self::widest_attachment_ref`] × `max_attachments` +
+    /// `max_rcpts_sealed` + `min_padded_body` + 16, the largest Envelope
+    /// with that many of the widest attachment references, the longest
+    /// sealed list and the smallest padded body with its tag (400 bytes
+    /// bound the Envelope's other fields, header and signature). The
+    /// design's 52 bytes a reference is the width at the default
+    /// `max_message_bytes`; a Charter that raises it widens the references.
+    /// `None` on overflow.
+    pub fn envelope_floor(&self) -> Option<usize> {
+        self.max_attachments
+            .checked_mul(Self::widest_attachment_ref(self.max_message_bytes))?
             .checked_add(400)?
-            .checked_add(max_rcpts_sealed)?
-            .checked_add(min_padded_body)?
+            .checked_add(self.max_rcpts_sealed)?
+            .checked_add(self.min_padded_body)?
             .checked_add(16)
+    }
+
+    /// The widest encoded attachment reference (`{0: root, 1: count, 2:
+    /// chunk_size, 3: total}`) in a message the sender and origin accept
+    /// under `max_message_bytes`: `total` is at most `max_message_bytes`,
+    /// `chunk_size` at most 1 MiB, and every chunk but the last is full
+    /// with at least 16 KiB and a 16-byte tag, which bounds `count` (at
+    /// most 2^32 − 1 in any case, as the decoder requires). 52
+    /// bytes at the default 25 MiB, 58 at the widest.
+    pub fn widest_attachment_ref(max_message_bytes: usize) -> usize {
+        fn uint_len(v: u64) -> usize {
+            match v {
+                0..=23 => 1,
+                24..=0xff => 2,
+                0x100..=0xffff => 3,
+                0x1_0000..=0xffff_ffff => 5,
+                _ => 9,
+            }
+        }
+        let total = max_message_bytes as u64;
+        let count = (total / (16 * 1024 + 16) + 1).min(u64::from(u32::MAX));
+        // Map head, four one-byte keys, and the 32-byte root with its head.
+        1 + 4 + 34 + uint_len(count) + uint_len(1 << 20) + uint_len(total)
     }
 
     /// The largest protocol item, used as the cap before an item's type is
@@ -392,10 +411,8 @@ mod tests {
     fn max_attachments_is_bound_by_the_envelope_size() {
         // The defaults: 400 + 52 × 128 + 4096 + 1024 + 16 = 12 192.
         let d = Limits::default();
-        assert_eq!(
-            Limits::envelope_floor(d.max_attachments, d.max_rcpts_sealed, d.min_padded_body),
-            Some(12_192)
-        );
+        assert_eq!(Limits::widest_attachment_ref(d.max_message_bytes), 52);
+        assert_eq!(d.envelope_floor(), Some(12_192));
         // The largest cap the default sizes allow: (14 336 − 5 536) / 52.
         for (v, ok) in [(169u64, true), (170, false), (0, false), (u64::MAX, false)] {
             let mut b = MapBuilder::new();
@@ -426,6 +443,20 @@ mod tests {
                 "parameter {n} = {v}"
             );
         }
+        // A larger `max_message_bytes` widens each reference (review
+        // finding on pull request #19): 1 TiB makes it 58 bytes, so a list
+        // at 6 240 bytes no longer leaves room for 128.
+        assert_eq!(Limits::widest_attachment_ref(1 << 40), 58);
+        assert_eq!(Limits::widest_attachment_ref(usize::MAX), 58);
+        let mut b = MapBuilder::new();
+        b.put(24, 1u64 << 40).put(44, 6_240u64);
+        assert_eq!(
+            Limits::from_params(&b.build()),
+            Err(ParamError::Unusable(48))
+        );
+        let mut b = MapBuilder::new();
+        b.put(24, 1u64 << 40).put(48, 100u64);
+        assert!(Limits::from_params(&b.build()).is_ok());
         // A mesh may lower the cap to raise another size.
         let mut b = MapBuilder::new();
         b.put(48, 64u64).put(44, 9_000u64);

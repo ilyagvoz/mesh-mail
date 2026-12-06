@@ -166,10 +166,17 @@ fn the_sealer_refuses_a_message_with_more_than_max_attachments() {
     assert!(seal(&mut w, &at_cap).is_ok());
 }
 
-/// The largest signed Envelope with `n` of the widest valid attachment
-/// references, a sealed body of `body` bytes and one sealed list of
-/// `enc` + `ct` bytes, every other field at its widest.
-fn widest_envelope(body: usize, enc: usize, ct: usize, n: usize) -> usize {
+/// The largest signed Envelope with `n` of the widest attachment references
+/// a message within `max_message_bytes` can carry, a sealed body of `body`
+/// bytes and one sealed list of `enc` + `ct` bytes, every other field at
+/// its widest.
+fn widest_envelope(
+    max_message_bytes: usize,
+    body: usize,
+    enc: usize,
+    ct: usize,
+    n: usize,
+) -> usize {
     let submit = Submit {
         msg_id: MessageId([1; 32]),
         dests: vec![Kid([2; 32])],
@@ -192,14 +199,15 @@ fn widest_envelope(body: usize, enc: usize, ct: usize, n: usize) -> usize {
         wraps: [8; 32],
         wrap_hashes: vec![[9; 32]],
     };
-    // The widest encodings a valid reference has: count up to
-    // 25 MiB / 16 KiB (3 bytes), chunk_size up to 1 MiB and total up to
-    // 25 MiB (5 bytes each).
+    // Each field at the widest the sender's and origin's checks let
+    // through: `total` up to `max_message_bytes`, `count` up to one chunk
+    // per 16 KiB and tag of it (and 2^32 − 1), `chunk_size` up to 1 MiB.
+    let total = max_message_bytes as u64;
     let att = AttachmentInfo {
         root: [7; 32],
-        count: 1601,
+        count: (total / (16 * 1024 + 16) + 1).min(u64::from(u32::MAX)),
         chunk_size: 1 << 20,
-        total: 25 << 20,
+        total,
     };
     node::envelope_size_bound(
         &submit,
@@ -212,13 +220,15 @@ fn widest_envelope(body: usize, enc: usize, ct: usize, n: usize) -> usize {
     .unwrap()
 }
 
-/// The Charter bound of row 29 (400 + 52 × `max_attachments` +
-/// `max_rcpts_sealed` + `min_padded_body` + 16) is at least the largest
-/// Envelope the origin builds with that many references, the body sent as
-/// `message/x-mm1-body` (a stub of `min_padded_body` + 16) and a sealed
-/// list up to `max_rcpts_sealed`, in either suite. So a Charter that
-/// passes the bound always lets the body's move make the Envelope fit, and
-/// at the defaults 128 references leave about 2 KB to spare.
+/// The Charter bound of row 29 (400 + the widest reference ×
+/// `max_attachments` + `max_rcpts_sealed` + `min_padded_body` + 16) is at
+/// least the largest Envelope the origin builds with that many references,
+/// the body sent as `message/x-mm1-body` (a stub of `min_padded_body` +
+/// 16) and a sealed list up to `max_rcpts_sealed`, in either suite, also
+/// where the Charter raises `max_message_bytes` and so widens the
+/// references. So a Charter that passes the bound always lets the body's
+/// move make the Envelope fit, and at the defaults 128 references leave
+/// about 2 KB to spare.
 #[test]
 fn the_charter_bound_covers_the_widest_envelope() {
     let shapes = [
@@ -227,28 +237,40 @@ fn the_charter_bound_covers_the_widest_envelope() {
         (2048, 4096),
         (3168, 4096),
     ];
-    for (min_padded_body, max_rcpts_sealed) in shapes {
-        let stub = min_padded_body + 16;
-        for n in [0usize, 1, 64, 128, 169] {
-            let floor = Limits::envelope_floor(n, max_rcpts_sealed, min_padded_body).unwrap();
-            // Suite 1 (`enc` 32 bytes) and suite 2 (1120), the list at the
-            // largest size and at the smallest padded one, where it fits.
-            for enc in [32usize, 1120] {
-                for ct in [max_rcpts_sealed - enc, min_padded_body + 16] {
-                    if enc + ct > max_rcpts_sealed {
-                        continue;
+    for max_message_bytes in [25usize << 20, 1 << 32, 1 << 40, usize::MAX] {
+        for (min_padded_body, max_rcpts_sealed) in shapes {
+            let stub = min_padded_body + 16;
+            for n in [0usize, 1, 64, 128, 169] {
+                let limits = Limits {
+                    max_message_bytes,
+                    min_padded_body,
+                    max_rcpts_sealed,
+                    max_attachments: n,
+                    ..Limits::default()
+                };
+                let floor = limits.envelope_floor().unwrap();
+                // Suite 1 (`enc` 32 bytes) and suite 2 (1120), the list at
+                // the largest size and at the smallest padded one, where it
+                // fits.
+                for enc in [32usize, 1120] {
+                    for ct in [max_rcpts_sealed - enc, min_padded_body + 16] {
+                        if enc + ct > max_rcpts_sealed {
+                            continue;
+                        }
+                        let size = widest_envelope(max_message_bytes, stub, enc, ct, n);
+                        assert!(
+                            size <= floor,
+                            "message {max_message_bytes}, body {stub}, list {enc} + {ct}, \
+                             {n} refs: {size} > {floor}"
+                        );
                     }
-                    let size = widest_envelope(stub, enc, ct, n);
-                    assert!(
-                        size <= floor,
-                        "body {stub}, list {enc} + {ct}, {n} refs: {size} > {floor}"
-                    );
                 }
             }
         }
     }
     let d = Limits::default();
     let at_defaults = widest_envelope(
+        d.max_message_bytes,
         d.min_padded_body + 16,
         1120,
         d.max_rcpts_sealed - 1120,
