@@ -13,6 +13,8 @@
 //!   provenance trail of who vouched for a node.
 //! - [`auth`]: session authentication as a transport-free state machine,
 //!   and the refusal rules.
+//! - [`net`]: [`net::AlliedAuthenticator`], the `mm_net::Authenticator`
+//!   that runs [`auth`] on every QUIC connection.
 //! - [`kit`]: join kits and node bootstrap files.
 //! - [`beacon`]: LAN beacon tags and the discovery key.
 //! - [`root`]: the FROST threshold mesh root.
@@ -27,6 +29,7 @@ pub mod error;
 pub mod ids;
 pub mod kit;
 pub mod mint;
+pub mod net;
 pub mod object;
 pub mod params;
 pub mod rng;

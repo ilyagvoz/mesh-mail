@@ -18,6 +18,7 @@ nothing else, after a random 200–800 ms delay.
 | --- | --- |
 | `object` | The signed trust objects (Charter, OperatorCert, NodeCert, Endorsement, NodeKeys, Revocation, SuspensionVote, SuspensionLift, PeerRecord) and their structural rules |
 | `trust` | `TrustSet` (stores objects, holds out-of-order ones as pending, gossip order) and `Judge`, the deterministic allied rule of §6.6. `NodeStatus::Allied` carries a `Provenance`: the NodeCert, its operator, and who vouched for it, each voucher with the OperatorCert that made it count |
+| `net` | `AlliedAuthenticator`, the `mm_net::Authenticator` that runs `auth` on each QUIC connection |
 | `auth` | §8.3 modes 1 (node to node) and 4 (joiner) as a transport-free state machine: `Initiator`, `Responder`, `Admitted`, `Refusal`, `RefusalGuard` (5 refusals a minute blocks an address for 10 minutes) and `refusal_delay` |
 | `kit` | The `.mmjoin` join kit and the `NodeBootstrap` file |
 | `beacon` | LAN beacon tags, replay window and discovery-key adoption |
@@ -45,26 +46,39 @@ refusal delays.
 - `tests/rules.rs`: root rotation and forks, charter parameters, operator
   revocation and forks, endorse quota, future-dated statements, suspension
   and lifts, unsynced clocks, malformed statements.
+- `tests/net.rs`: the authenticator over mm-net's TLS and `Transport`:
+  allies and the joiner admitted, a rogue refused, a revoked node closed
+  with 0x11.
 - `tests/quic_refusal.rs`: a real quinn server running the `Responder`.
   Each rogue gets `0x10`, an empty reason, no application byte and nothing
   stored; the joiner is accepted.
 
 `MM_ADMISSION_SEED=<n>` reruns the suites on other keys.
 
-## Plugging into mm-net (#5)
+## Plugging into mm-net
 
-#5's `mm_net::Authenticator` is the seam; this crate does not depend on it,
-so #5 is not reshaped. Once #5 merges, the impl is thin, and
-`tests/quic_refusal.rs` already does exactly this over quinn:
+`net::AlliedAuthenticator` implements `mm_net::Authenticator` (from #5) and
+replaces the test-only `SharedSecretTrust`; mm-net itself is unchanged.
+`AlliedAuthenticator::from_bootstrap` builds one from a node's bootstrap
+file: a root-endorsed node dials in mode 1, a joiner with its kit's bundle
+in mode 4.
 
-- `respond(conn)`: read the first frame's raw bytes, take the exporters
-  `EXPORTER-MM1-initiator` and `-responder` with context mesh_id, call
-  `Responder::respond`. On `Ok`, store `to_store`, send `accept`, and
-  return the peer. On `Err(refusal)`, record it in `RefusalGuard`, wait
-  `refusal_delay`, and close with `refusal.code` and an empty reason.
-- `initiate(conn, expected)`: build a `DialTarget` from the trust set (or
-  the join kit), call `Initiator::auth_init`, send it, and check the reply
-  with `InitState::finish`.
+- `respond(conn)` reads the first frame's raw bytes on the first
+  bidirectional stream, takes the exporters `EXPORTER-MM1-initiator` and
+  `-responder` with context mesh_id, and calls `Responder::respond`
+  against the live trust set. Admitted: it stores the joiner's bundle,
+  sends AuthAccept, and returns the peer. Refused: it returns
+  `AuthError::Refused` (or `Status` with 0x11, 0x12, 0x13 for an
+  identified node), holds the stream open, and mm-net's session waits its
+  random 200–800 ms, counts the refusal against the source address and
+  closes with the code.
+- `initiate(conn, expected)` builds a `DialTarget` from the trust set,
+  refuses to dial a node that is not allied, sends AuthInit and checks
+  AuthAccept with `InitState::finish`.
+
+`tests/net.rs` runs it over mm-net's own `Transport`. Switching mm-node's
+`main.rs` from `SharedSecretTrust` to it is the node's change, left to the
+node work.
 
 ## Rebasing onto the crypto core (#4)
 

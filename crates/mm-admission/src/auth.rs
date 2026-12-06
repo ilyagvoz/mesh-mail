@@ -80,6 +80,7 @@ impl Mode {
 }
 
 /// A node's X25519 handshake key for one epoch (published in NodeKeys).
+#[derive(Clone)]
 pub struct HandshakeKey {
     epoch: u64,
     sk: <Kem as KemTrait>::PrivateKey,

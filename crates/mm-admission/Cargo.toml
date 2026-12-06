@@ -18,6 +18,9 @@ frost-ed25519 = "3.0.0"
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
+mm-net.workspace = true
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1.54.1", features = ["rt"] }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
 sha2 = "0.11.3"
 unicode-normalization = "0.1.26"
@@ -25,7 +28,6 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["preco
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["ring", "crypto"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
