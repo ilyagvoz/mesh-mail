@@ -56,7 +56,8 @@ pub struct NodeParams {
     /// Of two sessions with one peer dialled by different nodes, the one
     /// dialled by the lower node id survives (§7.4). Before a new session
     /// is refused for that, the held one must answer a probe within this
-    /// time plus four round trips (capped by `request_timeout`); if it
+    /// time plus four round trips (capped by `request_timeout`, but never
+    /// below this window); if it
     /// does not, its peer restarted and the new session replaces it.
     pub dup_window: Duration,
     /// The ephemeral TLS certificate is replaced this often (§8.1).

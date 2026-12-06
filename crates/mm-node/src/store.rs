@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::Path;
 
 use mm_net::{NodeId, PeerId};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::chunks::{ChunkId, Root, chunk_id, merkle_root};
 use crate::item::{ItemId, ItemKind, ItemMeta, MailboxId};
@@ -280,7 +280,7 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
@@ -290,11 +290,22 @@ impl Store {
                 "database schema {version} is newer than this node ({SCHEMA_VERSION})"
             )));
         }
-        conn.execute_batch(SCHEMA)?;
-        if version == 1 {
-            conn.execute_batch("ALTER TABLE delivered ADD COLUMN acceptance BLOB")?;
+        // Schema, migration and version in one transaction: a crash leaves
+        // the old version or the new one, never a half-migrated store.
+        // Immediate: take the write lock up front, so the busy timeout
+        // waits out a previous run's connection that is still closing.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        let has_acceptance: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delivered') WHERE name = 'acceptance')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_acceptance {
+            tx.execute_batch("ALTER TABLE delivered ADD COLUMN acceptance BLOB")?;
         }
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 

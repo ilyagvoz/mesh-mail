@@ -1178,9 +1178,6 @@ impl Inner {
                 }
             }
         }
-        if !have.is_empty() {
-            self.store().owe_custody(peer, &have, now)?;
-        }
         // An origin re-sending mail filed here lost our acceptance: send
         // it again (the same bytes, so a duplicate wherever it survived).
         for eid in reissue {
@@ -1205,6 +1202,11 @@ impl Inner {
                 self.queue_changed.notify_waiters();
             }
         }
+        // Custody last: once owed, the origin waits for the acceptance
+        // queued above.
+        if !have.is_empty() {
+            self.store().owe_custody(peer, &have, now)?;
+        }
         let ids = |v: &[ItemId]| Value::Array(v.iter().map(|e| Value::bytes(e.0)).collect());
         Ok(Response::ok(Value::map([
             (0, ids(&want)),
@@ -1212,7 +1214,8 @@ impl Inner {
             (2, refusal_list(&refuse)),
             (
                 3,
-                Value::Uint(self.params.max_queue_bytes.saturating_sub(queued_bytes)),
+                // Mail's room: the receipts' reserve is not offered as credit.
+                Value::Uint(self.params.room_limit(None).saturating_sub(queued_bytes)),
             ),
         ])))
     }
@@ -1284,7 +1287,9 @@ impl Inner {
             // the same lock as the insert.
             let new = {
                 let mut store = self.store();
-                let unknown = matches!(store.lookup(&eid)?, Held::Unknown);
+                // Delivered too: on_offer wants such an item when the
+                // acceptance kept for it came from another node.
+                let unknown = matches!(store.lookup(&eid)?, Held::Unknown | Held::Delivered);
                 if unknown
                     && store.queue_size()?.1 + bytes.len() as u64
                         > self.params.room_limit(Some(meta.kind))
@@ -1740,6 +1745,12 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
             } else {
+                if req.request.op == op::STATUS {
+                    // Status calls are small and also serve as the
+                    // duplicate-session probe: answer ahead of bulk sends,
+                    // or a busy live session could be taken for dead.
+                    req.set_priority(prio::AUTH);
+                }
                 let resp = me.dispatch(peer, &session, &req.request);
                 let _ = req.respond(&resp).await;
             }
