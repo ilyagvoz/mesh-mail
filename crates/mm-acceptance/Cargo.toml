@@ -20,5 +20,7 @@ name = "stand_in"
 required-features = ["slow-tests"]
 
 [dependencies]
+mm-admission.workspace = true
 mm-testkit.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+zeroize = "1.9.2"
