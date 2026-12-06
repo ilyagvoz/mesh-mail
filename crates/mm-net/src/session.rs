@@ -184,6 +184,38 @@ fn write_err(e: io::Error) -> CallError {
 struct Abuse {
     refusals: HashMap<SocketAddr, VecDeque<Instant>>,
     blocked: HashMap<SocketAddr, Instant>,
+    last_prune: Option<Instant>,
+}
+
+/// Above this many sources the tables are swept for stale entries, at most
+/// once a second.
+const ABUSE_SWEEP_AT: usize = 4096;
+/// Hard bound on counted sources: past it, the counts start over (blocks
+/// already made stay).
+const ABUSE_MAX_SOURCES: usize = 65_536;
+
+impl Abuse {
+    /// Keeps the tables small: sources with no refusal in the last minute
+    /// and blocks that have run out are dropped.
+    fn sweep(&mut self, now: Instant) {
+        if self.refusals.len() + self.blocked.len() <= ABUSE_SWEEP_AT
+            || self
+                .last_prune
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_prune = Some(now);
+        let minute = Duration::from_secs(60);
+        self.refusals.retain(|_, t| {
+            t.back()
+                .is_some_and(|last| now.duration_since(*last) <= minute)
+        });
+        self.blocked.retain(|_, until| *until > now);
+        if self.refusals.len() > ABUSE_MAX_SOURCES {
+            self.refusals.clear();
+        }
+    }
 }
 
 /// One QUIC endpoint with its authenticator.
@@ -344,10 +376,7 @@ impl Transport {
                 .blocked
                 .insert(addr, now + self.settings.refusal_block);
         }
-        // Keep the tables small.
-        if abuse.refusals.len() > 4096 {
-            abuse.refusals.retain(|_, t| !t.is_empty());
-        }
+        abuse.sweep(now);
     }
 
     /// Handshakes and authenticates an incoming connection. A peer that
@@ -651,4 +680,33 @@ impl IncomingRequest {
 /// Convenience: a response body map.
 pub fn body<I: IntoIterator<Item = (u64, Value)>>(entries: I) -> Value {
     Value::map(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_sources_are_swept_from_the_refusal_tables() {
+        let start = Instant::now();
+        let mut abuse = Abuse::default();
+        for port in 0..(ABUSE_SWEEP_AT as u16 + 10) {
+            let addr = SocketAddr::from(([10, 0, 0, 1], port));
+            abuse.refusals.entry(addr).or_default().push_back(start);
+        }
+        abuse.blocked.insert(
+            SocketAddr::from(([10, 0, 0, 2], 1)),
+            start + Duration::from_secs(1),
+        );
+        // Within the minute nothing is stale.
+        abuse.sweep(start + Duration::from_secs(30));
+        assert_eq!(abuse.refusals.len(), ABUSE_SWEEP_AT + 10);
+        // A second later is too soon for another sweep.
+        abuse.sweep(start + Duration::from_millis(30_500));
+        assert_eq!(abuse.refusals.len(), ABUSE_SWEEP_AT + 10);
+        // After the minute, every source and the expired block go.
+        abuse.sweep(start + Duration::from_secs(62));
+        assert!(abuse.refusals.is_empty());
+        assert!(abuse.blocked.is_empty());
+    }
 }

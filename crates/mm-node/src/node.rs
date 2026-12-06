@@ -1037,14 +1037,26 @@ impl Inner {
         let Ok(meta) = self.codec.parse(&bytes) else {
             return;
         };
-        let from = self.store().chunks_arrived(&eid, now).unwrap_or(None);
         if meta.dest == self.id {
+            // Filing takes the item out of the queue and owes custody in one
+            // transaction, so a crash leaves it either waiting or filed.
             // Bound first, so the store lock is released before on_filed.
-            let filed = self.store().file(&eid, &bytes, &meta, from, now);
+            let filed = {
+                let mut store = self.store();
+                match store.chunk_source(&eid) {
+                    Ok(Some(from)) => Some(store.file(&eid, &bytes, &meta, Some(from), now)),
+                    // Not waiting any more: another call filed it.
+                    Ok(None) => None,
+                    Err(e) => Some(Err(e)),
+                }
+            };
             match filed {
-                Ok(newly) => self.on_filed(eid, &meta, newly),
-                Err(e) => tracing::warn!(node = %self.name, "filing failed: {e}"),
+                Some(Ok(newly)) => self.on_filed(eid, &meta, newly),
+                Some(Err(e)) => tracing::warn!(node = %self.name, "filing failed: {e}"),
+                None => {}
             }
+        } else {
+            let _ = self.store().chunks_arrived(&eid, now);
         }
         self.queue_changed.notify_waiters();
     }
@@ -1195,16 +1207,32 @@ impl Inner {
                 accepted.push(eid);
                 continue;
             }
-            let new = self.store().insert_received(
-                &eid,
-                bytes,
-                &meta,
-                &path,
-                budget,
-                peer,
-                !missing.is_empty(),
-                now,
-            )?;
+            // Offers reserve nothing, so check the room again here, under
+            // the same lock as the insert.
+            let new = {
+                let mut store = self.store();
+                let unknown = matches!(store.lookup(&eid)?, Held::Unknown);
+                if unknown
+                    && store.queue_size()?.1 + bytes.len() as u64 > self.params.max_queue_bytes
+                {
+                    None
+                } else {
+                    Some(store.insert_received(
+                        &eid,
+                        bytes,
+                        &meta,
+                        &path,
+                        budget,
+                        peer,
+                        !missing.is_empty(),
+                        now,
+                    )?)
+                }
+            };
+            let Some(new) = new else {
+                refused.push((eid, status::QUOTA_EXCEEDED));
+                continue;
+            };
             if new {
                 add(&self.stats.items_received, 1);
             } else {

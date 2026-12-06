@@ -211,6 +211,43 @@ async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_relay_takes_no_more_than_its_room_and_the_rest_waits() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(17, LinkProfile::satellite());
+    m.mesh.net().cut("s1", "s3");
+    let mut small = params();
+    small.max_queue_bytes = 5_000;
+    m.add_node("s1", params(), &[("s3", &["s2"])]);
+    m.add_node("s2", small, &[]);
+    m.add_node("s3", params(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+    m.mesh.set_offline("s3", true);
+    let ids: Vec<_> = (0..8)
+        .map(|n| m.node("s1").submit(&mail("s1", "s3", 1, n, 1500)).unwrap())
+        .collect();
+    m.wait(secs(60), "the relay to fill up", || {
+        m.node("s2").queue_size().is_ok_and(|(n, _)| n >= 2)
+    })
+    .await;
+    tokio::time::sleep(secs(4)).await;
+    let (held, bytes) = m.node("s2").queue_size().unwrap();
+    assert!(
+        bytes <= 5_000,
+        "the relay took {bytes} bytes in {held} items"
+    );
+    // What the relay had no room for is still at the origin.
+    assert_eq!(m.node("s1").queue_size().unwrap().0, 8);
+
+    m.mesh.set_offline("s3", false);
+    wait_filed(&m, "s3", &ids, secs(120)).await;
+    for n in ["s1", "s2", "s3"] {
+        wait_empty(&m, n, secs(90)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resends_and_restarts_make_no_duplicates() {
     let _t = TIMING.lock().await;
     // Mobile: jitter, bursty loss, reordering and duplicated datagrams.

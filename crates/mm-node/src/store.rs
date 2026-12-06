@@ -845,8 +845,22 @@ impl Store {
         Ok(out)
     }
 
+    /// The neighbour a waiting item's chunks come from; `None` unless the
+    /// item is waiting for chunks.
+    pub fn chunk_source(&self, eid: &ItemId) -> Result<Option<NodeId>> {
+        let from: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT chunk_source FROM items WHERE eid = ?1 AND state = ?2",
+                params![&eid.0[..], state::NEED_CHUNKS],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(from.flatten().map(|v| PeerId(id32(v))))
+    }
+
     /// All chunks of a waiting item are here: queue it and owe custody to
-    /// whoever sent it. Returns the bytes and that neighbour.
+    /// whoever sent it. Returns that neighbour.
     pub fn chunks_arrived(&mut self, eid: &ItemId, now: u64) -> Result<Option<NodeId>> {
         let tx = self.tx()?;
         let from: Option<Option<Vec<u8>>> = tx
@@ -1348,6 +1362,23 @@ mod tests {
         let out = s.custody_received(&[eid], node("b"), 13, 1000).unwrap();
         assert_eq!(out.dropped, 1);
         assert_eq!(s.lookup(&eid).unwrap(), Held::Unknown);
+    }
+
+    #[test]
+    fn filing_a_waiting_item_leaves_the_queue_and_owes_custody_at_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (eid, bytes, meta) = mail("w");
+        s.insert_received(&eid, &bytes, &meta, &[node("a")], 2, node("a"), true, 5)
+            .unwrap();
+        assert!(s.owed_custody(node("a"), 10).unwrap().0.is_empty());
+        assert_eq!(s.chunk_source(&eid).unwrap(), Some(node("a")));
+        assert!(s.file(&eid, &bytes, &meta, Some(node("a")), 6).unwrap());
+        // One step: filed, out of the queue, custody owed. No state in
+        // between for a crash to strand.
+        assert_eq!(s.lookup(&eid).unwrap(), Held::Filed);
+        assert_eq!(s.queue_size().unwrap().0, 0);
+        assert_eq!(s.chunk_source(&eid).unwrap(), None);
+        assert_eq!(s.owed_custody(node("a"), 10).unwrap().0, vec![eid]);
     }
 
     #[test]
