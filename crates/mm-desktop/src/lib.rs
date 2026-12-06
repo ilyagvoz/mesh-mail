@@ -14,7 +14,7 @@ pub const TITLE: &str = "Mesh Mail";
 #[derive(Debug)]
 pub struct App {
     client: Client,
-    next_seq: u8,
+    next_seq: u64,
     status: String,
 }
 
@@ -40,16 +40,19 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::QueueTestMessage => {
-                self.next_seq = self.next_seq.wrapping_add(1);
+                self.next_seq += 1;
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&self.next_seq.to_le_bytes());
                 let envelope = Envelope {
-                    id: MessageId([self.next_seq; 32]),
+                    id: MessageId(id),
                     from: self.client.address().clone(),
                     to: vec![self.client.address().clone()],
                     created_at_ms: 0,
                     body: Vec::new(),
                 };
                 self.status = match self.client.queue_outgoing(envelope) {
-                    Ok(_) => "Queued a test message.".to_owned(),
+                    Ok(true) => "Queued a test message.".to_owned(),
+                    Ok(false) => "That message is already in the outbox.".to_owned(),
                     Err(err) => format!("Could not queue: {err}"),
                 };
             }
@@ -94,6 +97,16 @@ mod tests {
         let _ = app.update(Message::QueueTestMessage);
         let _ = app.update(Message::QueueTestMessage);
         assert_eq!(app.outbox_len(), 2);
+        assert_eq!(app.status, "Queued a test message.");
         let _ = app.view();
+    }
+
+    #[test]
+    fn ids_stay_unique_past_256_messages() {
+        let mut app = App::with_address(demo_address());
+        for _ in 0..300 {
+            let _ = app.update(Message::QueueTestMessage);
+        }
+        assert_eq!(app.outbox_len(), 300);
     }
 }

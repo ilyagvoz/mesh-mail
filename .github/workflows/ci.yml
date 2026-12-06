@@ -34,7 +34,7 @@ jobs:
       # and clippy.
       - name: Install Rust toolchain
         shell: bash
-        run: rustup toolchain install && rustc --version && cargo clippy --version
+        run: rustup toolchain install --no-self-update && rustc --version && cargo clippy --version
 
       # Caches ~/.cargo and target/ per OS and lockfile; later runs on the
       # same branch, and pull requests after main has run, start warm.
