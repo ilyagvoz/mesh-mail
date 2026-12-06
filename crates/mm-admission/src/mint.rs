@@ -152,20 +152,41 @@ pub fn genesis_charter(
     sign_chained(root, chain, MeshId::default(), hlc, body)
 }
 
-/// The next Charter, signed by the current root. Passing a new `root_pk`
-/// ends the current key's chain at this Charter (§6.2). Refuses `params`
-/// that break a bound of §16.1 before it signs, leaving the chain as it
-/// was.
+/// The next Charter after `prev`, signed by the current root. Passing a
+/// new `root_pk` ends the current key's chain at this Charter (§6.2).
+/// Refuses, before it signs and leaving the chain as it was, a `prev` that
+/// is not a Charter of `mesh`, `params` that break a bound of §16.1, and an
+/// `hlc` earlier than `prev`'s: a Charter takes force no earlier than the
+/// one it follows, so a date before it would only mislead (design v1.4 row
+/// 33, settled after pull request #32). Within one root key the chain
+/// already refuses a falling `hlc`; this also covers a new root key's first
+/// Charter, whose chain starts afresh.
 pub fn next_charter(
     root: &dyn Signer,
     chain: &mut Chain,
     mesh: MeshId,
-    prev: (Oid, &Charter),
+    prev: &SignedObject,
     new_root_pk: Option<[u8; 32]>,
     params: Option<Vec<(u64, crate::cbor::Value)>>,
     hlc: u64,
 ) -> Result<SignedObject> {
-    let (prev_oid, p) = prev;
+    let prev_oid = prev.oid();
+    let prev = object::Statement::parse(prev.clone(), Some(&mesh))?;
+    let Body::Charter(p) = &prev.body else {
+        return Err(crate::error::Error::Invalid(
+            "the Charter to follow is not a Charter",
+        ));
+    };
+    if prev_oid != mesh && p.prev.is_none() {
+        return Err(crate::error::Error::Invalid(
+            "the Charter to follow is another mesh's genesis",
+        ));
+    }
+    if hlc < prev.header.hlc {
+        return Err(crate::error::Error::Invalid(
+            "a Charter dated before the Charter it follows (design v1.4 row 33)",
+        ));
+    }
     let params = params.unwrap_or_else(|| p.params.clone());
     // Refused before any signing round, so no steward signs a Charter that
     // every node refuses (design v1.4 row 33 (e)).

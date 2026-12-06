@@ -1054,7 +1054,7 @@ fn a_later_charter_does_not_undo_an_operators_revocation() {
         &signer,
         &mut s.m.root_chain,
         s.m.mesh,
-        (s.m.genesis.oid(), &s.m.charter),
+        &s.m.genesis,
         None,
         Some(params),
         hlc(T0 + 5 * DAY),
