@@ -24,7 +24,7 @@ use mm_admission::mint::{self, Chain};
 use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
-use mm_admission::trust::{HELD_BACK, NodeStatus, TrustSet};
+use mm_admission::trust::{HELD_BACK, NodeStatus, STRUCK_BY_ITS_OPERATOR, TrustSet};
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
 const TAU: u64 = T0 + 60 * DAY;
@@ -172,7 +172,7 @@ fn n4_old_bundle(m: &Mesh) -> Vec<SignedObject> {
 
 /// Fetches every missing link from `peer`, as GetObjects would.
 fn fetch_links(t: &mut TrustSet, peer: &TrustSet) {
-    for oid in t.missing_links() {
+    for oid in t.missing_links(TAU) {
         let obj = peer.get(&oid).expect("the peer kept it").obj.clone();
         assert!(t.insert(obj).unwrap().is_stored());
     }
@@ -189,7 +189,7 @@ fn a_full_store_keeps_n4_revoked_and_asks_for_nothing() {
     let j = t.judge(TAU, SYNCED);
     assert_eq!(j.node(&s.n4.kid()), NodeStatus::Revoked);
     assert!(j.node(&s.m.nodes["n3"].key.kid()).is_allied());
-    assert!(t.missing_links().is_empty());
+    assert!(t.missing_links(TAU).is_empty());
 }
 
 #[test]
@@ -203,10 +203,10 @@ fn gap_a_pruned_vote_holds_n4_back_until_it_is_fetched() {
     assert!(held_back(&st), "{st:?}");
     // Undecided statements add no trust: op3's honest n3 waits too.
     assert!(!j.node(&n3).is_allied());
-    assert_eq!(t.missing_links(), vec![s.vote.oid()]);
+    assert_eq!(t.missing_links(TAU), vec![s.vote.oid()]);
     // The alert's evidence: op3's key, its last_good, and the statements
     // the gap leaves undecided (n3's and n4's NodeCerts, the revocation).
-    let d = t.missing_link_details();
+    let d = t.missing_link_details(TAU);
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].key, s.m.ops["op3"].key.kid());
     assert_eq!(d[0].last_good, s.e5.oid());
@@ -214,7 +214,7 @@ fn gap_a_pruned_vote_holds_n4_back_until_it_is_fetched() {
     below.sort();
     assert_eq!(d[0].undecided, below);
     fetch_links(&mut t, &full);
-    assert!(t.missing_links().is_empty());
+    assert!(t.missing_links(TAU).is_empty());
     let j = t.judge(TAU, SYNCED);
     assert_eq!(j.node(&s.n4.kid()), NodeStatus::Revoked);
     assert!(j.node(&n3).is_allied());
@@ -228,7 +228,7 @@ fn gap_a_dropped_endorsement_under_last_good_is_fetched() {
     // `last_good` itself is not held.
     let mut t = store(&s, &[&s.n5_cert, &s.e5]);
     assert!(held_back(&t.judge(TAU, SYNCED).node(&s.n4.kid())));
-    assert_eq!(t.missing_links(), vec![s.e5.oid()]);
+    assert_eq!(t.missing_links(TAU), vec![s.e5.oid()]);
     // Stored as a link without its NodeCert.
     fetch_links(&mut t, &full);
     assert_eq!(t.judge(TAU, SYNCED).node(&s.n4.kid()), NodeStatus::Revoked);
@@ -241,13 +241,13 @@ fn gap_two_missing_links_are_fetched_one_after_the_other() {
     // Both the vote and op3's revocation of n4 are missing: the walk from
     // `last_good` names only the vote until it is stored.
     let mut t = store(&s, &[&s.vote, &s.rev]);
-    assert_eq!(t.missing_links(), vec![s.vote.oid()]);
+    assert_eq!(t.missing_links(TAU), vec![s.vote.oid()]);
     // Without the revocation nothing revokes n4: allied through op4.
     assert!(t.judge(TAU, SYNCED).node(&s.n4.kid()).is_allied());
     fetch_links(&mut t, &full);
-    assert_eq!(t.missing_links(), vec![s.rev.oid()]);
+    assert_eq!(t.missing_links(TAU), vec![s.rev.oid()]);
     fetch_links(&mut t, &full);
-    assert!(t.missing_links().is_empty());
+    assert!(t.missing_links(TAU).is_empty());
     assert_eq!(t.judge(TAU, SYNCED).node(&s.n4.kid()), NodeStatus::Revoked);
 }
 
@@ -287,7 +287,7 @@ fn gap_a_joiner_gets_the_chain_run_in_its_kit() {
     kit.revocations = full.revocation_set();
     let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
     let joined = kit.trust_set().unwrap();
-    assert!(joined.missing_links().is_empty());
+    assert!(joined.missing_links(TAU).is_empty());
     let j = joined.judge(TAU, SYNCED);
     assert_eq!(j.node(&s.n4.kid()), NodeStatus::Revoked);
     assert!(j.node(&s.m.nodes["n3"].key.kid()).is_allied());
@@ -315,7 +315,7 @@ fn fix_a_root_revoked_operators_run_travels_with_its_operator_cert() {
     kit.revocations = set;
     let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
     let joined = kit.trust_set().unwrap();
-    assert!(joined.missing_links().is_empty());
+    assert!(joined.missing_links(TAU).is_empty());
     assert!(joined.contains(&s.vote.oid()));
     let j = joined.judge(TAU, SYNCED);
     assert_eq!(j.node(&s.n4.kid()), NodeStatus::Revoked);
@@ -330,8 +330,36 @@ fn fix_the_vote_is_kept_as_a_link_while_a_revocation_pins_the_run() {
     // (inside the pin window) and op3's revocation of n4 sit below it.
     assert!(t.kept_as_link(&s.vote.oid(), TAU));
     assert!(t.kept_as_link(&s.vote.oid(), FAR));
-    // Nothing above `last_good` is kept as a link.
-    assert!(!t.kept_as_link(s.all.last().map(|o| o.oid()).as_ref().unwrap(), FAR));
+    // Nothing above `last_good` is kept as a link: the retirement itself is
+    // kept by its own row (a Revocation always is), but a vote that op3's
+    // stolen key signs after it is not, once its own row ends.
+    let retire = s.all.last().unwrap().clone();
+    assert!(t.kept_as_link(&retire.oid(), FAR));
+    let late = {
+        let o = &s.m.ops["op3"];
+        let mut after = Chain {
+            next: 7,
+            head: Some(retire.oid()),
+            last_hlc: hlc(T0 + DAY),
+        };
+        mint::suspension_vote(
+            &o.key,
+            &mut after,
+            s.m.mesh,
+            SuspensionVote {
+                subject: s.m.ops["op4"].key.kid(),
+                subject_kind: revoke::OPERATOR,
+                reason: 2,
+                evidence: vec![],
+                note: String::new(),
+            },
+            hlc(T0 + 2 * DAY),
+        )
+        .unwrap()
+    };
+    assert!(t.insert(late.clone()).unwrap().is_stored());
+    assert!(t.kept_as_link(&late.oid(), T0 + 20 * DAY), "its own row");
+    assert!(!t.kept_as_link(&late.oid(), FAR));
     // Once the root revokes n4 itself, op3's Revocation is redundant and
     // releases the run.
     let signer = s.m.root.signer(&[1, 2, 3]).unwrap();
@@ -521,7 +549,7 @@ fn fix_an_undecided_quorum_endorsement_holds_the_node_back() {
     let mut t = build(Some(&vote));
     let st = t.judge(TAU, SYNCED).node(&n7.kid());
     assert!(held_back(&st), "{st:?}");
-    assert_eq!(t.missing_links(), vec![vote.oid()]);
+    assert_eq!(t.missing_links(TAU), vec![vote.oid()]);
     fetch_links(&mut t, &full);
     assert_eq!(t.judge(TAU, SYNCED).node(&n7.kid()), NodeStatus::Revoked);
 }
@@ -608,7 +636,11 @@ fn fix_a_revocation_by_the_certs_own_signer_behind_a_gap_holds_it_back() {
         t
     };
     let full = build(None);
-    assert_eq!(full.judge(TAU, SYNCED).node(&n6.kid()), NodeStatus::Revoked);
+    // The Revocation fails §6.8's second part, so it strikes only the
+    // NodeCerts its signer signed: not allied, 0x10, never Revoked (design
+    // v1.4 row 25 (e)).
+    let struck = NodeStatus::NotAllied(STRUCK_BY_ITS_OPERATOR);
+    assert_eq!(full.judge(TAU, SYNCED).node(&n6.kid()), struck);
     // A Revocation without rule K's power (no NodeCert a quorum vouched
     // for at its date) pins nothing past the window.
     assert!(!full.kept_as_link(&vote.oid(), FAR));
@@ -616,5 +648,5 @@ fn fix_a_revocation_by_the_certs_own_signer_behind_a_gap_holds_it_back() {
     let st = t.judge(TAU, SYNCED).node(&n6.kid());
     assert!(held_back(&st), "{st:?}");
     fetch_links(&mut t, &full);
-    assert_eq!(t.judge(TAU, SYNCED).node(&n6.kid()), NodeStatus::Revoked);
+    assert_eq!(t.judge(TAU, SYNCED).node(&n6.kid()), struck);
 }

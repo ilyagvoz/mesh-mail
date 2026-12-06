@@ -34,6 +34,7 @@ pub enum ObjectType {
     Revocation = 5,
     SuspensionVote = 6,
     PeerRecord = 7,
+    PendingAdmission = 12,
     OperatorCert = 13,
     SuspensionLift = 14,
 }
@@ -48,6 +49,7 @@ impl ObjectType {
             5 => Self::Revocation,
             6 => Self::SuspensionVote,
             7 => Self::PeerRecord,
+            12 => Self::PendingAdmission,
             13 => Self::OperatorCert,
             14 => Self::SuspensionLift,
             other => return Err(Error::UnknownType(other)),
@@ -415,6 +417,25 @@ pub struct SuspensionLift {
     pub votes: Vec<Oid>,
 }
 
+/// A PendingAdmission (t = 12, design §6.7 step 3): a sponsoring
+/// operator's request, in mesh state, that certified operators endorse a
+/// NodeCert. Like every statement of an operator key it is a link of that
+/// key's chain; it counts for nothing in the allied rule (design v1.4 row
+/// 28).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAdmission {
+    /// The NodeCert to endorse, as its exact signed bytes (key 16).
+    pub subject: SignedObject,
+    /// When it leaves mesh state, ms (key 17; at most 14 days on, §6.7).
+    pub expires: u64,
+    /// The sponsor's message to the endorsers (key 18).
+    pub message: String,
+}
+
+/// The longest a PendingAdmission stays in mesh state after its `hlc`
+/// (§6.7 step 3: `expires` is at most 14 days on).
+pub const PENDING_ADMISSION_MAX_LIFE: u64 = 14 * 86_400_000;
+
 /// One address in a PeerRecord.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerAddr {
@@ -452,6 +473,7 @@ pub enum Body {
     PeerRecord(PeerRecord),
     OperatorCert(OperatorCert),
     SuspensionLift(SuspensionLift),
+    PendingAdmission(PendingAdmission),
 }
 
 impl Body {
@@ -466,6 +488,7 @@ impl Body {
             Self::PeerRecord(_) => ObjectType::PeerRecord,
             Self::OperatorCert(_) => ObjectType::OperatorCert,
             Self::SuspensionLift(_) => ObjectType::SuspensionLift,
+            Self::PendingAdmission(_) => ObjectType::PendingAdmission,
         }
     }
 
@@ -564,6 +587,11 @@ impl Body {
             Self::SuspensionLift(s) => {
                 vec![(16, Value::bytes(s.subject.0)), (17, oids(&s.votes))]
             }
+            Self::PendingAdmission(p) => vec![
+                (16, Value::Bytes(p.subject.encode())),
+                (17, Value::Uint(p.expires)),
+                (18, Value::text(&p.message)),
+            ],
             Self::PeerRecord(p) => {
                 let mut v = vec![
                     (16, Value::Uint(p.seq)),
@@ -759,6 +787,22 @@ impl Body {
                 subject: Kid(f.array_n(16).map_err(fe)?),
                 votes: read_oids(f, 17)?,
             }),
+            ObjectType::PendingAdmission => {
+                // The subject is a NodeCert's exact signed bytes; it is
+                // parsed against the PendingAdmission's own mesh in
+                // `Statement::parse`.
+                let subject = SignedObject::decode(f.bytes(16).map_err(fe)?, MAX_OBJECT_BYTES)?;
+                if subject.object_type() != ObjectType::NodeCert {
+                    return Err(Error::Malformed(
+                        "PendingAdmission subject is not a NodeCert",
+                    ));
+                }
+                Self::PendingAdmission(PendingAdmission {
+                    subject,
+                    expires: f.u64(17).map_err(fe)?,
+                    message: f.text(18).map_err(fe)?.to_owned(),
+                })
+            }
             ObjectType::PeerRecord => {
                 let addrs = f
                     .array(17)
@@ -852,7 +896,8 @@ impl Statement {
             | ObjectType::SuspensionLift
             | ObjectType::NodeCert
             | ObjectType::Endorsement
-            | ObjectType::SuspensionVote => Some(true),
+            | ObjectType::SuspensionVote
+            | ObjectType::PendingAdmission => Some(true),
             ObjectType::NodeKeys | ObjectType::PeerRecord => Some(false),
             // Depends on who signed it; checked when the signer is resolved.
             ObjectType::Revocation => None,
@@ -877,6 +922,14 @@ impl Statement {
             && r.effective > header.hlc_ms()
         {
             return Err(Error::Malformed("revocation effective after its hlc"));
+        }
+        if let Body::PendingAdmission(p) = &body {
+            // Its NodeCert must be one of this mesh, with a valid proof of
+            // possession and name; nothing else about it is judged here
+            // (design v1.4 row 28: it counts for nothing).
+            Self::parse(p.subject.clone(), Some(&header.mesh)).map_err(|_| {
+                Error::Malformed("PendingAdmission subject is not a valid NodeCert")
+            })?;
         }
         Ok(Self { obj, header, body })
     }

@@ -46,9 +46,14 @@ pub const MAX_PENDING_REVOCATIONS_PER_PEER: usize = 4096;
 /// certificate that names its signer (§6.6 "indexed by `subject` and
 /// `signer`"). Only an object that names this key is checked against it, so
 /// junk waiting for keys nobody certifies costs nothing. Entries that name
-/// a real key are checked when that key's certificate is first stored
-/// (those that fail are dropped then), or presented in a mode-4 bundle,
-/// which only the certified node itself can present.
+/// a real key are checked when that key's certificate is first stored, or
+/// presented in a mode-4 bundle. A key id is the hash of its key, so an
+/// entry that fails to verify under the key its signer names never will:
+/// it is dropped when that certificate is stored, and a mode-4 bundle that
+/// names the key reports it for dropping ([`Overlay::discard`]). Without
+/// that, an allied peer could plant entries keyed to a stranger's NodeCert
+/// and make each of that stranger's attempts verify them all again
+/// (finding M2 of the review of pull request #13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum WaitKey {
     /// A NodeCert of this node, by any operator: the node's own revocation.
@@ -57,8 +62,13 @@ enum WaitKey {
     /// operator's revocation of the node.
     NodeBy(NodeId, Kid),
     /// An OperatorCert of this key, or a NodeCert it signed: the
-    /// operator's own revocation, or its suspension vote.
+    /// operator's own revocation.
     Operator(Kid),
+    /// An OperatorCert of this key: its suspension vote, which only a
+    /// certified operator may cast. Kept apart from [`Self::Operator`] so
+    /// a NodeCert by an uncertified key never retries its waiting votes
+    /// (finding M3 of the review of pull request #13).
+    Voter(Kid),
     /// A Charter that makes this key a root key.
     Root(Kid),
 }
@@ -78,7 +88,7 @@ impl WaitKey {
             Body::Revocation(r) if r.subject_kind == revoke::OPERATOR && signer == r.subject => {
                 Self::Operator(signer)
             }
-            Body::SuspensionVote(_) => Self::Operator(signer),
+            Body::SuspensionVote(_) => Self::Voter(signer),
             _ => Self::Root(signer),
         }
     }
@@ -115,7 +125,7 @@ impl Resolves {
             Body::OperatorCert(o) => {
                 let op = crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk);
                 Self::Some {
-                    keys: vec![WaitKey::Operator(op)],
+                    keys: vec![WaitKey::Operator(op), WaitKey::Voter(op)],
                     // Endorsements and votes signed by the operator.
                     signers: vec![op],
                 }
@@ -237,6 +247,8 @@ impl Index {
             Body::SuspensionVote(v) => self.votes.entry(v.subject).or_default().push(oid),
             Body::SuspensionLift(l) => self.lifts.entry(l.subject).or_default().push(oid),
             Body::NodeKeys(_) => self.node_keys.entry(h.signer).or_default().push(oid),
+            // A link of its sponsor's chain only (design v1.4 row 28).
+            Body::PendingAdmission(_) => {}
             Body::PeerRecord(_) => {
                 if let Some(old) = self.peer_records.insert(h.signer, oid) {
                     self.stmts.remove(&old);
@@ -488,6 +500,10 @@ impl<'a> View<'a> {
                 .root_key(&h.signer)
                 .or_else(|| self.certified_operator_key(&h.signer)),
             Body::SuspensionVote(_) => self.certified_operator_key(&h.signer),
+            // Verified under its sponsor's operator key and kept as a link
+            // of that key's chain, whatever the key's rights: the walk down
+            // from a `last_good` needs it (design v1.4 row 28).
+            Body::PendingAdmission(_) => self.any_operator_key(&h.signer),
             Body::NodeKeys(_) | Body::PeerRecord(_) => self.node_key(&h.signer),
             Body::Revocation(r) => {
                 let root = self.root_key(&h.signer);
@@ -561,8 +577,6 @@ pub struct TrustSet {
     waiting_per_peer: HashMap<NodeId, usize>,
 }
 
-/// Objects that only remove trust: a pending one is never evicted, and a
-/// joiner's bundle is judged against them (§6.8).
 /// Whether `e` is an Endorsement that can vouch for a NodeCert of `node`:
 /// of kind 1 (admit) or 2 (renew), with `subject_node` naming that node
 /// (§6.5, §6.6 rule 3, design v1.4 row 25 (d)).
@@ -575,6 +589,8 @@ fn is_node_endorsement(e: &Statement, node: &NodeId) -> bool {
     )
 }
 
+/// Objects that only remove trust: a pending one is never evicted, and a
+/// joiner's bundle is judged against them (§6.8).
 fn removes_trust(t: ObjectType) -> bool {
     matches!(t, ObjectType::Revocation | ObjectType::SuspensionVote)
 }
@@ -940,6 +956,13 @@ impl TrustSet {
         v
     }
 
+    /// The revocation and suspension sets for a join kit (§6.7 key 7), for
+    /// a kit that carries nothing else of the operator keys revoked here:
+    /// [`Self::revocation_set_for`] with nothing carried elsewhere.
+    pub fn revocation_set(&self) -> Vec<SignedObject> {
+        self.revocation_set_for(&[])
+    }
+
     /// The revocation and suspension sets for a join kit (§6.7 key 7):
     /// every stored Revocation and SuspensionVote, each one not signed by
     /// the root preceded by the NodeCert or OperatorCert that names its
@@ -949,24 +972,29 @@ impl TrustSet {
     /// whether a quorum vouched for it and their endorsers' OperatorCerts,
     /// so the joiner judges it as the rest of the mesh does (§6.8).
     ///
-    /// An operator key's Revocation travels after that key's chain run, as
-    /// far down from its `last_good` as this set holds it, in `cseq` order
-    /// and preceded by the key's OperatorCerts, so the joiner can prove
-    /// which of the key's statements still count (§6.7 key 7, §6.8 "Chain
-    /// links"; design v1.4 row 23).
-    pub fn revocation_set(&self) -> Vec<SignedObject> {
+    /// An operator key's Revocation travels after that key's OperatorCerts
+    /// and its chain run, from its `last_good` down, in `cseq` order, along
+    /// links signed by that key only (design v1.4 rows 23 and 26 (d)), and
+    /// only down to the lowest statement of the key that the kit carries
+    /// elsewhere (`carried`, the oids of the kit's other keys) or here; a
+    /// key the kit carries nothing else of gets no run (row 27 (g)). Key 7
+    /// holds at most [`KIT_REVOCATIONS_MAX_BYTES`]: past that whole runs
+    /// are left out, oldest Revocation first, and the joiner fetches them
+    /// after it joins, holding back meanwhile the nodes they decide.
+    pub fn revocation_set_for(&self, carried: &[Oid]) -> Vec<SignedObject> {
         let view = self.view();
-        let mut out: Vec<SignedObject> = Vec::new();
-        let mut seen: HashSet<Oid> = HashSet::new();
-        let mut push = |o: &SignedObject, out: &mut Vec<SignedObject>| {
-            if seen.insert(o.oid()) {
-                out.push(o.clone());
-            }
-        };
+        enum Item<'x> {
+            Obj(&'x Statement),
+            Run(usize),
+        }
+        let mut items: Vec<Item<'_>> = Vec::new();
+        // Each run: the revoked key, its `last_good`, the Revocation's hlc.
+        let mut runs: Vec<(Kid, Oid, u64)> = Vec::new();
         for oid in &self.index.order {
             let Some(s) = self.index.stmts.get(oid) else {
                 continue;
             };
+            let s: &Statement = s;
             let signer = s.header.signer;
             let op_cert = || view.op_certs(&signer).into_iter().next();
             let resolvers: Vec<&Statement> = match &s.body {
@@ -1012,37 +1040,117 @@ impl TrustSet {
                     .collect(),
                 _ => continue,
             };
-            for c in resolvers {
-                push(&c.obj, &mut out);
-            }
+            items.extend(resolvers.into_iter().map(Item::Obj));
             if let Body::Revocation(r) = &s.body
                 && r.subject_kind == revoke::OPERATOR
                 && let Some(lg) = r.last_good
             {
-                for c in view.op_certs(&r.subject) {
-                    push(&c.obj, &mut out);
+                items.extend(view.op_certs(&r.subject).into_iter().map(Item::Obj));
+                items.push(Item::Run(runs.len()));
+                runs.push((r.subject, lg, s.header.hlc));
+            }
+            items.push(Item::Obj(s));
+        }
+        // The lowest statement of each key that the kit carries elsewhere
+        // or here apart from the runs.
+        let mut low: HashMap<Kid, u64> = HashMap::new();
+        let base: Vec<&Statement> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Obj(s) => Some(*s),
+                Item::Run(_) => None,
+            })
+            .chain(carried.iter().filter_map(|o| view.get(o)))
+            .collect();
+        for s in &base {
+            if let Some(p) = s.header.chain
+                && view.root_key(&s.header.signer).is_none()
+            {
+                let l = low.entry(s.header.signer).or_insert(p.cseq);
+                *l = (*l).min(p.cseq);
+            }
+        }
+        let in_base: HashSet<Oid> = base.iter().map(|s| s.oid()).collect();
+        let run_objs: Vec<Vec<&Statement>> = runs
+            .iter()
+            .map(|(key, lg, _)| match low.get(key) {
+                None => Vec::new(),
+                Some(l) => chain_run(&view, key, lg, *l)
+                    .into_iter()
+                    .filter(|s| !in_base.contains(&s.oid()))
+                    .collect(),
+            })
+            .collect();
+        // Within the budget: leave out whole runs, oldest Revocation first.
+        let size = |s: &Statement| crate::cbor::encode(&s.obj.embed()).len();
+        let in_key7: HashSet<Oid> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Obj(s) => Some(s.oid()),
+                Item::Run(_) => None,
+            })
+            .collect();
+        let base_bytes: usize = in_key7.iter().filter_map(|o| view.get(o)).map(&size).sum();
+        let mut left_out: HashSet<usize> = HashSet::new();
+        let total = |left_out: &HashSet<usize>| {
+            let mut seen: HashSet<Oid> = HashSet::new();
+            let mut n = base_bytes;
+            for (i, objs) in run_objs.iter().enumerate() {
+                if left_out.contains(&i) {
+                    continue;
                 }
-                for c in chain_run(&view, &lg) {
-                    push(&c.obj, &mut out);
+                for s in objs {
+                    if !in_key7.contains(&s.oid()) && seen.insert(s.oid()) {
+                        n += size(s);
+                    }
                 }
             }
-            push(&s.obj, &mut out);
+            n
+        };
+        let mut oldest: Vec<usize> = (0..runs.len()).collect();
+        oldest.sort_by_key(|i| (runs[*i].2, *i));
+        let mut next = oldest.into_iter();
+        while total(&left_out) > KIT_REVOCATIONS_MAX_BYTES {
+            let Some(i) = next.next() else { break };
+            left_out.insert(i);
+        }
+        let mut out: Vec<SignedObject> = Vec::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        for i in items {
+            let objs: Vec<&Statement> = match i {
+                Item::Obj(s) => vec![s],
+                Item::Run(r) if left_out.contains(&r) => Vec::new(),
+                Item::Run(r) => run_objs[r].clone(),
+            };
+            for s in objs {
+                if seen.insert(s.oid()) {
+                    out.push(s.obj.clone());
+                }
+            }
         }
         out
     }
 
-    /// The links to fetch by `oid` (GetObjects, op 4, unsalted; §6.8 "Chain
-    /// links", design v1.4 row 23): for each revoked operator key, where
-    /// the walk down from a `last_good` breaks, or that `last_good` when it
-    /// is not held, whenever the key has a held statement that the gap
-    /// leaves undecided. The node asks its Ready peers for them after each
-    /// trust sync and whenever it stores an operator Revocation, and alerts
-    /// operators when none holds one. Only the first missing link of each
-    /// walk is known (the one below it is named by the link itself), so the
-    /// node asks again after storing a fetched link, until this is empty or
-    /// nothing new arrives. Sorted, without repeats.
-    pub fn missing_links(&self) -> Vec<Oid> {
-        let mut out: Vec<Oid> = self.missing_link_details().iter().map(|m| m.oid).collect();
+    /// The links to fetch by `oid` at mesh time `tau_ms` (GetObjects, op 4,
+    /// unsalted; §6.8 "Chain links", design v1.4 rows 23 and 27 (c)): for
+    /// each revoked operator key, where the walk down from the `last_good`
+    /// of a Revocation that decides breaks, or that `last_good` when it is
+    /// not held, and only while the keep rule of §9.1 keeps that link (a
+    /// held statement below it keeps the run above it): a link that rule
+    /// released is gone everywhere, and is neither asked for nor alerted
+    /// on. A link signed by another key is never asked for (row 26 (d);
+    /// see [`Self::chain_alerts`]). The node asks its Ready peers for them
+    /// after each trust sync and whenever it stores an operator Revocation,
+    /// and alerts operators when none holds one. Only the first missing link
+    /// of each walk is known (the one below it is named by the link itself),
+    /// so the node asks again at once after storing a fetched link, until
+    /// this is empty or a round brings nothing new. Sorted, without repeats.
+    pub fn missing_links(&self, tau_ms: u64) -> Vec<Oid> {
+        let mut out: Vec<Oid> = self
+            .missing_link_details(tau_ms)
+            .iter()
+            .map(|m| m.oid)
+            .collect();
         out.sort();
         out.dedup();
         out
@@ -1052,108 +1160,177 @@ impl TrustSet {
     /// evidence (§6.8 "Chain links"): for each link, the revoked key, the
     /// `last_good` whose walk breaks there, and the key's held statements
     /// the gap leaves undecided. One entry per (key, `last_good`).
-    pub fn missing_link_details(&self) -> Vec<MissingLink> {
+    pub fn missing_link_details(&self, tau_ms: u64) -> Vec<MissingLink> {
         let view = self.view();
+        let j = self.judge(tau_ms, ClockState::Synced);
+        let plan = self.plan_with(&j, tau_ms);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        for (key, lg) in self.last_goods() {
-            if !seen.insert((key, lg)) {
-                continue;
-            }
-            let chain = view.chain(&key);
-            let held_at_or_below = |m: u64| -> Vec<Oid> {
-                let mut v: Vec<Oid> = chain
-                    .iter()
-                    .filter(|s| {
-                        s.header.signer == key && s.header.chain.is_some_and(|p| p.cseq <= m)
-                    })
-                    .map(|s| s.oid())
-                    .collect();
-                v.sort();
-                v
-            };
-            let (oid, undecided) = match walk_end(&view, &lg) {
-                WalkEnd::Missing(m, oid) => (oid, held_at_or_below(m)),
-                WalkEnd::NoHead(oid) => (oid, held_at_or_below(u64::MAX)),
-                WalkEnd::Complete => continue,
-            };
-            if !undecided.is_empty() {
-                out.push(MissingLink {
-                    oid,
-                    key,
-                    last_good: lg,
-                    undecided,
-                });
+        for key in revoked_operator_keys(&view) {
+            let (revs, _) = j.deciding(&key);
+            for r in revs {
+                let Body::Revocation(rv) = &r.body else {
+                    continue;
+                };
+                let Some(lg) = rv.last_good else { continue };
+                if !seen.insert((key, lg)) {
+                    continue;
+                }
+                let (oid, below) = match j.walk(&key, &lg).end {
+                    WalkEnd::Missing(m, oid) if plan.keeps_position(&key, m) => (oid, m),
+                    WalkEnd::NoHead(oid) => {
+                        // Its place is unknown: below the Revocation's own,
+                        // for the key's own.
+                        let bound = match r.header.chain {
+                            Some(p) if r.header.signer == key => p.cseq.saturating_sub(1),
+                            _ => u64::MAX,
+                        };
+                        let cap = plan.cap.get(&key).copied().unwrap_or(u64::MAX);
+                        if !plan.from.get(&key).is_some_and(|f| *f < bound.min(cap)) {
+                            continue;
+                        }
+                        (oid, u64::MAX)
+                    }
+                    _ => continue,
+                };
+                let undecided = held_at_or_below(&view, &key, below);
+                if !undecided.is_empty() {
+                    out.push(MissingLink {
+                        oid,
+                        key,
+                        last_good: lg,
+                        undecided,
+                    });
+                }
             }
         }
         out.sort_by_key(|m| (m.oid, m.key, m.last_good));
         out
     }
 
-    /// Held operator Revocations that can bind their key (by the key itself
-    /// or a root key) with their `last_good`, by revoked key.
-    fn last_goods(&self) -> Vec<(Kid, Oid)> {
+    /// What to alert operators about at mesh time `tau_ms`, besides
+    /// [`Self::missing_link_details`] (§6.8 "A revoked operator key's own
+    /// word", design v1.4 row 26): a revoked key whose own Revocations
+    /// disagree (the evidence is those Revocations; only a root Revocation
+    /// of the key settles it), and a walk that ends at a link signed by
+    /// another key while the keep rule keeps it (the evidence is the
+    /// Revocation and that link). Each with the key's held statements it
+    /// leaves undecided.
+    pub fn chain_alerts(&self, tau_ms: u64) -> Vec<ChainAlert> {
         let view = self.view();
+        let j = self.judge(tau_ms, ClockState::Synced);
+        let plan = self.plan_with(&j, tau_ms);
         let mut out = Vec::new();
-        for s in view.all_revocations() {
-            if let Body::Revocation(r) = &s.body
-                && r.subject_kind == revoke::OPERATOR
-                && (s.header.signer == r.subject || view.root_key(&s.header.signer).is_some())
-                && let Some(lg) = r.last_good
-            {
-                out.push((r.subject, lg));
+        for key in revoked_operator_keys(&view) {
+            let (revs, by_root) = j.deciding(&key);
+            let walks: Vec<(&Statement, Arc<Walk>)> = revs
+                .iter()
+                .filter_map(|r| match &r.body {
+                    Body::Revocation(rv) => rv.last_good.map(|lg| (*r, j.walk(&key, &lg))),
+                    _ => None,
+                })
+                .collect();
+            if !by_root && walks.len() > 1 {
+                let disputed: Vec<Oid> = view
+                    .chain(&key)
+                    .into_iter()
+                    .filter(|s| s.header.signer == key)
+                    .filter(|s| {
+                        let Some(p) = s.header.chain else {
+                            return false;
+                        };
+                        let places: Vec<Place> =
+                            walks.iter().map(|(_, w)| place(w, s, p.cseq)).collect();
+                        places.contains(&Place::On) && places.contains(&Place::Off)
+                    })
+                    .map(Statement::oid)
+                    .collect();
+                if !disputed.is_empty() {
+                    let mut evidence: Vec<Oid> = walks.iter().map(|(r, _)| r.oid()).collect();
+                    evidence.sort();
+                    let mut undecided = disputed;
+                    undecided.sort();
+                    out.push(ChainAlert {
+                        key,
+                        evidence,
+                        undecided,
+                    });
+                }
+            }
+            for (r, w) in &walks {
+                let (link, below, kept) = match w.end {
+                    WalkEnd::Foreign(m, link) => (link, m, plan.keeps_position(&key, m)),
+                    WalkEnd::ForeignHead(link) => (link, u64::MAX, plan.from.contains_key(&key)),
+                    _ => continue,
+                };
+                let undecided = held_at_or_below(&view, &key, below);
+                if kept && !undecided.is_empty() {
+                    out.push(ChainAlert {
+                        key,
+                        evidence: vec![r.oid(), link],
+                        undecided,
+                    });
+                }
             }
         }
         out
     }
 
-    /// Whether the §9.1 pruner must keep statement `oid` at mesh time
-    /// `tau_ms`, whatever its own row of §9.1 says (design v1.4 rows 22 and
-    /// 23). True for:
-    /// - a node Revocation by an operator key that counts, or would but for
-    ///   a missing link, while its node is not also revoked by its own key
-    ///   or a root key; with the signer's NodeCert of the node that a quorum
-    ///   vouched for at the Revocation's date, that NodeCert's counting
-    ///   endorsements, and, for a renewal, its predecessor with the
-    ///   endorsements that keep the renewal's outside the quota;
+    /// Whether the §9.1 pruner keeps trust statement `oid` at mesh time
+    /// `tau_ms` (design v1.4 rows 22, 23, 25 (a), 27 and 28): by its own
+    /// row, or by a rule that reads other objects, all answered in one
+    /// place (row 27 (h)). True for:
+    /// - every statement signed by a root key, and every Revocation;
+    /// - a NodeCert within a year of its `not_after`; one that a live
+    ///   NodeCert of the same key renews; one a live kind-2 Endorsement
+    ///   endorses (row 27 (f)); and, while its node is not also revoked by
+    ///   its own key or a root key, one that gives a node Revocation by an
+    ///   operator that counts, or would but for a missing link or a dispute,
+    ///   rule K's power, with that Revocation and the NodeCert's counting
+    ///   endorsements and renewal part (rows 22 and 27 (a));
+    /// - an Endorsement of a live NodeCert, or one held before its NodeCert,
+    ///   for 7 days;
+    /// - a SuspensionVote within `suspension_period` + 30 days of its `hlc`,
+    ///   or while a later vote of its signer cast within 30 days after it is
+    ///   live (row 27 (f));
+    /// - a PendingAdmission until it expires (at most 14 days on);
+    /// - the two statements of a fork of a key with no counting Revocation,
+    ///   while the key keeps a statement at or above the fork point;
     /// - a link of an operator chain: a statement above one of the same key
-    ///   that keeps the run above it (one of those above, or one live under
-    ///   its own row whose `hlc` is within `node_cert_max_life` + 365 d of
-    ///   τ), for a revoked key only up to its lowest `last_good`;
-    /// - any statement signed by a root key.
+    ///   that keeps the run above it (one pinned above, or one live whose
+    ///   `hlc` is within `node_cert_max_life` + 365 d of τ), for a revoked
+    ///   key only up to the highest `last_good` of the Revocations that
+    ///   decide, an unheld one at its Revocation's own `cseq` − 1 (rows 23,
+    ///   26 and 27 (b)).
     ///
-    /// The pruner keeps an object while its own row or this holds. To ask
-    /// about many objects, [`Self::kept_links`] is one pass.
+    /// The pruner deletes a trust statement exactly when this is false;
+    /// NodeKeys and PeerRecords follow their own rows. To ask about many
+    /// objects, [`Self::kept_links`] is one pass.
     pub fn kept_as_link(&self, oid: &Oid, tau_ms: u64) -> bool {
-        let Some(s) = self.get(oid) else {
-            return false;
-        };
-        self.keep_plan(tau_ms).keeps(&self.view(), s)
+        self.contains(oid) && self.keep_plan(tau_ms).live.contains(oid)
     }
 
     /// Every held statement [`Self::kept_as_link`] keeps at `tau_ms`,
     /// sorted.
     pub fn kept_links(&self, tau_ms: u64) -> Vec<Oid> {
-        let view = self.view();
-        let plan = self.keep_plan(tau_ms);
-        let mut out: Vec<Oid> = self
-            .index
-            .stmts
-            .values()
-            .filter(|s| plan.keeps(&view, s))
-            .map(|s| s.oid())
-            .collect();
+        let mut out: Vec<Oid> = self.keep_plan(tau_ms).live.into_iter().collect();
         out.sort();
         out
     }
 
     fn keep_plan(&self, tau_ms: u64) -> KeepPlan {
+        let j = self.judge(tau_ms, ClockState::Synced);
+        self.plan_with(&j, tau_ms)
+    }
+
+    fn plan_with<'j>(&'j self, j: &'j Judge<'j>, tau_ms: u64) -> KeepPlan {
         const D: u64 = 86_400_000;
         let view = self.view();
-        let j = self.judge(tau_ms, ClockState::Synced);
-        let l = j.lenient().unwrap_or(&j);
+        let l = j.lenient().unwrap_or(j);
         let p = &j.params;
-        // Row 22: what each node Revocation by an operator relies on.
+        let is_root = |k: &Kid| view.root_key(k).is_some();
+        // Rows 22 and 27 (a): what each node Revocation by an operator that
+        // counts, or would but for a missing link or a dispute, relies on.
         let mut pinned: HashSet<Oid> = HashSet::new();
         for r in view.all_revocations() {
             let Body::Revocation(rv) = &r.body else {
@@ -1161,31 +1338,29 @@ impl TrustSet {
             };
             if rv.subject_kind != revoke::NODE
                 || r.header.signer == rv.subject
-                || view.root_key(&r.header.signer).is_some()
+                || is_root(&r.header.signer)
                 || !l.op_relied(r)
                 || j.node_revoked(&rv.subject)
             {
                 continue;
             }
             // Only a Revocation with rule K's power pins: one whose signer's
-            // NodeCert of the node a quorum vouched for at its date. One
-            // that strikes only its signer's own NodeCerts needs no older
-            // links: if they go, the hold-back keeps those NodeCerts out.
+            // NodeCert of the node, earlier in its chain, a quorum vouched
+            // for at its date. One that strikes only its signer's own
+            // NodeCerts needs no older links: if they go, the hold-back
+            // keeps those NodeCerts out.
             let mut vouched = false;
-            let at = r.header.hlc_ms();
             for c in view
                 .node_certs(&rv.subject)
                 .into_iter()
                 .filter(|c| c.header.signer == r.header.signer)
             {
-                if !l.vouched_at(&rv.subject, c, at) {
+                if !l.vouches(&rv.subject, c, r) {
                     continue;
                 }
                 vouched = true;
                 pinned.insert(c.oid());
-                if let Some((_, vouchers, _)) = l.endorsed(&rv.subject, c) {
-                    pinned.extend(vouchers.iter().map(|v| v.endorsement));
-                }
+                pinned.extend(l.vouchers_for(&rv.subject, c, r));
                 pinned.extend(
                     view.renewal_part(c)
                         .into_iter()
@@ -1197,75 +1372,194 @@ impl TrustSet {
                 pinned.insert(r.oid());
             }
         }
-        // Row 23: the lowest statement of each key that keeps the run above.
-        let window = p.node_cert_max_life.saturating_add(365 * D);
-        let cert_live = |c: &Oid| {
-            pinned.contains(c)
-                || matches!(view.get(c).map(|x| &x.body),
-                    Some(Body::NodeCert(n)) if tau_ms <= n.not_after.saturating_add(365 * D))
-        };
-        let own_live = |t: &Statement| match &t.body {
-            Body::NodeCert(_) => cert_live(&t.oid()),
-            Body::Endorsement(e) => match view.get(&e.subject) {
-                Some(_) => cert_live(&e.subject),
-                // Stored as a link before its NodeCert: live for 7 days (from
-                // its `hlc`; the store does not know when it arrived, and the
-                // node's own 7-day timer may run later).
-                None => tau_ms <= t.header.hlc_ms().saturating_add(7 * D),
-            },
-            Body::SuspensionVote(_) => {
-                tau_ms
-                    <= t.header
-                        .hlc_ms()
-                        .saturating_add(p.suspension_period)
-                        .saturating_add(30 * D)
-            }
-            Body::Revocation(_) => true,
-            _ => false,
-        };
-        let mut from: HashMap<Kid, u64> = HashMap::new();
-        for t in self.index.stmts.values() {
-            let Some(pos) = t.header.chain else { continue };
-            let key = t.header.signer;
-            if view.root_key(&key).is_some() {
-                continue;
-            }
-            let keeps_run = pinned.contains(&t.oid())
-                || (tau_ms <= t.header.hlc_ms().saturating_add(window) && own_live(t));
-            if keeps_run {
-                let f = from.entry(key).or_insert(pos.cseq);
-                *f = (*f).min(pos.cseq);
-            }
-        }
-        // For a revoked key, only up to its lowest `last_good`; one that is
-        // not held yet sets no cap, so the run is kept until it arrives.
+        // Row 27 (b): for a revoked key, the run is kept only up to the
+        // highest `last_good` of the Revocations that decide; one not held
+        // (or not the key's own statement) caps at its Revocation's own
+        // `cseq` − 1, or not at all for the root's.
         let mut cap: HashMap<Kid, u64> = HashMap::new();
-        for r in view.all_revocations() {
-            let Body::Revocation(rv) = &r.body else {
-                continue;
-            };
-            if rv.subject_kind != revoke::OPERATOR || cap.contains_key(&rv.subject) {
-                continue;
-            }
-            let lowest = j
-                .operator_revocations(&rv.subject)
+        for key in revoked_operator_keys(&view) {
+            let (revs, _) = j.deciding(&key);
+            let c = revs
                 .iter()
-                .filter_map(|o| match &o.body {
-                    Body::Revocation(x) => Some(match x.last_good {
-                        None => 0,
-                        Some(lg) => view
-                            .get(&lg)
-                            .and_then(|g| g.header.chain)
-                            .map_or(u64::MAX, |c| c.cseq),
+                .filter_map(|r| match &r.body {
+                    Body::Revocation(rv) => Some(match rv.last_good.and_then(|lg| view.get(&lg)) {
+                        Some(g) if g.header.signer == key && g.header.chain.is_some() => {
+                            g.header.chain.map_or(0, |c| c.cseq)
+                        }
+                        _ if r.header.signer == key => {
+                            r.header.chain.map_or(0, |c| c.cseq.saturating_sub(1))
+                        }
+                        _ => u64::MAX,
                     }),
                     _ => None,
                 })
-                .min();
-            if let Some(c) = lowest {
-                cap.insert(rv.subject, c);
+                .max();
+            if let Some(c) = c {
+                cap.insert(key, c);
             }
         }
-        KeepPlan { pinned, from, cap }
+        // Each operator key's statements by `cseq`, and its votes.
+        let mut by_key: HashMap<Kid, Vec<(u64, Oid)>> = HashMap::new();
+        for s in self.index.stmts.values() {
+            if let Some(pos) = s.header.chain
+                && !is_root(&s.header.signer)
+            {
+                by_key
+                    .entry(s.header.signer)
+                    .or_default()
+                    .push((pos.cseq, s.oid()));
+            }
+        }
+        for v in by_key.values_mut() {
+            v.sort();
+        }
+        // Row 27 (f): the fork evidence of each key with no counting
+        // Revocation, by fork point.
+        let mut forks: HashMap<Kid, Vec<(u64, Vec<Oid>)>> = HashMap::new();
+        for (key, stmts) in &by_key {
+            if !j.operator_revocations(key).is_empty() {
+                continue;
+            }
+            let mut f: Vec<(u64, Vec<Oid>)> = Vec::new();
+            for w in stmts.chunk_by(|a, b| a.0 == b.0) {
+                if w.len() > 1 {
+                    f.push((w[0].0, w.iter().map(|x| x.1).collect()));
+                }
+            }
+            for (cseq, oid) in stmts {
+                if let Some(s) = view.get(oid)
+                    && let Some(prev) = s.header.chain.and_then(|c| c.cprev)
+                    && let Some(ps) = view.get(&prev)
+                    && ps.header.signer == *key
+                    && ps.header.hlc > s.header.hlc
+                {
+                    f.push((*cseq, vec![*oid, prev]));
+                }
+            }
+            if !f.is_empty() {
+                forks.insert(*key, f);
+            }
+        }
+        let window = p.node_cert_max_life.saturating_add(365 * D);
+        let mut live: HashSet<Oid> = HashSet::new();
+        let mut queue: VecDeque<Oid> = VecDeque::new();
+        let add = |o: Oid, live: &mut HashSet<Oid>, queue: &mut VecDeque<Oid>| {
+            if live.insert(o) {
+                queue.push_back(o);
+            }
+        };
+        // Live in their own right.
+        for s in self.index.stmts.values() {
+            let h = s.header.hlc_ms();
+            let own = match &s.body {
+                _ if s.header.chain.is_some() && is_root(&s.header.signer) => true,
+                Body::Revocation(_) => true,
+                Body::NodeCert(n) => tau_ms <= n.not_after.saturating_add(365 * D),
+                Body::Endorsement(e) => match view.get(&e.subject).map(|c| &c.body) {
+                    // Live with its NodeCert, below.
+                    Some(Body::NodeCert(_)) => false,
+                    // A succession endorsement, while its proposal is held.
+                    Some(_) => true,
+                    // Stored as a link before its NodeCert: 7 days (from its
+                    // `hlc`; the store does not know when it arrived, and
+                    // the node's own 7-day timer may run later).
+                    None => tau_ms <= h.saturating_add(7 * D),
+                },
+                Body::SuspensionVote(_) => {
+                    tau_ms <= h.saturating_add(p.suspension_period).saturating_add(30 * D)
+                }
+                Body::PendingAdmission(pa) => {
+                    tau_ms
+                        <= pa
+                            .expires
+                            .min(h.saturating_add(crate::object::PENDING_ADMISSION_MAX_LIFE))
+                }
+                _ => false,
+            };
+            if own || pinned.contains(&s.oid()) {
+                add(s.oid(), &mut live, &mut queue);
+            }
+        }
+        let mut from: HashMap<Kid, u64> = HashMap::new();
+        while let Some(oid) = queue.pop_front() {
+            let Some(s) = view.get(&oid) else { continue };
+            match &s.body {
+                Body::NodeCert(n) => {
+                    // Its endorsements live with it.
+                    for e in view.endorsements(&oid) {
+                        add(e.oid(), &mut live, &mut queue);
+                    }
+                    // Row 25 (a): the NodeCert it renews.
+                    if let Some(prev) = n.renews
+                        && matches!(view.get(&prev).map(|x| &x.body),
+                            Some(Body::NodeCert(o)) if o.node_pk == n.node_pk)
+                    {
+                        add(prev, &mut live, &mut queue);
+                    }
+                }
+                // Row 27 (f): a kind-2 endorsement keeps its NodeCert, so it
+                // is never listed again for the quota.
+                Body::Endorsement(e) if e.kind == endorse_kind::RENEW => {
+                    if matches!(
+                        view.get(&e.subject).map(|x| &x.body),
+                        Some(Body::NodeCert(_))
+                    ) {
+                        add(e.subject, &mut live, &mut queue);
+                    }
+                }
+                // Row 27 (f): earlier votes of its signer that its quota
+                // counts.
+                Body::SuspensionVote(_) => {
+                    if let Some(pos) = s.header.chain {
+                        let h = s.header.hlc_ms();
+                        for v in view.chain(&s.header.signer) {
+                            if matches!(v.body, Body::SuspensionVote(_))
+                                && v.header.signer == s.header.signer
+                                && v.header.chain.is_some_and(|c| c.cseq < pos.cseq)
+                                && v.header.hlc_ms().saturating_add(SUSPEND_QUOTA_WINDOW) > h
+                            {
+                                add(v.oid(), &mut live, &mut queue);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let Some(pos) = s.header.chain else { continue };
+            let key = s.header.signer;
+            if is_root(&key) {
+                continue;
+            }
+            // Row 27 (f): a fork's evidence while the key keeps a statement
+            // at or above the fork point.
+            if let Some(f) = forks.get(&key) {
+                for (at, members) in f {
+                    if pos.cseq >= *at {
+                        for m in members {
+                            add(*m, &mut live, &mut queue);
+                        }
+                    }
+                }
+            }
+            // The run above a statement that keeps it (row 23).
+            let keeps_run =
+                pinned.contains(&oid) || tau_ms <= s.header.hlc_ms().saturating_add(window);
+            let old = from.get(&key).copied().unwrap_or(u64::MAX);
+            if keeps_run && pos.cseq < old {
+                from.insert(key, pos.cseq);
+                let top = old.min(cap.get(&key).copied().unwrap_or(u64::MAX));
+                if let Some(stmts) = by_key.get(&key) {
+                    let first = stmts.partition_point(|(c, _)| *c <= pos.cseq);
+                    for (c, o) in &stmts[first..] {
+                        if *c > top {
+                            break;
+                        }
+                        add(*o, &mut live, &mut queue);
+                    }
+                }
+            }
+        }
+        KeepPlan { live, from, cap }
     }
 
     /// The renewal set for a join kit (§6.7 key 8): for each NodeCert named
@@ -1334,13 +1628,17 @@ impl TrustSet {
         // names counts now: the bundle cannot be judged without it (§6.6
         // rule 4, §6.8 "a Revocation counts as soon as it is valid"). Only
         // the entries waiting for a key that a verified bundle certificate
-        // names are checked, so a long waiting list costs a stranger's
-        // attempt nothing.
+        // names are checked. An allied peer can plant entries keyed to a
+        // stranger's key whose signatures never verify; each is checked
+        // once and reported for dropping ([`Overlay::discard`]), so they
+        // cost the stranger's next attempt nothing (finding M2 of the
+        // review of pull request #13).
         let mut candidates: BTreeSet<Oid> = BTreeSet::new();
         for st in extra.stmts.values() {
             candidates.extend(self.waiting_for(&Resolves::of(st)));
         }
         let mut resolved = Vec::new();
+        let mut discard = Vec::new();
         for oid in candidates {
             let Some(w) = self.pending_revocations.get(&oid) else {
                 continue;
@@ -1351,17 +1649,40 @@ impl TrustSet {
             let view = View {
                 layers: [Some(&self.index), Some(&extra)],
             };
-            if let Ok(Some(key)) = view.signer_key(&s, &self.mesh)
-                && s.obj.verify(&key).is_ok()
-            {
-                resolved.push((extra.add(s), w.key));
+            if let Ok(Some(key)) = view.signer_key(&s, &self.mesh) {
+                if s.obj.verify(&key).is_ok() {
+                    resolved.push((extra.add(s), w.key));
+                } else {
+                    discard.push(NeverVerifies { oid, key });
+                }
             }
         }
         Overlay {
             base: self,
             extra,
             resolved,
+            discard,
         }
+    }
+
+    /// Drops waiting revocations and votes that an [`Overlay`] found can
+    /// never verify. Each is checked again here: dropped only while it
+    /// still waits, its signer is the reported key, and its signature
+    /// fails under that key (a key id is the hash of its key, so it never
+    /// will verify). Returns how many were dropped.
+    pub fn discard_waiting(&mut self, list: &[NeverVerifies]) -> usize {
+        let mut n = 0;
+        for d in list {
+            let Some(w) = self.pending_revocations.get(&d.oid) else {
+                continue;
+            };
+            let never = Statement::parse(w.obj.clone(), Some(&self.mesh))
+                .is_ok_and(|s| s.header.signer == d.key.kid() && s.obj.verify(&d.key).is_err());
+            if never && self.take_waiting(&d.oid).is_some() {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Stores the objects an [`Overlay`] verified: those that made a joiner
@@ -1380,6 +1701,51 @@ impl TrustSet {
     }
 }
 
+/// The most bytes kit key 7 holds (§6.7, design v1.4 row 27 (g)): past
+/// that the sender leaves out whole chain runs, oldest Revocation first.
+pub const KIT_REVOCATIONS_MAX_BYTES: usize = 512 * 1024;
+
+/// Every operator key some held Revocation names, sorted.
+fn revoked_operator_keys(view: &View<'_>) -> Vec<Kid> {
+    let mut keys: Vec<Kid> = view
+        .all_revocations()
+        .into_iter()
+        .filter_map(|r| match &r.body {
+            Body::Revocation(rv) if rv.subject_kind == revoke::OPERATOR => Some(rv.subject),
+            _ => None,
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// The held chain statements of `key` at or below `cseq`, sorted.
+fn held_at_or_below(view: &View<'_>, key: &Kid, cseq: u64) -> Vec<Oid> {
+    let mut v: Vec<Oid> = view
+        .chain(key)
+        .into_iter()
+        .filter(|s| s.header.signer == *key && s.header.chain.is_some_and(|p| p.cseq <= cseq))
+        .map(Statement::oid)
+        .collect();
+    v.sort();
+    v
+}
+
+/// Something about a revoked operator key's chain to alert operators about
+/// (§6.8, design v1.4 row 26), besides a missing link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainAlert {
+    /// The revoked operator key.
+    pub key: Kid,
+    /// For a dispute, the key's own Revocations that disagree; for a walk
+    /// that ends at a link signed by another key, the Revocation and that
+    /// link.
+    pub evidence: Vec<Oid>,
+    /// The key's held statements it leaves undecided.
+    pub undecided: Vec<Oid>,
+}
+
 /// A chain link to fetch (design v1.4 row 23), with the evidence an alert
 /// shows when no Ready peer holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1394,6 +1760,21 @@ pub struct MissingLink {
     pub undecided: Vec<Oid>,
 }
 
+/// A waiting revocation or vote whose signature fails under the key its
+/// signer's id names, found while judging a mode-4 bundle: it can never
+/// verify. Drop it with [`TrustSet::discard_waiting`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NeverVerifies {
+    pub oid: Oid,
+    key: PublicKey,
+}
+
+impl std::fmt::Debug for NeverVerifies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NeverVerifies({})", self.oid)
+    }
+}
+
 /// A trust set plus a joiner's verified bundle, judged together, storing
 /// nothing.
 #[derive(Debug)]
@@ -1403,6 +1784,8 @@ pub struct Overlay<'a> {
     /// Waiting revocations and votes that the bundle resolved, with what
     /// each waited for.
     resolved: Vec<(Oid, WaitKey)>,
+    /// Waiting entries the bundle's keys showed can never verify.
+    discard: Vec<NeverVerifies>,
 }
 
 impl Overlay<'_> {
@@ -1417,26 +1800,67 @@ impl Overlay<'_> {
         )
     }
 
+    /// Waiting revocations and votes that the bundle's keys showed can
+    /// never verify, for [`TrustSet::discard_waiting`] (finding M2 of the
+    /// review of pull request #13).
+    pub fn discard(&self) -> Vec<NeverVerifies> {
+        self.discard.clone()
+    }
+
     /// What to store even when the session is refused (§6.6): every waiting
     /// revocation or vote the bundle resolved, with the bundle's verified
-    /// certificates that resolved it and no others. Empty when none was
-    /// resolved.
+    /// certificates that resolved it. For an operator's revocation of a
+    /// node, also the bundle's endorsements of that operator's NodeCerts of
+    /// the node, with their endorsers' OperatorCerts, which §6.8's test
+    /// needs and which travel with it (design v1.4 row 22; finding F7 of
+    /// the review of pull request #13). Empty when none was resolved.
     pub fn resolved_objects(&self) -> Vec<SignedObject> {
         if self.resolved.is_empty() {
             return Vec::new();
         }
-        self.extra
-            .order
-            .iter()
-            .filter_map(|o| self.extra.stmts.get(o))
+        let stmts = || {
+            self.extra
+                .order
+                .iter()
+                .filter_map(|o| self.extra.stmts.get(o))
+        };
+        let certs: HashSet<Oid> = stmts()
             .filter(|s| {
-                let oid = s.oid();
-                if self.resolved.iter().any(|(r, _)| *r == oid) {
-                    return true;
-                }
                 let names = Resolves::of(s);
                 matches!(s.body, Body::NodeCert(_) | Body::OperatorCert(_))
                     && self.resolved.iter().any(|(_, k)| names.names(k))
+            })
+            .map(|s| s.oid())
+            .collect();
+        // The endorsements of a resolving NodeCert, for an operator's
+        // revocation of its node.
+        let vouching: HashSet<Oid> = stmts()
+            .filter(|e| match &e.body {
+                Body::Endorsement(en) => self.extra.stmts.get(&en.subject).is_some_and(|c| {
+                    certs.contains(&en.subject)
+                        && matches!(&c.body, Body::NodeCert(n)
+                        if is_node_endorsement(e, &n.node_id())
+                            && self.resolved.iter().any(|(_, k)| {
+                                *k == WaitKey::NodeBy(n.node_id(), c.header.signer)
+                            }))
+                }),
+                _ => false,
+            })
+            .map(|s| s.oid())
+            .collect();
+        let endorsers: HashSet<Kid> = vouching
+            .iter()
+            .filter_map(|o| self.extra.stmts.get(o))
+            .map(|e| e.header.signer)
+            .collect();
+        stmts()
+            .filter(|s| {
+                let oid = s.oid();
+                self.resolved.iter().any(|(r, _)| *r == oid)
+                    || certs.contains(&oid)
+                    || vouching.contains(&oid)
+                    || matches!(&s.body, Body::OperatorCert(o)
+                        if endorsers.contains(&crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk)))
             })
             .map(|s| s.obj.clone())
             .collect()
@@ -1596,7 +2020,7 @@ pub struct Judge<'a> {
     view: View<'a>,
     tau: u64,
     clock: ClockState,
-    root: RootView,
+    root: Arc<RootView>,
     params: Params,
     tol: u64,
     /// Suspension answers by (subject, kind, at, votes before).
@@ -1604,25 +2028,30 @@ pub struct Judge<'a> {
     /// Each operator key's endorsements, judged once per judge (§6.6
     /// rule 3).
     tallies: RefCell<HashMap<Kid, Arc<HashMap<Oid, Tally>>>>,
-    /// Each key's fork point, and the ancestors of each `last_good`, kept
-    /// for the life of the judge: every statement of a chain asks them.
+    /// Each key's fork point, kept for the life of the judge: every
+    /// statement of a chain asks it.
     forks: RefCell<HashMap<Kid, Option<u64>>>,
-    ancestry: RefCell<HashMap<Oid, Arc<HashSet<Oid>>>>,
-    /// Where the walk down from each `last_good` stops (row 23).
-    walks: RefCell<HashMap<Oid, WalkEnd>>,
-    /// Revoked operator keys whose walk from some `last_good` breaks: the
-    /// only keys with undecided statements (row 23).
+    /// Each walk down a revoked key's chain from a `last_good` (rows 23 and
+    /// 26).
+    walks: RefCell<HashMap<(Kid, Oid), Arc<Walk>>>,
+    /// Revoked operator keys with undecided statements: a walk that breaks,
+    /// or own Revocations that disagree (rows 23 and 26). Read from the
+    /// synced twin, so it does not depend on the clock state.
     gapped: OnceCell<HashSet<Kid>>,
     /// Judges as if every undecided statement a node Revocation relies on
     /// counted (§6.8 "Chain links"): only the twin of [`Self::lenient`].
     lenient: bool,
-    /// That twin, built when first needed and only when some key has a gap.
+    /// That twin, built when first needed and only when some key has
+    /// undecided statements.
     lenient_twin: OnceCell<Box<Judge<'a>>>,
     mesh: MeshId,
-    /// The same view judged as if synced, for §6.8's test of an operator's
-    /// node revocation, which reads no clock state. Built when first needed
-    /// by a judge whose clock is not synced.
+    /// The same view and τ judged as if synced. Built when first needed by
+    /// a judge whose clock is not synced.
     synced: OnceCell<Box<Judge<'a>>>,
+    /// §6.8's test of an operator's node Revocation, by (NodeCert,
+    /// Revocation): whether that NodeCert gave the Revocation rule K's
+    /// power (design v1.4 rows 22, 25 (b) and 27 (d)).
+    vouching: RefCell<HashMap<(Oid, Oid), bool>>,
 }
 
 /// One endorsement in its signer's chain (§6.6 rule 3).
@@ -1672,109 +2101,172 @@ fn chain_fork_at(view: &View<'_>, signer: &Kid) -> Option<u64> {
     fork
 }
 
-/// Where a walk down a chain from a `last_good` stopped (design v1.4
-/// row 23).
+/// Where a walk down a key's chain from a `last_good` stopped (design v1.4
+/// rows 23 and 26 (d)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WalkEnd {
     /// Every link from `last_good` down to the start of the chain is held.
     Complete,
     /// The link at this `cseq`, with this oid, is not held: statements at
     /// or below that position are neither proven in the chain nor out of
-    /// it.
+    /// it until it is fetched.
     Missing(u64, Oid),
-    /// `last_good` itself is not held: nothing of the key is decided.
+    /// `last_good` itself is not held: nothing of the key is decided until
+    /// it is fetched.
     NoHead(Oid),
+    /// The link at this `cseq` is held but signed by another key (row 26
+    /// (d)): the walk ends there as at a link that is never fetched.
+    Foreign(u64, Oid),
+    /// `last_good` is held but is not a chain statement of the revoked key
+    /// (row 26 (d)): nothing of the key is decided by this walk.
+    ForeignHead(Oid),
 }
 
-/// Walks down from `from` along `cprev` and says where the walk stopped.
-fn walk_end(view: &View<'_>, from: &Oid) -> WalkEnd {
+impl WalkEnd {
+    /// The highest `cseq` this walk leaves undecided (`u64::MAX` when it
+    /// decides nothing), or `None` when the walk is whole.
+    fn undecided_to(self) -> Option<u64> {
+        match self {
+            Self::Complete => None,
+            Self::Missing(m, _) | Self::Foreign(m, _) => Some(m),
+            Self::NoHead(_) | Self::ForeignHead(_) => Some(u64::MAX),
+        }
+    }
+}
+
+/// A walk down `key`'s chain from a `last_good`: the held statements of
+/// that key on it, and where it stopped.
+#[derive(Debug)]
+struct Walk {
+    run: HashSet<Oid>,
+    end: WalkEnd,
+}
+
+/// Walks down from `from` along `cprev` links signed by `key` (design v1.4
+/// rows 23 and 26 (d)): a `last_good` or a link signed by another key ends
+/// the walk like a link that is never fetched.
+fn walk(view: &View<'_>, key: &Kid, from: &Oid) -> Walk {
+    let mut run = HashSet::new();
+    let ours = |s: &Statement| s.header.signer == *key && s.header.chain.is_some();
     let Some(mut cur) = view.get(from) else {
-        return WalkEnd::NoHead(*from);
+        return Walk {
+            run,
+            end: WalkEnd::NoHead(*from),
+        };
     };
-    let mut seen = HashSet::new();
-    loop {
-        if !seen.insert(cur.oid()) {
-            return WalkEnd::Complete;
+    if !ours(cur) {
+        return Walk {
+            run,
+            end: WalkEnd::ForeignHead(*from),
+        };
+    }
+    let end = loop {
+        if !run.insert(cur.oid()) {
+            break WalkEnd::Complete;
         }
         let Some(pos) = cur.header.chain else {
-            return WalkEnd::Complete;
+            break WalkEnd::Complete;
         };
         let Some(prev) = pos.cprev else {
-            return WalkEnd::Complete;
+            break WalkEnd::Complete;
         };
         match view.get(&prev) {
+            None => break WalkEnd::Missing(pos.cseq.saturating_sub(1), prev),
+            Some(p) if !ours(p) => break WalkEnd::Foreign(pos.cseq.saturating_sub(1), prev),
             Some(p) => cur = p,
-            None => return WalkEnd::Missing(pos.cseq.saturating_sub(1), prev),
         }
+    };
+    Walk { run, end }
+}
+
+/// Where one deciding Revocation's walk places a statement of the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// On the walk: in the run up to its `last_good`.
+    On,
+    /// Proven off the run.
+    Off,
+    /// At or below where the walk stopped: not known yet.
+    Unknown,
+}
+
+fn place(w: &Walk, s: &Statement, cseq: u64) -> Place {
+    if w.run.contains(&s.oid()) {
+        Place::On
+    } else if w.end.undecided_to().is_some_and(|m| cseq <= m) {
+        Place::Unknown
+    } else {
+        Place::Off
     }
 }
 
 /// How a statement of an operator key stands in its chain (§6.6 rule 3,
-/// §6.8 "Chain links"; design v1.4 row 23).
+/// §6.8 "Chain links" and "A revoked operator key's own word"; design v1.4
+/// rows 23 and 26).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChainVerdict {
     /// In the counting part of the chain.
     Counts,
-    /// Proven outside it: past a fork, or off the run of a `last_good`.
+    /// Proven outside it: past a fork, or off the run that decides.
     Excluded,
-    /// Below a link not held on the walk down from a `last_good` (or that
-    /// `last_good` is not held): neither proven in nor out. It adds no
-    /// trust, but a node Revocation that relies on it holds its node back.
+    /// Neither proven in nor out: below a link not held (or under a
+    /// `last_good` not held, or one signed by another key), or the key's
+    /// own Revocations disagree about it. It adds no trust, but a node
+    /// Revocation that relies on it holds its node back.
     Undecided,
 }
 
 /// The [`NodeStatus::NotAllied`] reason of a node held back by a
-/// revocation behind a missing chain link (design v1.4 row 23): refused
-/// with 0x10 until [`TrustSet::missing_links`] are fetched.
+/// revocation that relies on undecided statements (design v1.4 rows 23 and
+/// 26): behind a missing chain link, which [`TrustSet::missing_links`]
+/// names, or in a revoked operator key's own dispute, which only a root
+/// Revocation of the key settles. Refused with 0x10.
 pub const HELD_BACK: &str = "a revocation of it waits for a missing chain link";
 
-/// What the §9.1 pruner keeps of operator chains at one τ (design v1.4
-/// rows 22 and 23).
+/// The [`NodeStatus::NotAllied`] reason of a NodeCert struck by its own
+/// signer's node Revocation, one that fails §6.8's second part and so does
+/// not count against the node (design v1.4 row 25 (e)): refused with 0x10.
+pub const STRUCK_BY_ITS_OPERATOR: &str = "NodeCert revoked by its own operator";
+
+/// What the §9.1 pruner keeps at one τ (design v1.4 rows 22, 23, 25 (a)
+/// and 27).
 struct KeepPlan {
-    /// Statements a node Revocation that counts (or would, but for a
-    /// missing link) relies on: the Revocation, its signer's NodeCert of
-    /// the node that a quorum vouched for, that NodeCert's counting
-    /// endorsements, and what keeps a renewal's endorsements outside the
-    /// quota.
-    pinned: HashSet<Oid>,
+    /// Every held statement some rule keeps live.
+    live: HashSet<Oid>,
     /// By operator key: the lowest `cseq` of a statement that keeps the run
     /// above it.
     from: HashMap<Kid, u64>,
-    /// By revoked operator key: the lowest `cseq` of its `last_good`s (0
-    /// when a revocation keeps nothing).
+    /// By revoked operator key: the highest `cseq` the run is kept to.
     cap: HashMap<Kid, u64>,
 }
 
 impl KeepPlan {
-    fn keeps(&self, view: &View<'_>, s: &Statement) -> bool {
-        let Some(pos) = s.header.chain else {
-            return false;
-        };
-        let key = s.header.signer;
-        if view.root_key(&key).is_some() || self.pinned.contains(&s.oid()) {
-            return true;
-        }
-        self.from.get(&key).is_some_and(|f| *f < pos.cseq)
-            && pos.cseq <= self.cap.get(&key).copied().unwrap_or(u64::MAX)
+    /// Whether the run rule keeps a statement of `key` at `cseq`, held or
+    /// not (§9.1, the operator-key row).
+    fn keeps_position(&self, key: &Kid, cseq: u64) -> bool {
+        self.from.get(key).is_some_and(|f| *f < cseq)
+            && cseq <= self.cap.get(key).copied().unwrap_or(u64::MAX)
     }
 }
 
-/// The run of a chain held from `last_good` down, in `cseq` order (oldest
-/// first).
-fn chain_run<'a>(view: &View<'a>, last_good: &Oid) -> Vec<&'a Statement> {
+/// The run of `key`'s chain held from `last_good` down, in `cseq` order
+/// (oldest first), following only links signed by that key (design v1.4
+/// row 26 (d)), and stopping below `low`: the walk's statement at or below
+/// that position is the last one taken.
+fn chain_run<'a>(view: &View<'a>, key: &Kid, last_good: &Oid, low: u64) -> Vec<&'a Statement> {
     let mut run = Vec::new();
     let mut seen = HashSet::new();
     let mut cur = view.get(last_good);
     while let Some(c) = cur {
-        if !seen.insert(c.oid()) {
+        let Some(pos) = c.header.chain else { break };
+        if c.header.signer != *key || !seen.insert(c.oid()) {
             break;
         }
         run.push(c);
-        cur = c
-            .header
-            .chain
-            .and_then(|p| p.cprev)
-            .and_then(|o| view.get(&o));
+        if pos.cseq <= low {
+            break;
+        }
+        cur = pos.cprev.and_then(|o| view.get(&o));
     }
     run.reverse();
     run
@@ -1801,8 +2293,20 @@ impl<'a> Judge<'a> {
     }
 
     fn build(view: View<'a>, mesh: MeshId, tau: u64, clock: ClockState, lenient: bool) -> Self {
-        let root = Self::root_view(&view, mesh, tau, clock);
+        let root = Arc::new(Self::root_view(&view, mesh, tau, clock));
         let params = Params::from_charter(&root.current.params);
+        Self::with_root(view, mesh, tau, clock, lenient, root, params)
+    }
+
+    fn with_root(
+        view: View<'a>,
+        mesh: MeshId,
+        tau: u64,
+        clock: ClockState,
+        lenient: bool,
+        root: Arc<RootView>,
+        params: Params,
+    ) -> Self {
         let tol = match clock {
             ClockState::Synced | ClockState::Unsynced => params.cert_skew_tolerance,
             ClockState::Loose { half_width_ms } => {
@@ -1819,13 +2323,13 @@ impl<'a> Judge<'a> {
             suspensions: RefCell::default(),
             tallies: RefCell::default(),
             forks: RefCell::default(),
-            ancestry: RefCell::default(),
             walks: RefCell::default(),
             gapped: OnceCell::new(),
             lenient,
             lenient_twin: OnceCell::new(),
             mesh,
             synced: OnceCell::new(),
+            vouching: RefCell::default(),
         }
     }
 
@@ -1847,11 +2351,44 @@ impl<'a> Judge<'a> {
         })
     }
 
+    /// A synced judge of the same view as of `at_hlc`, the date of an
+    /// operator's node Revocation, for §6.8's test of it (design v1.4 row
+    /// 25 (b)): with the parameters of the Charter in force then (the
+    /// newest of the Charter chain whose `hlc` is no later than the
+    /// Revocation's), and with τ at that date, so the timing rule lets a
+    /// NodeCert, an endorsement, a root endorsement, an OperatorCert, a
+    /// SuspensionVote or a SuspensionLift count only if dated no later than
+    /// `at` + `tol`. Which root keys count, and where their chains end, is
+    /// this judge's: what strikes the vouching is read whatever its date.
+    fn as_of(&self, at_hlc: u64) -> Judge<'a> {
+        let charter = self
+            .root
+            .chain
+            .iter()
+            .rev()
+            .filter_map(|o| self.view.get(o))
+            .find(|c| c.header.hlc <= at_hlc)
+            .or_else(|| self.root.chain.first().and_then(|o| self.view.get(o)));
+        let params = match charter.map(|c| &c.body) {
+            Some(Body::Charter(c)) => Params::from_charter(&c.params),
+            _ => self.params.clone(),
+        };
+        Judge::with_root(
+            self.view,
+            self.mesh,
+            at_hlc >> 16,
+            ClockState::Synced,
+            self.lenient,
+            Arc::clone(&self.root),
+            params,
+        )
+    }
+
     /// A synced twin of this judge over the same view and τ that takes
     /// every undecided statement as counting where a node Revocation relies
     /// on it (the Revocation, its signer's NodeCert, that NodeCert's
-    /// endorsements; §6.8 "Chain links", design v1.4 row 23). `None` when
-    /// no revoked operator key has a gap, so nothing is undecided and the
+    /// endorsements; §6.8 "Chain links", design v1.4 rows 23 and 26).
+    /// `None` when no revoked operator key has undecided statements, so the
     /// twin would judge as this one does. Votes stay judged strictly: an
     /// undecided vote never suspends an endorser and so never lifts a hold.
     fn lenient(&self) -> Option<&Judge<'a>> {
@@ -1872,8 +2409,15 @@ impl<'a> Judge<'a> {
         }))
     }
 
-    /// Revoked operator keys whose walk down from some `last_good` breaks.
+    /// Revoked operator keys with undecided statements (design v1.4 rows
+    /// 23 and 26): a deciding Revocation whose walk down from its
+    /// `last_good` breaks, or the key's own Revocations that disagree. Read
+    /// on the synced twin, whatever this judge's clock state, like the
+    /// twin that uses it.
     fn gapped(&self) -> &HashSet<Kid> {
+        if self.clock != ClockState::Synced {
+            return self.as_synced().gapped();
+        }
         self.gapped.get_or_init(|| {
             let mut keys: HashSet<Kid> = HashSet::new();
             for r in self.view.all_revocations() {
@@ -1883,11 +2427,17 @@ impl<'a> Judge<'a> {
                 if rv.subject_kind != revoke::OPERATOR || keys.contains(&rv.subject) {
                     continue;
                 }
-                let broken = self.operator_revocations(&rv.subject).iter().any(|o| {
-                    matches!(&o.body, Body::Revocation(x)
-                        if x.last_good.is_some_and(|lg| self.walk_end(&lg) != WalkEnd::Complete))
-                });
-                if broken {
+                let (revs, by_root) = self.deciding(&rv.subject);
+                let walks: Vec<Arc<Walk>> = revs
+                    .iter()
+                    .filter_map(|o| match &o.body {
+                        Body::Revocation(x) => x.last_good.map(|lg| self.walk(&rv.subject, &lg)),
+                        _ => None,
+                    })
+                    .collect();
+                let broken = walks.iter().any(|w| w.end != WalkEnd::Complete);
+                let dispute = !by_root && walks.windows(2).any(|p| p[0].run != p[1].run);
+                if broken || dispute {
                     keys.insert(rv.subject);
                 }
             }
@@ -1895,13 +2445,15 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// [`walk_end`], kept for the life of the judge.
-    fn walk_end(&self, from: &Oid) -> WalkEnd {
-        if let Some(w) = self.walks.borrow().get(from) {
-            return *w;
+    /// [`walk`], kept for the life of the judge.
+    fn walk(&self, key: &Kid, from: &Oid) -> Arc<Walk> {
+        if let Some(w) = self.walks.borrow().get(&(*key, *from)) {
+            return Arc::clone(w);
         }
-        let w = walk_end(&self.view, from);
-        self.walks.borrow_mut().insert(*from, w);
+        let w = Arc::new(walk(&self.view, key, from));
+        self.walks
+            .borrow_mut()
+            .insert((*key, *from), Arc::clone(&w));
         w
     }
 
@@ -2059,16 +2611,6 @@ impl<'a> Judge<'a> {
         f
     }
 
-    /// [`ancestors`], kept for the life of the judge.
-    fn ancestors(&self, from: &Oid) -> Arc<HashSet<Oid>> {
-        if let Some(a) = self.ancestry.borrow().get(from) {
-            return Arc::clone(a);
-        }
-        let a = Arc::new(ancestors(&self.view, from));
-        self.ancestry.borrow_mut().insert(*from, Arc::clone(&a));
-        a
-    }
-
     /// Valid revocations of an operator key: signed by itself or by a
     /// counting root statement.
     fn operator_revocations(&self, op: &Kid) -> Vec<&'a Statement> {
@@ -2085,6 +2627,23 @@ impl<'a> Judge<'a> {
             .collect()
     }
 
+    /// The Revocations of operator key `op` that decide which of its
+    /// statements count (§6.8 "A revoked operator key's own word"; design
+    /// v1.4 row 26 (a, b)): the root's alone when one counts, else the
+    /// key's own. With whether the root's decide. Empty when the key is
+    /// not revoked.
+    fn deciding(&self, op: &Kid) -> (Vec<&'a Statement>, bool) {
+        let (root, own): (Vec<&'a Statement>, Vec<&'a Statement>) = self
+            .operator_revocations(op)
+            .into_iter()
+            .partition(|s| s.header.signer != *op);
+        if root.is_empty() {
+            (own, false)
+        } else {
+            (root, true)
+        }
+    }
+
     /// Whether an operator-signed chain statement still counts: forks stop
     /// a chain at the fork, and a revocation keeps only the chain up to its
     /// `last_good` (§6.8).
@@ -2092,46 +2651,57 @@ impl<'a> Judge<'a> {
         self.op_chain(s) == ChainVerdict::Counts
     }
 
-    /// Where an operator-signed chain statement stands (design v1.4 row
-    /// 23). For a revoked key, a statement on the walk down from every
-    /// `last_good` counts; one that some walk proves off its run is
-    /// excluded; one at or below a link a walk lacks (or under a
-    /// `last_good` not held) is undecided, since the missing link may be
-    /// the only thing between it and `last_good`.
+    /// Where an operator-signed chain statement stands (§6.8, design v1.4
+    /// rows 23 and 26). For a revoked key, each deciding Revocation's walk
+    /// down from its `last_good` puts the statement on its run, off it, or
+    /// at or below where the walk broke (not known). When the root's
+    /// Revocations decide, each of them limits the key: one that proves the
+    /// statement off excludes it, else one that does not know leaves it
+    /// undecided. When the key's own decide, they count only where they
+    /// agree: on every run it counts, off every run it is excluded, and
+    /// otherwise (a dispute, or a walk that does not know) it is undecided.
+    /// `effective` plays no part (row 26 (c)).
     fn op_chain(&self, s: &Statement) -> ChainVerdict {
         let op = s.header.signer;
         let Some(pos) = s.header.chain else {
             return ChainVerdict::Excluded;
         };
-        let revs = self.operator_revocations(&op);
-        if !revs.is_empty() {
-            let mut verdict = ChainVerdict::Counts;
-            for r in revs {
-                let Body::Revocation(rv) = &r.body else {
-                    return ChainVerdict::Excluded;
-                };
-                let Some(lg) = rv.last_good else {
-                    return ChainVerdict::Excluded;
-                };
-                if self.ancestors(&lg).contains(&s.oid()) {
-                    continue;
-                }
-                // At `m` itself too: parsing does not bind a `cprev` to the
-                // position below, so a held statement at the missing
-                // link's place is not proven off the run. Undecided only
-                // holds back; it never adds trust.
-                match self.walk_end(&lg) {
-                    WalkEnd::Missing(m, _) if pos.cseq <= m => verdict = ChainVerdict::Undecided,
-                    WalkEnd::NoHead(_) => verdict = ChainVerdict::Undecided,
-                    _ => return ChainVerdict::Excluded,
-                }
-            }
-            return verdict;
+        let (revs, by_root) = self.deciding(&op);
+        if revs.is_empty() {
+            return if self.chain_fork_at(&op).is_none_or(|f| pos.cseq < f) {
+                ChainVerdict::Counts
+            } else {
+                ChainVerdict::Excluded
+            };
         }
-        if self.chain_fork_at(&op).is_none_or(|f| pos.cseq < f) {
+        let mut places = Vec::with_capacity(revs.len());
+        for r in revs {
+            // Parsing refuses an operator Revocation without `last_good`
+            // (row 16); one would keep nothing.
+            let p = match &r.body {
+                Body::Revocation(rv) => match rv.last_good {
+                    Some(lg) => place(&self.walk(&op, &lg), s, pos.cseq),
+                    None => Place::Off,
+                },
+                _ => Place::Off,
+            };
+            places.push(p);
+        }
+        let all = |p: Place| places.iter().all(|x| *x == p);
+        if by_root {
+            if places.contains(&Place::Off) {
+                ChainVerdict::Excluded
+            } else if places.contains(&Place::Unknown) {
+                ChainVerdict::Undecided
+            } else {
+                ChainVerdict::Counts
+            }
+        } else if all(Place::On) {
             ChainVerdict::Counts
-        } else {
+        } else if all(Place::Off) {
             ChainVerdict::Excluded
+        } else {
+            ChainVerdict::Undecided
         }
     }
 
@@ -2146,27 +2716,17 @@ impl<'a> Judge<'a> {
         }
     }
 
-    fn earliest_revocation(&self, op: &Kid) -> Option<u64> {
-        self.operator_revocations(op)
-            .iter()
-            .filter_map(|s| match &s.body {
-                Body::Revocation(r) => Some(r.effective),
-                _ => None,
-            })
-            .min()
-    }
-
     /// An OperatorCert making `op` certified at `x` with `right`, ignoring
-    /// suspensions (§6.6 rule 2).
+    /// suspensions (§6.6 rule 2). A Revocation of `op` plays no part here:
+    /// the statements `op` signed stand or fall by their place in its chain
+    /// alone, `effective` aside (design v1.4 row 26 (c)); for anything new
+    /// at τ, see [`Self::operator_certified`].
     fn certification(
         &self,
         op: &Kid,
         x: u64,
         right: u64,
     ) -> Option<(&'a Statement, &'a OperatorCert)> {
-        if self.earliest_revocation(op).is_some_and(|e| e <= x) {
-            return None;
-        }
         self.view
             .op_certs(op)
             .into_iter()
@@ -2272,6 +2832,11 @@ impl<'a> Judge<'a> {
         false
     }
 
+    /// Whether a vote is within its signer's `suspend_quota` (§6.8): fewer
+    /// than that many of its earlier votes (lower `cseq`) fall within 30
+    /// days before it. An excluded vote is never listed, and an undecided
+    /// one is taken the way that cannot add trust: not listed in the allied
+    /// rule, listed on the lenient twin (design v1.4 row 27 (e)).
     fn within_vote_quota(&self, vote: &Statement) -> bool {
         let Some(pos) = vote.header.chain else {
             return false;
@@ -2284,6 +2849,11 @@ impl<'a> Judge<'a> {
             .filter(|s| matches!(s.body, Body::SuspensionVote(_)))
             .filter(|s| s.header.chain.is_some_and(|p| p.cseq < pos.cseq))
             .filter(|s| s.header.hlc_ms().saturating_add(SUSPEND_QUOTA_WINDOW) > h)
+            .filter(|s| match self.op_chain(s) {
+                ChainVerdict::Counts => true,
+                ChainVerdict::Undecided => self.lenient,
+                ChainVerdict::Excluded => false,
+            })
             .count() as u64;
         earlier < self.params.suspend_quota
     }
@@ -2327,10 +2897,20 @@ impl<'a> Judge<'a> {
             while i < chain.len() && chain[i].0 == cseq {
                 let (_, e, en) = chain[i];
                 i += 1;
-                let listed = match en.kind {
-                    endorse_kind::ADMIT => true,
-                    endorse_kind::RENEW => !self.renewal_vouched(op, en, cseq, &out),
-                    _ => false,
+                // Design v1.4 row 27 (e): an excluded endorsement is never
+                // listed. An undecided one is taken the way that cannot
+                // add trust: listed in the allied rule, where it counts for
+                // nothing; not listed on the lenient twin, where it counts.
+                let node_kind = matches!(en.kind, endorse_kind::ADMIT | endorse_kind::RENEW);
+                let listed = match self.op_chain(e) {
+                    ChainVerdict::Excluded => false,
+                    ChainVerdict::Undecided if self.lenient => false,
+                    ChainVerdict::Undecided => node_kind,
+                    ChainVerdict::Counts => match en.kind {
+                        endorse_kind::ADMIT => true,
+                        endorse_kind::RENEW => !self.renewal_vouched(op, en, cseq, &out),
+                        _ => false,
+                    },
                 };
                 let h = e.header.hlc_ms();
                 // Earlier listed ones with hlc + window > h.
@@ -2452,43 +3032,60 @@ impl<'a> Judge<'a> {
     }
 
     /// Whether an operator that a quorum vouched runs the node revoked it
-    /// (§6.8; design v1.4 rows 17 and 22, from building finding K of the
-    /// second look at pull request #8). Its counting revocation of the node
-    /// counts against every NodeCert of the node, not only those it signed,
-    /// when it signed a held NodeCert of the node that counts in its chain,
-    /// is within `node_cert_max_life`, is within its validity at the
-    /// revocation's own `hlc` (± `tol`, whatever the clock state), and has a
-    /// counting root endorsement or `admission_quorum` counting
-    /// endorsements, the one that completes them (rule 5) dated no later
-    /// than the revocation's `hlc` + `tol`.
+    /// (§6.8; design v1.4 rows 17, 22, 25 (b) and 27 (d)). Its counting
+    /// revocation of the node counts against every NodeCert of the node,
+    /// not only those it signed, when it signed a held NodeCert of the node
+    /// earlier in its own chain that a quorum vouched for at the
+    /// revocation's date ([`Self::vouches`]).
     ///
     /// A NodeCert nobody endorsed gives no such power, so a kept join
-    /// request lets nobody remove the node alone. The test is made at the
-    /// revocation's date, not at τ, so a revocation that counts keeps
+    /// request lets nobody remove the node alone. The test is made as of
+    /// the revocation's date, not at τ, so a revocation that counts keeps
     /// counting after the NodeCert expires; it stops only if the vouching
     /// itself is struck (an endorser's or the signer's key revoked with a
     /// `last_good` that excludes it, or a fork below it). Rule 3 never reads
     /// a node's revocation status, so this cannot loop through rule L.
     fn revoked_by_a_vouching_operator(&self, node: &NodeId, certs: &[&'a Statement]) -> bool {
-        // Judged as a synced node judges it, whatever this node's clock
-        // state: the endorsers' certification at their endorsements' dates
-        // then checks its time bounds (rule 2), and `tol` is the Charter's.
-        let strict = self.as_synced();
-        self.operator_node_revocations(node).any(|r| {
-            let at = r.header.hlc_ms();
-            certs
-                .iter()
-                .any(|c| c.header.signer == r.header.signer && strict.vouched_at(node, c, at))
-        })
+        self.operator_node_revocations(node)
+            .any(|r| certs.iter().any(|c| self.vouches(node, c, r)))
+    }
+
+    /// Whether NodeCert `c` of `node` gives the operator's node Revocation
+    /// `r` rule K's power (§6.8): `c` is signed by `r`'s signer earlier in
+    /// its chain (lower `cseq`; design v1.4 row 27 (d)), so a statement a
+    /// thief places below a NodeCert, as below the pruned start of a run,
+    /// has none; and a quorum vouched for `c` at `r`'s date, judged wholly
+    /// as of that date ([`Self::as_of`], row 25 (b)). Kept for the life of
+    /// the judge.
+    fn vouches(&self, node: &NodeId, c: &'a Statement, r: &'a Statement) -> bool {
+        if c.header.signer != r.header.signer {
+            return false;
+        }
+        let earlier = match (c.header.chain, r.header.chain) {
+            (Some(cp), Some(rp)) => cp.cseq < rp.cseq,
+            _ => false,
+        };
+        if !earlier {
+            return false;
+        }
+        let key = (c.oid(), r.oid());
+        if let Some(v) = self.vouching.borrow().get(&key) {
+            return *v;
+        }
+        let v = self
+            .as_of(r.header.hlc)
+            .vouched_at(node, c, r.header.hlc_ms());
+        self.vouching.borrow_mut().insert(key, v);
+        v
     }
 
     /// Whether NodeCert `c` of `node` was one a quorum vouched for at `at`
-    /// (ms), for §6.8's test of an operator's node revocation, on a synced
-    /// judge ([`Self::as_synced`]): it counts in
-    /// its signer's chain, its lifetime is within `node_cert_max_life`, it
-    /// is within its validity at `at` whatever the clock state, and its
-    /// root endorsement or the endorsement that completed its quorum is
-    /// dated no later than `at` + `tol`.
+    /// (ms), for §6.8's test of an operator's node revocation, on a judge
+    /// made as of that date ([`Self::as_of`]): it counts in its signer's
+    /// chain, its lifetime is within `node_cert_max_life`, it is dated and
+    /// within its validity at `at` whatever the clock state, and its root
+    /// endorsement or the endorsement that completed its quorum is dated no
+    /// later than `at` + `tol`.
     fn vouched_at(&self, node: &NodeId, c: &'a Statement, at: u64) -> bool {
         let Body::NodeCert(n) = &c.body else {
             return false;
@@ -2520,6 +3117,25 @@ impl<'a> Judge<'a> {
         completed <= at.saturating_add(self.tol)
     }
 
+    /// The endorsements §6.8's test relies on for NodeCert `c` and the
+    /// operator's node Revocation `r` when `c` gives it rule K's power: the
+    /// counting endorsements as of `r`'s date (design v1.4 rows 22 and 27
+    /// (a)). Empty otherwise.
+    fn vouchers_for(&self, node: &NodeId, c: &'a Statement, r: &'a Statement) -> Vec<Oid> {
+        if !self.vouches(node, c, r) {
+            return Vec::new();
+        }
+        self.as_of(r.header.hlc)
+            .endorsed(node, c)
+            .map(|(root_e, v, _)| {
+                root_e
+                    .into_iter()
+                    .chain(v.iter().map(|x| x.endorsement))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The allied rule for one node at τ (§6.6 rule 4).
     pub fn node(&self, node: &NodeId) -> NodeStatus {
         if self.node_revoked(node) {
@@ -2548,11 +3164,12 @@ impl<'a> Judge<'a> {
             // A NodeCert held back by a gap says so rather than the
             // generic reason (both refuse with 0x10).
             let rank = |x: &NodeStatus| match x {
-                NodeStatus::Allied(_) => 5,
-                NodeStatus::Revoked => 4,
-                NodeStatus::Suspended => 3,
-                NodeStatus::Expired => 2,
-                NodeStatus::NotAllied(HELD_BACK) => 1,
+                NodeStatus::Allied(_) => 6,
+                NodeStatus::Revoked => 5,
+                NodeStatus::Suspended => 4,
+                NodeStatus::Expired => 3,
+                NodeStatus::NotAllied(HELD_BACK) => 2,
+                NodeStatus::NotAllied(STRUCK_BY_ITS_OPERATOR) => 1,
                 NodeStatus::NotAllied(_) => 0,
             };
             if rank(&st) > rank(&best) {
@@ -2673,8 +3290,13 @@ impl<'a> Judge<'a> {
             return NodeStatus::NotAllied("NodeCert lifetime over node_cert_max_life");
         }
         let operator = s.header.signer;
+        // Its own signer's node Revocation that fails §6.8's second part
+        // (else [`Self::node`] found the node Revoked) strikes the NodeCerts
+        // that signer signed, which harms no one else: such a NodeCert is
+        // simply not allied, 0x10, since that Revocation does not count
+        // against the node (design v1.4 row 25 (e)).
         if self.revoked_by_operator(node, s) {
-            return NodeStatus::Revoked;
+            return NodeStatus::NotAllied(STRUCK_BY_ITS_OPERATOR);
         }
         // Row 23: the same for a revocation by this NodeCert's own signer.
         if let Some(l) = self.lenient()
@@ -2735,9 +3357,11 @@ impl<'a> Judge<'a> {
             .collect()
     }
 
-    /// Whether `op` is a certified operator with `right` at τ.
+    /// Whether `op` is a certified operator with `right` at τ, for anything
+    /// it signs now: only while no counting Revocation of its key exists
+    /// (§6.6 rule 2, design v1.4 row 26 (c)).
     pub fn operator_certified(&self, op: &Kid, right: u64) -> bool {
-        self.certified(op, self.tau, right).is_some()
+        self.operator_revocations(op).is_empty() && self.certified(op, self.tau, right).is_some()
     }
 
     /// The NodeCert of an allied node, if allied.
@@ -2748,6 +3372,63 @@ impl<'a> Judge<'a> {
                 _ => None,
             },
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mint::{self, Chain};
+    use crate::object::SuspensionVote;
+    use crate::rng::SeededRng;
+    use crate::sig::{Signer, SigningKey};
+
+    /// Finding M3 of the review of pull request #13: a waiting vote waits
+    /// for its signer's OperatorCert only, so a NodeCert that the same key
+    /// signs never retries it; an operator's own revocation still waits for
+    /// either.
+    #[test]
+    fn a_waiting_vote_waits_for_an_operator_cert_only() {
+        let mut rng = SeededRng::new(3);
+        let op = SigningKey::generate(&mut rng);
+        let node = SigningKey::generate(&mut rng);
+        let mesh = MeshId::default();
+        let parse = |o: SignedObject| Statement::parse(o, Some(&mesh)).unwrap();
+        let vote = mint::suspension_vote(
+            &op,
+            &mut Chain::new(),
+            mesh,
+            SuspensionVote {
+                subject: node.kid(),
+                subject_kind: revoke::OPERATOR,
+                reason: 2,
+                evidence: vec![],
+                note: String::new(),
+            },
+            mint::hlc(1_000),
+        )
+        .unwrap();
+        assert_eq!(WaitKey::of(&parse(vote)), WaitKey::Voter(op.kid()));
+        let req = mint::join_request(&node, &mesh, &op.kid(), "n", &mut rng);
+        let cert = mint::node_cert(
+            &op,
+            &mut Chain::new(),
+            mesh,
+            &req,
+            "op",
+            3,
+            (0, 1_000),
+            None,
+            mint::hlc(1_000),
+        )
+        .unwrap();
+        match Resolves::of(&parse(cert)) {
+            Resolves::Some { keys, .. } => {
+                assert!(keys.contains(&WaitKey::Operator(op.kid())));
+                assert!(!keys.contains(&WaitKey::Voter(op.kid())));
+            }
+            Resolves::All => panic!("a NodeCert resolves only what names it"),
         }
     }
 }
