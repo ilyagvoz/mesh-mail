@@ -499,6 +499,9 @@ impl Transport {
     /// attempt as before. While no authentication runs, the caller keeps
     /// attempts apart by [`Redial::min_wait`].
     ///
+    /// While [`Redial::hold`] says so, as when the caller already holds a
+    /// session with the peer, the dial starts no fresh attempt.
+    ///
     /// The peer counts each attempt a dial gives up against a bound of
     /// its own (see [`EndpointSettings::given_up_per_minute`]), so dials
     /// to one address start at most half that many fresh attempts a
@@ -531,7 +534,7 @@ impl Transport {
         dial.first = Some(attempt()?);
         let started = Instant::now();
         // How long a handshake takes on this link, as far as known.
-        let mut handshake = redial.and_then(|r| r.handshake);
+        let mut handshake = redial.as_ref().and_then(|r| r.handshake);
         // Datagrams the authenticating attempt had had from the peer when
         // last looked at.
         let mut authing_heard = 0u64;
@@ -553,12 +556,12 @@ impl Transport {
                 }),
             }
         };
-        let mut timers = redial.map(|r| Timers {
+        let mut timers = redial.as_ref().map(|r| Timers {
             restart: Box::pin(tokio::time::sleep(r.max_wait)),
             give_up: Box::pin(tokio::time::sleep(r.give_up)),
         });
         loop {
-            if let (Some(r), Some(t)) = (redial, &mut timers) {
+            if let (Some(r), Some(t)) = (&redial, &mut timers) {
                 let wait = match (handshake, progress) {
                     // Nothing to time attempts by, or an authentication
                     // that QUIC will see through.
@@ -586,7 +589,7 @@ impl Transport {
                 Event::GiveUp => {
                     tracing::debug!(%addr, authing = dial.authing.is_some(), "dial: giving up");
                     let silent_for = progress.unwrap_or(started).elapsed();
-                    if redial.is_some_and(|r| silent_for >= r.give_up) || dial.is_empty() {
+                    if redial.as_ref().is_some_and(|r| silent_for >= r.give_up) || dial.is_empty() {
                         // Dropping `dial` closes what is in flight.
                         return Err(DialError::GaveUp);
                     }
@@ -602,6 +605,15 @@ impl Transport {
                 {
                     tracing::debug!(%addr, "dial: authentication still hears the peer");
                     authing_heard = heard;
+                    last = Instant::now();
+                }
+                Event::Restart
+                    if redial
+                        .as_ref()
+                        .and_then(|r| r.hold.as_ref())
+                        .is_some_and(Hold::held) =>
+                {
+                    tracing::debug!(%addr, "dial: held, no fresh attempt");
                     last = Instant::now();
                 }
                 Event::Restart => {
@@ -773,7 +785,7 @@ impl Transport {
 }
 
 /// How [`Transport::dial_with`] starts fresh attempts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Redial {
     /// How long a QUIC handshake is expected to take on this link, if
     /// known: the last one measured, by either end (see
@@ -789,7 +801,42 @@ pub struct Redial {
     /// The dial gives up once the peer has not answered for this long, or
     /// has taken three times this in all.
     pub give_up: Duration,
+    /// While this says so, the dial starts no fresh attempt and lets those
+    /// in flight go on: for instance while its owner already holds a
+    /// session with the peer, the peer's own dial having come through
+    /// first. Two crossed sessions are for the owner to settle, and on a
+    /// slow link every spare attempt delays that.
+    pub hold: Option<Hold>,
 }
+
+/// Whether a dial's fresh attempts are held (see [`Redial::hold`]): asked
+/// each time one is due.
+#[derive(Clone)]
+pub struct Hold(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Hold {
+    pub fn new(held: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(held))
+    }
+
+    pub fn held(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hold")
+    }
+}
+
+impl PartialEq for Hold {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Hold {}
 
 impl Redial {
     /// While the peer has answered nothing, the wait before the next
@@ -1531,6 +1578,7 @@ mod tests {
             min_wait: Duration::from_millis(500),
             max_wait: Duration::from_secs(10),
             give_up: Duration::from_secs(60),
+            hold: None,
         };
         let h = Duration::from_secs(2);
         let waits: Vec<u64> = (0..6).map(|n| r.interval(h, n).as_secs()).collect();
@@ -1568,6 +1616,7 @@ mod tests {
             min_wait: Duration::from_millis(100),
             max_wait: Duration::from_secs(1),
             give_up: Duration::from_secs(20),
+            hold: None,
         };
         let start = Instant::now();
         let dial = tokio::spawn(async move {
@@ -1688,6 +1737,7 @@ mod tests {
             min_wait: ms(100),
             max_wait: ms(100),
             give_up: Duration::from_secs(20),
+            hold: None,
         };
         let s = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1832,6 +1882,7 @@ mod tests {
             min_wait: ms(10),
             max_wait: ms(10),
             give_up: Duration::from_secs(20),
+            hold: None,
         };
         let dial = tokio::spawn(async move {
             dialler
@@ -1842,6 +1893,60 @@ mod tests {
         dial.abort();
         // The first attempt and four fresh ones.
         assert_eq!(lock(&attempts).len(), 5);
+    }
+
+    /// Tester's second look at #35: while the owner holds a session with
+    /// the peer (the peer's own dial came through first), the dial starts
+    /// no fresh attempt, and starts them again once that is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_dial_starts_no_fresh_attempt() {
+        use crate::SharedSecretTrust;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        // Where the attempts go unanswered: it counts them by their
+        // source connection IDs.
+        let hole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = hole.local_addr().unwrap();
+        let attempts = Attempts::default();
+        tokio::spawn({
+            let attempts = attempts.clone();
+            async move {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, _)) = hole.recv_from(&mut buf).await {
+                    note_attempt(&buf[..n], &attempts);
+                }
+            }
+        });
+        let dialler = Transport::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            EndpointSettings::new(b"mm1".to_vec()),
+            Arc::new(SharedSecretTrust::new(a, [1; 32], [2; 32])),
+            1,
+        )
+        .unwrap();
+        let held = Arc::new(AtomicBool::new(true));
+        // Fresh attempts due every 100 ms, unless held.
+        let redial = Redial {
+            handshake: Some(ms(200)),
+            min_wait: ms(100),
+            max_wait: ms(100),
+            give_up: Duration::from_secs(20),
+            hold: Some(Hold::new({
+                let held = held.clone();
+                move || held.load(Ordering::SeqCst)
+            })),
+        };
+        let dial = tokio::spawn(async move {
+            dialler
+                .dial_with(addr, b, LinkClass::Lan.settings(), Some(redial))
+                .await
+        });
+        tokio::time::sleep(ms(550)).await;
+        assert_eq!(lock(&attempts).len(), 1, "only the first attempt");
+        held.store(false, Ordering::SeqCst);
+        tokio::time::sleep(ms(350)).await;
+        dial.abort();
+        assert!(lock(&attempts).len() >= 3, "fresh attempts once released");
     }
 
     /// A relay to `peer` that for the first `stall` holds up the dialler's
@@ -1934,6 +2039,7 @@ mod tests {
             min_wait: ms(100),
             max_wait: ms(100),
             give_up: Duration::from_secs(20),
+            hold: None,
         };
         let dial = tokio::spawn(async move {
             dialler
@@ -2144,6 +2250,7 @@ mod tests {
             min_wait: ms(50),
             max_wait: Duration::from_secs(1),
             give_up: Duration::from_secs(20),
+            hold: None,
         };
         let s = tokio::time::timeout(
             Duration::from_secs(10),

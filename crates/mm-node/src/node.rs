@@ -27,8 +27,8 @@ use mm_net::rng::Rng;
 use mm_net::rpc::{close, op, prio, status};
 use mm_net::session::{AdmitError, CallError, TransportError};
 use mm_net::{
-    Authenticator, EndpointSettings, IncomingRequest, LinkClass, LinkSettings, NodeId, PeerId,
-    Redial, Request, Response, Session, Transport,
+    Authenticator, EndpointSettings, Hold, IncomingRequest, LinkClass, LinkSettings, NodeId,
+    PeerId, Redial, Request, Response, Session, Transport,
 };
 use tokio::sync::Notify;
 
@@ -326,8 +326,13 @@ impl Peer {
     /// difference is about the airtime of the two datagrams; elsewhere it
     /// is about nothing. The round trip only falls as a session settles,
     /// so the largest value a session gives is kept, until a newer
-    /// session's replaces it.
-    fn learn_airtime(&mut self, id: u64, handshake: Duration, rtt: Duration) {
+    /// session's replaces it. A handshake that `lost` packets also took
+    /// the wait for their resending: it tells nothing of the link's
+    /// bandwidth, and teaches nothing.
+    fn learn_airtime(&mut self, id: u64, handshake: Duration, rtt: Duration, lost: bool) {
+        if lost {
+            return;
+        }
         let est = handshake.saturating_sub(rtt);
         self.airtime = Some(match self.airtime {
             Some((old, a)) if old == id => (id, a.max(est)),
@@ -658,7 +663,12 @@ impl Inner {
     /// an eighth of what the last session showed one attempt to take (see
     /// [`Peer::learn_airtime`]); and no fresh attempt joins an
     /// authentication that still hears from the peer.
-    fn dial_plan(&self, peer: NodeId) -> (LinkSettings, Redial) {
+    ///
+    /// Nor does a fresh attempt start while a session with the peer is up
+    /// or waits for a decision, as when the peer's own dial came through
+    /// first: the two crossed sessions are settled by the tie-break, and
+    /// on a slow link a spare attempt delays that until both time out.
+    fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
         let (rate, handshake, learned) =
             lock(&self.peers)
@@ -683,6 +693,14 @@ impl Inner {
                 .max(attempt_airtime(rate).max(learned) * 8),
             max_wait: self.params.redial_max_wait,
             give_up: self.dial_limit(&link),
+            hold: Some(Hold::new({
+                let inner = Arc::downgrade(self);
+                move || {
+                    inner
+                        .upgrade()
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                }
+            })),
         };
         (link, redial)
     }
@@ -694,15 +712,10 @@ impl Inner {
             + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
     }
 
-    /// See [`Peer::learn_airtime`]. A handshake that lost packets took
-    /// the wait for their resending too: it tells nothing of the link's
-    /// bandwidth.
+    /// See [`Peer::learn_airtime`].
     fn learn_airtime(&self, s: &Session) {
-        if s.handshake_lost() {
-            return;
-        }
         if let Some(p) = lock(&self.peers).get_mut(&s.peer()) {
-            p.learn_airtime(s.id(), s.handshake_time(), s.rtt());
+            p.learn_airtime(s.id(), s.handshake_time(), s.rtt(), s.handshake_lost());
         }
     }
 
@@ -2366,6 +2379,37 @@ mod tests {
         assert!(matches!(r, Err(NodeError::IdMismatch)), "{r:?}");
     }
 
+    /// Tester's second look at #35: two crossed dials on a slow lossy
+    /// link, where this node's dial kept starting fresh attempts after
+    /// the peer's dial had come through, until both sessions closed. A
+    /// dial holds its fresh attempts while a session with the peer is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_fresh_attempts_while_a_session_with_the_peer_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+        assert!(!hold.held());
+        // `a` dialled; this is `b`'s end of it.
+        let (_dialled, accepted) = session_pair().await;
+        inner.register_session(accepted.clone());
+        assert!(hold.held());
+        accepted.close(close::NORMAL, b"");
+        assert!(!hold.held());
+        node.shutdown();
+    }
+
     /// A session the peer dialled measures the handshake too, and the
     /// next dial expects it: on a slow link the first session is often
     /// the peer's, and without it every dial would start blind.
@@ -2446,7 +2490,7 @@ mod tests {
             let p = peers.get_mut(&b).unwrap();
             p.link_rate_kbps = None;
             for rtt in [2500, 700, 900] {
-                p.learn_airtime(7, ms(2600), ms(rtt));
+                p.learn_airtime(7, ms(2600), ms(rtt), false);
             }
         }
         let (_, r) = inner.dial_plan(b);
@@ -2461,9 +2505,17 @@ mod tests {
             let mut peers = lock(&inner.peers);
             let p = peers.get_mut(&b).unwrap();
             p.link_rate_kbps = None;
-            p.learn_airtime(8, ms(300), ms(280));
-            p.learn_airtime(7, ms(2600), ms(700));
+            p.learn_airtime(8, ms(300), ms(280), false);
+            p.learn_airtime(7, ms(2600), ms(700), false);
         }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        // A handshake that lost packets teaches nothing: its time holds
+        // the wait for their resending.
+        lock(&inner.peers)
+            .get_mut(&b)
+            .unwrap()
+            .learn_airtime(9, ms(5000), ms(300), true);
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, params.redial_min_wait);
         node.shutdown();
