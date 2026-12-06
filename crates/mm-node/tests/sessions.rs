@@ -510,7 +510,7 @@ async fn a_restart_of_either_end_is_replaced_without_waiting() {
 /// A link that goes down long enough to kill the session strands the
 /// redials begun while it is down: their first packets are lost, and QUIC
 /// sends them again only after its probe timeout, three round trips (9 s
-/// on this link), then doubling. Fresh attempts, every half handshake
+/// on this link), then doubling. Fresh attempts, from half a handshake on
 /// while the peer answers nothing, bring the link back within about one
 /// and a half handshakes and a sign-in once it returns. The link comes
 /// back a second after the first redial's packets were lost.

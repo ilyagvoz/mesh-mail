@@ -325,12 +325,14 @@ impl Peer {
     /// packets. On a link whose bandwidth is the bottleneck the
     /// difference is about the airtime of the two datagrams; elsewhere it
     /// is about nothing. The round trip only falls as a session settles,
-    /// so the largest value a session gives is kept, until another
+    /// so the largest value a session gives is kept, until a newer
     /// session's replaces it.
     fn learn_airtime(&mut self, id: u64, handshake: Duration, rtt: Duration) {
         let est = handshake.saturating_sub(rtt);
         self.airtime = Some(match self.airtime {
             Some((old, a)) if old == id => (id, a.max(est)),
+            // An older session, closing after a newer one came up.
+            Some((old, a)) if old > id => (old, a),
             _ => (id, est),
         });
     }
@@ -692,8 +694,13 @@ impl Inner {
             + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
     }
 
-    /// See [`Peer::learn_airtime`].
+    /// See [`Peer::learn_airtime`]. A handshake that lost packets took
+    /// the wait for their resending too: it tells nothing of the link's
+    /// bandwidth.
     fn learn_airtime(&self, s: &Session) {
+        if s.handshake_lost() {
+            return;
+        }
         if let Some(p) = lock(&self.peers).get_mut(&s.peer()) {
             p.learn_airtime(s.id(), s.handshake_time(), s.rtt());
         }
@@ -2359,6 +2366,36 @@ mod tests {
         assert!(matches!(r, Err(NodeError::IdMismatch)), "{r:?}");
     }
 
+    /// A session the peer dialled measures the handshake too, and the
+    /// next dial expects it: on a slow link the first session is often
+    /// the peer's, and without it every dial would start blind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_the_peer_dialled_gives_the_next_dial_its_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        assert_eq!(inner.dial_plan(a).1.handshake, None);
+        // `a` dialled; this is `b`'s end of it.
+        let (_dialled, accepted) = session_pair().await;
+        assert!(!accepted.initiated_by_us());
+        inner.register_session(accepted.clone());
+        let stored = lock(&inner.peers).get(&a).and_then(|p| p.handshake);
+        assert_eq!(stored, Some(accepted.handshake_time()));
+        assert!(inner.dial_plan(a).1.handshake.is_some());
+        node.shutdown();
+    }
+
     /// Fresh attempts (see [`Inner::dial_plan`]) need a measured
     /// handshake, not a remembered round trip, and keep to an eighth of a
     /// link whose rate is known, or else of what the last session showed
@@ -2418,12 +2455,14 @@ mod tests {
         lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, ms(8 * 2133));
-        // The next session's measure replaces it, smaller or not.
+        // The next session's measure replaces it, smaller or not; the
+        // older one, closing after it, does not come back.
         {
             let mut peers = lock(&inner.peers);
             let p = peers.get_mut(&b).unwrap();
             p.link_rate_kbps = None;
             p.learn_airtime(8, ms(300), ms(280));
+            p.learn_airtime(7, ms(2600), ms(700));
         }
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, params.redial_min_wait);
