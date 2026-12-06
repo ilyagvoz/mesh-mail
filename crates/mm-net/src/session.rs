@@ -66,7 +66,11 @@ pub struct EndpointSettings {
     /// many a minute from one source address...
     pub given_up_per_minute: usize,
     /// ...or more than this many from one host block it for
-    /// `refusal_block` too.
+    /// `refusal_block` too. The two are counted apart, so a source may
+    /// have both its refusals and its given-up attempts in one minute
+    /// before it is blocked. A dial keeps its own fresh attempts to half
+    /// of [`Self::given_up_per_minute`] (see [`Transport::dial_with`]),
+    /// so an honest dialler with these settings never reaches it.
     pub given_up_per_minute_per_host: usize,
 }
 
@@ -354,6 +358,9 @@ pub struct Transport {
     settings: EndpointSettings,
     client_crypto: Arc<QuicClientConfig>,
     abuse: Mutex<Abuse>,
+    /// When the fresh attempts of the last minute to each address
+    /// started, for [`Transport::take_fresh`].
+    fresh: Mutex<HashMap<SocketAddr, VecDeque<Instant>>>,
     rng: Mutex<Rng>,
     next_id: AtomicU64,
 }
@@ -395,6 +402,7 @@ impl Transport {
             settings,
             client_crypto,
             abuse: Mutex::default(),
+            fresh: Mutex::default(),
             rng: Mutex::new(Rng::new(seed)),
             next_id: AtomicU64::new(1),
         })
@@ -487,6 +495,11 @@ impl Transport {
     /// hold it up further. One that has heard nothing gets a fresh
     /// attempt as before. While no authentication runs, the caller keeps
     /// attempts apart by [`Redial::min_wait`].
+    ///
+    /// The peer counts each attempt a dial gives up against a bound of
+    /// its own (see [`EndpointSettings::given_up_per_minute`]), so dials
+    /// to one address start at most half that many fresh attempts a
+    /// minute, together.
     ///
     /// The dial gives up once the peer has not answered for
     /// [`Redial::give_up`], longer than an authentication may take: it
@@ -589,6 +602,11 @@ impl Transport {
                     last = Instant::now();
                 }
                 Event::Restart => {
+                    last = Instant::now();
+                    if !self.take_fresh(addr) {
+                        tracing::debug!(%addr, "dial: no fresh attempt left this minute");
+                        continue;
+                    }
                     tracing::debug!(%addr, silent, "dial: fresh attempt");
                     if dial.fresh.len() == FRESH_KEPT
                         && let Some(old) = dial.fresh.pop_front()
@@ -597,7 +615,6 @@ impl Transport {
                     }
                     dial.fresh.push_back(attempt()?);
                     silent = silent.saturating_add(1);
-                    last = Instant::now();
                 }
                 Event::Connected(Ok((conn, took))) => {
                     let confirmed = dial.authing.as_ref().is_some_and(Authing::confirmed);
@@ -664,6 +681,31 @@ impl Transport {
         lock(&self.abuse).is_blocked(addr, Instant::now())
     }
 
+    /// Takes one of the fresh attempts that dials to `addr` may start in
+    /// a minute: half of [`EndpointSettings::given_up_per_minute`], as
+    /// the peer counts every attempt a dial gives up against its own,
+    /// and every fresh attempt may end so. False once they are used up.
+    fn take_fresh(&self, addr: SocketAddr) -> bool {
+        let now = Instant::now();
+        let minute = Duration::from_secs(60);
+        let mut fresh = lock(&self.fresh);
+        fresh.retain(|_, started| {
+            while started
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= minute)
+            {
+                started.pop_front();
+            }
+            !started.is_empty()
+        });
+        let started = fresh.entry(addr).or_default();
+        if started.len() >= (self.settings.given_up_per_minute / 2).max(1) {
+            return false;
+        }
+        started.push_back(now);
+        true
+    }
+
     fn record(&self, strike: Strike, addr: SocketAddr) {
         lock(&self.abuse).record(strike, addr, Instant::now(), &self.settings);
     }
@@ -706,7 +748,7 @@ impl Transport {
             // Not a refusal: the peer's dial gave this attempt up (an
             // honest node on a flapping link does that often). Still
             // counted, against looser bounds, as anyone can close so.
-            Err(_) if given_up_by_peer(&conn) => {
+            Err(e) if gave_up_unchecked(&e, given_up_by_peer(&conn)) => {
                 self.record(Strike::GivenUp, addr);
                 Err(AdmitError::GivenUp)
             }
@@ -948,6 +990,15 @@ impl Drop for Attempts {
 
 /// Whether the peer closed `conn` with 0x18 (duplicate session): an
 /// attempt that its dial gave up for another (see [`Transport::dial_with`]).
+/// Whether an authentication that failed with `e` was given up by the
+/// dialler before its proof was checked: it closed the connection with
+/// 0x18 (`closed_as_duplicate`) and the authentication failed for the
+/// lost connection. A proof checked and refused, or a status that
+/// forbids service, is a refusal however the dialler closes.
+fn gave_up_unchecked(e: &AuthError, closed_as_duplicate: bool) -> bool {
+    closed_as_duplicate && matches!(e, AuthError::Connection(_))
+}
+
 fn given_up_by_peer(conn: &Connection) -> bool {
     matches!(
         conn.close_reason(),
@@ -1673,6 +1724,77 @@ mod tests {
         let (d, p) = (dialled.handshake_time(), admitted.handshake_time());
         assert!(d >= ms(280) && d < ms(1000), "dialler: {d:?}");
         assert!(p >= ms(480) && p < ms(1200), "peer: {p:?}");
+    }
+
+    /// A dialler that sends a proof that fails and then closes with 0x18
+    /// is refused, not one that gave its attempt up: only an attempt lost
+    /// before its proof was checked counts as given up.
+    #[test]
+    fn only_an_unchecked_attempt_closed_as_duplicate_is_given_up() {
+        let lost = AuthError::Connection("closed".into());
+        assert!(gave_up_unchecked(&lost, true));
+        assert!(!gave_up_unchecked(&lost, false));
+        assert!(!gave_up_unchecked(
+            &AuthError::Refused("bad proof".into()),
+            true
+        ));
+        assert!(!gave_up_unchecked(&AuthError::Status(0x11), true));
+        assert!(!gave_up_unchecked(&AuthError::Timeout, true));
+    }
+
+    /// Dials to one address start at most half the given-up bound in fresh
+    /// attempts a minute, however short their waits: the peer counts each
+    /// attempt given up, and an honest dialler must not reach its bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_attempts_keep_under_the_peers_given_up_bound() {
+        use crate::SharedSecretTrust;
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        // Where the attempts go unanswered: it counts them by their
+        // source connection IDs.
+        let hole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = hole.local_addr().unwrap();
+        let attempts = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        tokio::spawn({
+            let attempts = attempts.clone();
+            async move {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, _)) = hole.recv_from(&mut buf).await {
+                    let d = &buf[..n];
+                    if d.len() > 6 && d[0] & 0x80 != 0 {
+                        let at = 7 + usize::from(d[5]);
+                        let len = d.get(at - 1).map_or(0, |n| usize::from(*n));
+                        if let Some(cid) = d.get(at..at + len) {
+                            lock(&attempts).insert(cid.to_vec());
+                        }
+                    }
+                }
+            }
+        });
+        let mut settings = EndpointSettings::new(b"mm1".to_vec());
+        settings.given_up_per_minute = 8;
+        let dialler = Transport::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            settings,
+            Arc::new(SharedSecretTrust::new(a, [1; 32], [2; 32])),
+            1,
+        )
+        .unwrap();
+        // Fresh attempts due every 10 ms.
+        let redial = Redial {
+            handshake: Some(ms(20)),
+            min_wait: ms(10),
+            max_wait: ms(10),
+            give_up: Duration::from_secs(20),
+        };
+        let dial = tokio::spawn(async move {
+            dialler
+                .dial_with(addr, b, LinkClass::Lan.settings(), Some(redial))
+                .await
+        });
+        tokio::time::sleep(ms(1000)).await;
+        dial.abort();
+        // The first attempt and four fresh ones.
+        assert_eq!(lock(&attempts).len(), 5);
     }
 
     /// A relay to `peer` that for the first `stall` holds up the dialler's

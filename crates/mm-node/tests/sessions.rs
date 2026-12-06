@@ -176,8 +176,8 @@ async fn simultaneous_dials_on_a_slow_link_settle_on_one_session() {
 }
 
 /// Tester's review of #35: with the shipped timers and no link rate
-/// given, a steady 9.6 kbit/s link (1 s each way) and the acceptance
-/// run's P1 (9.6 kbit/s, 300 ms each way, 2% loss) lost the session they
+/// given, a steady 9.6 kbit/s link (1 s each way) and a slow lossy one
+/// ("P1": 9.6 kbit/s, 300 ms each way, 2% loss) lost the session they
 /// first made, as fresh attempts crowded the link while both sign-ins
 /// were on their way, and then crowded out every attempt after. Cut to
 /// two runs that failed so: the second node dials 1.5 s (9.6 kbit/s) or
