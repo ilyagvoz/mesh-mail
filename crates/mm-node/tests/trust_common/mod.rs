@@ -17,8 +17,14 @@ pub const FAR: u64 = T0 + 2000 * DAY;
 /// op3 revokes its node n3 (rule K: op3 signed n3's NodeCert, which the
 /// root endorsed).
 pub fn revoke_n3(m: &mut Mesh) -> SignedObject {
-    let n3 = m.nodes["n3"].key.kid();
-    let o = m.ops.get_mut("op3").unwrap();
+    revoke_by(m, "op3", "n3")
+}
+
+/// Operator `op` revokes node `node` (misbehaviour, effective a day
+/// before T0), next in `op`'s chain.
+pub fn revoke_by(m: &mut Mesh, op: &str, node: &str) -> SignedObject {
+    let n3 = m.nodes[node].key.kid();
+    let o = m.ops.get_mut(op).unwrap();
     let at = hlc(T0 - DAY).max(o.chain.last_hlc + 1);
     mint::revoke_chained(
         &o.key,

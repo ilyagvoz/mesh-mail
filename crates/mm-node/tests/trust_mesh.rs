@@ -22,17 +22,22 @@ use std::collections::BTreeSet;
 
 use common::{DAY, Mesh, SYNCED, T0, hlc};
 use mm_admission::ids::Oid;
+use mm_admission::mint;
 use mm_admission::net::{AlliedAuthenticator, system_clock};
 use mm_admission::object::SignedObject;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{NodeStatus, TrustSet};
-use mm_net::{EndpointSettings, LinkClass, LinkEstimate, PeerId, Transport};
+use mm_net::cbor::Value;
+use mm_net::rpc::{op, prio, status};
+use mm_net::{
+    EndpointSettings, LinkClass, LinkEstimate, PeerId, Request, Response, Session, Transport,
+};
 use mm_node::trust::class;
 use mm_node::{
     Clock, Node, NodeConfig, NodeHandle, NodeParams, NodeTrust, PeerAddr, Spawner, SystemClock,
     TestCodec,
 };
-use trust_common::{FAR, TAU, revoke_n3, store, story};
+use trust_common::{FAR, TAU, revoke_by, revoke_n3, store, story};
 
 /// A node clock stopped at one time.
 #[derive(Debug)]
@@ -154,6 +159,24 @@ fn start_with(
 /// Dials `to` at `addr` as a node holding `name`'s keys, with a trust set
 /// in which `to` is allied. True if the session was admitted.
 async fn admitted(m: &Mesh, name: &str, to: &str, addr: std::net::SocketAddr) -> bool {
+    match dial(m, name, to, addr).await {
+        Some((tr, s)) => {
+            s.close(0, b"");
+            tr.shutdown();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Dials `to` at `addr` as `name` with a bare transport, which answers
+/// nothing unless the test does.
+async fn dial(
+    m: &Mesh,
+    name: &str,
+    to: &str,
+    addr: std::net::SocketAddr,
+) -> Option<(Transport, Session)> {
     let t = m.trust(&["n1", "n2", "n3", "n4"]);
     let a = Arc::new(auth(m, name, Arc::new(std::sync::RwLock::new(t))));
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -167,12 +190,13 @@ async fn admitted(m: &Mesh, name: &str, to: &str, addr: std::net::SocketAddr) ->
     let r = tokio::time::timeout(Duration::from_secs(20), tr.dial(addr, peer_id(m, to), link))
         .await
         .expect("the dial ends in time");
-    let ok = r.is_ok();
-    if let Ok(s) = r {
-        s.close(0, b"");
+    match r {
+        Ok(s) => Some((tr, s)),
+        Err(_) => {
+            tr.shutdown();
+            None
+        }
     }
-    tr.shutdown();
-    ok
 }
 
 async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
@@ -319,6 +343,144 @@ async fn a_peer_revoked_while_ready_is_closed_and_stays_out() {
     wait_for("a refusal", || h1.stats().unwrap().auth_refusals > 0).await;
     assert!(!h1.connected().unwrap().contains(&peer_id(&m, "n3")));
     n1.stop();
+    n3.stop();
+}
+
+/// A peer whose trust sync is not done gets no items (design §9.4): it
+/// can hold up its StateDelta answer, but it cannot fetch meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_still_syncing_gets_no_items() {
+    let m = Mesh::new(23_956);
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = NodeParams::for_tests();
+    params.request_timeout = Duration::from_secs(2);
+    let nt = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let n1 = start_with(&m, "n1", nt, vec![], params, Arc::new(SystemClock));
+    let addr = n1.handle.local_addr().unwrap();
+    // n2, admitted, never answers n1's StateDelta.
+    let (tr, s) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    for o in [op::MANIFEST_GET, op::CHUNK_GET, op::OFFER] {
+        let r = s
+            .call(
+                &Request::new(o, Value::map([(0, Value::bytes(vec![0; 32]))])),
+                prio::BULK,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, status::BUSY, "op {o}");
+    }
+    assert!(n1.handle.trust_ready().unwrap().is_empty());
+    s.close(0, b"");
+    tr.shutdown();
+    n1.stop();
+}
+
+/// A Ready peer's standing can change with an object that is no
+/// Revocation: op3 revoked n2 under a second NodeCert of its own, which
+/// gives the Revocation rule K's power only once n1 holds that NodeCert's
+/// endorsement. Storing the endorsement cuts n2 off (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endorsement_that_completes_a_revocation_closes_the_peer() {
+    let mut m = Mesh::new(23_957);
+    // A second NodeCert for n2's key, from op3, endorsed by the root.
+    let node = m.nodes.remove("n2").unwrap();
+    let at = hlc(T0 - 2 * DAY).max(m.ops["op3"].chain.last_hlc + 1);
+    let cert = m.cert_for(&node.key, "n2", "op3", (T0 - 28 * DAY, T0 + 300 * DAY), at);
+    let n2 = node.key.kid();
+    m.nodes.insert("n2".into(), node);
+    let signer = m.root.signer(&[1, 3, 5]).unwrap();
+    let end = mint::endorse(&signer, &mut m.root_chain, m.mesh, &cert, 0, at + 1).unwrap();
+    let rev = revoke_by(&mut m, "op3", "n2");
+    let mut t = m.genesis_trust();
+    assert!(t.insert(cert).unwrap().is_stored());
+    assert!(t.insert(rev).unwrap().is_stored());
+    // Without the endorsement the Revocation does not count.
+    assert!(t.judge(T0, SYNCED).node(&n2).is_allied());
+    let mut with = t.clone();
+    assert!(with.insert(end.clone()).unwrap().is_stored());
+    assert!(!with.judge(T0, SYNCED).node(&n2).is_allied());
+
+    let dir = tempfile::tempdir().unwrap();
+    let n1 = start(&m, "n1", &dir.path().join("n1"), t, vec![]);
+    let n2n = start(
+        &m,
+        "n2",
+        &dir.path().join("n2"),
+        m.genesis_trust(),
+        vec![n1.addr(&m, "n1")],
+    );
+    let h1 = n1.handle.clone();
+    wait_for("n1 ready with n2", || {
+        h1.trust_ready().unwrap().contains(&peer_id(&m, "n2"))
+    })
+    .await;
+    n1.handle.insert_trust(end).unwrap();
+    wait_for("n2 cut off", || {
+        !h1.connected().unwrap().contains(&peer_id(&m, "n2"))
+    })
+    .await;
+    n1.stop();
+    n2n.stop();
+}
+
+/// A trust sync whose later page fails still acts on what an earlier page
+/// stored: a peer posing as n1 sends n3's Revocation, then fails, and n2
+/// cuts n3 off at once. The bookmark has moved past the Revocation, so no
+/// retry would bring it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_from_a_page_before_a_failed_one_is_acted_on() {
+    let mut m = Mesh::new(23_958);
+    let rev = revoke_n3(&mut m);
+    let dir = tempfile::tempdir().unwrap();
+    let n2 = start(&m, "n2", &dir.path().join("n2"), m.genesis_trust(), vec![]);
+    let n3 = start(
+        &m,
+        "n3",
+        &dir.path().join("n3"),
+        m.genesis_trust(),
+        vec![n2.addr(&m, "n2")],
+    );
+    let h2 = n2.handle.clone();
+    wait_for("n2 ready with n3", || {
+        h2.trust_ready().unwrap().contains(&peer_id(&m, "n3"))
+    })
+    .await;
+    let addr = n2.handle.local_addr().unwrap();
+    let (tr, s) = dial(&m, "n1", "n2", addr).await.expect("n1 is allied");
+    let fake = tokio::spawn({
+        let s = s.clone();
+        async move {
+            let mut first = true;
+            while let Ok(stream) = s.accept_stream().await {
+                let Ok(req) = stream.read(Duration::from_secs(5)).await else {
+                    continue;
+                };
+                let resp = if req.request.op == mm_node::trust::op::STATE_DELTA && first {
+                    first = false;
+                    Response::ok(Value::map([
+                        (0, Value::Array(vec![Value::bytes(rev.encode())])),
+                        (
+                            1,
+                            Value::map([(0, Value::bytes(vec![9; 8])), (1, Value::Uint(1))]),
+                        ),
+                        (2, Value::Bool(true)),
+                    ]))
+                } else {
+                    Response::error(status::INTERNAL)
+                };
+                let _ = req.respond(&resp).await;
+            }
+        }
+    });
+    wait_for("n3 cut off", || {
+        !h2.connected().unwrap().contains(&peer_id(&m, "n3"))
+    })
+    .await;
+    fake.abort();
+    s.close(0, b"");
+    tr.shutdown();
+    n2.stop();
     n3.stop();
 }
 

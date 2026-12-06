@@ -360,6 +360,8 @@ struct Inner {
     trust_ready: Mutex<HashMap<u64, Session>>,
     /// Wakes the trust loop: ask for missing links, refresh alerts.
     trust_wake: Notify,
+    /// Signalled when a session becomes Ready (its trust sync done).
+    trust_ready_changed: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -436,6 +438,7 @@ impl Node {
             trust: config.trust.clone(),
             trust_ready: Mutex::new(HashMap::new()),
             trust_wake: Notify::new(),
+            trust_ready_changed: Notify::new(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -1888,10 +1891,12 @@ impl Inner {
     /// Pulls the peer's log with StateDelta (op 2) from the bookmark kept
     /// for it until `more` is false (design §9.2, §9.4 step 1). Returns
     /// the oids newly stored.
-    async fn pull_trust(&self, nt: &NodeTrust, s: &Session) -> Result<Vec<Oid>, SyncError> {
+    /// Acts on each page's newly stored objects at once
+    /// ([`Self::after_trust_store`]), before the bookmark moves past them,
+    /// so a later page that fails loses nothing.
+    async fn pull_trust(self: &Arc<Self>, nt: &NodeTrust, s: &Session) -> Result<(), SyncError> {
         let from = kid(s.peer());
         let mut since = nt.bookmark(&from);
-        let mut stored = Vec::new();
         loop {
             let req = trust::delta_request(since, trust::class::ALL, self.params.trust_page_bytes);
             let resp = s
@@ -1902,25 +1907,28 @@ impl Inner {
                 return Err(SyncError::Refused(resp.status));
             }
             let page = trust::parse_delta(&resp).ok_or(SyncError::Refused(status::BAD_REQUEST))?;
+            let mut stored = Vec::new();
             for b in &page.objects {
                 // An object that does not verify is simply not stored.
                 if let Ok(new) = nt.insert_bytes(b, mm_admission::trust::Source::Peer(from)) {
                     stored.extend(new);
                 }
             }
+            self.after_trust_store(stored, Some(s.peer()));
             let _ = nt.set_bookmark(&from, page.upto);
             since = Some(page.upto);
             if !page.more {
-                return Ok(stored);
+                return Ok(());
             }
         }
     }
 
     /// After trust objects were newly stored: push them to every Ready
-    /// peer but the one they came from (design §9.4 "Eager push"), and when
-    /// one may change who is allied or which links are missing, close the
-    /// sessions of peers no longer allied (§8.6) and ask for links (row 23:
-    /// "on storing an operator Revocation").
+    /// peer but the one they came from (design §9.4 "Eager push"), close
+    /// the sessions of peers no longer allied (§8.6: any object may do it,
+    /// as a NodeCert or Endorsement can give a stored Revocation rule K's
+    /// power), and when one may change which links are missing, ask for
+    /// links (row 23: "on storing an operator Revocation").
     fn after_trust_store(self: &Arc<Self>, stored: Vec<Oid>, from: Option<NodeId>) {
         let Some(nt) = &self.trust else {
             return;
@@ -1948,8 +1956,8 @@ impl Inner {
                 }
             }
         }
+        self.enforce_trust();
         if standing {
-            self.enforce_trust();
             self.trust_wake.notify_one();
         }
     }
@@ -1992,6 +2000,40 @@ impl Inner {
     }
 }
 
+/// The operations that move items, which wait for the trust sync.
+fn is_item_op(o: u64) -> bool {
+    matches!(
+        o,
+        op::OFFER | op::TRANSFER | op::CHUNK_HAVE | op::CHUNK_GET | op::CUSTODY | op::MANIFEST_GET
+    )
+}
+
+impl Inner {
+    /// With a trust store, waits until `s` is Ready, for at most half the
+    /// request timeout. False if it is not Ready by then or closes.
+    async fn wait_trust_ready(&self, s: &Session) -> bool {
+        if self.trust.is_none() {
+            return true;
+        }
+        let deadline = tokio::time::sleep(self.params.request_timeout / 2);
+        tokio::pin!(deadline);
+        loop {
+            let changed = self.trust_ready_changed.notified();
+            if lock(&self.trust_ready).contains_key(&s.id()) {
+                return true;
+            }
+            if s.is_closed() {
+                return false;
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = &mut deadline => return false,
+                _ = s.closed() => return false,
+            }
+        }
+    }
+}
+
 /// Splits encoded objects into PutObjects batches of about `max_bytes`.
 fn pages(objects: Vec<Vec<u8>>, max_bytes: usize) -> Vec<Vec<Vec<u8>>> {
     let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -2029,10 +2071,7 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
             return;
         }
         match inner.pull_trust(&nt, &s).await {
-            Ok(stored) => {
-                inner.after_trust_store(stored, Some(peer));
-                break;
-            }
+            Ok(()) => break,
             Err(SyncError::Call(e)) if e.is_connection_lost() => return,
             Err(e) => {
                 tracing::debug!(node = %inner.name, %peer, "trust sync failed: {e}");
@@ -2047,6 +2086,7 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
         return;
     }
     lock(&inner.trust_ready).insert(s.id(), s.clone());
+    inner.trust_ready_changed.notify_waiters();
     match nt.end_hold_after_sync() {
         Ok(true) => {
             tracing::info!(node = %inner.name, %peer, "kit key 9 hold ended for the subjects this sync brought");
@@ -2348,7 +2388,11 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            if req.request.op == op::CHUNK_GET {
+            if is_item_op(req.request.op) && !me.wait_trust_ready(&session).await {
+                // Design §9.4: items flow only once the trust sync with
+                // this peer is done; a peer that holds it up gets nothing.
+                let _ = req.respond(&Response::error(status::BUSY)).await;
+            } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
             } else if trust::is_trust_op(req.request.op) {
                 req.set_priority(prio::AUTH);
