@@ -1,0 +1,768 @@
+//! [`MailCrypto`] over `mm-crypto` (design §11.3–11.5): sealing and
+//! signing on the sender's device, the recipient device's checks, grants
+//! and opening, read-receipt capsules, and the checks on every statement
+//! the sender's log carries back.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mm_client::{
+    Composed, CryptoError, DeviceCounter, DirectoryRecord, IncomingError, MailCrypto,
+    OpenedMessage, OutgoingReceipt, Rejection, SealedVariant, SignatureState, StatementInfo,
+    StatementKind,
+};
+use mm_core::MessageId;
+use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
+use mm_core::object::{Body, ObjectType, Seq, SignedObject, Statement};
+use mm_core::types::mail::MIME_TEXT_PLAIN;
+use mm_core::types::{
+    AcceptReceipt, Bounce, DeliveryReceipt, DeviceCert, Grant, IncomingMail, KeyBundle, Message,
+    Part, ReadReceipt, ReadStatus, ReceiptRequest, RejectCode, ReleaseReceipt, SentCopy, Stamp,
+    SubmissionReceipt, Submit, UserRef, Which,
+};
+use mm_crypto::keys::MailboxKey;
+use mm_crypto::open::{self, DeviceContext};
+use mm_crypto::seal::{self, Destination, OwnMailbox, Recipient, SealOptions};
+use mm_crypto::sig::{self, PublicKey, Signer as _, SigningKey};
+use mm_crypto::trust::{self, Directory, hlc_ms};
+use mm_crypto::{KemSecretKey, OsRng, SecureRng, StaticDirectory, body, receipt};
+use unicode_normalization::UnicodeNormalization;
+
+use super::directory::{ClientDirectory, Record};
+
+const DAY_MS: u64 = 86_400_000;
+/// How long the origin keeps trying to deliver (design §16 `msg_ttl`).
+const MSG_TTL_MS: u64 = 30 * DAY_MS;
+
+fn err(e: impl std::fmt::Display) -> CryptoError {
+    CryptoError(e.to_string())
+}
+
+/// Text as the protocol signs it (design v1.4 row 10): the stream-safe
+/// text format, then NFC.
+pub fn normalize_text(s: &str) -> String {
+    s.stream_safe().nfc().collect()
+}
+
+/// One device's keys, and the user's identity key it was given to enrol
+/// with (the founding kit hands every device of a user the same one).
+pub struct DeviceSecrets {
+    pub address: String,
+    pub mailbox: MailboxId,
+    pub home: NodeId,
+    pub uik: SigningKey,
+    pub device: SigningKey,
+    pub device_kem: KemSecretKey,
+    pub device_name: String,
+    pub primary: bool,
+    /// Mailbox keys by epoch, newest last.
+    pub meks: Vec<MailboxKey>,
+}
+
+impl std::fmt::Debug for DeviceSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceSecrets")
+            .field("address", &self.address)
+            .field("device", &self.device.kid())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeviceSecrets {
+    pub fn mek(&self, epoch: u64) -> Option<&MailboxKey> {
+        self.meks.iter().find(|m| m.epoch == epoch)
+    }
+
+    pub fn current_mek(&self) -> &MailboxKey {
+        self.meks.last().expect("at least one mailbox key")
+    }
+
+    fn sign_uik<B: Body>(&self, mesh: &mm_core::ids::MeshId, hlc: u64, body: B) -> SignedObject {
+        sig::sign(
+            &self.uik,
+            &Statement::new(*mesh, self.uik.kid(), hlc, Seq::None, body),
+        )
+        .expect("signing with a held key")
+    }
+
+    /// This device's DeviceCert and the mailbox's KeyBundle, signed with
+    /// the UIK at `issued_ms`. The same `issued_ms` gives the same bytes,
+    /// so a device re-enrolling at each connection changes nothing.
+    pub fn enrolment(
+        &self,
+        mesh: &mm_core::ids::MeshId,
+        issued_ms: u64,
+    ) -> (SignedObject, SignedObject) {
+        let cert = self.sign_uik(
+            mesh,
+            issued_ms << 16,
+            DeviceCert {
+                device_pk: self.device.public_key().to_bytes(),
+                kem_pk: self.device_kem.public_key().0,
+                name: self.device_name.clone(),
+                primary: self.primary,
+                not_before: issued_ms.saturating_sub(DAY_MS),
+                not_after: issued_ms + 3650 * DAY_MS,
+                mailbox: self.mailbox,
+            },
+        );
+        let mek = self.current_mek();
+        let bundle = self.sign_uik(
+            mesh,
+            issued_ms << 16,
+            KeyBundle {
+                epoch: mek.epoch,
+                suite: 1,
+                mek_pk: mek.public().0.to_vec(),
+                not_before: issued_ms.saturating_sub(DAY_MS),
+                not_after: issued_ms + 3650 * DAY_MS,
+            },
+        );
+        (cert, bundle)
+    }
+}
+
+/// `mm-crypto` for one device.
+pub struct CoreCrypto {
+    s: std::sync::Arc<DeviceSecrets>,
+    device_cert: SignedObject,
+    dir: ClientDirectory,
+    clock: Box<dyn mm_client::Clock>,
+}
+
+impl std::fmt::Debug for CoreCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreCrypto")
+            .field("device", &self.s)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A directory that accepts a sender whose record this device has not
+/// looked up yet on the strength of the UserCert the message carries
+/// (signed by an allied node); a user it knows must match its record.
+struct SenderDirectory {
+    inner: StaticDirectory,
+    known: BTreeSet<MailboxId>,
+}
+
+impl Directory for SenderDirectory {
+    fn allied_node_key(&self, node: &NodeId, hlc: u64) -> Option<PublicKey> {
+        self.inner.allied_node_key(node, hlc)
+    }
+
+    fn uik_current(&self, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
+        !self.known.contains(mailbox) || self.inner.uik_current(mailbox, uik, hlc)
+    }
+
+    fn revoked_before(&self, kid: &Kid, hlc: u64) -> bool {
+        self.inner.revoked_before(kid, hlc)
+    }
+}
+
+impl CoreCrypto {
+    pub fn new(
+        secrets: std::sync::Arc<DeviceSecrets>,
+        device_cert: SignedObject,
+        dir: ClientDirectory,
+        clock: Box<dyn mm_client::Clock>,
+    ) -> Self {
+        Self {
+            s: secrets,
+            device_cert,
+            dir,
+            clock,
+        }
+    }
+
+    fn mesh(&self) -> mm_core::ids::MeshId {
+        self.dir.mesh()
+    }
+
+    fn limits(&self) -> &mm_core::params::Limits {
+        self.dir.limits()
+    }
+
+    fn sign_device<B: Body>(
+        &self,
+        body: B,
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<SignedObject, CryptoError> {
+        let dseq = counter.next_dseq()?;
+        let st = Statement::new(
+            self.mesh(),
+            self.s.device.kid(),
+            self.clock.now_ms() << 16,
+            Seq::Device { dseq },
+            body,
+        );
+        sig::sign(&self.s.device, &st).map_err(err)
+    }
+
+    fn sender_directory(&self) -> SenderDirectory {
+        let mut inner = self.dir.crypto_directory();
+        inner.set_uik(self.s.mailbox, self.s.uik.kid(), 0, u64::MAX);
+        let mut known: BTreeSet<MailboxId> = self.dir.records().iter().map(|r| r.mailbox).collect();
+        known.insert(self.s.mailbox);
+        SenderDirectory { inner, known }
+    }
+
+    fn ctx(&self) -> Result<DeviceContext, CryptoError> {
+        let home_key = self
+            .dir
+            .node_key(&self.s.home)
+            .ok_or_else(|| err("the home node's key is not known yet"))?;
+        Ok(DeviceContext {
+            mesh: self.mesh(),
+            mailbox: self.s.mailbox,
+            uik: self.s.uik.kid(),
+            device: self.s.device.kid(),
+            device_kem: self.s.device_kem.public_key(),
+            home_key,
+            limits: *self.limits(),
+        })
+    }
+
+    fn entry(&self, mail: &mm_client::IncomingMail) -> Result<IncomingMail, CryptoError> {
+        let v =
+            mm_core::cbor::decode(&mail.entry, self.limits().max_envelope_bytes).map_err(err)?;
+        IncomingMail::from_value(&v, self.limits()).map_err(err)
+    }
+
+    fn reject(
+        &self,
+        msg_id: MessageId,
+        entry: &IncomingMail,
+        delivery: Option<Oid>,
+        message: Option<Oid>,
+        code: RejectCode,
+        counter: &mut dyn DeviceCounter,
+    ) -> IncomingError {
+        let made = receipt::rejection(msg_id, entry.accept.oid(), delivery, message, code)
+            .map_err(err)
+            .and_then(|r| self.sign_device(r, counter));
+        match made {
+            Ok(obj) => IncomingError::Rejected(Rejection {
+                code: code as u8,
+                receipt: obj.to_bytes(),
+                detail: reject_detail(code).to_owned(),
+            }),
+            Err(e) => IncomingError::Local(e),
+        }
+    }
+
+    fn opened(&self, m: &Message, oid: Oid, signature: SignatureState) -> OpenedMessage {
+        let body = m
+            .parts
+            .iter()
+            .filter(|p| p.mime == MIME_TEXT_PLAIN)
+            .map(|p| String::from_utf8_lossy(&p.content).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        OpenedMessage {
+            oid: mm_client::Oid(oid.0),
+            uid: m.uid,
+            from: m.from.addr.clone(),
+            to: m.to.iter().map(|r| r.addr.clone()).collect(),
+            cc: m.cc.iter().map(|r| r.addr.clone()).collect(),
+            bcc: m.bcc.iter().flatten().map(|r| r.addr.clone()).collect(),
+            mailboxes: m
+                .all_recipients()
+                .map(|r| (r.addr.clone(), mm_client::MailboxId(r.mailbox.0)))
+                .collect(),
+            subject: m.subject.clone(),
+            body,
+            date_ms: m.date,
+            in_reply_to: m.in_reply_to.map(|o| mm_client::Oid(o.0)),
+            read_receipt_requested: m.receipts.read || m.receipts.certified_read,
+            signature,
+        }
+    }
+
+    /// A device key from the directory, with the record it belongs to (this
+    /// device's own key included).
+    fn device_key(&self, kid: &Kid) -> Result<(MailboxId, PublicKey), CryptoError> {
+        if *kid == self.s.device.kid() {
+            return Ok((self.s.mailbox, self.s.device.public_key()));
+        }
+        self.dir
+            .device(kid)
+            .map(|(r, d)| (r.mailbox, d.key))
+            .ok_or_else(|| err("the signing device is not known"))
+    }
+
+    fn node_key(&self, id: &NodeId) -> Result<PublicKey, CryptoError> {
+        self.dir
+            .node_key(id)
+            .ok_or_else(|| err("the signing node is not allied"))
+    }
+
+    /// The node a mailbox lives on must be the one that signs for it.
+    fn check_home(&self, mailbox: &MailboxId, signer: &NodeId) -> Result<(), CryptoError> {
+        match self.dir.by_mailbox(mailbox) {
+            Some(r) if r.home != *signer => Err(err("signed by a node that is not its home")),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_stamp(&self, stamp: &[u8], of: &[u8]) -> Result<u64, CryptoError> {
+        let obj = SignedObject::decode(stamp, self.limits()).map_err(err)?;
+        let h = obj.header(self.limits()).map_err(err)?;
+        let key = self.node_key(&h.signer)?;
+        let st = sig::verify::<Stamp>(&obj, &key, &self.mesh(), self.limits()).map_err(err)?;
+        if st.body().digest != receipt::digest(of) {
+            return Err(err("the Stamp is for something else"));
+        }
+        Ok(hlc_ms(h.hlc))
+    }
+}
+
+fn reject_detail(code: RejectCode) -> &'static str {
+    match code {
+        RejectCode::EntryInvalid => "the server's acceptance does not verify",
+        RejectCode::K1DoesNotOpen => "the message key does not open",
+        RejectCode::MekNotHeld => "this device no longer holds the mailbox key",
+        RejectCode::GrantMismatch => "the released key does not match",
+        RejectCode::KwDoesNotOpen => "the message key wrap does not open",
+        RejectCode::KeyCommitMismatch => "the content does not match its commitment",
+        RejectCode::BodyInvalid => "the message does not decode",
+        RejectCode::SenderCertInvalid => "the sender's certificates do not verify",
+        RejectCode::BadSignature => "the sender's signature does not verify",
+        RejectCode::NotAddressed => "you are not among its recipients",
+    }
+}
+
+fn user_ref(r: &Record) -> UserRef {
+    UserRef {
+        addr: r.address.clone(),
+        uik: r.uik.kid(),
+        mailbox: r.mailbox,
+        node: r.home,
+    }
+}
+
+impl MailCrypto for CoreCrypto {
+    fn seal(
+        &self,
+        message: &Composed,
+        keys: &[DirectoryRecord],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<SealedVariant>, CryptoError> {
+        let own = self
+            .dir
+            .record(&self.s.address)
+            .ok_or_else(|| err("this account's own certificate is not known yet"))?;
+        let mut recs: BTreeMap<String, Record> = BTreeMap::new();
+        for k in keys {
+            let r = self
+                .dir
+                .add(&k.material)
+                .map_err(|e| err(format!("keys for {}: {e}", k.address)))?;
+            recs.insert(k.address.clone(), r);
+        }
+        let rec = |a: &String| -> Result<&Record, CryptoError> {
+            recs.get(a).ok_or_else(|| err(format!("no keys for {a}")))
+        };
+        let to: Vec<UserRef> = message
+            .to
+            .iter()
+            .map(|a| rec(a).map(user_ref))
+            .collect::<Result<_, _>>()?;
+        let cc: Vec<UserRef> = message
+            .cc
+            .iter()
+            .map(|a| rec(a).map(user_ref))
+            .collect::<Result<_, _>>()?;
+        // The visible variant, then one per Bcc recipient (§11.2).
+        let mut plans: Vec<(Vec<String>, Option<Vec<UserRef>>)> = Vec::new();
+        let mut visible: Vec<String> = Vec::new();
+        for a in message.to.iter().chain(&message.cc) {
+            if !visible.contains(a) {
+                visible.push(a.clone());
+            }
+        }
+        if !visible.is_empty() {
+            plans.push((visible, None));
+        }
+        for b in &message.bcc {
+            if !message.to.contains(b) && !message.cc.contains(b) {
+                plans.push((vec![b.clone()], Some(vec![user_ref(rec(b)?)])));
+            }
+        }
+        let subject = normalize_text(&message.subject);
+        let text = normalize_text(&message.body);
+        let uid: [u8; 16] = OsRng.bytes();
+        let now = self.clock.now_ms();
+        let ttl = now + MSG_TTL_MS;
+        let mek = self.s.current_mek();
+        let own_mb = OwnMailbox {
+            mailbox: self.s.mailbox,
+            mek_epoch: mek.epoch,
+            mek: mek.public(),
+        };
+        let mut out = Vec::new();
+        for (addrs, bcc) in plans {
+            let msg = Message {
+                uid,
+                from: user_ref(&own),
+                to: to.clone(),
+                cc: cc.clone(),
+                bcc,
+                subject: subject.clone(),
+                date: message.created_ms,
+                in_reply_to: message.in_reply_to.map(|o| Oid(o.0)),
+                refs: vec![],
+                parts: vec![Part {
+                    mime: MIME_TEXT_PLAIN.to_owned(),
+                    content: text.as_bytes().to_vec(),
+                }],
+                attachments: vec![],
+                receipts: ReceiptRequest {
+                    read: message.read_receipt,
+                    certified_read: false,
+                },
+                device_cert: self.device_cert.clone(),
+                user_cert: own.user_cert.clone(),
+                resend_of: None,
+                expires: None,
+            };
+            let mut recipients = Vec::new();
+            let mut dests: Vec<Destination> = Vec::new();
+            for a in &addrs {
+                let r = rec(a)?;
+                recipients.push(Recipient {
+                    mailbox: r.mailbox,
+                    uik: r.uik.kid(),
+                    home: r.home,
+                    mek_epoch: r.mek_epoch,
+                    mek: r.mek,
+                });
+                if !dests.iter().any(|d| d.node == r.home) {
+                    dests.push(Destination {
+                        node: r.home,
+                        release_epoch: r.release_epoch,
+                        release_pk: r.release_pk,
+                    });
+                }
+            }
+            let sm = self.sign_device(msg, counter)?;
+            let sealed = seal::seal_message(
+                &mut OsRng,
+                &self.mesh(),
+                &sm,
+                &recipients,
+                &dests,
+                &own_mb,
+                SealOptions::default(),
+                self.limits(),
+            )
+            .map_err(err)?;
+            let submit = self.sign_device(seal::submit_for(&sealed, &[], 1, ttl), counter)?;
+            let submission =
+                seal::submission(submit, &sealed, vec![], 1, ttl, self.limits()).map_err(err)?;
+            out.push(SealedVariant {
+                msg_id: sealed.msg_id(),
+                recipients: addrs
+                    .iter()
+                    .map(|a| Ok((a.clone(), mm_client::MailboxId(rec(a)?.mailbox.0))))
+                    .collect::<Result<_, CryptoError>>()?,
+                submission: submission.to_bytes(),
+                blobs: vec![],
+            });
+        }
+        Ok(out)
+    }
+
+    fn check_incoming(
+        &self,
+        mail: &mm_client::IncomingMail,
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let mek = self.s.mek(entry.mek_epoch).map(|m| &m.secret);
+        match open::check_entry(&ctx, &entry, mek) {
+            Ok(accepted) => {
+                let d = open::delivery_receipt(&accepted, OsRng.bytes());
+                Ok(self.sign_device(d, counter)?.to_bytes())
+            }
+            Err(code) => Err(self.reject(mail.msg_id, &entry, None, None, code, counter)),
+        }
+    }
+
+    fn open_incoming(
+        &self,
+        mail: &mm_client::IncomingMail,
+        grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let mek = self.s.mek(entry.mek_epoch).map(|m| &m.secret);
+        let accepted = open::check_entry(&ctx, &entry, mek)
+            .map_err(|c| err(format!("the entry no longer checks (code {})", c as u8)))?;
+        let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+        let delivery = sig::verify::<DeliveryReceipt>(
+            &dobj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        let d_oid = dobj.oid();
+        let g = mm_core::cbor::decode(grant, self.limits().max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, self.limits()).ok());
+        let Some(g) = g else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                None,
+                RejectCode::GrantMismatch,
+                counter,
+            ));
+        };
+        let k2 = open::check_grant(
+            &ctx,
+            &self.s.device_kem,
+            &entry,
+            &delivery,
+            d_oid,
+            Which::K2,
+            &g,
+        )
+        .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), None, c, counter))?;
+        let dir = self.sender_directory();
+        let opened = open::open_mail(&ctx, &entry, &accepted, &k2, None, &dir)
+            .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), None, c, counter))?;
+        Ok(self.opened(
+            opened.sender.message.body(),
+            opened.message_oid(),
+            SignatureState::Verified,
+        ))
+    }
+
+    fn open_sent_copy(&self, copy: &mm_client::SentCopy) -> Result<OpenedMessage, CryptoError> {
+        let v =
+            mm_core::cbor::decode(&copy.entry, self.limits().max_envelope_bytes).map_err(err)?;
+        let sc = SentCopy::from_value(&v, self.limits()).map_err(err)?;
+        let mek = self
+            .s
+            .mek(sc.mek_epoch)
+            .ok_or_else(|| err("the mailbox key of that epoch is not held"))?;
+        let secrets = seal::open_self_copy(
+            &mek.secret,
+            &self.mesh(),
+            &self.s.mailbox,
+            &sc.msg_id,
+            &sc.sealed,
+        )
+        .map_err(err)?;
+        let sm = body::open_body(
+            &secrets.cek,
+            &sc.body_salt,
+            &sc.key_commit,
+            &sc.sealed_body,
+            self.limits(),
+        )
+        .map_err(|e| err(format!("{e:?}")))?;
+        let hlc = sm.header(self.limits()).map_err(err)?.hlc;
+        let dir = self.sender_directory();
+        match trust::verify_sender(&sm, &self.mesh(), hlc, &dir, self.limits()) {
+            Ok(sender) => {
+                Ok(self.opened(sender.message.body(), sm.oid(), SignatureState::Verified))
+            }
+            Err(f) => {
+                let st = sm.parse::<Message>(self.limits()).map_err(err)?;
+                Ok(self.opened(
+                    &st.body,
+                    sm.oid(),
+                    SignatureState::Invalid(format!("{f:?}")),
+                ))
+            }
+        }
+    }
+
+    fn read_receipt(
+        &self,
+        mail: &mm_client::IncomingMail,
+        opened: &OpenedMessage,
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OutgoingReceipt, CryptoError> {
+        let Some(sender) = self.dir.record(&opened.from) else {
+            self.dir.want(&opened.from);
+            return Err(err("the sender's keys are not known yet"));
+        };
+        let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+        let rr = receipt::displayed(mail.msg_id, Oid(opened.oid.0), dobj.oid());
+        let obj = self.sign_device(rr, counter)?;
+        let capsule = receipt::seal_capsule(
+            &mut OsRng,
+            &sender.mek,
+            &self.mesh(),
+            &sender.mailbox,
+            &mail.msg_id,
+            &obj,
+        )
+        .map_err(err)?;
+        Ok(OutgoingReceipt {
+            msg_id: mail.msg_id,
+            capsule: Some(capsule),
+            clear: None,
+        })
+    }
+
+    fn verify_statement(
+        &self,
+        statement: &[u8],
+        stamp: Option<&[u8]>,
+    ) -> Result<StatementInfo, CryptoError> {
+        let l = *self.limits();
+        let mesh = self.mesh();
+        let obj = SignedObject::decode(statement, &l).map_err(err)?;
+        let h = obj.header(&l).map_err(err)?;
+        let signer = h.signer;
+        let (msg_id, kind, mailbox, device) = match obj.t() {
+            ObjectType::Submit => {
+                let (mb, key) = self.device_key(&signer)?;
+                if mb != self.s.mailbox {
+                    return Err(err("a Submit from another user's device"));
+                }
+                let v = sig::verify::<Submit>(&obj, &key, &mesh, &l).map_err(err)?;
+                (v.body().msg_id, StatementKind::Submit, None, Some(signer.0))
+            }
+            ObjectType::SubmissionReceipt => {
+                if signer != self.s.home {
+                    return Err(err("a SubmissionReceipt not from the home node"));
+                }
+                let v = sig::verify::<SubmissionReceipt>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                    .map_err(err)?;
+                (v.body().msg_id, StatementKind::Submission, None, None)
+            }
+            ObjectType::AcceptReceipt => {
+                let v = sig::verify::<AcceptReceipt>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                    .map_err(err)?;
+                self.check_home(&v.body().mailbox, &signer)?;
+                let b = v.body();
+                (b.msg_id, StatementKind::Accept, Some(b.mailbox), None)
+            }
+            ObjectType::DeliveryReceipt => {
+                let (mb, key) = self.device_key(&signer)?;
+                let v = sig::verify::<DeliveryReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
+                if v.body().mailbox != mb {
+                    return Err(err("a DeliveryReceipt for another user's mailbox"));
+                }
+                (
+                    v.body().msg_id,
+                    StatementKind::Delivery,
+                    Some(mb),
+                    Some(signer.0),
+                )
+            }
+            ObjectType::ReleaseReceipt => {
+                let v = sig::verify::<ReleaseReceipt>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                    .map_err(err)?;
+                self.check_home(&v.body().mailbox, &signer)?;
+                let b = v.body();
+                (
+                    b.msg_id,
+                    StatementKind::Release,
+                    Some(b.mailbox),
+                    Some(b.device.0),
+                )
+            }
+            ObjectType::ReadReceipt => {
+                let (mb, key) = self.device_key(&signer)?;
+                let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
+                let b = v.body();
+                let kind = match b.status {
+                    ReadStatus::Displayed | ReadStatus::CertifiedOpen => StatementKind::Read,
+                    ReadStatus::Rejected => StatementKind::Rejected {
+                        code: b.reason.and_then(|r| u8::try_from(r).ok()).unwrap_or(0),
+                    },
+                    ReadStatus::Declined => StatementKind::Declined,
+                };
+                (b.msg_id, kind, Some(mb), Some(signer.0))
+            }
+            ObjectType::Bounce => {
+                let v = sig::verify::<Bounce>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                    .map_err(err)?;
+                let b = v.body();
+                (
+                    b.msg_id,
+                    StatementKind::Bounce {
+                        reason: u8::try_from(b.reason).unwrap_or(u8::MAX),
+                    },
+                    b.mailbox,
+                    None,
+                )
+            }
+            t => return Err(err(format!("not a statement about mail: {t:?}"))),
+        };
+        let at_ms = match stamp {
+            Some(s) => self.check_stamp(s, statement)?,
+            None => hlc_ms(h.hlc),
+        };
+        Ok(StatementInfo {
+            msg_id,
+            kind,
+            oid: mm_client::Oid(obj.oid().0),
+            mailbox: mailbox.map(|m| mm_client::MailboxId(m.0)),
+            device,
+            at_ms,
+        })
+    }
+
+    fn open_capsule(
+        &self,
+        msg_id: &MessageId,
+        capsule: &[u8],
+        stamp: &[u8],
+    ) -> Result<StatementInfo, CryptoError> {
+        let l = *self.limits();
+        let mesh = self.mesh();
+        let obj = self
+            .s
+            .meks
+            .iter()
+            .rev()
+            .find_map(|m| {
+                receipt::open_capsule(&m.secret, &mesh, &self.s.mailbox, msg_id, capsule, &l).ok()
+            })
+            .map(|(obj, _)| obj)
+            .ok_or_else(|| err("the capsule does not open"))?;
+        let signer = obj.header(&l).map_err(err)?.signer;
+        let (mb, key) = self.device_key(&signer)?;
+        let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
+        if v.body().msg_id != *msg_id || v.body().status != ReadStatus::Displayed {
+            return Err(err("the capsule holds another receipt"));
+        }
+        let at_ms = self.check_stamp(stamp, capsule)?;
+        Ok(StatementInfo {
+            msg_id: *msg_id,
+            kind: StatementKind::Read,
+            oid: mm_client::Oid(obj.oid().0),
+            mailbox: Some(mm_client::MailboxId(mb.0)),
+            device: Some(signer.0),
+            at_ms,
+        })
+    }
+
+    fn device_ack(
+        &self,
+        upto_seq: u64,
+        _counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        // The node keeps no per-device cursor yet (design §12.2 DeviceAck):
+        // the ack names the position only.
+        Ok(mm_net::cbor::Value::map([(0, mm_net::cbor::Value::Uint(upto_seq))]).encode())
+    }
+}
+
+/// The user a received read receipt's device belongs to, by key id.
+pub fn device_name(dir: &ClientDirectory, kid: &[u8; 32]) -> Option<(String, String)> {
+    dir.device(&Kid(*kid))
+        .map(|(r, d)| (r.address, d.cert.body().name.clone()))
+}

@@ -56,6 +56,28 @@ pub trait Clock: Send + Sync + fmt::Debug + 'static {
     fn now_ms(&self) -> u64;
 }
 
+/// A boxed future, as [`Service`] returns.
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// What the node serves beyond store-and-forward: the device operations
+/// of design §8.5 (Pull, Submit, Release, ...) and any node operation the
+/// node itself does not know (mesh-state sync). The node routes every
+/// session of a device here, and every request it has no handler for.
+pub trait Service: Send + Sync + 'static {
+    /// Whether an authenticated peer is a device rather than a neighbour
+    /// node. Device sessions are served by [`handle`](Self::handle) alone
+    /// and never take part in routing.
+    fn is_device(&self, peer: &PeerId) -> bool;
+
+    /// Answers one request.
+    fn handle(&self, peer: PeerId, request: Request) -> BoxFuture<Response>;
+
+    /// A neighbour node's session came up (for mesh-state sync).
+    fn node_session(&self, session: &Session) {
+        let _ = session;
+    }
+}
+
 /// The system clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
@@ -283,6 +305,7 @@ struct Inner {
     bucket: Mutex<TokenBucket>,
     stats: Stats,
     spawn: Spawner,
+    service: Option<Arc<dyn Service>>,
     /// Wakes every sending loop: something was queued or changed state.
     queue_changed: Notify,
 }
@@ -325,6 +348,20 @@ impl Node {
         clock: Arc<dyn Clock>,
         spawn: Spawner,
     ) -> Result<NodeHandle, NodeError> {
+        Self::start_with(config, socket, auth, codec, clock, spawn, None)
+    }
+
+    /// As [`start`](Self::start), with a [`Service`] for device sessions
+    /// and the requests the node does not serve itself.
+    pub fn start_with(
+        config: NodeConfig,
+        socket: std::net::UdpSocket,
+        auth: Arc<dyn Authenticator>,
+        codec: Arc<dyn ItemCodec>,
+        clock: Arc<dyn Clock>,
+        spawn: Spawner,
+        service: Option<Arc<dyn Service>>,
+    ) -> Result<NodeHandle, NodeError> {
         std::fs::create_dir_all(&config.data_dir).map_err(NodeError::Io)?;
         let store = Store::open(&config.data_dir.join("node.db"))?;
         let p = &config.params;
@@ -336,6 +373,10 @@ impl Node {
         }
         endpoint.max_streams = p.max_streams;
         endpoint.auth_timeout_min = p.auth_timeout_min;
+        if service.is_some() {
+            // Devices reach a node that serves them on the same socket.
+            endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
+        }
         let mut rng = Rng::new(config.seed);
         let transport =
             Transport::new(socket, endpoint, auth, rng.next_u64()).map_err(NodeError::Transport)?;
@@ -357,6 +398,7 @@ impl Node {
             bucket: Mutex::new(TokenBucket::new(p.retry_rate, p.retry_burst)),
             stats: Stats::default(),
             spawn,
+            service,
             queue_changed: Notify::new(),
         });
         let handle = NodeHandle {
@@ -447,6 +489,17 @@ impl NodeHandle {
     }
 
     /// Items held and their bytes.
+    /// Mail this node still holds as origin, awaiting its acceptance.
+    pub fn origin_copies(&self) -> Result<u64, NodeError> {
+        Ok(self.get()?.store().origin_mail_count()?)
+    }
+
+    /// Queues an item this node originates (a receipt, say) as if it
+    /// were submitted: filed here if addressed here, else routed.
+    pub fn submit_local(&self, bytes: &[u8]) -> Result<ItemId, NodeError> {
+        self.get()?.submit_local(bytes)
+    }
+
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
     }
@@ -598,6 +651,12 @@ impl Inner {
             s.close(close::REFUSED, b"");
             return;
         }
+        if let Some(service) = &self.service
+            && service.is_device(&peer)
+        {
+            self.go(device_loop(self.clone(), service.clone(), s));
+            return;
+        }
         let (losers, dial_wake) = {
             let mut peers = lock(&self.peers);
             let p = peers
@@ -626,6 +685,9 @@ impl Inner {
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
         self.go(send_loop(self.clone(), s.clone()));
+        if let Some(service) = &self.service {
+            service.node_session(&s);
+        }
         self.go(pull_loop(self.clone(), s));
         dial_wake.notify_one();
         self.queue_changed.notify_waiters();
@@ -640,7 +702,7 @@ impl Inner {
         let now = self.now();
         if meta.dest == self.id {
             let new = self.store().file(&eid, bytes, &meta, None, now)?;
-            self.on_filed(eid, &meta, new);
+            self.on_filed(eid, bytes, &meta, new);
         } else {
             let deadline = (meta.kind == ItemKind::Mail)
                 .then(|| now + self.params.e2e_timeout.as_millis() as u64);
@@ -659,24 +721,19 @@ impl Inner {
 
     /// After filing an item here: acknowledge mail to its origin; apply a
     /// receipt's acceptances.
-    fn on_filed(&self, eid: ItemId, meta: &ItemMeta, newly: bool) {
+    fn on_filed(&self, eid: ItemId, bytes: &[u8], meta: &ItemMeta, newly: bool) {
         if newly {
             add(&self.stats.items_filed, 1);
         }
-        match meta.kind {
-            ItemKind::Mail => {
-                if meta.origin != self.id
-                    && let Some(receipt) = self.codec.accept_receipt(eid, meta, self.id)
-                    && let Err(e) = self.submit_local(&receipt)
-                {
-                    tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
-                }
-            }
-            ItemKind::Receipt => {
-                if let Ok(n) = self.store().accepted(&meta.accepts, meta.ttl_ms) {
-                    add(&self.stats.accepted, n as u64);
-                }
-            }
+        if meta.kind == ItemKind::Receipt
+            && let Ok(n) = self.store().accepted(&meta.accepts, meta.ttl_ms)
+        {
+            add(&self.stats.accepted, n as u64);
+        }
+        if let Some(back) = self.codec.filed(eid, bytes, meta, self.id, newly)
+            && let Err(e) = self.submit_local(&back)
+        {
+            tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
         }
     }
 
@@ -1051,7 +1108,7 @@ impl Inner {
                 }
             };
             match filed {
-                Some(Ok(newly)) => self.on_filed(eid, &meta, newly),
+                Some(Ok(newly)) => self.on_filed(eid, &bytes, &meta, newly),
                 Some(Err(e)) => tracing::warn!(node = %self.name, "filing failed: {e}"),
                 None => {}
             }
@@ -1131,7 +1188,7 @@ impl Inner {
             if let Some(body) = body
                 && let Ok(meta) = self.codec.parse(&body)
             {
-                self.on_filed(eid, &meta, false);
+                self.on_filed(eid, &body, &meta, false);
             }
         }
         let ids = |v: &[ItemId]| Value::Array(v.iter().map(|e| Value::bytes(e.0)).collect());
@@ -1203,7 +1260,7 @@ impl Inner {
                 } else {
                     add(&self.stats.duplicates_received, 1);
                 }
-                self.on_filed(eid, &meta, newly);
+                self.on_filed(eid, bytes, &meta, newly);
                 accepted.push(eid);
                 continue;
             }
@@ -1637,10 +1694,46 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             };
             if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
+            } else if !is_node_op(req.request.op)
+                && let Some(service) = me.service.clone()
+            {
+                let resp = service.handle(peer, req.request.clone()).await;
+                let _ = req.respond(&resp).await;
             } else {
                 let resp = me.dispatch(peer, &session, &req.request);
                 let _ = req.respond(&resp).await;
             }
+        });
+    }
+}
+
+/// The operations the node serves itself.
+fn is_node_op(code: u64) -> bool {
+    matches!(
+        code,
+        op::TIME_SAMPLE
+            | op::OFFER
+            | op::TRANSFER
+            | op::CUSTODY
+            | op::MANIFEST_GET
+            | op::CHUNK_HAVE
+            | op::CHUNK_GET
+            | op::STATUS
+    )
+}
+
+/// Serves one device session: every request goes to the service.
+async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
+    let peer = s.peer();
+    while let Ok(stream) = s.accept_stream().await {
+        let service = service.clone();
+        let timeout = inner.params.request_timeout;
+        inner.go(async move {
+            let Ok(req) = stream.read(timeout).await else {
+                return;
+            };
+            let resp = service.handle(peer, req.request.clone()).await;
+            let _ = req.respond(&resp).await;
         });
     }
 }

@@ -1,0 +1,355 @@
+//! One message from a client on one node to a client on another, over real
+//! QUIC sessions, with every receipt back: Submit and SubmissionReceipt
+//! from the origin, AcceptReceipt from the destination, DeliveryReceipt
+//! and ReleaseReceipt for the device, and the stamped read receipt.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mm_client::{Client, Draft, Folder, MemoryVault, SignatureState, StatementKind};
+use mm_core::ids::{MailboxId, MeshId};
+use mm_crypto::keys::MailboxKey;
+use mm_crypto::{KemSecretKey, Signer as _, SigningKey};
+use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, normalize_text};
+use mm_mail::node::{Account, NodeIdentity, StaticTrust};
+use mm_mail::proto::NodeEntry;
+use mm_mail::wiring::{self, MailNode, NodeSetup};
+use mm_net::{PeerId, SharedSecretTrust};
+use mm_node::{NodeParams, PeerAddr, SystemClock};
+use sha2::{Digest, Sha256};
+
+const SECRET: [u8; 32] = [0x42; 32];
+
+fn seed(label: &str) -> [u8; 32] {
+    Sha256::digest(label.as_bytes()).into()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+struct NodeKit {
+    name: &'static str,
+    signing: SigningKey,
+}
+
+impl NodeKit {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            signing: SigningKey::from_seed(&seed(&format!("node {name}"))),
+        }
+    }
+
+    fn entry(&self) -> NodeEntry {
+        NodeEntry {
+            id: self.signing.kid().0,
+            key: self.signing.public_key().to_bytes(),
+            name: self.name.to_owned(),
+        }
+    }
+}
+
+struct UserKit {
+    local: &'static str,
+    home: usize,
+    mailbox: MailboxId,
+    uik: SigningKey,
+}
+
+impl UserKit {
+    fn new(local: &'static str, home: usize) -> Self {
+        let m = seed(&format!("mailbox {local}"));
+        Self {
+            local,
+            home,
+            mailbox: MailboxId(m[..16].try_into().unwrap()),
+            uik: SigningKey::from_seed(&seed(&format!("uik {local}"))),
+        }
+    }
+}
+
+fn start(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    kits: &[NodeKit],
+    users: &[UserKit],
+    i: usize,
+    dir: &Path,
+) -> MailNode {
+    let _g = rt.enter();
+    let kit = &kits[i];
+    let me = NodeIdentity {
+        name: kit.name.to_owned(),
+        mesh,
+        signing: SigningKey::from_seed(&kit.signing.to_seed()),
+        release: KemSecretKey::from_bytes(seed(&format!("release {}", kit.name))),
+        release_epoch: 1,
+    };
+    let accounts = users
+        .iter()
+        .filter(|u| u.home == i)
+        .map(|u| Account {
+            local: u.local.to_owned(),
+            mailbox: u.mailbox,
+            uik_pk: u.uik.public_key().to_bytes(),
+        })
+        .collect();
+    let setup = NodeSetup {
+        accounts,
+        trust: Arc::new(StaticTrust::new(kits.iter().map(NodeKit::entry).collect())),
+        node_auth: Arc::new(SharedSecretTrust::new(
+            PeerId(kit.signing.kid().0),
+            mesh.0,
+            SECRET,
+        )),
+        params: NodeParams::default(),
+        seed: i as u64 + 1,
+    };
+    wiring::start_node(
+        me,
+        setup,
+        &dir.join(kit.name),
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        Arc::new(SystemClock),
+        {
+            let h = rt.handle().clone();
+            Arc::new(move |f| {
+                h.spawn(f);
+            })
+        },
+    )
+    .unwrap()
+}
+
+fn device(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    kits: &[NodeKit],
+    user: &UserKit,
+    name: &str,
+    home_addr: SocketAddr,
+    dir: &Path,
+) -> (Client, ClientDirectory) {
+    let address = format!("{}@{}", user.local, kits[user.home].name);
+    let secrets = DeviceSecrets {
+        address: address.clone(),
+        mailbox: user.mailbox,
+        home: kits[user.home].signing.kid(),
+        uik: SigningKey::from_seed(&user.uik.to_seed()),
+        device: SigningKey::from_seed(&seed(&format!("device {name}"))),
+        device_kem: KemSecretKey::from_bytes(seed(&format!("device kem {name}"))),
+        device_name: name.to_owned(),
+        primary: true,
+        meks: vec![MailboxKey {
+            epoch: 1,
+            secret: KemSecretKey::from_bytes(seed(&format!("mek {}", user.local))),
+        }],
+    };
+    let parts = {
+        let _g = rt.enter();
+        wiring::device_parts(
+            rt.handle().clone(),
+            mesh,
+            Arc::new(secrets),
+            now_ms(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            LinkConfig {
+                home: kits[user.home].signing.kid(),
+                address: Arc::new(move || Some(home_addr)),
+                dial_timeout: Duration::from_secs(5),
+                call_timeout: Duration::from_secs(10),
+                refresh: Duration::from_millis(500),
+            },
+            7,
+        )
+        .unwrap()
+    };
+    wiring::open_client(
+        &dir.join(format!("{name}.db")),
+        &address,
+        &MemoryVault::default(),
+        parts,
+    )
+    .unwrap()
+}
+
+fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < timeout, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn one_message_with_every_receipt() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh"));
+    let kits = [NodeKit::new("n1"), NodeKit::new("n2")];
+    let users = [UserKit::new("a1", 0), UserKit::new("b1", 1)];
+    let n1 = start(&rt, mesh, &kits, &users, 0, tmp.path());
+    let n2 = start(&rt, mesh, &kits, &users, 1, tmp.path());
+    for (from, to) in [(&n1, &n2), (&n2, &n1)] {
+        from.handle
+            .add_peer(PeerAddr {
+                id: PeerId(to.core.id().0),
+                name: to.core.name().to_owned(),
+                addr: to.handle.local_addr().unwrap(),
+                link_rate_kbps: None,
+            })
+            .unwrap();
+    }
+    let (mut alice, _alice_dir) = device(
+        &rt,
+        mesh,
+        &kits,
+        &users[0],
+        "A1",
+        n1.handle.local_addr().unwrap(),
+        tmp.path(),
+    );
+    let (mut bob, bob_dir) = device(
+        &rt,
+        mesh,
+        &kits,
+        &users[1],
+        "B1",
+        n2.handle.local_addr().unwrap(),
+        tmp.path(),
+    );
+
+    // Enrolment rides on the first session; each node then floods its
+    // users' records to the other.
+    alice.sync_now().unwrap();
+    bob.sync_now().unwrap();
+    wait_for("the directory to converge", Duration::from_secs(20), || {
+        n1.core.fingerprint() == n2.core.fingerprint() && n1.core.records().len() == 2
+    });
+
+    // Decomposed text: the signed message carries it composed (NFC).
+    let subject = "Cafe\u{301} at noon";
+    let body = "Shall we meet at the cafe\u{301}?\nA.";
+    let sent_id = alice
+        .send(&Draft {
+            to: "b1@n2".into(),
+            subject: subject.into(),
+            body: body.into(),
+            read_receipt: true,
+            ..Draft::default()
+        })
+        .unwrap();
+
+    // Bob's device takes it in, has its key released, opens it and shows it.
+    let mut inbox_id = None;
+    wait_for("the message to open on B1", Duration::from_secs(30), || {
+        alice.sync_now().unwrap();
+        bob.sync_now().unwrap();
+        let list = bob.list(Folder::Inbox).unwrap();
+        inbox_id = list.iter().find(|m| !m.locked).map(|m| m.id);
+        inbox_id.is_some()
+    });
+    let detail = bob.open_message(inbox_id.unwrap()).unwrap();
+    assert_eq!(detail.from, "a1@n1");
+    assert_eq!(detail.subject, normalize_text(subject));
+    assert_eq!(detail.subject, "Caf\u{e9} at noon");
+    assert_eq!(detail.body, normalize_text(body));
+    assert_eq!(detail.signature, SignatureState::Verified);
+    assert!(detail.read_receipt_requested);
+    assert!(detail.read_receipt_sent);
+    let _ = bob_dir;
+
+    // Every receipt comes back to Alice's device, verified.
+    let msg_id = alice.variants(sent_id).unwrap()[0];
+    let want = [
+        StatementKind::Submit,
+        StatementKind::Submission,
+        StatementKind::Accept,
+        StatementKind::Delivery,
+        StatementKind::Release,
+        StatementKind::Read,
+    ];
+    wait_for("every receipt at A1", Duration::from_secs(30), || {
+        bob.sync_now().unwrap();
+        alice.sync_now().unwrap();
+        let got = alice.receipts(&msg_id).unwrap();
+        want.iter().all(|k| got.iter().any(|r| r.kind == *k))
+    });
+    let receipts = alice.receipts(&msg_id).unwrap();
+    let read = receipts
+        .iter()
+        .find(|r| r.kind == StatementKind::Read)
+        .unwrap();
+    assert!(read.stamp.is_some(), "the read receipt carries its Stamp");
+    assert_eq!(read.mailbox.map(|m| m.0), Some(users[1].mailbox.0));
+    let delivery = receipts
+        .iter()
+        .find(|r| r.kind == StatementKind::Delivery)
+        .unwrap();
+    let release = receipts
+        .iter()
+        .find(|r| r.kind == StatementKind::Release)
+        .unwrap();
+    assert_eq!(
+        delivery.device, release.device,
+        "released to the device that signed"
+    );
+    assert_eq!(read.device, delivery.device);
+
+    // Both nodes settle: the origin dropped its copy once accepted, and
+    // each filed the message once.
+    wait_for("the origin copy to go", Duration::from_secs(20), || {
+        n1.handle.origin_copies().unwrap_or(1) == 0
+    });
+    let filed = n2.core.filings();
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0], (msg_id, "b1@n2".to_owned()));
+    let sent = alice.message(sent_id).unwrap();
+    assert_eq!(
+        sent.subject, subject,
+        "the sender's own row keeps what was typed"
+    );
+
+    // Nothing of the text is stored in clear on either node.
+    for node in ["n1", "n2"] {
+        for f in walk(&tmp.path().join(node)) {
+            let bytes = std::fs::read(&f).unwrap();
+            assert!(
+                !contains(&bytes, b"Shall we meet"),
+                "plaintext in {}",
+                f.display()
+            );
+        }
+    }
+    n1.handle.shutdown();
+    n2.handle.shutdown();
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}

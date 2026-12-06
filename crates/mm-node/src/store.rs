@@ -1276,6 +1276,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Mail this node holds as its origin (awaiting acceptance or still
+    /// queued).
+    pub fn origin_mail_count(&self) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE is_origin = 1 AND kind = ?1",
+            [ItemKind::Mail as u8],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Items held and their bytes.
     pub fn queue_size(&self) -> Result<(u64, u64)> {
         Ok(self.conn.query_row(
