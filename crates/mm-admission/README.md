@@ -19,7 +19,7 @@ nothing else, after a random 200–800 ms delay.
 | `object` | The signed trust objects (Charter, OperatorCert, NodeCert, Endorsement, NodeKeys, Revocation, SuspensionVote, SuspensionLift, PeerRecord) and their structural rules |
 | `trust` | `TrustSet` (stores objects, holds out-of-order ones as pending, gossip order) and `Judge`, the deterministic allied rule of §6.6. `NodeStatus::Allied` carries a `Provenance`: the NodeCert, its operator, and who vouched for it, each voucher with the OperatorCert that made it count |
 | `net` | `AlliedAuthenticator`, the `mm_net::Authenticator` that runs `auth` on each QUIC connection |
-| `auth` | §8.3 modes 1 (node to node) and 4 (joiner) as a transport-free state machine: `Initiator`, `Responder`, `Admitted`, `Refusal`, `RefusalGuard` (5 refusals a minute blocks an address for 10 minutes) and `refusal_delay` |
+| `auth` | §8.3 modes 1 (node to node) and 4 (joiner) as a transport-free state machine: `Initiator`, `Responder`, `Admitted`, `Refusal` and `refusal_delay`. The per-address refusal limit lives in mm-net's `Transport`, which sees source addresses |
 | `kit` | The `.mmjoin` join kit and the `NodeBootstrap` file |
 | `beacon` | LAN beacon tags, replay window and discovery-key adoption |
 | `root` | The 3-of-5 FROST mesh root (trusted dealer or DKG) as a `Signer` |
@@ -27,10 +27,16 @@ nothing else, after a random 200–800 ms delay.
 | `cbor`, `ids`, `sig` | Strict deterministic CBOR, key and object ids, strict Ed25519 |
 
 Every decoder allocation is bounded by the bytes actually present (a count
-is checked against what is left before anything is allocated), objects are
-capped at 12 KiB, auth frames at 16 KiB and a joiner's bundle at 33
-objects. A mode-4 bundle is judged through an overlay that stores nothing;
-it is absorbed only once the joiner is admitted.
+is checked against what is left before anything is allocated, and a
+container reserves at most 64 elements before its items are read), objects
+are capped at 12 KiB, auth frames at 16 KiB and a joiner's bundle at 33
+objects. A SignedObject inside a kit, a bundle or any other CBOR item is a
+byte string holding its exact encoding (§3.3). A mode-4 bundle must start
+with the initiator's own NodeCert and is judged through an overlay that
+stores nothing; once the joiner is admitted, only what made it allied (its
+NodeCert, the counting endorsements and their OperatorCerts) is stored.
+A handshake key is accepted only while this node's own NodeKeys for that
+epoch is usable (§8.2).
 
 Revocations that wait for their signer (a node's self-revocation, or its
 operator's, before its NodeCert is held) are never evicted, are bounded
@@ -39,7 +45,22 @@ are applied in the overlay before a mode-4 bundle is judged. When the
 bundle resolves one, the revocation and the certificates that resolved it
 are kept even though the session is refused (design v1.4 row 14). A join
 kit's key 7 carries each such revocation with its resolving certificates
-(`TrustSet::revocation_set`), so a new node holds none waiting.
+(`TrustSet::revocation_set`), so a new node holds none waiting. Waiting
+entries are indexed by what they wait for (the subject and signer), so a
+new certificate, or a mode-4 bundle, is checked only against the entries it
+can resolve, and a peer's full bound of junk costs a store nothing. Gossip
+goes in through `insert_from` or `insert_bytes` with the peer's `Source`;
+`insert` is for the node's own objects, and `absorb` stores only what
+verifies, never holding anything.
+
+An operator's revocation of a node counts against all the node's
+NodeCerts when that operator signed one of them that is valid at τ, and
+the revocation still counts in its chain (design v1.4 row 17, finding K).
+A renewal's kind-2 endorsement is outside the quota only when the same
+operator holds a counting endorsement of the renewed NodeCert earlier in
+its chain (row 17, finding L); a mode-4 responder keeps the predecessor and
+those endorsements from the bundle. `mint::sign_chained` refuses an `hlc`
+below the chain head's, which would fork the signer's own chain.
 
 ## Tests
 
@@ -68,6 +89,21 @@ kit's key 7 carries each such revocation with its resolving certificates
   that renew nothing counted under the quota (C), a falling hlc as a fork
   (D), revoked or forked operator keys unable to revoke nodes (E), kit
   key 7, and the session rogue variants (H).
+- `tests/review_second_look.rs`: the Architect's second look (K to O): a
+  node's current operator revokes it despite a former operator's valid
+  certificate, also when the revocation waited or came in a kit (K); a
+  throwaway predecessor buys no quota, an honest renewal stays outside it,
+  and mode 4 keeps what keeps it there (L); waiting revocations found by
+  what they wait for (M; the timing test runs with `slow-tests`); gossip
+  bytes bounded per peer and `absorb` never holding (N); the signer
+  refusing a falling `hlc`, and a refused bundle keeping only the
+  resolvers (O).
+- `tests/review_followups.rs`: the review's follow-ups: 0x10, not 0x11,
+  for a fresh key under a revoked operator (F); embedded objects as byte
+  strings (H); a failed signature never advancing a chain, a root fork by
+  `cseq`, a suspended operator's votes, the mode-4 bundle rules and the
+  handshake key window (J). The beacon cache (I) and the CBOR reservation
+  bound are unit tests; the per-host refusal limit (G) is in mm-net.
 - `tests/quic_refusal.rs`: a real quinn server running the `Responder`.
   Each rogue gets `0x10`, an empty reason, no application byte and nothing
   stored; the joiner is accepted.
@@ -77,7 +113,10 @@ kit's key 7 carries each such revocation with its resolving certificates
 ## Plugging into mm-net
 
 `net::AlliedAuthenticator` implements `mm_net::Authenticator` (from #5) and
-replaces the test-only `SharedSecretTrust`; mm-net itself is unchanged.
+replaces the test-only `SharedSecretTrust`. mm-net counts refusals per
+socket address (5 a minute) and per host (20 a minute; an IPv4 address or
+an IPv6 /64), so changing the source port does not escape the limit, and
+counts a status close (0x11 to 0x13) too.
 `AlliedAuthenticator::from_bootstrap` builds one from a node's bootstrap
 file. As the dialer it follows §8.4: mode 4 (the full bundle) toward a peer
 until it has seen its current NodeCert held there (a mode-4 AuthAccept from
@@ -95,7 +134,7 @@ in mode 4. That retry is not a failure for the node's backoff.
   `AuthError::Refused` (or `Status` with 0x11, 0x12, 0x13 for an
   identified node), holds the stream open, and mm-net's session waits its
   random 200–800 ms, counts the refusal against the source address and
-  closes with the code.
+  host, and closes with the code.
 - `initiate(conn, expected)` builds a `DialTarget` from the trust set,
   refuses to dial a node that is not allied, sends AuthInit and checks
   AuthAccept with `InitState::finish`.
@@ -115,13 +154,16 @@ changes. `TrustSet` can then implement #4's `Directory` trait
 
 ## Design
 
-Built to `protocol.md` v1.4, including change-log rows 13 to 15 (mode-1
+Built to `protocol.md` v1.4, including change-log rows 13 to 17 (mode-1
 refusal and the dialer's mode rule; waiting revocations and kit key 7; the
-renewal, fork and operator-revocation rules). Expired, revoked and
-suspended nodes get `0x12`, `0x11`, `0x13`; every other refusal is `0x10`.
-Two points the design leaves for its next revision are not built: `0x11`
-only for the initiator's own revoked key, and `last_good` alone deciding
-an operator revocation's reach.
+renewal, fork and operator-revocation rules, as amended by row 17), and to
+the first point the
+design leaves open for its next revision: `0x11` goes only to an initiator
+whose own key is the subject of a counting Revocation. A NodeCert that its
+operator's revocation excludes gets `0x10`. Otherwise allied nodes that are
+expired or suspended get `0x12` or `0x13`; every other refusal is `0x10`.
+The second open point, `last_good` alone deciding an operator revocation's
+reach, is not built.
 
 ## Not built yet
 

@@ -22,7 +22,7 @@ pub use node::{
     Spawner, SystemClock, tokio_spawner,
 };
 pub use params::NodeParams;
-pub use store::{FiledEntry, Held, ItemView, Store};
+pub use store::{FiledEntry, Filing, Held, ItemView, Store};
 
 /// Default UDP port for the node's QUIC listener (design §16.2).
 pub const DEFAULT_PORT: u16 = mm_net::DEFAULT_PORT;

@@ -74,7 +74,7 @@ impl RogueCreds {
             (3, Value::bytes(self.identity_seed)),
             (
                 4,
-                Value::Array(self.bundle.iter().map(SignedObject::to_value).collect()),
+                Value::Array(self.bundle.iter().map(SignedObject::embed).collect()),
             ),
             (
                 5,
@@ -107,7 +107,7 @@ impl RogueCreds {
         let bundle = f
             .array(4)?
             .iter()
-            .map(|o| SignedObject::from_value(o, mm_admission::object::MAX_OBJECT_BYTES))
+            .map(|o| SignedObject::from_embedded(o, mm_admission::object::MAX_OBJECT_BYTES))
             .collect::<Result<Vec<_>, _>>()?;
         let kit = match f.get(5) {
             Some(Value::Bytes(b)) => Some(JoinKit::decode(b)?),
@@ -365,6 +365,7 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
                 .collect(),
             disc_key: Some(disc.clone()),
             revocations: Vec::new(),
+            renewals: Vec::new(),
         }
     };
 
@@ -571,7 +572,10 @@ mod tests {
             .map(|(n, b)| (n.clone(), NodeBootstrap::decode(b).unwrap()))
             .collect();
         let n2 = &boots["N2"];
-        let t2 = n2.kit.trust_set().unwrap();
+        let mut t2 = n2.kit.trust_set().unwrap();
+        // As a node starts (`AlliedAuthenticator::from_bootstrap`): its own
+        // NodeKeys, whose window bounds its handshake key.
+        t2.insert(n2.node_keys.clone()).unwrap();
         let j = t2.judge(NOW, ClockState::Synced);
         for n in ["N1", "N3"] {
             assert!(

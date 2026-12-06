@@ -16,6 +16,10 @@ use crate::sig::{PublicKey, Signer};
 /// Default `max_object_bytes` (design §16, parameter 36).
 pub const MAX_OBJECT_BYTES: usize = 12 * 1024;
 
+/// The bytes the outer `[t, body, sig]` array adds around a body: the array
+/// head, the type, the body's byte-string head and the 64-byte signature.
+const EMBED_OVERHEAD: usize = 1 + 9 + 9 + 2 + 64;
+
 /// Protocol version in key 0 of every body.
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -124,6 +128,33 @@ impl SignedObject {
 
     pub fn encode(&self) -> Vec<u8> {
         cbor::encode(&self.to_value())
+    }
+
+    /// The object as it sits inside another CBOR item (a kit, a bundle, a
+    /// request or response body): a byte string holding its exact encoding,
+    /// never a nested array, so its bytes and its id stay exact (design
+    /// §3.3 "Embedded objects").
+    pub fn embed(&self) -> Value {
+        Value::Bytes(self.encode())
+    }
+
+    /// Reads an embedded object: a byte string that must hold exactly one
+    /// strictly encoded `[t, body, sig]` whose body is within `limit`.
+    pub fn from_embedded(v: &Value, limit: usize) -> Result<Self> {
+        let bytes = v.as_bytes().ok_or(Error::Malformed(
+            "embedded signed object is not a byte string",
+        ))?;
+        // The outer array adds its own few bytes to the body's limit.
+        Self::decode(bytes, limit.saturating_add(EMBED_OVERHEAD)).and_then(|o| {
+            if o.body.len() > limit {
+                Err(Error::TooLarge {
+                    len: o.body.len(),
+                    limit,
+                })
+            } else {
+                Ok(o)
+            }
+        })
     }
 
     pub fn object_type(&self) -> ObjectType {
@@ -679,6 +710,12 @@ impl Body {
                 if !(1..=3).contains(&e.kind) {
                     return Err(Error::Malformed("endorsement kind"));
                 }
+                // A succession endorsement signs a proposal, not a node:
+                // its `subject_node` is 32 zero bytes (§6.5, design v1.4
+                // row 25 (d)).
+                if e.kind == endorse_kind::SUCCESSION && e.subject_node != Kid([0; 32]) {
+                    return Err(Error::Malformed("succession endorsement names a node"));
+                }
                 Self::Endorsement(e)
             }
             ObjectType::NodeKeys => Self::NodeKeys(NodeKeys {
@@ -866,7 +903,15 @@ pub fn sign(signer: &dyn Signer, header: &Header, body: &Body) -> Result<SignedO
     let mut entries = header.entries();
     entries.extend(body.entries());
     let bytes = cbor::encode(&Value::map(entries));
-    let sig = signer.sign_bytes(&ids::signature_input(header.t.code(), &bytes));
+    let input = ids::signature_input(header.t.code(), &bytes);
+    let sig = signer.try_sign(&input)?;
+    // A signer that failed without saying so (a broken FROST round, a
+    // hardware key) must not hand out a statement that no node accepts:
+    // in a chain it would take a `cseq` that nothing can then fill.
+    signer
+        .public_key()
+        .verify(&input, &sig)
+        .map_err(|_| Error::Crypto("the signer produced an invalid signature"))?;
     Ok(SignedObject::from_parts(header.t, bytes, sig))
 }
 
