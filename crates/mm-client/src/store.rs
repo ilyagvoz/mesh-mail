@@ -1,0 +1,377 @@
+//! The encrypted local database (design §18.2): one SQLCipher file holding
+//! the whole mailbox, drafts, outbox, receipts, directory records, the sync
+//! cursor and the device counter, with an FTS5 index for search.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::crypto::{CryptoError, DeviceCounter};
+use crate::error::ClientError;
+use crate::vault::DbKey;
+use mm_core::MessageId;
+
+/// The schema version this build writes.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = "
+CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+
+-- Every message on this device, received or sent. Received mail moves
+-- new -> awaiting_release -> open, or to rejected / unavailable. Sent mail
+-- is outgoing until the home node signs for every variant, then sent.
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY,
+    msg_id BLOB UNIQUE,
+    folder TEXT NOT NULL CHECK (folder IN ('inbox', 'sent')),
+    state TEXT NOT NULL,
+    outbox_id INTEGER UNIQUE,
+    filed_seq INTEGER,
+    from_addr TEXT NOT NULL DEFAULT '',
+    to_addrs TEXT NOT NULL DEFAULT '',
+    cc_addrs TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    date_ms INTEGER NOT NULL DEFAULT 0,
+    seen INTEGER NOT NULL DEFAULT 0,
+    read_requested INTEGER NOT NULL DEFAULT 0,
+    read_sent INTEGER NOT NULL DEFAULT 0,
+    signature BLOB,
+    note TEXT,
+    incoming BLOB,
+    opened BLOB,
+    delivery_receipt BLOB
+);
+CREATE INDEX messages_by_folder ON messages (folder, date_ms);
+CREATE INDEX messages_by_state ON messages (state);
+
+-- Full-text index; rowid = messages.id.
+CREATE VIRTUAL TABLE messages_fts USING fts5 (
+    subject, body, people,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE drafts (
+    id INTEGER PRIMARY KEY,
+    to_line TEXT NOT NULL,
+    cc_line TEXT NOT NULL,
+    bcc_line TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    in_reply_to BLOB,
+    read_receipt INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+
+-- One row per message the user sent. state: awaiting_keys, sealed,
+-- submitted, failed.
+CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY,
+    created_ms INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    composed BLOB NOT NULL,
+    missing TEXT NOT NULL DEFAULT '',
+    error TEXT
+);
+
+-- One row per sealed variant. The submission bytes and msg_id are fixed
+-- here before the first attempt and never change, so a retry resends the
+-- same content id and the node files it once. state: sealed, submitted,
+-- failed.
+CREATE TABLE submissions (
+    msg_id BLOB PRIMARY KEY,
+    outbox_id INTEGER NOT NULL REFERENCES outbox (id),
+    recipients BLOB NOT NULL,
+    submission BLOB NOT NULL,
+    blobs BLOB NOT NULL,
+    state TEXT NOT NULL,
+    receipt BLOB,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+CREATE INDEX submissions_by_outbox ON submissions (outbox_id);
+
+-- Verified statements about the user's sent mail, one per statement oid.
+CREATE TABLE receipts (
+    oid BLOB PRIMARY KEY,
+    msg_id BLOB NOT NULL,
+    kind TEXT NOT NULL,
+    code INTEGER,
+    mailbox BLOB,
+    device BLOB,
+    at_ms INTEGER NOT NULL,
+    statement BLOB NOT NULL
+);
+CREATE INDEX receipts_by_msg ON receipts (msg_id);
+
+-- Receipts this device signed and must still hand to its node
+-- (SendReceipt, op 26).
+CREATE TABLE send_queue (
+    id INTEGER PRIMARY KEY,
+    msg_id BLOB NOT NULL,
+    receipt BLOB NOT NULL,
+    created_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+
+-- Recipients' directory objects from Lookup, for sealing offline.
+CREATE TABLE directory (
+    address TEXT PRIMARY KEY,
+    mailbox BLOB NOT NULL,
+    material BLOB NOT NULL,
+    fetched_ms INTEGER NOT NULL
+);
+
+-- Log entries this version does not process (or could not verify yet),
+-- kept so a later version can.
+CREATE TABLE raw_entries (
+    seq INTEGER PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    note TEXT
+);
+";
+
+/// The local database.
+#[derive(Debug)]
+pub(crate) struct Store {
+    pub(crate) conn: Connection,
+}
+
+pub(crate) fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out).expect("CBOR encoding into memory cannot fail");
+    out
+}
+
+pub(crate) fn from_cbor<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ClientError> {
+    ciborium::from_reader(bytes).map_err(|e| ClientError::Store(format!("bad stored record: {e}")))
+}
+
+pub(crate) fn id_blob(id: &MessageId) -> Vec<u8> {
+    id.0.to_vec()
+}
+
+pub(crate) fn blob_id(bytes: &[u8]) -> Result<MessageId, ClientError> {
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| ClientError::Store("bad stored message id".into()))?;
+    Ok(MessageId(arr))
+}
+
+impl Store {
+    /// Opens (or creates) the database at `path` with `key`. A wrong key is
+    /// reported as an error, never as an empty mailbox.
+    pub(crate) fn open(path: &Path, key: &DbKey) -> Result<Self, ClientError> {
+        let conn = Connection::open(path)?;
+        Self::init(conn, key)
+    }
+
+    /// An encrypted in-memory database (tests).
+    #[cfg(test)]
+    pub(crate) fn open_in_memory(key: &DbKey) -> Result<Self, ClientError> {
+        Self::init(Connection::open_in_memory()?, key)
+    }
+
+    fn init(conn: Connection, key: &DbKey) -> Result<Self, ClientError> {
+        // The key must be the first statement on the connection.
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))?;
+        // Touching the schema checks the key: SQLCipher fails here with
+        // "file is not a database" if it is wrong.
+        let check: Result<i64, _> =
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0));
+        if let Err(e) = check {
+            return Err(ClientError::Store(format!(
+                "cannot open the mailbox database (wrong key or damaged file): {e}"
+            )));
+        }
+        let cipher: Option<String> = conn
+            .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+            .optional()?;
+        if cipher.is_none() {
+            return Err(ClientError::Store(
+                "SQLite was built without SQLCipher".into(),
+            ));
+        }
+        // Outbox state, receipts and the device counter must survive a crash
+        // or power cut once a call returns.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
+        )?;
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&mut self) -> Result<(), ClientError> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(SCHEMA_V1)?;
+                tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+                tx.commit()?;
+                Ok(())
+            }
+            SCHEMA_VERSION => Ok(()),
+            newer => Err(ClientError::Store(format!(
+                "the mailbox database was written by a newer version (schema {newer})"
+            ))),
+        }
+    }
+
+    pub(crate) fn meta_get<T: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ClientError> {
+        let bytes: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?;
+        bytes.map(|b| from_cbor(&b)).transpose()
+    }
+
+    pub(crate) fn meta_set<T: Serialize>(
+        conn: &Connection,
+        key: &str,
+        value: &T,
+    ) -> Result<(), ClientError> {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, to_cbor(value)],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn meta_delete(conn: &Connection, key: &str) -> Result<(), ClientError> {
+        conn.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// The device statement counter (§18.2).
+    pub(crate) fn counter(&self) -> StoreCounter<'_> {
+        StoreCounter { conn: &self.conn }
+    }
+}
+
+/// Hands out `dseq` values, each committed before it is returned.
+#[derive(Debug)]
+pub(crate) struct StoreCounter<'a> {
+    conn: &'a Connection,
+}
+
+impl DeviceCounter for StoreCounter<'_> {
+    fn next_dseq(&mut self) -> Result<u64, CryptoError> {
+        if !self.conn.is_autocommit() {
+            // Inside a transaction the number would only be durable at
+            // commit, and a rollback could hand it out twice.
+            return Err(CryptoError(
+                "device counter used inside a transaction".into(),
+            ));
+        }
+        let value: i64 = self
+            .conn
+            .query_row(
+                "INSERT INTO counters (name, value) VALUES ('dseq', 1)
+                 ON CONFLICT (name) DO UPDATE SET value = value + 1
+                 RETURNING value",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| CryptoError(format!("cannot store the device counter: {e}")))?;
+        u64::try_from(value).map_err(|_| CryptoError("device counter out of range".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{SeededRng, unique};
+
+    fn temp_db() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("mm-store-{}-{}.db", std::process::id(), unique()))
+    }
+
+    #[test]
+    fn counter_never_repeats_across_reopen() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(1));
+        let first = {
+            let store = Store::open(&path, &key).unwrap();
+            let mut c = store.counter();
+            (c.next_dseq().unwrap(), c.next_dseq().unwrap())
+        };
+        assert_eq!(first, (1, 2));
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(store.counter().next_dseq().unwrap(), 3);
+        drop(store);
+        remove_db(&path);
+    }
+
+    #[test]
+    fn counter_refuses_inside_a_transaction() {
+        let key = DbKey::generate(&mut SeededRng::new(1));
+        let store = Store::open_in_memory(&key).unwrap();
+        store.conn.execute_batch("BEGIN").unwrap();
+        assert!(store.counter().next_dseq().is_err());
+        store.conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(store.counter().next_dseq().unwrap(), 1);
+    }
+
+    #[test]
+    fn the_file_is_encrypted_and_a_wrong_key_is_refused() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(5));
+        {
+            let store = Store::open(&path, &key).unwrap();
+            Store::meta_set(&store.conn, "probe", &"a very recognisable secret phrase").unwrap();
+            store
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let raw = std::fs::read(&path).unwrap();
+        let needle = b"recognisable";
+        assert!(!raw.windows(needle.len()).any(|w| w == needle));
+        assert!(!raw.starts_with(b"SQLite format 3"));
+
+        let wrong = DbKey::generate(&mut SeededRng::new(6));
+        let err = Store::open(&path, &wrong).unwrap_err();
+        assert!(err.to_string().contains("wrong key"), "{err}");
+
+        let store = Store::open(&path, &key).unwrap();
+        let back: Option<String> = store.meta_get("probe").unwrap();
+        assert_eq!(back.as_deref(), Some("a very recognisable secret phrase"));
+        drop(store);
+        remove_db(&path);
+    }
+
+    pub(crate) fn remove_db(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Serde for [`MessageId`] (which `mm-core` defines without serde).
+pub(crate) mod serde_msg_id {
+    use mm_core::MessageId;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(id: &MessageId, s: S) -> Result<S::Ok, S::Error> {
+        id.0.serialize(s)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<MessageId, D::Error> {
+        <[u8; 32]>::deserialize(d).map(MessageId)
+    }
+}

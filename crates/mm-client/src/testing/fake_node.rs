@@ -1,0 +1,719 @@
+//! An in-memory home node. One [`FakeNode`] stands for the whole mesh: it
+//! hosts every user's mailbox, so mail between users is filed at once. Each
+//! device talks to it through its own [`FakeLink`].
+//!
+//! Switches let tests cut the link (for everyone or one user), lose the
+//! reply to a request the node already carried out, compact a mailbox log
+//! so cursors expire, tamper with mail, and stand in for recipients'
+//! devices that sign delivery and read receipts.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::wire::{self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, mailbox_of};
+use crate::crypto::StatementKind;
+use crate::node::{
+    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
+    PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+};
+use crate::store::{from_cbor, to_cbor};
+use crate::types::MailboxId;
+use mm_core::MessageId;
+
+const NODE: &str = "fake-node";
+
+/// The node operations, for fault injection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    Pull,
+    PutBlob,
+    Submit,
+    Release,
+    SendReceipt,
+    Lookup,
+    Ack,
+}
+
+/// A fault for the next call of one operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The call fails before the node does anything.
+    Unreachable,
+    /// The node carries the call out, then the reply is lost.
+    LoseReply,
+    /// The node answers busy with a retry-after.
+    Busy { retry_after_ms: u64 },
+}
+
+#[derive(Debug)]
+struct Mailbox {
+    epoch: [u8; 8],
+    /// `log[i]` has seq `floor + i + 1`.
+    log: Vec<LogEntry>,
+    /// Entries at or below this seq were compacted away.
+    floor: u64,
+    reachable: bool,
+    /// Stand in for this user's devices: sign delivery (and read, if asked)
+    /// as soon as mail is filed.
+    simulated_devices: bool,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    mailboxes: BTreeMap<String, Mailbox>,
+    reachable: bool,
+    clock_ms: u64,
+    receipts: HashMap<[u8; 32], Vec<u8>>,
+    blobs: HashSet<[u8; 32]>,
+    /// (msg_id, mailbox) -> times filed.
+    filed: HashMap<([u8; 32], [u8; 16]), u32>,
+    /// msg_id -> sender address.
+    senders: HashMap<[u8; 32], String>,
+    faults: HashMap<Op, Vec<Fault>>,
+    calls: HashMap<Op, u32>,
+    acks: HashMap<String, u64>,
+    /// Pulls served before the link drops (for cuts mid-sync).
+    pulls_before_cut: Option<u32>,
+    next_epoch: u8,
+    tamper_next_wrap: bool,
+    tamper_next_grant: bool,
+}
+
+/// The fake node. Clones share state.
+#[derive(Clone, Debug)]
+pub struct FakeNode {
+    state: Arc<Mutex<State>>,
+}
+
+impl Default for FakeNode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeNode {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                reachable: true,
+                clock_ms: 1_800_000_000_000,
+                ..State::default()
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("fake node lock")
+    }
+
+    /// Creates a mailbox and returns its directory record.
+    pub fn add_user(&self, address: &str) -> DirectoryRecord {
+        let mut st = self.lock();
+        st.next_epoch += 1;
+        let epoch = [st.next_epoch; 8];
+        st.mailboxes.entry(address.to_owned()).or_insert(Mailbox {
+            epoch,
+            log: Vec::new(),
+            floor: 0,
+            reachable: true,
+            simulated_devices: false,
+        });
+        record(address)
+    }
+
+    /// A device's link to this node.
+    pub fn link(&self, address: &str) -> FakeLink {
+        FakeLink {
+            node: self.clone(),
+            address: address.to_owned(),
+        }
+    }
+
+    /// Cuts or restores every link.
+    pub fn set_reachable(&self, up: bool) {
+        self.lock().reachable = up;
+    }
+
+    /// Cuts or restores one user's link.
+    pub fn set_user_reachable(&self, address: &str, up: bool) {
+        if let Some(mb) = self.lock().mailboxes.get_mut(address) {
+            mb.reachable = up;
+        }
+    }
+
+    /// Makes the node sign delivery and read receipts for this user's
+    /// mail as if their devices were online (demo and tests).
+    pub fn simulate_devices(&self, address: &str) {
+        if let Some(mb) = self.lock().mailboxes.get_mut(address) {
+            mb.simulated_devices = true;
+        }
+    }
+
+    /// Queues a fault for the next call of `op`.
+    pub fn inject(&self, op: Op, fault: Fault) {
+        self.lock().faults.entry(op).or_default().push(fault);
+    }
+
+    /// Lets `n` more pulls through, then cuts every link.
+    pub fn cut_after_pulls(&self, n: u32) {
+        self.lock().pulls_before_cut = Some(n);
+    }
+
+    /// Discards the log of `address` below its end and starts a new epoch,
+    /// so any existing cursor expires (§12.2).
+    pub fn compact(&self, address: &str) {
+        let mut st = self.lock();
+        st.next_epoch += 1;
+        let epoch = [st.next_epoch; 8];
+        if let Some(mb) = st.mailboxes.get_mut(address) {
+            // Keep incoming mail and statements (as a real resync would find
+            // them in the live set), drop everything else.
+            mb.epoch = epoch;
+            let kept: Vec<EntryBody> = mb
+                .log
+                .drain(..)
+                .map(|e| e.body)
+                .filter(|b| matches!(b, EntryBody::IncomingMail(_) | EntryBody::Statement { .. }))
+                .collect();
+            mb.floor = 0;
+            for (i, body) in kept.into_iter().enumerate() {
+                mb.log.push(LogEntry {
+                    seq: i as u64 + 1,
+                    filed_hlc: 0,
+                    body,
+                });
+            }
+        }
+    }
+
+    /// The next filed mail gets a wrap its recipient cannot open.
+    pub fn tamper_next_wrap(&self) {
+        self.lock().tamper_next_wrap = true;
+    }
+
+    /// The next release grants a key that does not match.
+    pub fn tamper_next_grant(&self) {
+        self.lock().tamper_next_grant = true;
+    }
+
+    /// How many times `op` was called.
+    pub fn calls(&self, op: Op) -> u32 {
+        self.lock().calls.get(&op).copied().unwrap_or(0)
+    }
+
+    /// How many times this message was filed for this user (should be 0
+    /// or 1).
+    pub fn times_filed(&self, msg_id: &MessageId, address: &str) -> u32 {
+        self.lock()
+            .filed
+            .get(&(msg_id.0, mailbox_of(address)))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Distinct messages filed for a user.
+    pub fn filed_for(&self, address: &str) -> usize {
+        let mb = mailbox_of(address);
+        self.lock().filed.keys().filter(|(_, m)| *m == mb).count()
+    }
+
+    /// The highest seq a user's device acknowledged.
+    pub fn acked(&self, address: &str) -> u64 {
+        self.lock().acks.get(address).copied().unwrap_or(0)
+    }
+
+    /// The current end of a user's log.
+    pub fn log_len(&self, address: &str) -> u64 {
+        let st = self.lock();
+        st.mailboxes
+            .get(address)
+            .map_or(0, |m| m.floor + m.log.len() as u64)
+    }
+
+    /// Files a message from `from` (who need not have a client) as if it
+    /// had been submitted. For seeding demos and tests.
+    pub fn deliver_from(
+        &self,
+        from: &str,
+        to: &[&str],
+        subject: &str,
+        body: &str,
+        read_receipt: bool,
+    ) -> MessageId {
+        let mut st = self.lock();
+        st.clock_ms += 60_000;
+        let msg = Msg {
+            from: from.to_owned(),
+            to: to.iter().map(|s| (*s).to_owned()).collect(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+            date_ms: st.clock_ms,
+            in_reply_to: None,
+            read_receipt,
+            salt: wire::sha(&[subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
+                .try_into()
+                .expect("16 bytes"),
+        };
+        let sealed = Sealed::new(&msg, 0);
+        let submission = Submission {
+            msg_id: sealed.msg_id(),
+            recipients: to
+                .iter()
+                .map(|a| ((*a).to_owned(), mailbox_of(a)))
+                .collect(),
+            sealed,
+            blobs: Vec::new(),
+        };
+        let msg_id = submission.msg_id;
+        accept_submission(&mut st, from, &submission);
+        MessageId(msg_id)
+    }
+
+    fn take_fault(st: &mut State, op: Op) -> Option<Fault> {
+        let list = st.faults.get_mut(&op)?;
+        if list.is_empty() {
+            None
+        } else {
+            Some(list.remove(0))
+        }
+    }
+}
+
+fn record(address: &str) -> DirectoryRecord {
+    DirectoryRecord {
+        address: address.to_owned(),
+        mailbox: MailboxId(mailbox_of(address)),
+        material: to_cbor(&address),
+    }
+}
+
+fn append(st: &mut State, address: &str, body: EntryBody) {
+    let hlc = st.clock_ms << 16;
+    if let Some(mb) = st.mailboxes.get_mut(address) {
+        let seq = mb.floor + mb.log.len() as u64 + 1;
+        mb.log.push(LogEntry {
+            seq,
+            filed_hlc: hlc,
+            body,
+        });
+    }
+}
+
+fn statement(
+    st: &mut State,
+    kind: StatementKind,
+    msg_id: [u8; 32],
+    mailbox: Option<[u8; 16]>,
+    device: Option<[u8; 32]>,
+    signer: &str,
+) -> Vec<u8> {
+    st.clock_ms += 1;
+    Statement::sign(signer, kind, msg_id, mailbox, device, st.clock_ms, 0)
+}
+
+/// What the origin and destination nodes do with a submission (§11.3,
+/// §11.4), all at once.
+fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> {
+    let receipt = statement(st, StatementKind::Submission, sub.msg_id, None, None, NODE);
+    st.receipts.insert(sub.msg_id, receipt.clone());
+    st.senders.insert(sub.msg_id, sender.to_owned());
+    let copy = SelfCopy {
+        sealed: sub.sealed.clone(),
+    };
+    append(
+        st,
+        sender,
+        EntryBody::SentCopy(SentCopy {
+            msg_id: MessageId(sub.msg_id),
+            entry: to_cbor(&copy),
+        }),
+    );
+    append(
+        st,
+        sender,
+        EntryBody::Statement {
+            statement: receipt.clone(),
+            stamp: None,
+        },
+    );
+    for (address, mailbox) in &sub.recipients {
+        if !st.mailboxes.contains_key(address) {
+            let bounce = statement(
+                st,
+                StatementKind::Bounce { reason: 2 },
+                sub.msg_id,
+                Some(*mailbox),
+                None,
+                NODE,
+            );
+            append(
+                st,
+                sender,
+                EntryBody::Statement {
+                    statement: bounce,
+                    stamp: None,
+                },
+            );
+            continue;
+        }
+        let count = st.filed.entry((sub.msg_id, *mailbox)).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            continue;
+        }
+        let accept = statement(
+            st,
+            StatementKind::Accept,
+            sub.msg_id,
+            Some(*mailbox),
+            None,
+            NODE,
+        );
+        let wrap_ok = !std::mem::take(&mut st.tamper_next_wrap);
+        let entry = Entry {
+            msg_id: sub.msg_id,
+            mailbox: *mailbox,
+            sealed: sub.sealed.clone(),
+            wrap_ok,
+            accept: accept.clone(),
+        };
+        append(
+            st,
+            address,
+            EntryBody::IncomingMail(IncomingMail {
+                msg_id: MessageId(sub.msg_id),
+                k3_required: false,
+                entry: to_cbor(&entry),
+            }),
+        );
+        append(
+            st,
+            sender,
+            EntryBody::Statement {
+                statement: accept,
+                stamp: None,
+            },
+        );
+        let simulated = st
+            .mailboxes
+            .get(address)
+            .is_some_and(|m| m.simulated_devices);
+        if simulated {
+            let device = wire::device_kid(address);
+            let dr = statement(
+                st,
+                StatementKind::Delivery,
+                sub.msg_id,
+                Some(*mailbox),
+                Some(device),
+                address,
+            );
+            let rr = statement(
+                st,
+                StatementKind::Release,
+                sub.msg_id,
+                Some(*mailbox),
+                None,
+                NODE,
+            );
+            append(
+                st,
+                sender,
+                EntryBody::Statement {
+                    statement: dr,
+                    stamp: None,
+                },
+            );
+            append(
+                st,
+                sender,
+                EntryBody::Statement {
+                    statement: rr,
+                    stamp: None,
+                },
+            );
+            let wants_read = sub.sealed.decode().is_some_and(|m| m.read_receipt);
+            if wants_read {
+                let read = statement(
+                    st,
+                    StatementKind::Read,
+                    sub.msg_id,
+                    Some(*mailbox),
+                    Some(device),
+                    address,
+                );
+                let stamp = statement(
+                    st,
+                    StatementKind::Release,
+                    sub.msg_id,
+                    Some(*mailbox),
+                    None,
+                    NODE,
+                );
+                append(
+                    st,
+                    sender,
+                    EntryBody::ReadCapsule {
+                        msg_id: MessageId(sub.msg_id),
+                        capsule: read,
+                        stamp,
+                    },
+                );
+            }
+        }
+    }
+    receipt
+}
+
+/// One device's link to the fake node.
+#[derive(Clone, Debug)]
+pub struct FakeLink {
+    node: FakeNode,
+    address: String,
+}
+
+impl FakeLink {
+    /// Common checks before any call; returns the fault to apply after it.
+    fn enter(&self, op: Op) -> Result<(MutexGuard<'_, State>, Option<Fault>), NodeError> {
+        let mut st = self.node.lock();
+        *st.calls.entry(op).or_insert(0) += 1;
+        if !st.reachable
+            || st
+                .mailboxes
+                .get(&self.address)
+                .is_some_and(|m| !m.reachable)
+        {
+            return Err(NodeError::Unreachable("the link is down".into()));
+        }
+        if !st.mailboxes.contains_key(&self.address) {
+            return Err(NodeError::Status {
+                code: 21,
+                detail: "unknown mailbox".into(),
+            });
+        }
+        match FakeNode::take_fault(&mut st, op) {
+            Some(Fault::Unreachable) => Err(NodeError::Unreachable("the link dropped".into())),
+            Some(Fault::Busy { retry_after_ms }) => Err(NodeError::RetryAfter {
+                ms: retry_after_ms,
+                status: 11,
+            }),
+            other => Ok((st, other)),
+        }
+    }
+}
+
+fn finish<T>(fault: Option<Fault>, value: T) -> Result<T, NodeError> {
+    match fault {
+        Some(Fault::LoseReply) => Err(NodeError::Unreachable("the reply was lost".into())),
+        _ => Ok(value),
+    }
+}
+
+impl HomeNode for FakeLink {
+    fn pull(&mut self, request: &PullRequest) -> Result<PullPage, NodeError> {
+        let (mut st, fault) = self.enter(Op::Pull)?;
+        if let Some(n) = st.pulls_before_cut {
+            if n == 0 {
+                st.reachable = false;
+                st.pulls_before_cut = None;
+                return Err(NodeError::Unreachable("the link dropped mid-sync".into()));
+            }
+            st.pulls_before_cut = Some(n - 1);
+        }
+        let mb = st.mailboxes.get(&self.address).expect("checked in enter");
+        let after = match request.state {
+            None => mb.floor,
+            Some(s) if s.log_epoch != mb.epoch || s.seq < mb.floor => {
+                return Err(NodeError::CursorExpired);
+            }
+            Some(s) => s.seq,
+        };
+        let start = usize::try_from(after - mb.floor).unwrap_or(usize::MAX);
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        for e in mb.log.iter().skip(start) {
+            let size = entry_size(e);
+            if entries.len() as u32 >= request.max_items
+                || (!entries.is_empty() && bytes + size > request.max_bytes as usize)
+            {
+                break;
+            }
+            bytes += size;
+            entries.push(e.clone());
+        }
+        let last = entries.last().map_or(after, |e| e.seq);
+        let more = last < mb.floor + mb.log.len() as u64;
+        let page = PullPage {
+            entries,
+            state: SyncState {
+                log_epoch: mb.epoch,
+                seq: last,
+            },
+            more,
+            pending_epochs: Vec::new(),
+        };
+        finish(fault, page)
+    }
+
+    fn put_blob(&mut self, root: &[u8; 32], _data: &[u8]) -> Result<(), NodeError> {
+        let (mut st, fault) = self.enter(Op::PutBlob)?;
+        st.blobs.insert(*root);
+        finish(fault, ())
+    }
+
+    fn submit(&mut self, submission: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let (mut st, fault) = self.enter(Op::Submit)?;
+        let sub: Submission = from_cbor(submission).map_err(|e| NodeError::Status {
+            code: 1,
+            detail: e.to_string(),
+        })?;
+        if sub.sealed.msg_id() != sub.msg_id {
+            return Err(NodeError::Status {
+                code: 8,
+                detail: "msg_id does not recompute".into(),
+            });
+        }
+        if let Some(missing) = sub.blobs.iter().find(|b| !st.blobs.contains(*b)) {
+            return Err(NodeError::Status {
+                code: 20,
+                detail: format!("chunks missing for {:02x}{:02x}…", missing[0], missing[1]),
+            });
+        }
+        // The same submission gets the same receipt and is queued once.
+        let receipt = match st.receipts.get(&sub.msg_id) {
+            Some(r) => r.clone(),
+            None => accept_submission(&mut st, &self.address, &sub),
+        };
+        finish(fault, receipt)
+    }
+
+    fn release(&mut self, delivery_receipts: &[Vec<u8>]) -> Result<Vec<ReleaseOutcome>, NodeError> {
+        let (mut st, fault) = self.enter(Op::Release)?;
+        let mut out = Vec::new();
+        for dr in delivery_receipts {
+            let Some(s) = Statement::verify(dr) else {
+                continue;
+            };
+            let msg_id = MessageId(s.msg_id);
+            let mine = mailbox_of(&self.address);
+            if s.kind != StatementKind::Delivery
+                || s.mailbox != Some(mine)
+                || !st.filed.contains_key(&(s.msg_id, mine))
+            {
+                out.push(ReleaseOutcome {
+                    msg_id,
+                    result: Err(5),
+                });
+                continue;
+            }
+            let key_ok = !std::mem::take(&mut st.tamper_next_grant);
+            let grant = to_cbor(&Grant {
+                msg_id: s.msg_id,
+                key_ok,
+            });
+            if let Some(sender) = st.senders.get(&s.msg_id).cloned() {
+                let rr = statement(
+                    &mut st,
+                    StatementKind::Release,
+                    s.msg_id,
+                    Some(mine),
+                    None,
+                    NODE,
+                );
+                append(
+                    &mut st,
+                    &sender,
+                    EntryBody::Statement {
+                        statement: dr.clone(),
+                        stamp: None,
+                    },
+                );
+                append(
+                    &mut st,
+                    &sender,
+                    EntryBody::Statement {
+                        statement: rr,
+                        stamp: None,
+                    },
+                );
+            }
+            out.push(ReleaseOutcome {
+                msg_id,
+                result: Ok(grant),
+            });
+        }
+        finish(fault, out)
+    }
+
+    fn send_receipt(&mut self, receipt: &OutgoingReceipt) -> Result<Vec<u8>, NodeError> {
+        let (mut st, fault) = self.enter(Op::SendReceipt)?;
+        let mine = mailbox_of(&self.address);
+        let stamp = statement(
+            &mut st,
+            StatementKind::Release,
+            receipt.msg_id.0,
+            Some(mine),
+            None,
+            NODE,
+        );
+        if let Some(sender) = st.senders.get(&receipt.msg_id.0).cloned() {
+            if let Some(capsule) = &receipt.capsule {
+                append(
+                    &mut st,
+                    &sender,
+                    EntryBody::ReadCapsule {
+                        msg_id: receipt.msg_id,
+                        capsule: capsule.clone(),
+                        stamp: stamp.clone(),
+                    },
+                );
+            }
+            if let Some(clear) = &receipt.clear {
+                append(
+                    &mut st,
+                    &sender,
+                    EntryBody::Statement {
+                        statement: clear.clone(),
+                        stamp: Some(stamp.clone()),
+                    },
+                );
+            }
+        }
+        finish(fault, stamp)
+    }
+
+    fn lookup(&mut self, addresses: &[String]) -> Result<Vec<DirectoryRecord>, NodeError> {
+        let (st, fault) = self.enter(Op::Lookup)?;
+        let found = addresses
+            .iter()
+            .filter(|a| st.mailboxes.contains_key(*a))
+            .map(|a| record(a))
+            .collect();
+        finish(fault, found)
+    }
+
+    fn ack(&mut self, device_ack: &[u8]) -> Result<(), NodeError> {
+        let (mut st, fault) = self.enter(Op::Ack)?;
+        let (who, upto, _dseq): (String, u64, u64) =
+            from_cbor(device_ack).map_err(|e| NodeError::Status {
+                code: 1,
+                detail: e.to_string(),
+            })?;
+        st.acks.insert(who, upto);
+        finish(fault, ())
+    }
+}
+
+fn entry_size(e: &LogEntry) -> usize {
+    16 + match &e.body {
+        EntryBody::IncomingMail(m) => m.entry.len(),
+        EntryBody::Statement { statement, stamp } => {
+            statement.len() + stamp.as_ref().map_or(0, Vec::len)
+        }
+        EntryBody::ReadCapsule { capsule, stamp, .. } => capsule.len() + stamp.len(),
+        EntryBody::SyncOp(b) | EntryBody::Other { body: b, .. } => b.len(),
+        EntryBody::SentCopy(c) => c.entry.len(),
+    }
+}

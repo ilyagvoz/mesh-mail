@@ -1,64 +1,58 @@
-//! The client library every Mesh Mail app builds on. It keeps a local
-//! mailbox so the app works offline, and syncs with its home node when it
-//! can reach it. Placeholder skeleton.
+//! The client core every Mesh Mail app builds on (design §12, §18.2).
+//!
+//! A [`Client`] keeps the user's whole mailbox in an encrypted local database
+//! (SQLCipher, with an FTS5 full-text index), so reading, composing and
+//! searching never need the network. Outgoing mail waits in a durable outbox
+//! and goes to the home node when a link is up, retrying with growing,
+//! randomised waits, and never twice: every message is sealed once, its
+//! content id fixed and stored before the first attempt, and resent byte for
+//! byte until the node's receipt is stored.
+//!
+//! The client talks to the outside world through two seams, so it can be
+//! built and tested before the rest of the mesh exists:
+//!
+//! - [`HomeNode`]: the device-to-node operations of design §8.5 (pull with a
+//!   cursor, submit, release, send receipt, lookup, ack). `mm-net` will
+//!   implement it over QUIC; [`testing::FakeNode`] implements it in memory.
+//! - [`MailCrypto`]: sealing, opening, signing and verifying (design §11).
+//!   `mm-crypto` will implement it; [`testing::TestCrypto`] is a
+//!   deliberately insecure stand-in for tests and the demo.
+//!
+//! Every time and random number comes in through [`Clock`] and [`Rng`]
+//! (design §19.1).
 
-use mm_core::{Address, Envelope, MemoryStore, MessageStore, StoreError};
+mod address;
+mod backoff;
+mod client;
+mod clock;
+mod crypto;
+mod error;
+mod node;
+mod params;
+mod search;
+mod store;
+mod types;
+mod vault;
 
-/// A user's local view of their mailbox.
-#[derive(Debug)]
-pub struct Client {
-    address: Address,
-    outbox: MemoryStore,
-    inbox: MemoryStore,
-}
+pub mod testing;
 
-impl Client {
-    pub fn new(address: Address) -> Self {
-        Self {
-            address,
-            outbox: MemoryStore::new(),
-            inbox: MemoryStore::new(),
-        }
-    }
-
-    pub fn address(&self) -> &Address {
-        &self.address
-    }
-
-    /// Queues a message to send. It stays in the outbox, offline if need be,
-    /// until the home node acknowledges it.
-    pub fn queue_outgoing(&mut self, envelope: Envelope) -> Result<bool, StoreError> {
-        self.outbox.put(envelope)
-    }
-
-    pub fn outbox_len(&self) -> usize {
-        self.outbox.len()
-    }
-
-    pub fn inbox_len(&self) -> usize {
-        self.inbox.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mm_core::MessageId;
-
-    #[test]
-    fn queued_mail_waits_in_outbox() {
-        let me = Address::parse("alice@node-a").unwrap();
-        let mut client = Client::new(me.clone());
-        let envelope = Envelope {
-            id: MessageId([7; 32]),
-            from: me,
-            to: vec![Address::parse("bob@node-b").unwrap()],
-            created_at_ms: 0,
-            body: Vec::new(),
-        };
-        assert!(client.queue_outgoing(envelope.clone()).unwrap());
-        assert!(!client.queue_outgoing(envelope).unwrap());
-        assert_eq!(client.outbox_len(), 1);
-        assert_eq!(client.inbox_len(), 0);
-    }
-}
+pub use address::{AddressError, normalize_address, parse_address_list};
+pub use backoff::Backoff;
+pub use client::{Client, ClientParts, Connectivity, SyncReport};
+pub use clock::{Clock, OsRng, Rng, SystemClock};
+pub use crypto::{
+    CryptoError, DeviceCounter, MailCrypto, OpenedMessage, Rejection, SealedBlob, SealedVariant,
+    SignatureState, StatementInfo, StatementKind,
+};
+pub use error::ClientError;
+pub use mm_core::MessageId;
+pub use node::{
+    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
+    PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+};
+pub use params::Params;
+pub use types::{
+    Composed, DeliveryState, Draft, DraftId, Folder, LocalId, MailboxId, MessageDetail,
+    MessageSummary, Oid, OutboxState, RecipientStatus,
+};
+pub use vault::{DbKey, FileVault, KeyVault, MemoryVault, VaultError};

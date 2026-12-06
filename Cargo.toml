@@ -26,6 +26,15 @@ mm-node = { path = "crates/mm-node" }
 mm-client = { path = "crates/mm-client" }
 mm-testkit = { path = "crates/mm-testkit" }
 
+# Client storage: SQLite with SQLCipher page encryption (design §0.1, §18.2).
+# OpenSSL is built from source so the same build works on Windows, macOS and
+# Linux with no system packages.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+serde = { version = "1", features = ["derive"] }
+ciborium = "0.2"
+sha2 = "0.11"
+getrandom = "0.4"
+
 # Software renderer (tiny-skia) keeps CI builds lean; enable "wgpu" when the
 # desktop app needs GPU rendering. Winit loads X11/Wayland/xkbcommon at run
 # time, so no system -dev packages are needed to build.
