@@ -184,6 +184,10 @@ pub struct MailCore {
     /// Each node's newest release key seen in a checked record (and this
     /// node's own), for sealing ReceiptEnvelopes to it (§11.7).
     release_keys: RwLock<HashMap<NodeId, (u64, KemPublicKey)>>,
+    /// The message of each Envelope that passed this node, until its
+    /// `ttl`: a relay sees it in clear, and it names an acceptance's
+    /// message for [`MailCore::relayed_receipts`].
+    envelope_msgs: Mutex<HashMap<ItemId, (MessageId, u64)>>,
     stats: Mutex<MailStats>,
 }
 
@@ -284,6 +288,7 @@ impl MailCore {
             sessions: Mutex::new(Vec::new()),
             node_keys,
             release_keys: RwLock::new(release_keys),
+            envelope_msgs: Mutex::new(HashMap::new()),
             stats: Mutex::new(MailStats::default()),
         }))
     }
@@ -349,6 +354,44 @@ impl MailCore {
 
     /// A fingerprint of this node's mesh state (design §9): the allied
     /// nodes and every directory record it holds, local and learned.
+    /// The ReceiptEnvelopes among `held` (a node's held receipts) that
+    /// this node holds as a relay: neither signed by it nor addressed to
+    /// it. Each comes with the message of the Envelope it accepts, when it
+    /// is an acceptance of one that passed this node.
+    pub fn relayed_receipts(
+        self: &Arc<Self>,
+        held: Vec<Vec<u8>>,
+    ) -> Vec<(Option<MessageId>, Vec<u8>)> {
+        let codec = MailCodec::new(self.clone());
+        let me = PeerId(self.me.id().0);
+        let msgs = lock(&self.envelope_msgs);
+        held.into_iter()
+            .filter_map(|bytes| {
+                let meta = codec.parse(&bytes).ok()?;
+                if meta.kind != ItemKind::Receipt || meta.origin == me || meta.dest == me {
+                    return None;
+                }
+                let msg = meta
+                    .accepts
+                    .first()
+                    .and_then(|eid| msgs.get(eid))
+                    .map(|(m, _)| *m);
+                Some((msg, bytes))
+            })
+            .collect()
+    }
+
+    /// Notes the message of an Envelope that passed this node, and drops
+    /// notes past their `ttl`.
+    fn note_envelope(&self, eid: ItemId, msg: MessageId, ttl: u64) {
+        let mut msgs = lock(&self.envelope_msgs);
+        if msgs.len() >= 4096 {
+            let now = self.clock.now_ms();
+            msgs.retain(|_, (_, t)| *t > now);
+        }
+        msgs.insert(eid, (msg, ttl));
+    }
+
     pub fn fingerprint(&self) -> Vec<u8> {
         let mut h = Sha256::new();
         h.update(b"MM1-STATE\0");
@@ -1569,6 +1612,8 @@ impl ItemCodec for MailCodec {
                 }
                 cnode::check_msg_id(&e.body_salt, &e.key_commit, &e.body, &e.msg_id)
                     .map_err(|_| ItemError::Malformed("msg_id".into()))?;
+                self.core
+                    .note_envelope(ItemId(obj.oid().0), e.msg_id, e.ttl);
                 Ok(ItemMeta {
                     kind: ItemKind::Mail,
                     origin: PeerId(signer.0),

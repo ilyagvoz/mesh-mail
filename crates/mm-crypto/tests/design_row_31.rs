@@ -939,3 +939,191 @@ impl mm_core::object::Body for NoCert {
         unreachable!("written only")
     }
 }
+
+/// Every receipt of a step must carry the grant its certificate gives, not
+/// just one of them (§11.7). Two status-2 opens of one delivery each get a
+/// which-3 receipt; that is no equivocation, since they name different
+/// predecessors. When one of them carries a `grant_hash` that is not the
+/// grant of the escrowed K3 to the carried certificate, the certified
+/// grant fails on the node's own word and "could open" is withheld, even
+/// though the other receipt is right (the row 31 review's mutation of
+/// `all` into `any`).
+#[test]
+fn every_which_3_receipt_must_carry_the_right_grant() {
+    let mut r = renewed(3138);
+    let sm = r.w.compose(A, &[B], "two opens", req(true));
+    let sent = r.w.submit(
+        A,
+        &sm,
+        &[B],
+        SealOptions {
+            compress: true,
+            certified: true,
+        },
+        |_: &mut RecipientEntry| {},
+    );
+    let filed = r.w.file(&sent, B);
+    let delivered = r.w.deliver(&filed, B, 0).unwrap();
+    let pred = delivered.delivery.oid();
+    let g2 = release_to(&r.w, &delivered, Which::K2, &filed.k2, pred, &r.c2);
+    let k3 = filed.k3.clone().unwrap();
+    let dev = &r.w.users[B].devices[0];
+    let open1 =
+        r.w.sign_device(dev, receipt::certified_open(sent.msg_id, pred));
+    let open2 =
+        r.w.sign_device(dev, receipt::certified_open(sent.msg_id, pred));
+    assert_ne!(open1.oid(), open2.oid());
+    let right = release_to(&r.w, &delivered, Which::K3, &k3, open1.oid(), &r.c2);
+    // Sealed to C2's own key, so only the key inside is wrong.
+    let wrong = release_mismatched(
+        &r.w,
+        &delivered,
+        Which::K3,
+        &[7u8; 32],
+        open2.oid(),
+        &r.kem2,
+        &r.c2,
+    );
+    let w = &r.w;
+    let mk = |k3_receipts: Vec<SignedObject>| {
+        let mut st = vec![
+            filed.entry.accept.clone(),
+            delivered.delivery.object().clone(),
+            g2.release.clone(),
+            open1.clone(),
+            open2.clone(),
+        ];
+        st.extend(k3_receipts);
+        w.evidence(A, &sent, &[B], st, vec![])
+    };
+    let mb = w.users[B].mailbox;
+
+    // Both right: the certified grant passes.
+    let both_right = release_to(w, &delivered, Which::K3, &k3, open2.oid(), &r.c2);
+    let report = check(
+        w,
+        &mk(vec![right.release.clone(), both_right.release.clone()]),
+    );
+    let d = &report.recipient(&mb).unwrap().devices[0];
+    assert_eq!(d.certified_grant, Some(Check::Passed));
+    assert!(d.could_open);
+
+    // One right, one wrong, in either order of the file.
+    for k3_receipts in [
+        vec![right.release.clone(), wrong.release.clone()],
+        vec![wrong.release.clone(), right.release.clone()],
+    ] {
+        let report = check(w, &mk(k3_receipts));
+        let d = &report.recipient(&mb).unwrap().devices[0];
+        assert_eq!(d.grant, Check::Passed);
+        assert_eq!(
+            d.certified_grant,
+            Some(Check::Failed(
+                "the home node signed a ReleaseReceipt whose grant_hash is not that of the grant to the certificate it carries"
+            ))
+        );
+        assert!(!d.could_open);
+        assert_eq!(
+            d.grant_certs,
+            vec![GrantCert {
+                which: Which::K2,
+                cert: r.c2.oid()
+            }]
+        );
+    }
+}
+
+/// The device's own check that the certificate a ReleaseReceipt carries is
+/// its own in every field, its signing key, its mailbox and its KEM key,
+/// and not only by `oid` in its list of own keys (§11.4 decryption step
+/// 1, row 31). The list here pairs a certificate's `oid` with a KEM key the
+/// certificate does not hold, as a client bug could, and the node seals to
+/// that key: the grant opens and recomputes, so only this check refuses it
+/// (the row 31 review's backup check in `open.rs`).
+#[test]
+fn the_device_checks_the_carried_certificate_field_by_field() {
+    let mut r = renewed(3139);
+    let sm = r.w.compose(A, &[B], "own fields", req(false));
+    let sent = r.w.submit(
+        A,
+        &sm,
+        &[B],
+        SealOptions::default(),
+        |_: &mut RecipientEntry| {},
+    );
+    let filed = r.w.file(&sent, B);
+    let delivered = r.w.deliver(&filed, B, 0).unwrap();
+    let pred = delivered.delivery.oid();
+    // C1's KEM key: the one the node seals to and the list names.
+    let kem1 = r.w.users[B].devices[0].keys.kem.clone();
+    let other_device = mm_crypto::DeviceKeys::generate(&mut r.w.rng);
+    let w = &r.w;
+    let d = &w.users[B].devices[0];
+    let with = |device_pk: [u8; 32], mailbox, kem_pk: Vec<u8>| {
+        w.sign_plain(
+            &w.users[B].uik,
+            DeviceCert {
+                device_pk,
+                kem_pk,
+                name: "device 0".to_owned(),
+                primary: true,
+                not_before: T0_MS - DAY_MS,
+                not_after: T0_MS + 365 * DAY_MS,
+                mailbox,
+                suite: 1,
+            },
+        )
+    };
+    let own_pk = d.keys.signing.public_key().to_bytes();
+    let kem1_pk = kem1.public_key().0.to_vec();
+    let cases = [
+        // Another KEM key: C2 itself, listed with C1's secret.
+        ("kem key", r.c2.clone()),
+        (
+            "device key",
+            with(
+                other_device.signing.public_key().to_bytes(),
+                w.users[B].mailbox,
+                kem1_pk.clone(),
+            ),
+        ),
+        ("mailbox", with(own_pk, w.users[A].mailbox, kem1_pk.clone())),
+    ];
+    let ctx = w.device_ctx(B, 0);
+    for (case, cert) in cases {
+        let own = vec![OwnKem {
+            cert: cert.oid(),
+            secret: kem1.clone(),
+        }];
+        let g = release_mismatched(w, &delivered, Which::K2, &filed.k2, pred, &kem1, &cert);
+        let got = open::check_grant(
+            &ctx,
+            &own,
+            &filed.entry,
+            &delivered.delivery,
+            pred,
+            Which::K2,
+            &g,
+            None,
+        );
+        assert_eq!(got.err(), Some(RejectCode::GrantMismatch), "{case}");
+    }
+    // The same grant with a certificate that is C1 in every field opens.
+    let own = vec![OwnKem {
+        cert: d.cert.oid(),
+        secret: kem1.clone(),
+    }];
+    let g = release_mismatched(w, &delivered, Which::K2, &filed.k2, pred, &kem1, &d.cert);
+    let got = open::check_grant(
+        &ctx,
+        &own,
+        &filed.entry,
+        &delivered.delivery,
+        pred,
+        Which::K2,
+        &g,
+        None,
+    )
+    .unwrap();
+    assert_eq!(got.cert, d.cert.oid());
+}

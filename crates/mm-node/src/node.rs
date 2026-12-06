@@ -505,6 +505,11 @@ impl NodeHandle {
         self.get()?.submit_local(bytes)
     }
 
+    /// The receipts this node holds now (see [`Store::held_receipts`]).
+    pub fn held_receipts(&self) -> Result<Vec<Vec<u8>>, NodeError> {
+        Ok(lock(&self.get()?.store).held_receipts()?)
+    }
+
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
     }

@@ -1,0 +1,17 @@
+# Mesh Mail suite-2 pinned values (design 4.4, 11.3). name = hex.
+# derived.*: the derived-ephemeral Seal to the X-Wing specification's
+# first key: eseed = SHAKE256.LabeledDerive(ikm_e, "MM1-ESEED", "", 64)
+# under suite id "KEM" || 0x647a; info is a WRAP1 info (mesh 0x11.., mailbox
+# 0x22.., msg 0x33..). eseed and derive_keypair.sk were recomputed with
+# Python hashlib.shake_256, and the enc, ct and kid with an X-Wing written over
+# Go 1.26 crypto/mlkem, crypto/ecdh and crypto/sha3 plus a Python HPKE key
+# schedule and ChaCha20-Poly1305, before they were pinned.
+derived.ikm_e = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+derived.eseed = 2cd1c86245ea11edaa0f0c56f9e55048c74845e43ee83a59c587d09adb678af430f22ab38877de14977f33e5fd747816e99915e51b18ffe1353edf44cf8db457
+derived.info = 4d4d312d575241503111111111111111111111111111111111222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333
+derived.pt = 4444444444444444444444444444444444444444444444444444444444444444
+derived.enc.sha256 = 550fe2eedf3331359c700dbc8c29cd7b38d156a02e8bdeb8ad9763051a72f651
+derived.ct = 77179a0949d7333980fb33acc05730d19142f50456473a9b98e52dcf816437a1b1d09ce86e2bb2c3d44d708b33f824fa
+derive_keypair.ikm = 6d6573682d6d61696c2073756974652032204465726976654b65795061697220766563746f72
+derive_keypair.sk = cb9634e0351160208583ad9d7cda5d4405aff17e8e2a27079e6773c5696f4702
+derive_keypair.kid = bc3c53292e15d50114a69e6c6f8c02d182f4764830a7657e8648af23c840999f

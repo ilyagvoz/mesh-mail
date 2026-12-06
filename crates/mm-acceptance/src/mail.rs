@@ -59,7 +59,7 @@ use sha2::{Digest, Sha256};
 use crate::admission::{AdmissionAdmin, DeviceKit, wire_name};
 use crate::sut::{
     Admin, BoxFut, ClientImpl, ClientSpec, ClientView, Draft, Error, Filing, Founding, MsgId,
-    NodeImpl, NodeSpec, NodeView, Plan, Receipt, ReceiptKind, Received, Sent,
+    NodeImpl, NodeSpec, NodeView, Plan, Receipt, ReceiptKind, Received, Sent, StoredReceipt,
 };
 
 fn now_ms() -> u64 {
@@ -427,6 +427,15 @@ impl NodeImpl for MailNodes {
                         mailbox,
                     })
                     .collect(),
+                relayed_receipts: r
+                    .core
+                    .relayed_receipts(r.handle.held_receipts().map_err(|e| e.to_string())?)
+                    .into_iter()
+                    .map(|(msg, bytes)| StoredReceipt {
+                        msg: msg.map(|m| MsgId(m.0.to_vec())),
+                        bytes,
+                    })
+                    .collect(),
                 ..NodeView::default()
             })
         })
@@ -439,7 +448,7 @@ impl NodeImpl for MailNodes {
 type Reply<T> = std::sync::mpsc::SyncSender<Result<T, String>>;
 
 enum Cmd {
-    Send(Draft, Reply<MsgId>),
+    Send(Box<Draft>, Reply<MsgId>),
     Display(MsgId, Reply<()>),
     Inspect(Reply<ClientView>),
 }
@@ -791,6 +800,9 @@ impl DeviceLoop {
                 key_commit_ok: opened,
                 signature_ok: opened && verified,
                 chain_ok: opened && verified,
+                // mm-client reports no status-3 reason code for a message
+                // it could not verify; `signature_ok` carries that.
+                unverified: None,
             });
         }
         let mut sent = self.client.list(Folder::Sent).map_err(|e| e.to_string())?;
@@ -811,6 +823,11 @@ impl DeviceLoop {
             view.sent.push(Sent {
                 msg: MsgId(msg.0.to_vec()),
                 receipts,
+                // mm-client does not rebuild Envelopes from the Submission
+                // yet (design v1.4 §11.3), so it neither counts them nor
+                // can see a server change.
+                rebuilt_envelopes: 0,
+                server_changed: false,
             });
         }
         Ok(view)
@@ -1004,7 +1021,7 @@ impl ClientImpl for MailClients {
     }
 
     fn send(&self, spec: &ClientSpec, draft: Draft) -> BoxFut<'_, Result<MsgId, Error>> {
-        self.call(spec, |r| Cmd::Send(draft, r))
+        self.call(spec, |r| Cmd::Send(Box::new(draft), r))
     }
 
     fn display(&self, spec: &ClientSpec, msg: &MsgId) -> BoxFut<'_, Result<(), Error>> {

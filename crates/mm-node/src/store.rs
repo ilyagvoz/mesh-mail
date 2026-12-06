@@ -1404,6 +1404,30 @@ impl Store {
         )?)
     }
 
+    /// The receipts this node holds: those queued or in custody, and the
+    /// acceptances kept with delivered-set entries (design v1.4 §10.7).
+    /// Whether a node signed one or is its destination is the codec's to
+    /// tell.
+    pub fn held_receipts(&self) -> Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut q = self
+            .conn
+            .prepare("SELECT bytes FROM items WHERE kind = ?1")?;
+        for b in q.query_map([ItemKind::Receipt as u8], |r| r.get(0))? {
+            out.push(b?);
+        }
+        let mut q = self
+            .conn
+            .prepare("SELECT acceptance FROM delivered WHERE acceptance IS NOT NULL")?;
+        for b in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+            let b = b?;
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+
     /// Items held and their bytes.
     pub fn queue_size(&self) -> Result<(u64, u64)> {
         Ok(self.conn.query_row(

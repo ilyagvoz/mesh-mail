@@ -106,17 +106,29 @@ impl std::fmt::Debug for Context {
 
 impl Context {
     fn key_schedule(shared_secret: &[u8; 32], info: &[u8]) -> Self {
-        let psk_id_hash = labeled_extract(HPKE_SUITE_ID, b"", b"psk_id_hash", b"");
-        let info_hash = labeled_extract(HPKE_SUITE_ID, b"", b"info_hash", info);
+        Self::key_schedule_for(HPKE_SUITE_ID, shared_secret, info)
+    }
+
+    /// The base-mode key schedule (RFC 9180 §5.1) of the HPKE suite
+    /// `hpke_suite_id` ("HPKE" ‖ kem_id ‖ kdf_id ‖ aead_id), whose KDF is
+    /// HKDF-SHA256 and whose AEAD is ChaCha20-Poly1305. Suite 1 and suite 2
+    /// differ only in the KEM id here.
+    pub(crate) fn key_schedule_for(
+        hpke_suite_id: &[u8],
+        shared_secret: &[u8; 32],
+        info: &[u8],
+    ) -> Self {
+        let psk_id_hash = labeled_extract(hpke_suite_id, b"", b"psk_id_hash", b"");
+        let info_hash = labeled_extract(hpke_suite_id, b"", b"info_hash", info);
         let mut ks_context = [0u8; 65];
         ks_context[0] = MODE_BASE;
         ks_context[1..33].copy_from_slice(psk_id_hash.as_ref());
         ks_context[33..].copy_from_slice(info_hash.as_ref());
         // secret = LabeledExtract(shared_secret, "secret", psk = "")
-        let secret = labeled_extract(HPKE_SUITE_ID, shared_secret, b"secret", b"");
-        let key = labeled_expand::<32>(HPKE_SUITE_ID, &secret, b"key", &ks_context);
-        let base_nonce = labeled_expand::<12>(HPKE_SUITE_ID, &secret, b"base_nonce", &ks_context);
-        let exporter_secret = labeled_expand::<32>(HPKE_SUITE_ID, &secret, b"exp", &ks_context);
+        let secret = labeled_extract(hpke_suite_id, shared_secret, b"secret", b"");
+        let key = labeled_expand::<32>(hpke_suite_id, &secret, b"key", &ks_context);
+        let base_nonce = labeled_expand::<12>(hpke_suite_id, &secret, b"base_nonce", &ks_context);
+        let exporter_secret = labeled_expand::<32>(hpke_suite_id, &secret, b"exp", &ks_context);
         Self {
             key,
             base_nonce,
