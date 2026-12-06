@@ -78,8 +78,9 @@ pub struct CommittedWraps {
     pub wrap_hashes: Vec<[u8; 32]>,
 }
 
-/// One message's evidence file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One message's evidence file. Its `Debug` output names the content key
+/// and the disclosed secrets only by their presence.
+#[derive(Clone, PartialEq, Eq)]
 pub struct EvidenceBundle {
     /// Every statement of the chain: Submit, SubmissionReceipt, custody,
     /// accept, delivery, release, read receipts, stamps and bounces.
@@ -108,6 +109,23 @@ impl Drop for EvidenceBundle {
         if let Some(cek) = self.cek.as_mut() {
             cek.zeroize();
         }
+    }
+}
+
+impl fmt::Debug for EvidenceBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EvidenceBundle")
+            .field("statements", &self.statements)
+            .field("certificates", &self.certificates)
+            .field("revocations", &self.revocations)
+            .field("envelopes", &self.envelopes.len())
+            .field("sealed_body_len", &self.sealed_body.len())
+            .field("cek", &self.cek.as_ref().map(|_| "[disclosed]"))
+            .field("wraps", &self.wraps)
+            .field("capsules", &self.capsules)
+            .field("list_hashes", &self.list_hashes)
+            .field("committed", &self.committed)
+            .finish()
     }
 }
 
@@ -208,13 +226,26 @@ impl EvidenceBundle {
             .put_opt(8, capsules)
             .put_opt(9, self.list_hashes.as_deref().map(fixed_list_value))
             .put_opt(10, committed);
-        cbor::encode(&Value::Map(b.build()))
+        // The tree and the encoding hold the content key and the disclosed
+        // secrets: encode into one buffer of exact size (no reallocation
+        // leaves a copy behind), then wipe the tree.
+        let mut value = Value::Map(b.build());
+        let bytes = cbor::encode_exact(&value);
+        value.wipe();
+        bytes
     }
 
     /// Parses an evidence file of at most `limit` bytes.
     pub fn decode(bytes: &[u8], limit: usize, limits: &Limits) -> Result<Self, FormatError> {
-        let v = cbor::decode(bytes, limit)?;
-        let f = Fields::nested(&v, None, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], limits)?;
+        let mut v = cbor::decode(bytes, limit)?;
+        let parsed = Self::from_tree(&v, limits);
+        // The decoded tree held the content key and the disclosed secrets.
+        v.wipe();
+        parsed
+    }
+
+    fn from_tree(v: &Value, limits: &Limits) -> Result<Self, FormatError> {
+        let f = Fields::nested(v, None, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], limits)?;
         let version = f.uint(0)?;
         if version != EVIDENCE_VERSION {
             return Err(FormatError::BadVersion(version));
@@ -231,8 +262,11 @@ impl EvidenceBundle {
             envelope_body(b, limits)?;
             envelopes.push(b.to_vec());
         }
-        let mut wraps = Vec::new();
-        for w in f.opt_array(7)?.unwrap_or_default() {
+        // Sized once, so that no reallocation moves a secret and leaves the
+        // old copy behind.
+        let raw_wraps = f.opt_array(7)?.unwrap_or_default();
+        let mut wraps = Vec::with_capacity(raw_wraps.len());
+        for w in raw_wraps {
             let m = Fields::nested(w, Some(7), &[0, 1, 2], limits)?;
             wraps.push(DisclosedWrap {
                 mailbox: MailboxId(m.fixed(0)?),
@@ -240,8 +274,9 @@ impl EvidenceBundle {
                 key_bundle: Oid(m.fixed(2)?),
             });
         }
-        let mut capsules = Vec::new();
-        for c in f.opt_array(8)?.unwrap_or_default() {
+        let raw_capsules = f.opt_array(8)?.unwrap_or_default();
+        let mut capsules = Vec::with_capacity(raw_capsules.len());
+        for c in raw_capsules {
             let m = Fields::nested(c, Some(8), &[0, 1, 2, 3], limits)?;
             capsules.push(DisclosedCapsule {
                 digest: m.fixed(0)?,

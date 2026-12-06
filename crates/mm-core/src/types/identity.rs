@@ -349,7 +349,25 @@ impl Body for KeyBundle {
                 why: "not_after is before not_before",
             });
         }
+        // The MEK public key has its suite's fixed length (X25519 32 bytes,
+        // X-Wing 1216, §4.4). A suite this format does not know is left to
+        // the reader, which cannot use it.
+        if mek_pk_len(bundle.suite).is_some_and(|n| n != bundle.mek_pk.len()) {
+            return Err(FormatError::Invalid {
+                key: 18,
+                why: "mek_pk does not have its suite's key length",
+            });
+        }
         Ok(bundle)
+    }
+}
+
+/// The MEK public key length of a suite this format knows (§4.4).
+pub fn mek_pk_len(suite: u64) -> Option<usize> {
+    match suite {
+        1 => Some(32),
+        2 => Some(1216),
+        _ => None,
     }
 }
 

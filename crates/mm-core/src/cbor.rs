@@ -383,6 +383,52 @@ pub fn encode(value: &Value) -> Vec<u8> {
     out
 }
 
+/// Encodes `value` into one buffer of exactly its encoded length, for trees
+/// that hold secrets (escrowed key halves, a disclosed content key). A
+/// buffer that grows as it is written leaves earlier copies of what it held
+/// in freed memory at every reallocation; this one is allocated once, so
+/// the only copy is the one returned, which the caller wipes.
+pub fn encode_exact(value: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded_len(value));
+    encode_into(value, &mut out);
+    out
+}
+
+/// The length of `value`'s deterministic encoding.
+pub fn encoded_len(value: &Value) -> usize {
+    match value {
+        Value::Uint(n) | Value::Nint(n) => head_len(*n),
+        Value::Bytes(b) => head_len(b.len() as u64) + b.len(),
+        Value::Text(s) => head_len(s.len() as u64) + s.len(),
+        Value::Array(items) => {
+            head_len(items.len() as u64) + items.iter().map(encoded_len).sum::<usize>()
+        }
+        Value::Map(map) => {
+            head_len(map.len() as u64)
+                + map
+                    .iter()
+                    .map(|(k, v)| head_len(k) + encoded_len(v))
+                    .sum::<usize>()
+        }
+        Value::Bool(_) | Value::Null => 1,
+    }
+}
+
+/// The length of an item head carrying `arg`.
+fn head_len(arg: u64) -> usize {
+    if arg < 24 {
+        1
+    } else if arg <= u8::MAX.into() {
+        2
+    } else if arg <= u16::MAX.into() {
+        3
+    } else if arg <= u32::MAX.into() {
+        5
+    } else {
+        9
+    }
+}
+
 /// Appends the deterministic encoding of `value` to `out`.
 pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
     match value {
@@ -902,6 +948,18 @@ mod tests {
         fn values_round_trip(v in arb_value()) {
             let bytes = encode(&v);
             prop_assert_eq!(decode(&bytes, bytes.len()), Ok(v));
+        }
+
+        /// `encode_exact` writes the same bytes into one buffer allocated
+        /// once at exactly their length, so it never reallocates and leaves
+        /// no earlier copy of a secret in freed memory.
+        #[test]
+        fn exact_encoding_is_the_encoding_in_one_allocation(v in arb_value()) {
+            let bytes = encode(&v);
+            prop_assert_eq!(encoded_len(&v), bytes.len());
+            let exact = encode_exact(&v);
+            prop_assert_eq!(exact.capacity(), bytes.len());
+            prop_assert_eq!(exact, bytes);
         }
 
         #[test]

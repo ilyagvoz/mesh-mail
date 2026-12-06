@@ -590,6 +590,7 @@ fn f1_acceptance_is_sealed_and_counted_from_inside() {
     let origin_id = w.nodes[origin].id();
     let epoch = w.nodes[origin].release_epoch;
     let eid = filed.envelope.oid();
+    let env_ref = node::EnvelopeRef::of(&filed.envelope, &w.limits).unwrap();
     let mailbox = w.users[B].mailbox;
     let item = ReceiptItem {
         msg_id: sent.msg_id,
@@ -647,14 +648,12 @@ fn f1_acceptance_is_sealed_and_counted_from_inside() {
     .unwrap();
     assert_eq!(items, vec![item]);
     let home_pk = w.nodes[home].signing.public_key();
-    let acc = node::acceptance(&items, &eid, &sent.msg_id, &home_pk, &w.mesh, &w.limits);
+    let acc = node::acceptance(&items, &env_ref, &home_pk, &w.mesh, &w.limits);
     assert!(acc.answered());
     assert_eq!(acc.accepts.len(), 1);
     // Another node's key does not verify it: not counted.
     let other_pk = w.nodes[C].signing.public_key();
-    assert!(
-        !node::acceptance(&items, &eid, &sent.msg_id, &other_pk, &w.mesh, &w.limits).answered()
-    );
+    assert!(!node::acceptance(&items, &env_ref, &other_pk, &w.mesh, &w.limits).answered());
 
     // The dest names the eid in key 22 but seals no acceptance: the origin
     // counts nothing.
@@ -684,7 +683,7 @@ fn f1_acceptance_is_sealed_and_counted_from_inside() {
         &w.limits,
     )
     .unwrap();
-    assert!(!node::acceptance(&items, &eid, &sent.msg_id, &home_pk, &w.mesh, &w.limits).answered());
+    assert!(!node::acceptance(&items, &env_ref, &home_pk, &w.mesh, &w.limits).answered());
 }
 
 /// The 1280-byte floor of a receipt envelope hides the same counts as a
