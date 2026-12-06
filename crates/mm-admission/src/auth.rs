@@ -602,8 +602,10 @@ impl Responder<'_> {
                 let status = overlay.judge(self.tau_ms, self.clock).node(&peer);
                 // Once admitted, store what made the joiner allied (its
                 // NodeCert, the counting endorsements and their endorsers'
-                // OperatorCerts) and the waiting revocations it resolved,
-                // and nothing else the bundle carried.
+                // OperatorCerts), its own earlier NodeCerts (a renewal's
+                // predecessor keeps its endorsements outside the quota once
+                // stored, §6.6 rule 3) and the waiting revocations it
+                // resolved, and nothing else the bundle carried.
                 let mut keep: Vec<Oid> = Vec::new();
                 if let NodeStatus::Allied(p) = &status {
                     keep.push(p.node_cert);
@@ -613,11 +615,21 @@ impl Responder<'_> {
                         keep.push(v.operator_cert);
                     }
                 }
+                let own_cert = |o: &SignedObject| {
+                    matches!(
+                        Statement::parse(o.clone(), Some(&mesh)).map(|s| s.body),
+                        Ok(Body::NodeCert(n)) if n.node_pk == peer_pk.to_bytes()
+                    )
+                };
                 let resolved = overlay.resolved_objects();
                 let to_store = overlay
                     .verified_objects()
                     .into_iter()
-                    .filter(|o| keep.contains(&o.oid()) || resolved.contains(o))
+                    .filter(|o| {
+                        keep.contains(&o.oid())
+                            || resolved.contains(o)
+                            || (!keep.is_empty() && own_cert(o))
+                    })
                     .collect();
                 (status, to_store, resolved)
             }

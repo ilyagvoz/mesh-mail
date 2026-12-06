@@ -398,3 +398,53 @@ fn j_a_handshake_key_is_used_only_within_its_window() {
         }
     }
 }
+
+// From a bot review of the follow-up pull request: a renewal admitted
+// because its predecessor rode in the bundle must keep that predecessor
+// when stored, or its renewal endorsements fall under the quota afterwards.
+#[test]
+fn j_mode_4_keeps_a_renewals_predecessor() {
+    let mut m = Mesh::new_with(913, vec![(2, Value::Uint(1))]);
+    let mut rng = SeededRng::new(9130);
+    let n4_key = SigningKey::from_seed(&m.nodes["n4"].key.to_seed());
+    let old = m.nodes["n4"].cert.clone();
+    let renewed = {
+        let op = m.ops.get_mut("op4").unwrap();
+        let req = mint::join_request(&n4_key, &m.mesh, &op.key.kid(), "n4", &mut m.rng);
+        mint::node_cert(
+            &op.key,
+            &mut op.chain,
+            m.mesh,
+            &req,
+            "op4",
+            3,
+            (T0 - DAY, T0 + 300 * DAY),
+            Some(old.oid()),
+            hlc(T0),
+        )
+        .unwrap()
+    };
+    // op1 and op2 used their quota of 1 on n4's admission.
+    let e1 = m.endorse("op1", &renewed, hlc(T0) + 1);
+    let e2 = m.endorse("op2", &renewed, hlc(T0) + 2);
+    let mut t = m.genesis_trust();
+    // The responder holds the endorsers' chains up to n4's admission, but
+    // not n4's old NodeCert.
+    for e in m.nodes["n4"].endorsements.clone() {
+        assert!(t.insert(e).unwrap().is_stored());
+    }
+    let mut bundle = vec![renewed.clone(), e1, e2];
+    bundle.extend(m.op_certs());
+    bundle.push(old.clone());
+    let a = {
+        let init = initiator(&m, &n4_key, Creds::Bundle(bundle), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        handshake(&init, &resp, &mut rng).expect("renewed n4 admitted")
+    };
+    assert!(a.to_store.iter().any(|o| o.oid() == old.oid()));
+    t.absorb(a.to_store);
+    assert!(
+        t.judge(T0, SYNCED).node(&n4_key.kid()).is_allied(),
+        "still allied once its bundle is stored"
+    );
+}
