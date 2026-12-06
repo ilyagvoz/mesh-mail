@@ -34,6 +34,15 @@ pub enum Error {
     Unsupported(&'static str),
     /// Encryption or decryption failed.
     Crypto(&'static str),
+    /// A join kit's key 7 cannot stay within its bound: the groups the
+    /// kit's own provenance relies on pass it alone, the largest of them
+    /// that of `subject` (design §6.7, v1.4 row 33 (c)). The root's
+    /// Revocation of that key shrinks its group to the root's own.
+    KitTooLarge {
+        subject: crate::ids::Kid,
+        len: usize,
+        limit: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -51,6 +60,14 @@ impl fmt::Display for Error {
             Self::Invalid(why) => write!(f, "invalid: {why}"),
             Self::Unsupported(what) => write!(f, "not supported in this build: {what}"),
             Self::Crypto(what) => write!(f, "crypto failure: {what}"),
+            Self::KitTooLarge {
+                subject,
+                len,
+                limit,
+            } => write!(
+                f,
+                "kit key 7 needs {len} bytes, over its {limit}; the largest group it cannot leave out is {subject}'s"
+            ),
         }
     }
 }

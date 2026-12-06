@@ -26,6 +26,10 @@ pub struct Chain {
     pub head: Option<Oid>,
     /// The head's `hlc` (0 before the first statement).
     pub last_hlc: u64,
+    /// The Charter's `max_object_bytes` (§16, parameter 36) that a
+    /// statement must fit before it takes a position; 0 means the default
+    /// (design v1.4 row 33 (h)).
+    pub max_object_bytes: u64,
 }
 
 impl Chain {
@@ -34,6 +38,15 @@ impl Chain {
             next: 1,
             head: None,
             last_hlc: 0,
+            max_object_bytes: 0,
+        }
+    }
+
+    /// The size limit a statement of this chain must fit.
+    pub fn limit(&self) -> usize {
+        match self.max_object_bytes {
+            0 => crate::params::Params::default().max_object_bytes as usize,
+            n => usize::try_from(n).unwrap_or(usize::MAX),
         }
     }
 
@@ -56,7 +69,10 @@ impl Chain {
 /// Refuses an `hlc` lower than the chain head's: within one chain `hlc`
 /// must not decrease (§3.2), and a node treats a falling one as a fork, so
 /// signing it would stop every later statement of the key from counting.
-/// The chain is left as it was.
+/// Refuses too a statement that does not parse or is over the chain's
+/// `max_object_bytes` (design v1.4 row 33 (h)): peers refuse it, so it
+/// would leave a gap in the signer's own chain for good. Either way the
+/// chain is left as it was.
 pub fn sign_chained(
     signer: &dyn Signer,
     chain: &mut Chain,
@@ -77,6 +93,14 @@ pub fn sign_chained(
         chain: Some(chain.pos()),
     };
     let obj = object::sign(signer, &header, &body)?;
+    let limit = chain.limit();
+    if obj.body().len() > limit {
+        return Err(crate::error::Error::TooLarge {
+            len: obj.body().len(),
+            limit,
+        });
+    }
+    object::Statement::parse(obj.clone(), Some(&mesh))?;
     chain.advance(obj.oid(), hlc);
     Ok(obj)
 }

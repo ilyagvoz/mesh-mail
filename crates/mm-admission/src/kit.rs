@@ -15,9 +15,10 @@ use zeroize::Zeroizing;
 use crate::beacon::DiscKey;
 use crate::cbor::{self, Value};
 use crate::error::{Error, Result};
+use crate::ids::{Kid, Oid};
 use crate::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject, Statement};
 use crate::sig::{PublicKey, SigningKey};
-use crate::trust::{ClockState, NodeStatus, Provenance, TrustSet};
+use crate::trust::{ClockState, NodeStatus, Provenance, RevocationSet, TrustSet};
 
 /// Largest kit or bootstrap file read.
 pub const MAX_KIT_BYTES: usize = 1 << 20;
@@ -49,7 +50,8 @@ pub struct JoinKit {
     /// The current revocation and suspension sets (§6.7 key 7). Each
     /// Revocation not signed by the root comes with the NodeCert or
     /// OperatorCert that names its signer, so the joiner can check it at
-    /// once: build it with [`TrustSet::revocation_set`].
+    /// once: build it with [`TrustSet::revocation_set_for`] and
+    /// [`Self::set_revocations`].
     pub revocations: Vec<SignedObject>,
     /// For the node's own NodeCert and each contact's that renews another
     /// (§6.7 key 8): the earlier NodeCerts, each with its endorsements by
@@ -58,7 +60,18 @@ pub struct JoinKit {
     /// renews another: build it with [`TrustSet::renewal_set`]. The
     /// joiner's mode-4 bundle takes its own part from here (§8.3).
     pub renewals: Vec<SignedObject>,
+    /// Key 9 `withheld` (design v1.4 row 33 (c)): the subjects (key ids)
+    /// whose Revocations key 7 left out to stay within its bound. Until its
+    /// first trust sync the joiner holds back every node named here and
+    /// takes every statement of an operator key named here as undecided
+    /// ([`TrustSet::hold_withheld`]). Empty when key 7 is whole, and then
+    /// not written.
+    pub withheld: Vec<Kid>,
 }
+
+/// Most entries kit key 9 may name: a kit holds at most 1 MiB, and each
+/// entry takes 34 bytes.
+pub const MAX_WITHHELD: usize = MAX_KIT_BYTES / 34;
 
 fn objs(v: &[SignedObject]) -> Value {
     Value::Array(v.iter().map(SignedObject::embed).collect())
@@ -74,51 +87,64 @@ fn read_objs(v: Option<&Value>) -> Result<Vec<SignedObject>> {
 
 impl JoinKit {
     pub fn encode(&self) -> Vec<u8> {
-        cbor::encode(&Value::map([
-            (0, Value::Uint(1)),
-            (1, objs(&self.charter_chain)),
-            (2, self.node_cert.embed()),
-            (3, objs(&self.endorsements)),
-            (4, objs(&self.operator_certs)),
+        let mut withheld: Vec<Kid> = self.withheld.clone();
+        withheld.sort();
+        withheld.dedup();
+        let key9 = (!withheld.is_empty()).then(|| {
             (
-                5,
-                Value::Array(
-                    self.contacts
-                        .iter()
-                        .map(|c| {
-                            Value::map([
-                                (0, c.node_cert.embed()),
-                                (1, c.node_keys.embed()),
-                                (
-                                    2,
-                                    c.peer_record
-                                        .as_ref()
-                                        .map_or(Value::Null, SignedObject::embed),
-                                ),
-                            ])
-                        })
-                        .collect(),
+                9,
+                Value::Array(withheld.iter().map(|k| Value::bytes(k.0)).collect()),
+            )
+        });
+        cbor::encode(&Value::map(
+            [
+                (0, Value::Uint(1)),
+                (1, objs(&self.charter_chain)),
+                (2, self.node_cert.embed()),
+                (3, objs(&self.endorsements)),
+                (4, objs(&self.operator_certs)),
+                (
+                    5,
+                    Value::Array(
+                        self.contacts
+                            .iter()
+                            .map(|c| {
+                                Value::map([
+                                    (0, c.node_cert.embed()),
+                                    (1, c.node_keys.embed()),
+                                    (
+                                        2,
+                                        c.peer_record
+                                            .as_ref()
+                                            .map_or(Value::Null, SignedObject::embed),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
                 ),
-            ),
-            (
-                6,
-                self.disc_key.as_ref().map_or(Value::Null, |k| {
-                    Value::map([
-                        (0, Value::Uint(u64::from(k.epoch))),
-                        (1, Value::bytes(k.key)),
-                    ])
-                }),
-            ),
-            (7, objs(&self.revocations)),
-            (8, objs(&self.renewals)),
-        ]))
+                (
+                    6,
+                    self.disc_key.as_ref().map_or(Value::Null, |k| {
+                        Value::map([
+                            (0, Value::Uint(u64::from(k.epoch))),
+                            (1, Value::bytes(k.key)),
+                        ])
+                    }),
+                ),
+                (7, objs(&self.revocations)),
+                (8, objs(&self.renewals)),
+            ]
+            .into_iter()
+            .chain(key9),
+        ))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let v = cbor::decode(bytes, MAX_KIT_BYTES)?;
         let f = v.as_map().ok_or(Error::Malformed("kit is not a map"))?;
         let bad = |_| Error::Malformed("kit field");
-        f.only_keys(&[0, 1, 2, 3, 4, 5, 6, 7, 8]).map_err(bad)?;
+        f.only_keys(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]).map_err(bad)?;
         if f.u64(0).map_err(bad)? != 1 {
             return Err(Error::Malformed("kit version"));
         }
@@ -201,7 +227,68 @@ impl JoinKit {
                 }
                 r
             },
+            // Absent or empty when key 7 is whole; a kit written before
+            // key 9 existed has none.
+            withheld: match f.get(9) {
+                None => Vec::new(),
+                Some(v) => {
+                    let list = v.as_array().ok_or(Error::Malformed("kit withheld"))?;
+                    if list.len() > MAX_WITHHELD {
+                        return Err(Error::Malformed("kit withheld is too long"));
+                    }
+                    let mut out: Vec<Kid> = Vec::with_capacity(list.len());
+                    for e in list {
+                        let b = e.as_bytes().ok_or(Error::Malformed("kit withheld entry"))?;
+                        let k: [u8; 32] = b
+                            .try_into()
+                            .map_err(|_| Error::Malformed("kit withheld entry"))?;
+                        // Written sorted, without repeats, so a kit has one
+                        // encoding.
+                        if out.last().is_some_and(|l| l.0 >= k) {
+                            return Err(Error::Malformed("kit withheld is not sorted"));
+                        }
+                        out.push(Kid(k));
+                    }
+                    out
+                }
+            },
         })
+    }
+
+    /// The oids of everything the kit carries outside keys 7 and 9: what
+    /// [`TrustSet::revocation_set_for`] takes as `carried`.
+    pub fn carried(&self) -> Vec<Oid> {
+        let mut v: Vec<Oid> = self
+            .charter_chain
+            .iter()
+            .chain([&self.node_cert])
+            .chain(&self.endorsements)
+            .chain(&self.operator_certs)
+            .chain(&self.renewals)
+            .map(SignedObject::oid)
+            .collect();
+        for c in &self.contacts {
+            v.push(c.node_cert.oid());
+            v.push(c.node_keys.oid());
+            v.extend(c.peer_record.iter().map(SignedObject::oid));
+        }
+        v
+    }
+
+    /// Sets keys 7 and 9 from a [`RevocationSet`].
+    pub fn set_revocations(&mut self, set: RevocationSet) {
+        self.revocations = set.objects;
+        self.withheld = set.withheld;
+    }
+
+    /// Fills keys 7 and 9 from `trust` for what the rest of the kit
+    /// carries (§6.7, design v1.4 row 33 (c)). Fails, naming the subject,
+    /// when the groups the kit's own provenance relies on pass key 7's
+    /// bound alone.
+    pub fn fill_revocations(&mut self, trust: &TrustSet) -> Result<()> {
+        let set = trust.revocation_set_for(&self.carried())?;
+        self.set_revocations(set);
+        Ok(())
     }
 
     /// Every object in the kit, in an order that lets each resolve its
@@ -242,6 +329,7 @@ impl JoinKit {
             // below decides whether the kit is usable.
             let _ = t.insert_from(o, crate::trust::Source::Kit);
         }
+        t.hold_withheld(&self.withheld);
         Ok(t)
     }
 

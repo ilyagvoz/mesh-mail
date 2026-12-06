@@ -366,6 +366,7 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
             disc_key: Some(disc.clone()),
             revocations: Vec::new(),
             renewals: Vec::new(),
+            withheld: Vec::new(),
         }
     };
 

@@ -284,7 +284,7 @@ fn gap_a_joiner_gets_the_chain_run_in_its_kit() {
     let s = story(9325, false);
     let full = store(&s, &[]);
     let mut kit = s.m.kit_for("n1", &["n4", "n3"]);
-    kit.revocations = full.revocation_set();
+    kit.set_revocations(full.revocation_set());
     let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
     let joined = kit.trust_set().unwrap();
     assert!(joined.missing_links(TAU).is_empty());
@@ -301,7 +301,7 @@ fn fix_a_root_revoked_operators_run_travels_with_its_operator_cert() {
         full.judge(TAU, SYNCED).node(&s.n4.kid()),
         NodeStatus::Revoked
     );
-    let set = full.revocation_set();
+    let set = full.revocation_set().objects;
     let pos = |o: &SignedObject| set.iter().position(|x| x.oid() == o.oid());
     let op3_cert = s.m.ops["op3"].cert.clone().unwrap();
     // The OperatorCert, then the run in cseq order, then the Revocation.
@@ -341,6 +341,7 @@ fn fix_the_vote_is_kept_as_a_link_while_a_revocation_pins_the_run() {
             next: 7,
             head: Some(retire.oid()),
             last_hlc: hlc(T0 + DAY),
+            ..Chain::new()
         };
         mint::suspension_vote(
             &o.key,
@@ -432,6 +433,7 @@ fn fix_a_thiefs_fork_below_a_gap_holds_back_only_until_the_fetch() {
         next: 4,
         head: Some(s.rev.oid()),
         last_hlc: 0,
+        ..Chain::new()
     };
     let fork = mint::revoke_chained(
         &s.m.ops["op3"].key,
