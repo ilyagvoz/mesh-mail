@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use mm_net::LinkOverrides;
 
+use crate::item::ItemKind;
+
 /// Parameters of one node: node-local ones (§16.2) and, until the Charter
 /// is replicated, the mesh-wide ones the store-and-forward layer reads
 /// (§16.1).
@@ -38,7 +40,8 @@ pub struct NodeParams {
     pub max_envelope_bytes: usize,
     /// `chunk_size` (Charter 27) for objects this node splits.
     pub chunk_size: usize,
-    /// Queue space offered to neighbours as credit (§10.4).
+    /// Queue space offered to neighbours as credit (§10.4). The last
+    /// sixteenth is kept for receipts (see [`NodeParams::room_limit`]).
     pub max_queue_bytes: u64,
     /// Base time allowed for one request; the expected transfer time of
     /// its bytes is added on top.
@@ -50,10 +53,12 @@ pub struct NodeParams {
     pub tick: Duration,
     /// Sessions are re-classified this often (§14.1).
     pub reclassify_interval: Duration,
-    /// Two sessions with one peer established within this window are a
-    /// simultaneous dial: the one initiated by the lower node id survives
-    /// (§7.4). Further apart, the newer one replaces the older, which is
-    /// what a peer that restarted needs.
+    /// Of two sessions with one peer dialled by different nodes, the one
+    /// dialled by the lower node id survives (§7.4). Before a new session
+    /// is refused for that, the held one must answer a probe within this
+    /// time plus four round trips (capped by `request_timeout`, but never
+    /// below this window); if it
+    /// does not, its peer restarted and the new session replaces it.
     pub dup_window: Duration,
     /// The ephemeral TLS certificate is replaced this often (§8.1).
     pub cert_rotation: Duration,
@@ -114,6 +119,17 @@ impl NodeParams {
             reclassify_interval: Duration::from_secs(5),
             dup_window: Duration::from_secs(3),
             ..Self::default()
+        }
+    }
+
+    /// How full the queue may get with an item of this kind. Receipts may
+    /// use all of `max_queue_bytes`; mail (and an offer that names no kind)
+    /// stops a sixteenth short, so a relay full of mail still takes the
+    /// receipts that will drain it (§10.8 puts receipts first).
+    pub fn room_limit(&self, kind: Option<ItemKind>) -> u64 {
+        match kind {
+            Some(ItemKind::Receipt) => self.max_queue_bytes,
+            _ => self.max_queue_bytes - self.max_queue_bytes / 16,
         }
     }
 

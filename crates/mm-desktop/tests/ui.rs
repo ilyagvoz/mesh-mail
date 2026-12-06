@@ -1,0 +1,389 @@
+//! The desktop app's logic, driven headlessly: every test runs the real
+//! client core against the in-memory test server, with sync inline.
+
+use mm_client::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
+use mm_client::{Client, ClientParts, Connectivity, DeliveryState, MemoryVault, Params};
+use mm_desktop::{App, Message, SyncMode, View};
+
+use iced::widget::text_editor;
+use iced_test::simulator;
+
+const ME: &str = "me@home";
+
+struct Rig {
+    node: FakeNode,
+    clock: ManualClock,
+    dir: std::path::PathBuf,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let node = FakeNode::new();
+        node.add_user(ME);
+        for peer in ["ada@north", "ben@south"] {
+            node.add_user(peer);
+            node.simulate_devices(peer);
+        }
+        let dir =
+            std::env::temp_dir().join(format!("mm-desktop-ui-{}-{}", std::process::id(), unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self {
+            node,
+            clock: ManualClock::new(1_800_000_000_000),
+            dir,
+        }
+    }
+
+    fn client(&self, vault: &MemoryVault) -> Client {
+        let parts = ClientParts {
+            node: Box::new(self.node.link(ME)),
+            crypto: Box::new(TestCrypto::new(
+                ME,
+                Box::new(self.clock.clone()),
+                Box::new(SeededRng::new(4)),
+            )),
+            clock: Box::new(self.clock.clone()),
+            rng: Box::new(SeededRng::new(5)),
+            params: Params::default(),
+        };
+        Client::open(&self.dir.join("mailbox.db"), ME, vault, parts).unwrap()
+    }
+
+    fn app(&self, vault: &MemoryVault) -> App {
+        App::new(self.client(vault), SyncMode::Inline, None)
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn type_body(app: &mut App, body: &str) {
+    for c in body.chars() {
+        let _ = app.update(Message::ComposeBody(text_editor::Action::Edit(
+            text_editor::Edit::Insert(c),
+        )));
+    }
+}
+
+fn compose(app: &mut App, to: &str, subject: &str, body: &str) {
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::ComposeTo(to.into()));
+    let _ = app.update(Message::ComposeSubject(subject.into()));
+    type_body(app, body);
+}
+
+#[test]
+fn offline_compose_search_then_send_when_back() {
+    let rig = Rig::new();
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    rig.node.set_reachable(false);
+    let _ = app.update(Message::SyncNow);
+    assert!(!app.connectivity().is_online());
+    assert_eq!(app.link_label(), "Offline");
+
+    compose(
+        &mut app,
+        "ada@north",
+        "Ferry times",
+        "Is the 16:30 still running?",
+    );
+    let _ = app.update(Message::Send);
+    assert!(app.compose().is_none());
+    assert_eq!(app.view_shown(), View::Outbox);
+    assert!(
+        app.status().contains("outbox") || app.status().starts_with("Offline"),
+        "{}",
+        app.status()
+    );
+    assert_eq!(app.list().len(), 1);
+    assert_eq!(app.counts().1, 1);
+    let detail = app.detail().unwrap();
+    assert_eq!(detail.subject, "Ferry times");
+    assert_eq!(detail.body, "Is the 16:30 still running?");
+
+    let _ = app.update(Message::SearchChanged("ferry".into()));
+    assert_eq!(app.list().len(), 1);
+    let _ = app.update(Message::SearchChanged("bridge".into()));
+    assert!(app.list().is_empty());
+    let _ = app.update(Message::ClearSearch);
+
+    rig.node.set_reachable(true);
+    let _ = app.update(Message::SyncNow);
+    assert_eq!(app.link_label(), "Online");
+    assert_eq!(app.counts().1, 0);
+    let _ = app.update(Message::ShowView(View::Sent));
+    assert_eq!(app.list().len(), 1);
+    // Ada's simulated device signed for it.
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let detail = app.detail().unwrap();
+    assert_eq!(detail.recipients[0].state, DeliveryState::Delivered(1));
+}
+
+#[test]
+fn reading_marks_seen_and_queues_a_read_receipt() {
+    let rig = Rig::new();
+    rig.node
+        .deliver_from("ben@south", &[ME], "Schedule", "Confirm please.", true);
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    assert_eq!(app.counts().0, 1);
+    let id = app.list()[0].id;
+    rig.node.set_reachable(false);
+    let _ = app.update(Message::Select(id));
+    let d = app.detail().unwrap();
+    assert_eq!(d.body, "Confirm please.");
+    assert!(d.read_receipt_sent);
+    assert_eq!(app.counts().0, 0);
+    rig.node.set_reachable(true);
+    rig.clock.advance_ms(3_600_000);
+    let _ = app.update(Message::Tick);
+    assert_eq!(rig.node.calls(mm_client::testing::Op::SendReceipt), 1);
+}
+
+#[test]
+fn reply_drafts_and_validation() {
+    let rig = Rig::new();
+    rig.node
+        .deliver_from("ada@north", &[ME], "Seeds", "Barley arrived.", false);
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let _ = app.update(Message::Select(app.list()[0].id));
+    let _ = app.update(Message::Reply);
+    let c = app.compose().unwrap();
+    assert_eq!(c.to, "ada@north");
+    assert_eq!(c.subject, "Re: Seeds");
+    assert!(c.body.text().contains("> Barley arrived."));
+    assert!(c.in_reply_to.is_some());
+
+    // A bad address is refused in the form, and nothing is queued.
+    let _ = app.update(Message::ComposeTo("not an address".into()));
+    let _ = app.update(Message::Send);
+    let error = app.compose().unwrap().error.clone().unwrap();
+    assert!(error.contains("name@server"), "{error}");
+
+    // Saved as a draft, closed, reopened from Drafts.
+    let _ = app.update(Message::ComposeTo("ada@north".into()));
+    let _ = app.update(Message::SaveDraft);
+    let _ = app.update(Message::CloseCompose);
+    let _ = app.update(Message::ShowView(View::Drafts));
+    assert_eq!(app.drafts().len(), 1);
+    let id = app.drafts()[0].id.unwrap();
+    let _ = app.update(Message::OpenDraft(id));
+    assert_eq!(app.compose().unwrap().subject, "Re: Seeds");
+    let _ = app.update(Message::Send);
+    assert!(app.drafts().is_empty(), "sending removes the draft");
+}
+
+#[test]
+fn work_offline_switch_stops_and_resumes_sync() {
+    let rig = Rig::new();
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SetWorkOffline(true));
+    assert_eq!(app.connectivity(), &Connectivity::WorkingOffline);
+    compose(&mut app, "ben@south", "Later", "When you can.");
+    let _ = app.update(Message::Send);
+    let _ = app.update(Message::Tick);
+    assert_eq!(rig.node.calls(mm_client::testing::Op::Submit), 0);
+    let _ = app.update(Message::SetWorkOffline(false));
+    assert_eq!(rig.node.calls(mm_client::testing::Op::Submit), 1);
+    assert_eq!(app.counts().1, 0);
+}
+
+#[test]
+fn a_restart_shows_the_same_mailbox() {
+    let rig = Rig::new();
+    rig.node.deliver_from(
+        "ada@north",
+        &[ME],
+        "Kept",
+        "Still here after a restart.",
+        false,
+    );
+    let vault = MemoryVault::default();
+    {
+        let mut app = rig.app(&vault);
+        let _ = app.update(Message::SyncNow);
+        rig.node.set_reachable(false);
+        compose(&mut app, "ben@south", "Queued", "before quitting");
+        let _ = app.update(Message::Send);
+    }
+    let mut app = rig.app(&vault);
+    assert_eq!(app.list().len(), 1);
+    assert_eq!(app.list()[0].subject, "Kept");
+    let _ = app.update(Message::ShowView(View::Outbox));
+    assert_eq!(app.list()[0].subject, "Queued");
+}
+
+#[test]
+fn the_view_renders_and_its_buttons_send_messages() {
+    let rig = Rig::new();
+    rig.node.deliver_from(
+        "ada@north",
+        &[ME],
+        "Welcome",
+        "Hello from the north.",
+        false,
+    );
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+
+    let mut ui = simulator(app.view());
+    assert!(ui.find("Online").is_ok());
+    assert!(ui.find("Welcome").is_ok());
+    let _ = ui.click("Compose").unwrap();
+    let _ = ui.click("Outbox").unwrap();
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(matches!(messages[0], Message::NewMessage));
+    assert!(matches!(messages[1], Message::ShowView(View::Outbox)));
+
+    let _ = app.update(Message::Select(app.list()[0].id));
+    let mut ui = simulator(app.view());
+    assert!(ui.find("Sender's signature verified").is_ok());
+    assert!(ui.find("Hello from the north.").is_ok());
+}
+
+/// Renders the main screens to PNG files under `target/screenshots`, for
+/// the pull request and for a look without a display.
+#[test]
+fn screenshots() {
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
+    std::fs::create_dir_all(&out).unwrap();
+    let rig = Rig::new();
+    rig.node.deliver_from(
+        "ada@north",
+        &[ME],
+        "Welcome to Mesh Mail",
+        "Everything here works with no network.\n\nRead, write and search while offline: new mail waits in the Outbox and goes out when your server is reachable again.",
+        false,
+    );
+    rig.node.deliver_from(
+        "ben@south",
+        &[ME],
+        "River crossing schedule",
+        "The ferry runs at 07:00 and 16:30 until the bridge reopens.",
+        true,
+    );
+    rig.node.deliver_from(
+        "ada@north",
+        &[ME, "ben@south"],
+        "Seed order",
+        "Barley, rye and two sacks of field beans.",
+        false,
+    );
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    compose(
+        &mut app,
+        "ben@south",
+        "Re: River crossing schedule",
+        "Got it, thanks. I will take the 16:30.",
+    );
+    let _ = app.update(Message::ComposeReadReceipt(true));
+    let _ = app.update(Message::Send);
+    let _ = app.update(Message::SyncNow);
+    let _ = app.update(Message::ShowView(View::Inbox));
+    let id = app
+        .list()
+        .iter()
+        .find(|m| m.subject.starts_with("River"))
+        .unwrap()
+        .id;
+    let _ = app.update(Message::Select(id));
+    shot(&app, &out.join("inbox-reader.png"));
+
+    let _ = app.update(Message::ShowView(View::Sent));
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    shot(&app, &out.join("sent-receipts.png"));
+
+    rig.node.set_reachable(false);
+    let _ = app.update(Message::SyncNow);
+    compose(
+        &mut app,
+        "ada@north",
+        "Ferry times",
+        "Is the 16:30 still running on Sunday?",
+    );
+    let _ = app.update(Message::Send);
+    shot(&app, &out.join("offline-outbox.png"));
+
+    let _ = app.update(Message::ShowView(View::Sent));
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::ComposeTo("ben@south".into()));
+    let _ = app.update(Message::ComposeSubject("Search works offline too".into()));
+    type_body(&mut app, "Try typing in the search box while offline.");
+    let _ = app.update(Message::SearchChanged("ferry".into()));
+    shot(&app, &out.join("search-compose.png"));
+}
+
+fn shot(app: &App, path: &std::path::Path) {
+    // The renderer's name is appended to the file name (`-tiny-skia`);
+    // remove the previous image so this run writes a fresh one.
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    for entry in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&stem) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let mut ui = iced_test::Simulator::with_size(Default::default(), (1180.0, 740.0), app.view());
+    let snapshot = ui.snapshot(&iced::Theme::Light).unwrap();
+    // `matches_image` writes the file when none exists.
+    assert!(snapshot.matches_image(path).unwrap());
+}
+
+#[test]
+fn an_unfinished_message_is_kept_when_another_is_started() {
+    let rig = Rig::new();
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    compose(&mut app, "ada@north", "Half written", "I was saying");
+    let _ = app.update(Message::NewMessage);
+    assert_eq!(app.compose().map(|c| c.subject.as_str()), Some(""));
+    assert_eq!(app.drafts().len(), 1);
+    assert_eq!(app.drafts()[0].subject, "Half written");
+    assert!(app.status().contains("saved in Drafts"), "{}", app.status());
+    // An empty compose window is simply closed, not kept.
+    let _ = app.update(Message::NewMessage);
+    assert_eq!(app.drafts().len(), 1);
+}
+
+#[test]
+fn the_window_and_the_sync_pass_use_separate_connections() {
+    let rig = Rig::new();
+    rig.node.deliver_from(
+        "ben@south",
+        &[ME],
+        "Hello",
+        "via the sync connection",
+        false,
+    );
+    let vault = MemoryVault::default();
+    let mut app = App::with_sync_client(
+        rig.client(&vault),
+        rig.client(&vault),
+        SyncMode::Inline,
+        None,
+    );
+    assert!(app.list().is_empty());
+    let _ = app.update(Message::SyncNow);
+    assert_eq!(app.list().len(), 1, "the window sees what the sync wrote");
+    assert!(app.connectivity().is_online());
+    compose(&mut app, "ben@south", "Re: Hello", "got it");
+    let _ = app.update(Message::Send);
+    assert_eq!(rig.node.calls(mm_client::testing::Op::Submit), 1);
+    let _ = app.update(Message::ShowView(View::Sent));
+    assert_eq!(app.list().len(), 1);
+}

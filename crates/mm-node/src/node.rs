@@ -36,7 +36,7 @@ use crate::chunks::{self, Root};
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
-use crate::store::{self, FiledEntry, Held, ItemView, Store, StoreError};
+use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
 
 /// Runs a future in the background. The node spawns all its work through
 /// this, so a test harness can stop every task of a node at once.
@@ -570,32 +570,57 @@ impl Inner {
             .save_peer(s.peer(), store::PeerRow { srtt_ms, backoff });
     }
 
-    /// Whether `new` should replace `old` as the session with their peer
-    /// (design §7.4: of two simultaneous dials the one initiated by the
-    /// lower node id survives; otherwise the newer one wins, which is what
-    /// a restarted peer needs).
-    fn new_wins(&self, new: &Session, old: &Session) -> bool {
-        let initiator = |s: &Session| {
-            if s.initiated_by_us() {
-                self.id
-            } else {
-                s.peer()
-            }
-        };
-        let gap = new
-            .established()
-            .saturating_duration_since(old.established());
-        if gap < self.params.dup_window && initiator(new) != initiator(old) {
-            initiator(new) < initiator(old)
+    /// Who dialled a session.
+    fn initiator(&self, s: &Session) -> NodeId {
+        if s.initiated_by_us() {
+            self.id
         } else {
-            true
+            s.peer()
         }
     }
 
+    /// What to do with `new` while `old`, a live session with the same
+    /// peer, is held (design §7.4).
+    ///
+    /// The decision rests only on facts both ends share, so both make the
+    /// same one however late each sees either session: of two sessions
+    /// dialled by different nodes, the one dialled by the lower node id
+    /// survives. Between two dialled by the same node the newer wins: that
+    /// node redialled because it lost the old one (or restarted).
+    ///
+    /// A restarted peer with the higher id dials in the losing direction
+    /// while our old session to it is dead but not yet timed out. So a new
+    /// session is refused only once the old one has answered a probe.
+    fn judge(&self, new: &Session, old: &Session) -> Verdict {
+        let (n, o) = (self.initiator(new), self.initiator(old));
+        // Same dialler: the newer wins. Different: the lower dialler wins.
+        if n <= o {
+            Verdict::Replace
+        } else {
+            Verdict::Probe
+        }
+    }
+
+    /// How long a held session gets to answer a probe before it is taken
+    /// for dead.
+    fn probe_timeout(&self, s: &Session) -> Duration {
+        let cap = self.params.request_timeout.max(self.params.dup_window);
+        (self.params.dup_window + s.rtt() * 4).min(cap)
+    }
+
     fn register_session(self: &Arc<Self>, s: Session) {
+        self.register_session_after(s, false);
+    }
+
+    /// `probed`: the session held when `s` arrived has failed a probe
+    /// already; do not probe again for `s`.
+    fn register_session_after(self: &Arc<Self>, s: Session, probed: bool) {
         let peer = s.peer();
         if peer == self.id {
             s.close(close::REFUSED, b"");
+            return;
+        }
+        if s.is_closed() {
             return;
         }
         let (losers, dial_wake) = {
@@ -604,10 +629,19 @@ impl Inner {
                 .entry(peer)
                 .or_insert_with(|| Peer::new(peer.to_string(), &self.params));
             p.sessions.retain(|e| !e.is_closed());
-            if p.sessions.iter().any(|e| !self.new_wins(&s, e)) {
+            let held = p
+                .sessions
+                .iter()
+                .find(|e| self.judge(&s, e) == Verdict::Probe)
+                .cloned();
+            if let Some(old) = held {
                 drop(peers);
-                tracing::debug!(node = %self.name, %peer, "duplicate session refused");
-                s.close(close::DUPLICATE_SESSION, b"");
+                if probed {
+                    tracing::debug!(node = %self.name, %peer, "duplicate session refused");
+                    s.close(close::DUPLICATE_SESSION, b"");
+                } else {
+                    self.go(probe_then_register(self.clone(), s, old));
+                }
                 return;
             }
             let losers = std::mem::take(&mut p.sessions);
@@ -639,8 +673,8 @@ impl Inner {
         let eid = self.codec.id(bytes);
         let now = self.now();
         if meta.dest == self.id {
-            let new = self.store().file(&eid, bytes, &meta, None, now)?;
-            self.on_filed(eid, &meta, new);
+            let filing = self.store().file(&eid, bytes, &meta, None, now)?;
+            self.on_filed(eid, &meta, filing);
         } else {
             let deadline = (meta.kind == ItemKind::Mail)
                 .then(|| now + self.params.e2e_timeout.as_millis() as u64);
@@ -657,26 +691,22 @@ impl Inner {
         Ok(eid)
     }
 
-    /// After filing an item here: acknowledge mail to its origin; apply a
-    /// receipt's acceptances.
-    fn on_filed(&self, eid: ItemId, meta: &ItemMeta, newly: bool) {
-        if newly {
+    /// After filing an item here: acknowledge mail to its origin. A
+    /// receipt's acceptances were applied by the filing itself, in its
+    /// transaction (see [`Store::file`]); here they are only counted.
+    fn on_filed(&self, eid: ItemId, meta: &ItemMeta, filing: Filing) {
+        if filing.newly {
             add(&self.stats.items_filed, 1);
         }
-        match meta.kind {
-            ItemKind::Mail => {
-                if meta.origin != self.id
-                    && let Some(receipt) = self.codec.accept_receipt(eid, meta, self.id)
-                    && let Err(e) = self.submit_local(&receipt)
-                {
-                    tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
-                }
-            }
-            ItemKind::Receipt => {
-                if let Ok(n) = self.store().accepted(&meta.accepts, meta.ttl_ms) {
-                    add(&self.stats.accepted, n as u64);
-                }
-            }
+        add(&self.stats.accepted, filing.accepted as u64);
+        if meta.kind == ItemKind::Mail
+            && meta.origin != self.id
+            && let Some(receipt) = self.codec.accept_receipt(eid, meta, self.id)
+            && let Err(e) = self.submit_local(&receipt)
+        {
+            // Not lost: the origin re-sends, and on_offer re-issues the
+            // acceptance for mail filed here.
+            tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
         }
     }
 
@@ -782,6 +812,8 @@ impl Inner {
                                 (2, Value::Uint(u64::from(q.prio))),
                                 (3, Value::bytes(q.dest.0)),
                                 (4, Value::Uint(u64::from(q.budget))),
+                                // Lets the receiver keep room for receipts.
+                                (5, Value::Uint(q.kind as u64)),
                             ])
                         })
                         .collect(),
@@ -1051,7 +1083,7 @@ impl Inner {
                 }
             };
             match filed {
-                Some(Ok(newly)) => self.on_filed(eid, &meta, newly),
+                Some(Ok(filing)) => self.on_filed(eid, &meta, filing),
                 Some(Err(e)) => tracing::warn!(node = %self.name, "filing failed: {e}"),
                 None => {}
             }
@@ -1093,14 +1125,64 @@ impl Inner {
         let mut have = Vec::new();
         let mut refuse = Vec::new();
         let mut reissue = Vec::new();
+        let mut requeued = false;
         for it in body.req_array(0).map_err(|_| ServeError::Bad)? {
             let eid = ItemId(it.req_array_n(0).map_err(|_| ServeError::Bad)?);
             let size = it.req_u64(1).map_err(|_| ServeError::Bad)?;
+            // Optional: an offer without it is held to mail's room.
+            let kind = it
+                .get(5)
+                .and_then(Value::as_u64)
+                .and_then(ItemKind::from_u64);
             if size > self.params.max_envelope_bytes as u64 {
                 refuse.push((eid, status::TOO_LARGE));
                 continue;
             }
-            match self.store().lookup(&eid)? {
+            let mut held = self.store().lookup(&eid)?;
+            if held == Held::Delivered {
+                // Design v1.4 §10.7: "have" from the delivered set only on
+                // an acceptance issued by the offered item's destination;
+                // that acceptance then goes back toward the origin.
+                let dest = it
+                    .get(3)
+                    .and_then(Value::as_bytes)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .map(PeerId);
+                // Bound first: a guard in the match head would be held
+                // through the arms, which lock the store again.
+                let kept = self.store().delivered_acceptance(&eid)?;
+                match kept {
+                    // A receipt's own id: receipts are not acknowledged.
+                    None => {}
+                    Some(acc) => match self.codec.parse(&acc) {
+                        Ok(m) if Some(m.origin) == dest => {
+                            // The acceptance was lost beyond us: queue it
+                            // again, within the receipts' room. With no
+                            // room, refuse the offer rather than answer
+                            // "have" with no acceptance on its way.
+                            if m.dest != self.id {
+                                let r_id = self.codec.id(&acc);
+                                match self.store().requeue_acceptance(
+                                    &r_id,
+                                    &acc,
+                                    &m,
+                                    self.params.spray_budget,
+                                    now,
+                                    self.params.room_limit(Some(ItemKind::Receipt)),
+                                )? {
+                                    Some(new) => requeued |= new,
+                                    None => {
+                                        refuse.push((eid, status::QUOTA_EXCEEDED));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        _ => held = Held::Unknown,
+                    },
+                }
+            }
+            match held {
                 Held::Filed => {
                     have.push(eid);
                     reissue.push(eid);
@@ -1112,7 +1194,7 @@ impl Inner {
                 } => want.push(eid),
                 Held::Item { .. } => have.push(eid),
                 Held::Unknown => {
-                    if queued_bytes + size > self.params.max_queue_bytes {
+                    if queued_bytes + size > self.params.room_limit(kind) {
                         refuse.push((eid, status::QUOTA_EXCEEDED));
                     } else {
                         queued_bytes += size;
@@ -1121,9 +1203,6 @@ impl Inner {
                 }
             }
         }
-        if !have.is_empty() {
-            self.store().owe_custody(peer, &have, now)?;
-        }
         // An origin re-sending mail filed here lost our acceptance: send
         // it again (the same bytes, so a duplicate wherever it survived).
         for eid in reissue {
@@ -1131,8 +1210,16 @@ impl Inner {
             if let Some(body) = body
                 && let Ok(meta) = self.codec.parse(&body)
             {
-                self.on_filed(eid, &meta, false);
+                self.on_filed(eid, &meta, Filing::default());
             }
+        }
+        if requeued {
+            self.queue_changed.notify_waiters();
+        }
+        // Custody last: once owed, the origin waits for the acceptance
+        // queued above.
+        if !have.is_empty() {
+            self.store().owe_custody(peer, &have, now)?;
         }
         let ids = |v: &[ItemId]| Value::Array(v.iter().map(|e| Value::bytes(e.0)).collect());
         Ok(Response::ok(Value::map([
@@ -1141,7 +1228,8 @@ impl Inner {
             (2, refusal_list(&refuse)),
             (
                 3,
-                Value::Uint(self.params.max_queue_bytes.saturating_sub(queued_bytes)),
+                // Mail's room: the receipts' reserve is not offered as credit.
+                Value::Uint(self.params.room_limit(None).saturating_sub(queued_bytes)),
             ),
         ])))
     }
@@ -1194,16 +1282,18 @@ impl Inner {
             if meta.kind == ItemKind::Receipt && meta.dest != self.id {
                 // Relaying an acceptance: remember the delivery and drop
                 // stray copies (design §10.7).
-                self.store().accepted(&meta.accepts, meta.ttl_ms)?;
+                self.store().accepted(bytes, &meta)?;
             }
             if meta.dest == self.id && missing.is_empty() {
-                let newly = self.store().file(&eid, bytes, &meta, Some(peer), now)?;
-                if newly {
+                // An error here fails the whole transfer: the sender keeps
+                // its copy and tries again, so nothing is half applied.
+                let filing = self.store().file(&eid, bytes, &meta, Some(peer), now)?;
+                if filing.newly {
                     add(&self.stats.items_received, 1);
                 } else {
                     add(&self.stats.duplicates_received, 1);
                 }
-                self.on_filed(eid, &meta, newly);
+                self.on_filed(eid, &meta, filing);
                 accepted.push(eid);
                 continue;
             }
@@ -1211,9 +1301,12 @@ impl Inner {
             // the same lock as the insert.
             let new = {
                 let mut store = self.store();
-                let unknown = matches!(store.lookup(&eid)?, Held::Unknown);
+                // Delivered too: on_offer wants such an item when the
+                // acceptance kept for it came from another node.
+                let unknown = matches!(store.lookup(&eid)?, Held::Unknown | Held::Delivered);
                 if unknown
-                    && store.queue_size()?.1 + bytes.len() as u64 > self.params.max_queue_bytes
+                    && store.queue_size()?.1 + bytes.len() as u64
+                        > self.params.room_limit(Some(meta.kind))
                 {
                     None
                 } else {
@@ -1605,6 +1698,34 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The new session replaces the held one.
+    Replace,
+    /// The held one wins if it is alive: probe it first.
+    Probe,
+}
+
+/// `new` lost to `old` by the tie-break; keep `old` only if it answers. A
+/// dead `old` (its peer restarted) is closed and `new` takes its place.
+async fn probe_then_register(inner: Arc<Inner>, new: Session, old: Session) {
+    let req = Request::new(op::STATUS, Value::map([(0, Value::Array(Vec::new()))]));
+    let timeout = inner.probe_timeout(&old);
+    let alive = tokio::select! {
+        r = old.call(&req, prio::AUTH, timeout) => r.is_ok(),
+        // Closed by the peer meanwhile: nothing to decide.
+        _ = new.closed() => return,
+    };
+    if alive && !old.is_closed() {
+        tracing::debug!(node = %inner.name, peer = %new.peer(), "duplicate session refused");
+        new.close(close::DUPLICATE_SESSION, b"");
+    } else {
+        tracing::debug!(node = %inner.name, peer = %new.peer(), "held session did not answer; replacing it");
+        old.close(close::DUPLICATE_SESSION, b"");
+        inner.register_session_after(new, true);
+    }
+}
+
 async fn watch_close(inner: Arc<Inner>, s: Session) {
     let reason = s.closed().await;
     add(&inner.stats.sessions_closed, 1);
@@ -1638,6 +1759,12 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
             } else {
+                if req.request.op == op::STATUS {
+                    // Status calls are small and also serve as the
+                    // duplicate-session probe: answer ahead of bulk sends,
+                    // or a busy live session could be taken for dead.
+                    req.set_priority(prio::AUTH);
+                }
                 let resp = me.dispatch(peer, &session, &req.request);
                 let _ = req.respond(&resp).await;
             }
