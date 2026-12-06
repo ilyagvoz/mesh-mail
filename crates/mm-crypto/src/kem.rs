@@ -28,8 +28,38 @@ impl fmt::Debug for KemPublicKey {
 }
 
 impl KemPublicKey {
+    /// The key with these 32 bytes. Checks the length alone: a key of small
+    /// order is refused where it would be used ([`hpke`]'s Seal and Open)
+    /// and, where it is published, by [`Self::from_slice_published`].
     pub fn from_slice(b: &[u8]) -> Result<Self, CryptoError> {
         Ok(Self(b.try_into().map_err(|_| CryptoError::BadPublicKey)?))
+    }
+
+    /// The key with these 32 bytes, if it may be published in a KeyBundle,
+    /// DeviceCert or NodeKeys record (design v1.4 row 34 (c)): besides the
+    /// length, the point is not of small order, so that no sender ever
+    /// holds a key it cannot seal to (its Seal would fail with
+    /// [`CryptoError::NonContributory`] for ever). A
+    /// [`CryptoError::BadPublicKey`] otherwise. No suite-1 byte changes: the
+    /// key is kept exactly as given.
+    pub fn from_slice_published(b: &[u8]) -> Result<Self, CryptoError> {
+        let key = Self::from_slice(b)?;
+        if !key.contributory() {
+            return Err(CryptoError::BadPublicKey);
+        }
+        Ok(key)
+    }
+
+    /// Whether X25519 with this point gives a non-zero shared secret: with
+    /// any clamped scalar, a multiple of the cofactor, the result is all
+    /// zero exactly for a point of small order (whatever its encoding: the
+    /// top bit is ignored and `u` is read modulo p, so the non-canonical
+    /// encodings of small-order points are caught too). The scalar is a
+    /// fixed public constant: nothing secret is used.
+    fn contributory(&self) -> bool {
+        StaticSecret::from([0x5a; 32])
+            .diffie_hellman(&XPublicKey::from(self.0))
+            .was_contributory()
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -334,11 +364,12 @@ impl AnyKemPublicKey {
     /// [`CryptoError::SuiteUnsupported`]. A suite-2 key must be one that
     /// may be published (the Architect's look at pull request #15): its ML-KEM part canonical and
     /// its X25519 part not of small order; else
-    /// [`CryptoError::BadPublicKey`]. A suite-1 key is checked only for its
-    /// length, as before.
+    /// [`CryptoError::BadPublicKey`]. A suite-1 key must be one that may be
+    /// published too: 32 bytes, not of small order (design v1.4 row 34 (c),
+    /// [`KemPublicKey::from_slice_published`]).
     pub fn from_suite_bytes(suite: u64, bytes: &[u8]) -> Result<Self, CryptoError> {
         match Suite::from_code(suite)? {
-            Suite::One => Ok(Self::One(KemPublicKey::from_slice(bytes)?)),
+            Suite::One => Ok(Self::One(KemPublicKey::from_slice_published(bytes)?)),
             #[cfg(feature = "suite2")]
             Suite::Two => Ok(Self::Two(Box::new(XWingPublicKey::from_slice_published(
                 bytes,
