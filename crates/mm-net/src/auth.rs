@@ -1,0 +1,282 @@
+//! Session authentication: the seam where mutual node authentication plugs
+//! in (design §8.3).
+//!
+//! Every connection is authenticated on its first bidirectional stream
+//! before any request is served. The [`Authenticator`] trait is that step.
+//! The real one (allied-node certificates, HPKE-sealed AuthInit bound to
+//! the TLS exporter) arrives with the admission work and replaces
+//! [`SharedSecretTrust`], which exists only so the transport and the
+//! store-and-forward layer can be built and tested now.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use hmac::{Hmac, KeyInit, Mac};
+use quinn::Connection;
+use sha2::Sha256;
+
+use crate::PeerId;
+use crate::cbor::Value;
+use crate::frame;
+use crate::rng::Rng;
+
+/// A boxed, sendable future, so authenticators can be trait objects.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Largest authentication frame accepted.
+pub const MAX_AUTH_FRAME: usize = 16 * 1024;
+
+/// TLS exporter labels (design §8.3).
+pub const EXPORTER_INITIATOR: &[u8] = b"EXPORTER-MM1-initiator";
+pub const EXPORTER_RESPONDER: &[u8] = b"EXPORTER-MM1-responder";
+
+/// Why authentication failed. The responder answers all of these the same
+/// way (a generic refusal), except [`AuthError::Status`].
+#[derive(Debug)]
+pub enum AuthError {
+    /// The peer did not prove an acceptable identity.
+    Refused(String),
+    /// The peer proved a known identity whose status forbids service; the
+    /// value is the close code to use (revoked, expired, suspended).
+    Status(u32),
+    /// The connection failed underneath.
+    Connection(String),
+    Timeout,
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(why) => write!(f, "authentication refused: {why}"),
+            Self::Status(code) => write!(f, "peer status forbids service (close {code:#x})"),
+            Self::Connection(e) => write!(f, "connection failed during authentication: {e}"),
+            Self::Timeout => f.write_str("authentication timed out"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+/// Who the peer proved to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Authenticated {
+    pub peer: PeerId,
+}
+
+/// Proves this node's identity and checks the peer's, over an established
+/// QUIC connection, before any request flows.
+pub trait Authenticator: Send + Sync + fmt::Debug + 'static {
+    /// This node's identity.
+    fn local_id(&self) -> PeerId;
+
+    /// As the side that dialled: prove ourselves to `expected` and check
+    /// that the responder is `expected`.
+    fn initiate<'a>(
+        &'a self,
+        conn: &'a Connection,
+        expected: PeerId,
+    ) -> BoxFuture<'a, Result<Authenticated, AuthError>>;
+
+    /// As the side that accepted: check the initiator and prove ourselves.
+    /// On failure the caller closes the connection with a generic refusal;
+    /// nothing must have been sent to the peer before its proof checked.
+    fn respond<'a>(
+        &'a self,
+        conn: &'a Connection,
+    ) -> BoxFuture<'a, Result<Authenticated, AuthError>>;
+}
+
+/// TEST ONLY: every node holding the same 32-byte secret trusts every
+/// other. It binds both proofs to the TLS exporters so a relayed or
+/// spliced connection fails, and it reveals nothing to a peer without the
+/// secret: the responder sends nothing until the initiator's proof checks.
+///
+/// It is not the design's authentication: a shared secret gives no
+/// per-node accountability and no revocation. It stands in until the
+/// allied-node certificate authenticator replaces it.
+#[derive(Clone)]
+pub struct SharedSecretTrust {
+    local: PeerId,
+    mesh_id: [u8; 32],
+    secret: [u8; 32],
+}
+
+impl fmt::Debug for SharedSecretTrust {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSecretTrust")
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedSecretTrust {
+    pub fn new(local: PeerId, mesh_id: [u8; 32], secret: [u8; 32]) -> Self {
+        Self {
+            local,
+            mesh_id,
+            secret,
+        }
+    }
+
+    fn exporter(&self, conn: &Connection, label: &[u8]) -> Result<[u8; 32], AuthError> {
+        let mut out = [0u8; 32];
+        conn.export_keying_material(&mut out, label, &self.mesh_id)
+            .map_err(|_| AuthError::Connection("TLS exporter unavailable".into()))?;
+        Ok(out)
+    }
+
+    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.secret).expect("any key size");
+        for p in parts {
+            m.update(p);
+        }
+        m.finalize().into_bytes().into()
+    }
+
+    fn check(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
+        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.secret).expect("any key size");
+        for p in parts {
+            m.update(p);
+        }
+        m.verify_slice(tag).is_ok()
+    }
+}
+
+fn conn_err(e: impl fmt::Display) -> AuthError {
+    AuthError::Connection(e.to_string())
+}
+
+fn refused(why: &str) -> AuthError {
+    AuthError::Refused(why.to_owned())
+}
+
+impl Authenticator for SharedSecretTrust {
+    fn local_id(&self) -> PeerId {
+        self.local
+    }
+
+    fn initiate<'a>(
+        &'a self,
+        conn: &'a Connection,
+        expected: PeerId,
+    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+        Box::pin(async move {
+            let e_i = self.exporter(conn, EXPORTER_INITIATOR)?;
+            let e_r = self.exporter(conn, EXPORTER_RESPONDER)?;
+            let mut nonce_i = [0u8; 16];
+            Rng::from_entropy().fill(&mut nonce_i);
+            let tag = self.mac(&[
+                b"MM1-TEST-AUTH-I\0",
+                &e_i,
+                &self.local.0,
+                &expected.0,
+                &nonce_i,
+            ]);
+            let init = Value::map([
+                (0, Value::Uint(1)),
+                (1, Value::Uint(1)),
+                (2, Value::bytes(self.local.0)),
+                (3, Value::bytes(expected.0)),
+                (4, Value::bytes(nonce_i)),
+                (5, Value::bytes(tag)),
+            ]);
+            let (mut send, mut recv) = conn.open_bi().await.map_err(conn_err)?;
+            let _ = send.set_priority(crate::rpc::prio::AUTH);
+            frame::write(&mut send, &init).await.map_err(conn_err)?;
+            let _ = send.finish();
+            let accept = frame::read(&mut recv, MAX_AUTH_FRAME)
+                .await
+                .map_err(conn_err)?
+                .ok_or_else(|| refused("no AuthAccept"))?;
+            let responder: [u8; 32] = accept
+                .req_array_n(1)
+                .map_err(|_| refused("malformed AuthAccept"))?;
+            let nonce_r: [u8; 16] = accept
+                .req_array_n(2)
+                .map_err(|_| refused("malformed AuthAccept"))?;
+            let tag_r = accept
+                .req_bytes(3)
+                .map_err(|_| refused("malformed AuthAccept"))?;
+            if responder != expected.0 {
+                return Err(refused("responder is not the expected node"));
+            }
+            if !self.check(
+                &[
+                    b"MM1-TEST-AUTH-R\0",
+                    &e_r,
+                    &responder,
+                    &self.local.0,
+                    &nonce_i,
+                    &nonce_r,
+                ],
+                tag_r,
+            ) {
+                return Err(refused("responder proof does not verify"));
+            }
+            Ok(Authenticated { peer: expected })
+        })
+    }
+
+    fn respond<'a>(
+        &'a self,
+        conn: &'a Connection,
+    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+        Box::pin(async move {
+            let e_i = self.exporter(conn, EXPORTER_INITIATOR)?;
+            let e_r = self.exporter(conn, EXPORTER_RESPONDER)?;
+            let (mut send, mut recv) = conn.accept_bi().await.map_err(conn_err)?;
+            let init = frame::read(&mut recv, MAX_AUTH_FRAME)
+                .await
+                .map_err(|_| refused("unreadable AuthInit"))?
+                .ok_or_else(|| refused("no AuthInit"))?;
+            let malformed = |_| refused("malformed AuthInit");
+            if init.req_u64(0).map_err(malformed)? != 1 || init.req_u64(1).map_err(malformed)? != 1
+            {
+                return Err(refused("unsupported version or mode"));
+            }
+            let initiator: [u8; 32] = init.req_array_n(2).map_err(malformed)?;
+            let responder: [u8; 32] = init.req_array_n(3).map_err(malformed)?;
+            let nonce_i: [u8; 16] = init.req_array_n(4).map_err(malformed)?;
+            let tag = init.req_bytes(5).map_err(malformed)?;
+            if responder != self.local.0 {
+                return Err(refused("AuthInit names another responder"));
+            }
+            if !self.check(
+                &[b"MM1-TEST-AUTH-I\0", &e_i, &initiator, &responder, &nonce_i],
+                tag,
+            ) {
+                return Err(refused("initiator proof does not verify"));
+            }
+            let mut nonce_r = [0u8; 16];
+            Rng::from_entropy().fill(&mut nonce_r);
+            let tag_r = self.mac(&[
+                b"MM1-TEST-AUTH-R\0",
+                &e_r,
+                &self.local.0,
+                &initiator,
+                &nonce_i,
+                &nonce_r,
+            ]);
+            let accept = Value::map([
+                (0, Value::Uint(1)),
+                (1, Value::bytes(self.local.0)),
+                (2, Value::bytes(nonce_r)),
+                (3, Value::bytes(tag_r)),
+            ]);
+            let _ = send.set_priority(crate::rpc::prio::AUTH);
+            frame::write(&mut send, &accept).await.map_err(conn_err)?;
+            let _ = send.finish();
+            Ok(Authenticated {
+                peer: PeerId(initiator),
+            })
+        })
+    }
+}
+
+/// Authentication must finish within max(minimum, 4 × initial RTT)
+/// (design §8.3, `auth_timeout`).
+pub fn auth_timeout(minimum: Duration, initial_rtt: Duration) -> Duration {
+    minimum.max(initial_rtt * 4)
+}

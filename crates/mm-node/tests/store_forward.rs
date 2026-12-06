@@ -1,0 +1,383 @@
+//! Store-and-forward between real nodes over the fault harness: slow,
+//! laggy, lossy and intermittent links, outages, restarts and cut
+//! transfers. Every test checks that each message is filed exactly once.
+
+mod common;
+
+use std::collections::HashSet;
+
+use common::*;
+use mm_node::{Held, NodeParams, TestItem};
+use mm_testkit::{BurstLoss, LinkProfile, Schedule};
+
+fn params() -> NodeParams {
+    NodeParams::for_tests()
+}
+
+/// Waits until every item is filed once at `node` and nowhere twice.
+async fn wait_filed(
+    m: &TestMesh,
+    node: &str,
+    ids: &[mm_node::ItemId],
+    timeout: std::time::Duration,
+) {
+    let what = format!("{} items filed at {node}", ids.len());
+    m.wait(timeout, &what, || {
+        let h = m.node(node);
+        ids.iter().all(|e| h.filed_count(e).unwrap_or(0) == 1)
+    })
+    .await;
+}
+
+/// Waits until a node holds nothing in its queue.
+async fn wait_empty(m: &TestMesh, node: &str, timeout: std::time::Duration) {
+    m.wait(timeout, &format!("{node}'s queue to drain"), || {
+        m.node(node).queue_size().is_ok_and(|(n, _)| n == 0)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_over_a_severe_link_deliver_each_message_once() {
+    let _t = TIMING.lock().await;
+    // 800 ms each way (a severe link by RTT), 4 KiB/s, 5% loss.
+    let m = TestMesh::new(11, LinkProfile::degraded());
+    m.add_node("s1", params(), &[]);
+    m.add_node("s2", params(), &[]);
+    m.wait_started("s1").await;
+    m.wait_started("s2").await;
+
+    let mut to_s2 = Vec::new();
+    let mut to_s1 = Vec::new();
+    for n in 0..8 {
+        let a = mail("s1", "s2", 1, n, 1000);
+        to_s2.push(m.node("s1").submit(&a).unwrap());
+        let b = mail("s2", "s1", 1, n, 600);
+        to_s1.push(m.node("s2").submit(&b).unwrap());
+    }
+    wait_filed(&m, "s2", &to_s2, secs(120)).await;
+    wait_filed(&m, "s1", &to_s1, secs(120)).await;
+    assert_eq!(m.node("s2").mailbox(&mailbox("s2", 1)).unwrap().len(), 8);
+    assert_eq!(m.node("s1").mailbox(&mailbox("s1", 1)).unwrap().len(), 8);
+    // Acceptances came back: the origins dropped their copies.
+    wait_empty(&m, "s1", secs(120)).await;
+    wait_empty(&m, "s2", secs(120)).await;
+    for e in &to_s2 {
+        assert_eq!(m.node("s1").lookup(e).unwrap(), Held::Delivered);
+    }
+    let up = m.mesh.net().stats("s1", "s2");
+    assert!(
+        up.dropped_loss > 0,
+        "the link did lose packets\n{}",
+        m.mesh.report()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_is_held_through_an_outage_and_delivered_after() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(12, LinkProfile::satellite());
+    m.add_node("s1", params(), &[]);
+    m.add_node("s2", params(), &[]);
+    m.wait_started("s2").await;
+    m.wait_connected("s1", "s2", secs(30)).await;
+
+    // Pull s2's cable; the session dies once the idle timeout passes.
+    m.mesh.set_offline("s2", true);
+    let ids: Vec<_> = (0..10)
+        .map(|n| m.node("s1").submit(&mail("s1", "s2", 2, n, 1500)).unwrap())
+        .collect();
+    let s1_id = id("s2");
+    m.wait(secs(30), "s1 to notice the dead link", || {
+        m.node("s1").connected().is_ok_and(|c| !c.contains(&s1_id))
+    })
+    .await;
+    // s1 keeps trying: a dial to a silent peer fails only when its
+    // handshake times out, which can take the link's idle timeout.
+    m.wait(secs(30), "s1 to retry and fail at least once", || {
+        m.node("s1").stats().is_ok_and(|s| s.dial_failures > 0)
+    })
+    .await;
+    // Held, not lost and not delivered.
+    assert_eq!(m.node("s1").queue_size().unwrap().0, 10);
+    assert!(m.node("s2").mailbox(&mailbox("s2", 2)).unwrap().is_empty());
+
+    m.mesh.set_offline("s2", false);
+    wait_filed(&m, "s2", &ids, secs(90)).await;
+    wait_empty(&m, "s1", secs(90)).await;
+    assert_eq!(m.node("s2").mailbox(&mailbox("s2", 2)).unwrap().len(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_nodes_relay_with_custody_over_flapping_links() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(13, LinkProfile::satellite());
+    // No direct link between s1 and s3: everything goes through s2.
+    m.mesh.net().cut("s1", "s3");
+    m.mesh
+        .net()
+        .set_profile_both("s2", "s3", LinkProfile::mobile().with_bandwidth(16 * 1024));
+    m.add_node("s1", params(), &[("s3", &["s2"])]);
+    m.add_node("s2", params(), &[]);
+    m.add_node("s3", params(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+    // Intermittent: the first hop drops out every few seconds.
+    m.mesh.net().schedule(
+        "s1",
+        "s2",
+        Schedule::Flap {
+            up: secs(4),
+            down: ms(1500),
+            jitter: ms(500),
+        },
+    );
+
+    let mut to_s3 = Vec::new();
+    let mut to_s1 = Vec::new();
+    for n in 0..12 {
+        to_s3.push(m.node("s1").submit(&mail("s1", "s3", 3, n, 2000)).unwrap());
+    }
+    for n in 0..4 {
+        to_s1.push(m.node("s3").submit(&mail("s3", "s1", 3, n, 800)).unwrap());
+    }
+    wait_filed(&m, "s3", &to_s3, secs(150)).await;
+    wait_filed(&m, "s1", &to_s1, secs(150)).await;
+    // The relay handed everything on and kept nothing; the origins had
+    // their acceptances back and dropped their copies.
+    for n in ["s1", "s2", "s3"] {
+        wait_empty(&m, n, secs(150)).await;
+    }
+    let relay = m.node("s2").stats().unwrap();
+    assert!(relay.items_received >= 16, "{relay:?}");
+    assert!(relay.custody_sent >= 16, "{relay:?}");
+    assert!(relay.custody_received >= 16, "{relay:?}");
+    assert_eq!(
+        m.node("s3").stats().unwrap().items_filed,
+        12 + 4 /* receipts */
+    );
+    let s1s3 = m.mesh.net().stats("s1", "s3");
+    assert_eq!(s1s3.packets_out, 0, "nothing crossed the cut link");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
+    let _t = TIMING.lock().await;
+    let link = LinkProfile::perfect()
+        .with_latency(ms(150))
+        .with_jitter(ms(30))
+        .with_bandwidth(48 * 1024)
+        .with_loss(0.01);
+    let m = TestMesh::new(16, link);
+    m.mesh.net().cut("s1", "s3");
+    let mut p = params();
+    p.chunk_size = 32 * 1024;
+    m.add_node("s1", p.clone(), &[("s3", &["s2"])]);
+    m.add_node("s2", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+
+    let data: Vec<u8> = (0..100 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+        .collect();
+    let root = m.node("s1").put_blob(&data).unwrap();
+    let item = TestItem::mail(
+        id("s1"),
+        id("s3"),
+        mailbox("s3", 2),
+        now_ms() + 86_400_000,
+        b"relayed attachment".to_vec(),
+    )
+    .with_chunks(vec![root]);
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+
+    // The relay fetches the chunks from s1, takes custody, and s3 fetches
+    // them from the relay.
+    wait_filed(&m, "s3", &[eid], secs(120)).await;
+    assert_eq!(m.node("s3").blob(&root).unwrap().unwrap(), data);
+    for n in ["s1", "s2", "s3"] {
+        wait_empty(&m, n, secs(60)).await;
+    }
+    let relay = m.node("s2").stats().unwrap();
+    assert!(relay.chunk_bytes_received >= data.len() as u64, "{relay:?}");
+    assert!(
+        relay.custody_sent >= 1 && relay.custody_received >= 1,
+        "{relay:?}"
+    );
+    assert_eq!(m.mesh.net().stats("s1", "s3").packets_out, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_relay_takes_no_more_than_its_room_and_the_rest_waits() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(17, LinkProfile::satellite());
+    m.mesh.net().cut("s1", "s3");
+    let mut small = params();
+    small.max_queue_bytes = 5_000;
+    m.add_node("s1", params(), &[("s3", &["s2"])]);
+    m.add_node("s2", small, &[]);
+    m.add_node("s3", params(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+    m.mesh.set_offline("s3", true);
+    let ids: Vec<_> = (0..8)
+        .map(|n| m.node("s1").submit(&mail("s1", "s3", 1, n, 1500)).unwrap())
+        .collect();
+    m.wait(secs(60), "the relay to fill up", || {
+        m.node("s2").queue_size().is_ok_and(|(n, _)| n >= 2)
+    })
+    .await;
+    tokio::time::sleep(secs(4)).await;
+    let (held, bytes) = m.node("s2").queue_size().unwrap();
+    assert!(
+        bytes <= 5_000,
+        "the relay took {bytes} bytes in {held} items"
+    );
+    // What the relay had no room for is still at the origin.
+    assert_eq!(m.node("s1").queue_size().unwrap().0, 8);
+
+    m.mesh.set_offline("s3", false);
+    wait_filed(&m, "s3", &ids, secs(120)).await;
+    for n in ["s1", "s2", "s3"] {
+        wait_empty(&m, n, secs(90)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resends_and_restarts_make_no_duplicates() {
+    let _t = TIMING.lock().await;
+    // Mobile: jitter, bursty loss, reordering and duplicated datagrams.
+    let m = TestMesh::new(14, LinkProfile::mobile());
+    let mut p = params();
+    // Origins give up waiting for acceptance quickly, to force re-sends.
+    p.e2e_timeout = secs(3);
+    m.add_node("s1", p.clone(), &[]);
+    m.add_node("s2", p.clone(), &[]);
+    m.wait_started("s1").await;
+    m.wait_started("s2").await;
+
+    let items: Vec<Vec<u8>> = (0..12).map(|n| mail("s1", "s2", 4, n, 900)).collect();
+    let ids: Vec<_> = items
+        .iter()
+        .map(|i| m.node("s1").submit(i).unwrap())
+        .collect();
+    // Submitting the same bytes again changes nothing.
+    for i in &items[..6] {
+        m.node("s1").submit(i).unwrap();
+    }
+    assert_eq!(m.node("s1").queue_size().unwrap().0, 12);
+
+    // Restart the receiver while mail is in flight, then the sender.
+    m.wait(secs(60), "some mail to arrive", || {
+        m.node("s2").stats().is_ok_and(|s| s.items_filed > 0)
+    })
+    .await;
+    m.restart("s2").await;
+    m.restart("s1").await;
+    // Cut the link longer than the end-to-end timeout: the origin
+    // re-sends what was not acknowledged yet.
+    m.mesh.net().cut("s1", "s2");
+    tokio::time::sleep(secs(7)).await;
+    m.mesh.net().restore("s1", "s2");
+
+    wait_filed(&m, "s2", &ids, secs(120)).await;
+    wait_empty(&m, "s1", secs(120)).await;
+    // Let any stray re-send arrive, then check again.
+    tokio::time::sleep(secs(3)).await;
+    let entries = m.node("s2").mailbox(&mailbox("s2", 4)).unwrap();
+    assert_eq!(entries.len(), 12, "each message filed exactly once");
+    let unique: HashSet<_> = entries.iter().map(|e| e.eid).collect();
+    assert_eq!(unique.len(), 12);
+    let seqs: Vec<u64> = entries.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=12).collect::<Vec<_>>(), "gap-free mailbox log");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunked_transfer_resumes_where_it_was_cut() {
+    let _t = TIMING.lock().await;
+    // 1.6 s RTT makes the link severe: 15 KiB pieces. 24 KiB/s.
+    let link = LinkProfile::perfect()
+        .with_latency(ms(800))
+        .with_jitter(ms(50))
+        .with_bandwidth(24 * 1024)
+        .with_loss(0.01);
+    let m = TestMesh::new(15, link);
+    let mut p = params();
+    p.chunk_size = 32 * 1024;
+    m.add_node("s1", p.clone(), &[]);
+    m.add_node("s2", p.clone(), &[]);
+    m.wait_started("s1").await;
+    m.wait_started("s2").await;
+
+    let data: Vec<u8> = (0..200 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let root = m.node("s1").put_blob(&data).unwrap();
+    let item = TestItem::mail(
+        id("s1"),
+        id("s2"),
+        mailbox("s2", 5),
+        now_ms() + 86_400_000,
+        b"see attachment".to_vec(),
+    )
+    .with_chunks(vec![root]);
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+
+    // Let a good part arrive, then cut s2 off and restart it from disk.
+    m.wait(secs(90), "a third of the attachment to arrive", || {
+        m.node("s2")
+            .blob_progress(&root)
+            .is_ok_and(|b| b >= data.len() as u64 / 3)
+    })
+    .await;
+    m.mesh.set_offline("s2", true);
+    tokio::time::sleep(ms(300)).await;
+    let held_at_cut = m.node("s2").blob_progress(&root).unwrap();
+    assert!(held_at_cut > 0 && held_at_cut < data.len() as u64);
+    let s2 = m.restart("s2").await;
+    assert_eq!(
+        s2.blob_progress(&root).unwrap(),
+        held_at_cut,
+        "partial chunks survive the restart"
+    );
+    tokio::time::sleep(secs(6)).await;
+    m.mesh.set_offline("s2", false);
+
+    wait_filed(&m, "s2", &[eid], secs(120)).await;
+    assert_eq!(m.node("s2").blob(&root).unwrap().unwrap(), data);
+    // After the restart s2 fetched exactly what it lacked: nothing held
+    // before the cut came again.
+    let after = m.node("s2").stats().unwrap().chunk_bytes_received;
+    assert_eq!(held_at_cut + after, data.len() as u64);
+    wait_empty(&m, "s1", secs(60)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restarted_from_disk_keeps_its_queue() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(
+        16,
+        LinkProfile::satellite().with_burst_loss(BurstLoss::new(0.03, 3.0)),
+    );
+    m.add_node("s1", params(), &[]);
+    m.add_node("s2", params(), &[]);
+    m.wait_started("s1").await;
+    m.wait_started("s2").await;
+    m.mesh.set_offline("s2", true);
+    let ids: Vec<_> = (0..10)
+        .map(|n| m.node("s1").submit(&mail("s1", "s2", 6, n, 1200)).unwrap())
+        .collect();
+
+    let s1 = m.restart("s1").await;
+    assert_eq!(s1.queue_size().unwrap().0, 10, "the queue is on disk");
+    for e in &ids {
+        assert!(s1.item_view(e).unwrap().is_some_and(|v| v.is_origin));
+    }
+    m.mesh.set_offline("s2", false);
+    wait_filed(&m, "s2", &ids, secs(90)).await;
+    wait_empty(&m, "s1", secs(90)).await;
+}
