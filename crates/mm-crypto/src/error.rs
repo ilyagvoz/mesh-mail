@@ -31,6 +31,9 @@ pub enum CryptoError {
     Invalid(&'static str),
     /// The crypto suite is not available in this build.
     SuiteUnsupported(u64),
+    /// A private key of suite `secret` would be sealed to, or was found
+    /// sealed to, a key of the weaker suite `to` (design v1.4 row 34 (b)).
+    WeakerKey { secret: u64, to: u64 },
 }
 
 impl fmt::Display for CryptoError {
@@ -48,6 +51,10 @@ impl fmt::Display for CryptoError {
             Self::TooLarge(what) => write!(f, "{what} is too large"),
             Self::Invalid(what) => write!(f, "invalid input: {what}"),
             Self::SuiteUnsupported(s) => write!(f, "crypto suite {s} is not supported"),
+            Self::WeakerKey { secret, to } => write!(
+                f,
+                "a suite-{secret} private key is never sealed to a suite-{to} key"
+            ),
         }
     }
 }
