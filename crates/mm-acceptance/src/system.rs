@@ -7,9 +7,17 @@
 //! acceptance run changes: the checks that needed that piece start running,
 //! and the score moves.
 
+use std::sync::Arc;
+
 use crate::sut::System;
 
-/// The system as built so far: nothing yet.
+/// The system as built so far: founding and admission (`mm-admission`).
+///
+/// Every check also needs the node, so the score does not move until a
+/// `Node` adapter is registered here too.
 pub fn current() -> System {
-    System::none()
+    System {
+        admin: Some(Arc::new(crate::admission::AdmissionAdmin)),
+        ..System::none()
+    }
 }

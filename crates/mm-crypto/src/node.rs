@@ -10,8 +10,9 @@ use mm_core::object::{ObjectType, Seq, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::mail::recipient_list_from;
 use mm_core::types::{
-    AcceptReceipt, AttachmentInfo, Bounce, DeliveryReceipt, Envelope, ReceiptItem, ReceiptItemKind,
-    RecipientEntry, ReleaseReceipt, Sealed, Submission, SubmissionDest, Submit, Which,
+    AcceptReceipt, AttachmentInfo, Bounce, DeliveryReceipt, DeviceCert, Envelope, ReceiptItem,
+    ReceiptItemKind, RecipientEntry, ReleaseReceipt, Sealed, Submission, SubmissionDest, Submit,
+    Which,
 };
 use zeroize::Zeroizing;
 
@@ -22,6 +23,7 @@ use crate::info;
 use crate::kem::{KemPublicKey, KemSecretKey};
 use crate::pad;
 use crate::sig::{self, PublicKey, Verified};
+use crate::suite::Suite;
 use crate::wrap;
 
 /// Origin check 3: `msg_id` recomputes from the body.
@@ -39,13 +41,16 @@ pub fn check_msg_id(
 
 /// Origin checks 2 and 3 (§11.3 "On the origin node") on a Submission whose
 /// Submit verified, with its destination list (inline, or fetched from its
-/// chunked blob): lists and attachments within `max_submit_refs` and the
-/// size within `max_message_bytes` (status 3); `msg_id` recomputes; the
+/// chunked blob): lists and attachments within `max_submit_refs`,
+/// attachments within `max_attachments` (design v1.4 row 29) and the size
+/// within `max_message_bytes` (status 3); `msg_id` recomputes; the
 /// Submission's `prio`, `ttl` and attachment roots are the Submit's; Submit
 /// `dests` lists the node ids of `dests` in order; each entry's `wraps`
 /// recomputes from its `wrap_hashes`; and Submit `lists` recomputes from
 /// the entries (status 8). The clock (`ttl` ≤ now + `max_ttl`) and the
 /// node's own rules (allied destinations, live epochs) are the node's.
+/// Every Envelope the Submission gives fits `max_envelope_bytes` (status 3,
+/// [`check_envelope_sizes`]).
 pub fn check_submission(
     submission: &Submission,
     submit: &Submit,
@@ -57,6 +62,12 @@ pub fn check_submission(
             "sealed lists and attachments over max_submit_refs",
         ));
     }
+    // Design v1.4 row 29: at most `max_attachments` references, the body's
+    // own `message/x-mm1-body` included (status 3, as for
+    // `max_submit_refs`).
+    if submission.attachments.len() > limits.max_attachments {
+        return Err(CryptoError::TooLarge("attachments over max_attachments"));
+    }
     let size = submission
         .attachments
         .iter()
@@ -66,6 +77,16 @@ pub fn check_submission(
     if size.is_none_or(|s| s > limits.max_message_bytes as u64) {
         return Err(CryptoError::TooLarge("message over max_message_bytes"));
     }
+    // Origin step 2's sizes come before step 3's matches (status 3, then 8).
+    check_envelope_sizes(
+        submit,
+        &submission.body_salt,
+        &submission.key_commit,
+        &submission.sealed_body,
+        dests,
+        &submission.attachments,
+        limits,
+    )?;
     check_msg_id(
         &submission.body_salt,
         &submission.key_commit,
@@ -107,6 +128,73 @@ pub fn check_submission(
     if !wrap::eq32(&wrap::lists_hash(&lhs), &submit.lists) {
         return Err(CryptoError::Mismatch(
             "Submit lists does not recompute from the destinations",
+        ));
+    }
+    Ok(())
+}
+
+/// The largest signed Envelope (§11.3 origin step 6) that these parts give,
+/// in bytes: each Envelope's SignedObject with the largest `hlc` any origin
+/// could state. Signer and mesh ids have fixed lengths, so the bound holds
+/// for every origin and mesh.
+pub fn envelope_size_bound(
+    submit: &Submit,
+    body_salt: &[u8; 32],
+    key_commit: &[u8; 32],
+    sealed_body: &[u8],
+    dests: &[SubmissionDest],
+    attachments: &[AttachmentInfo],
+) -> Result<usize, CryptoError> {
+    let mesh = MeshId([0; 32]);
+    let origin: NodeId = Kid([0; 32]);
+    let bodies = envelope_bodies(
+        &mesh,
+        &origin,
+        u64::MAX,
+        submit,
+        body_salt,
+        key_commit,
+        sealed_body,
+        dests,
+        attachments,
+    )?;
+    Ok(bodies
+        .into_iter()
+        .map(|b| {
+            SignedObject::from_parts(ObjectType::Envelope, b, [0; 64])
+                .to_bytes()
+                .len()
+        })
+        .max()
+        .unwrap_or(0))
+}
+
+/// Every Envelope of a Submission fits `max_envelope_bytes` (§11.3 step 6
+/// and origin step 6), so it can cross any link (§0 item 13). The client
+/// checks this before it submits and sends the body as `message/x-mm1-body`
+/// (§11.6) when it does not fit; the origin refuses a Submission that
+/// still does not (status 3), rather than sign an Envelope no peer accepts.
+#[allow(clippy::too_many_arguments)]
+pub fn check_envelope_sizes(
+    submit: &Submit,
+    body_salt: &[u8; 32],
+    key_commit: &[u8; 32],
+    sealed_body: &[u8],
+    dests: &[SubmissionDest],
+    attachments: &[AttachmentInfo],
+    limits: &Limits,
+) -> Result<(), CryptoError> {
+    let bound = envelope_size_bound(
+        submit,
+        body_salt,
+        key_commit,
+        sealed_body,
+        dests,
+        attachments,
+    )?;
+    if bound > limits.max_envelope_bytes {
+        return Err(CryptoError::TooLarge(
+            "an Envelope over max_envelope_bytes (send the body as message/x-mm1-body, or split the message)",
         ));
     }
     Ok(())
@@ -284,43 +372,60 @@ pub fn check_wraps(
     Ok(filings)
 }
 
-/// A release grant and its hash.
+/// A release grant, its hash, and the DeviceCert it is sealed to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub grant: Sealed,
     pub grant_hash: [u8; 32],
+    /// The certificate whose KEM key the grant is sealed to: the
+    /// ReleaseReceipt carries it (key 23, design v1.4 row 31).
+    pub cert: SignedObject,
 }
 
 /// Seals the grant of an escrowed key to a device (§11.4 Release; §11.5
-/// OpenRelease with `which` = 3 and the DeliveryReceipt's nonce).
-/// `device_kem` is the KEM key of a DeviceCert of the device valid when K2
-/// was first released against this DeliveryReceipt, for the K2 and the K3
-/// grant alike (design v1.4 row 11).
+/// OpenRelease with `which` = 3 and the DeliveryReceipt's nonce), to the
+/// KEM key of `cert`: the DeviceCert the node chose at the first release
+/// against this DeliveryReceipt ("Which certificate a release uses",
+/// design v1.4 rows 30 and 31), for the K2 and the K3 grant alike (row 11).
+/// The choice is the node's; this checks only that the certificate is the
+/// device's for the delivery's mailbox and of a suite this build seals to,
+/// and takes the key from it, so that the grant and the receipt's key 23
+/// cannot disagree.
 pub fn release_grant(
     escrowed: &[u8; 32],
     which: Which,
     delivery: &DeliveryReceipt,
     device: &Kid,
-    device_kem: &KemPublicKey,
+    cert: &Verified<DeviceCert>,
     mesh: &MeshId,
 ) -> Result<Release, CryptoError> {
+    let c = cert.body();
+    if PublicKey::from_bytes(&c.device_pk)?.kid() != *device || c.mailbox != delivery.mailbox {
+        return Err(CryptoError::Mismatch(
+            "the DeviceCert is not this device's for the delivery's mailbox",
+        ));
+    }
+    Suite::from_code(c.suite)?.require_usable()?;
+    let device_kem = KemPublicKey::from_slice(&c.kem_pk)?;
     let grant = grant::seal_grant(
         escrowed,
         &delivery.nonce,
         which,
         device,
-        device_kem,
+        &device_kem,
         mesh,
         &delivery.msg_id,
     )?;
     Ok(Release {
         grant_hash: grant::grant_hash(&grant),
         grant,
+        cert: cert.object().clone(),
     })
 }
 
-/// The ReleaseReceipt body for a grant. `predecessor` is the DeliveryReceipt
-/// for `which` = 2 and the status-2 ReadReceipt for `which` = 3.
+/// The ReleaseReceipt body for a grant, carrying its certificate (key 23).
+/// `predecessor` is the DeliveryReceipt for `which` = 2 and the status-2
+/// ReadReceipt for `which` = 3.
 pub fn release_receipt(
     predecessor: Oid,
     delivery: &DeliveryReceipt,
@@ -336,6 +441,7 @@ pub fn release_receipt(
         wrap_hash: delivery.wrap_hash,
         grant_hash: release.grant_hash,
         which,
+        cert: release.cert.clone(),
     }
 }
 
@@ -412,6 +518,30 @@ pub fn relay_counts_acceptance(receipt_envelope_signer: &NodeId, envelope_dest: 
     receipt_envelope_signer == envelope_dest
 }
 
+/// The Envelope an acceptance answers, as its origin signed it: its `eid`
+/// and `msg_id`, and the origin's node id and `hlc`, which every
+/// AcceptReceipt for it restates (§11.4 step 3, keys 20 and 21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvelopeRef {
+    pub eid: Eid,
+    pub msg_id: MessageId,
+    pub origin: NodeId,
+    pub envelope_hlc: u64,
+}
+
+impl EnvelopeRef {
+    /// From the Envelope SignedObject the origin signed.
+    pub fn of(envelope: &SignedObject, limits: &Limits) -> Result<Self, CryptoError> {
+        let st = envelope.parse::<Envelope>(limits)?;
+        Ok(Self {
+            eid: envelope.oid(),
+            msg_id: st.body.msg_id,
+            origin: st.header.signer,
+            envelope_hlc: st.header.hlc,
+        })
+    }
+}
+
 /// The acceptance of one filed Envelope as the origin counts it (§11.7,
 /// §20.1): the AcceptReceipts and the Bounces made at filing (reasons 2–6
 /// and 8–13) among the opened items, signed by the Envelope's `dest` and
@@ -431,37 +561,43 @@ impl Acceptance {
     }
 }
 
-/// Counts the acceptance of the Envelope `eid` of `msg_id` from opened
-/// items, keeping only statements that verify under `dest_key` (the
-/// Envelope's `dest`). Items that do not verify, name another Envelope or
-/// carry a Bounce reason not made at filing are dropped.
+/// Counts the acceptance of `envelope` from opened items, keeping only
+/// statements that verify under `dest_key` (the Envelope's `dest`): an
+/// AcceptReceipt in a statement item (kind 1) that names the Envelope's
+/// `eid` and `msg_id` and restates its origin and `hlc` (§11.4 step 3), and
+/// a Bounce made at filing in a bounce item (kind 3) that names its `eid`
+/// and `msg_id`. Anything else is dropped. An AcceptReceipt that names the
+/// Envelope but another origin or time would fail the sender's own check
+/// (§11.7, "their server filed a different copy"), so it does not count as
+/// the acceptance that ends the origin's re-sending.
 pub fn acceptance(
     items: &[ReceiptItem],
-    eid: &Eid,
-    msg_id: &MessageId,
+    envelope: &EnvelopeRef,
     dest_key: &PublicKey,
     mesh: &MeshId,
     limits: &Limits,
 ) -> Acceptance {
     let mut out = Acceptance::default();
-    for item in items.iter().filter(|i| i.msg_id == *msg_id) {
+    for item in items.iter().filter(|i| i.msg_id == envelope.msg_id) {
         let Ok(obj) = SignedObject::decode(&item.data, limits) else {
             continue;
         };
         match (item.kind, obj.t()) {
             (ReceiptItemKind::Statement, ObjectType::AcceptReceipt) => {
                 if let Ok(a) = sig::verify::<AcceptReceipt>(&obj, dest_key, mesh, limits)
-                    && a.body().eid == *eid
-                    && a.body().msg_id == *msg_id
+                    && a.body().eid == envelope.eid
+                    && a.body().msg_id == envelope.msg_id
+                    && a.body().origin == envelope.origin
+                    && a.body().envelope_hlc == envelope.envelope_hlc
                     && !out.accepts.iter().any(|x| x.oid() == a.oid())
                 {
                     out.accepts.push(a);
                 }
             }
-            (ReceiptItemKind::Bounce | ReceiptItemKind::Statement, ObjectType::Bounce) => {
+            (ReceiptItemKind::Bounce, ObjectType::Bounce) => {
                 if let Ok(b) = sig::verify::<Bounce>(&obj, dest_key, mesh, limits)
-                    && b.body().eid == *eid
-                    && b.body().msg_id == *msg_id
+                    && b.body().eid == envelope.eid
+                    && b.body().msg_id == envelope.msg_id
                     && matches!(b.body().reason, 2..=6 | 8..=13)
                     && !out.bounces.iter().any(|x| x.oid() == b.oid())
                 {

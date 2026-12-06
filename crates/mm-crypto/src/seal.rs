@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 
-use mm_core::MessageId;
 use mm_core::cbor;
 use mm_core::ids::Eid;
 use mm_core::ids::{self, Kid, MailboxId, MeshId, NodeId};
@@ -19,9 +18,10 @@ use mm_core::object::SignedObject;
 use mm_core::params::Limits;
 use mm_core::types::mail::recipient_list_value;
 use mm_core::types::{
-    AttachmentInfo, RecipientEntry, Sealed, SelfCopy, Submission, SubmissionDest, SubmissionDests,
-    Submit,
+    AttachmentInfo, Message, RecipientEntry, Sealed, SelfCopy, Submission, SubmissionDest,
+    SubmissionDests, Submit,
 };
+use mm_core::{FormatError, MessageId};
 use zeroize::Zeroizing;
 
 use crate::body::{self, SealedBody};
@@ -162,7 +162,9 @@ pub fn seal_recipient_list(
     limits: &Limits,
 ) -> Result<Sealed, CryptoError> {
     let mut value = recipient_list_value(entries);
-    let list = Zeroizing::new(cbor::encode(&value));
+    // One allocation of exact size: a growing buffer would leave copies of
+    // the escrowed key halves in freed memory.
+    let list = Zeroizing::new(cbor::encode_exact(&value));
     value.wipe();
     let padded = Zeroizing::new(pad::pad_padme(&list, limits.min_padded_body));
     let info = info::rcpts(mesh, &dest.node, msg_id, dest.release_epoch)?;
@@ -179,10 +181,10 @@ pub fn submission_dest(
     entries: &[RecipientEntry],
     limits: &Limits,
 ) -> Result<SubmissionDest, CryptoError> {
-    let mut wrap_hashes = entries
-        .iter()
-        .map(|e| node::file_entry(e).map(|f| f.wrap_hash))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut wrap_hashes = Vec::with_capacity(entries.len());
+    for e in entries {
+        wrap_hashes.push(node::file_entry(e)?.wrap_hash);
+    }
     wrap_hashes.sort_unstable();
     let sealed = seal_recipient_list(rng, mesh, dest, msg_id, entries, limits)?;
     Ok(SubmissionDest {
@@ -276,6 +278,7 @@ pub fn seal_message(
     if recipients.is_empty() {
         return Err(CryptoError::Invalid("no recipients"));
     }
+    check_own_message(sm, mesh, limits)?;
     let mut mailboxes: Vec<MailboxId> = recipients.iter().map(|r| r.mailbox).collect();
     mailboxes.sort();
     if mailboxes.windows(2).any(|w| w[0] == w[1]) {
@@ -289,7 +292,17 @@ pub fn seal_message(
     let body = body::seal_body(sm, &secrets.cek, &body_salt, options.compress, limits)?;
     let msg_id = body.msg_id;
 
-    let mut by_dest: BTreeMap<NodeId, Vec<RecipientEntry>> = BTreeMap::new();
+    // Each destination's entry vector is sized before it is filled: a
+    // vector that grows moves its entries, and the moved-from copies of the
+    // escrowed key halves would stay in freed memory.
+    let mut counts: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for r in recipients {
+        *counts.entry(r.home).or_default() += 1;
+    }
+    let mut by_dest: BTreeMap<NodeId, Vec<RecipientEntry>> = counts
+        .into_iter()
+        .map(|(node, n)| (node, Vec::with_capacity(n)))
+        .collect();
     let mut wrap_hashes = Vec::with_capacity(recipients.len());
     for r in recipients {
         let entry = recipient_entry(
@@ -301,7 +314,11 @@ pub fn seal_message(
             r,
         )?;
         wrap_hashes.push((r.home, r.mailbox, node::file_entry(&entry)?.wrap_hash));
-        by_dest.entry(r.home).or_default().push(entry);
+        let list = by_dest
+            .get_mut(&r.home)
+            .ok_or(CryptoError::Invalid("a recipient's home node"))?;
+        debug_assert!(list.len() < list.capacity());
+        list.push(entry);
     }
     let mut out = Vec::new();
     for (node, entries) in &by_dest {
@@ -333,11 +350,62 @@ pub fn seal_message(
     })
 }
 
+/// §11.3 step 1 (design v1.4 row 19): decodes the device's own signed
+/// Message `sm` under the mesh's limits, as every recipient's device will
+/// after opening the body (§11.4 checks 3 and 4), and refuses what a
+/// recipient would refuse with code 7. The origin bounds only ciphertext
+/// (Submit key 20), so without this check an honest sender could seal a
+/// Message, say with a compressed attachment whose plaintext `size` sums
+/// above `max_message_bytes`, that every recipient rejects and that then
+/// stands against the sender. A refusal over a size limit is
+/// [`CryptoError::TooLarge`]: the client asks the user to split the message.
+pub fn check_own_message(
+    sm: &SignedObject,
+    mesh: &MeshId,
+    limits: &Limits,
+) -> Result<(), CryptoError> {
+    let bytes = Zeroizing::new(sm.to_bytes());
+    if bytes.len() > limits.max_message_bytes {
+        return Err(CryptoError::TooLarge(
+            "message larger than max_message_bytes (split the message)",
+        ));
+    }
+    let decoded = SignedObject::decode_message(&bytes, limits)?;
+    let statement = decoded.parse::<Message>(limits).map_err(|e| match e {
+        FormatError::Invalid { key: 26, why } if why.contains("max_message_bytes") => {
+            CryptoError::TooLarge(
+                "attachments larger than max_message_bytes in total (split the message)",
+            )
+        }
+        e => CryptoError::Format(e),
+    })?;
+    if statement.header.mesh != *mesh {
+        return Err(CryptoError::WrongMesh);
+    }
+    // Design v1.4 row 29: more than `max_attachments` references are
+    // refused before sealing. [`submit_for`] counts the body's own
+    // `message/x-mm1-body` attachment too, when the body goes that way.
+    if statement.body.attachments.len() > limits.max_attachments {
+        return Err(CryptoError::TooLarge(TOO_MANY_ATTACHMENTS));
+    }
+    Ok(())
+}
+
+/// The refusal of a message with more than `max_attachments` attachment
+/// references (design v1.4 row 29): the client asks the user to split the
+/// message, or to put the files in one archive.
+pub const TOO_MANY_ATTACHMENTS: &str =
+    "more attachments than max_attachments (split the message, or put the files in one archive)";
+
 /// The Submit body for a sealed message (§11.3 step 9): `dests` names one
 /// node per sealed list, in the order of Submission key 4 (a destination
 /// whose list was split appears once per list), and `lists` commits to
 /// every list. Refused over `max_submit_refs` lists and attachments
-/// together, or over `max_message_bytes`.
+/// together, over `max_attachments` attachments (design v1.4 row 29), over
+/// `max_message_bytes`, or, for an inline body, when an
+/// Envelope the origin builds from it would exceed `max_envelope_bytes`
+/// (§11.3 step 6): the client then sends the body as `message/x-mm1-body`
+/// (§11.6), or asks the user to split the message.
 pub fn submit_for(
     sealed: &SealedMessage,
     attachments: &[AttachmentInfo],
@@ -350,6 +418,12 @@ pub fn submit_for(
             "more sealed lists and attachments than max_submit_refs (split the message)",
         ));
     }
+    // Design v1.4 row 29: within `max_attachments`, the body's own
+    // `message/x-mm1-body` attachment included, every Envelope fits once
+    // the body goes that way.
+    if attachments.len() > limits.max_attachments {
+        return Err(CryptoError::TooLarge(TOO_MANY_ATTACHMENTS));
+    }
     let size = attachments
         .iter()
         .try_fold(sealed.body.sealed_body.len() as u64, |sum, a| {
@@ -357,7 +431,7 @@ pub fn submit_for(
         })
         .filter(|s| *s <= limits.max_message_bytes as u64)
         .ok_or(CryptoError::TooLarge("message over max_message_bytes"))?;
-    Ok(Submit {
+    let submit = Submit {
         msg_id: sealed.msg_id(),
         dests: sealed.dests.iter().map(|d| d.node).collect(),
         rcpt_count: sealed.mailboxes.len() as u64,
@@ -367,7 +441,19 @@ pub fn submit_for(
         prio,
         ttl,
         lists: wrap::lists_hash(&sealed.list_hashes()?),
-    })
+    };
+    if sealed.body.is_inline(limits) {
+        node::check_envelope_sizes(
+            &submit,
+            &sealed.body.body_salt,
+            &sealed.body.key_commit,
+            &sealed.body.sealed_body,
+            &sealed.dests,
+            attachments,
+            limits,
+        )?;
+    }
+    Ok(submit)
 }
 
 /// The Submission payload (§11.3 step 10), with inline destinations. A body
@@ -405,6 +491,9 @@ pub fn submission(
 /// receipt's `eids` in order. On a mismatch (or a count that differs) the
 /// client shows "your server changed this message" and keeps the receipt,
 /// which proves it. The rebuilt bodies are what evidence key 4 carries.
+///
+/// The sender's other devices rebuild from the Sent copy with
+/// [`rebuild_from_sent_copy`], which adds the checks of design v1.4 row 21.
 #[allow(clippy::too_many_arguments)]
 pub fn rebuild_envelopes(
     mesh: &MeshId,
@@ -435,6 +524,93 @@ pub fn rebuild_envelopes(
         ));
     }
     Ok(bodies)
+}
+
+/// What the sender's other devices get from a rebuild from the Sent copy.
+#[derive(Debug)]
+pub struct SentCopyRebuild {
+    /// The rebuilt Envelope bodies: those the origin signed for (their
+    /// oids are the SubmissionReceipt's `eids`). Evidence key 4 carries
+    /// them in every case, so a change the next field names stays proven.
+    pub bodies: Vec<Vec<u8>>,
+    /// `Some` when the Sent copy is not what the Submit commits to (design
+    /// v1.4 row 21): the client shows "your server changed this message".
+    pub changed: Option<CryptoError>,
+}
+
+/// "Rebuilding the Envelopes" on the sender's other devices, from the Sent
+/// copy, which the origin writes and nobody signs (§11.3, design v1.4 row
+/// 21). Besides [`rebuild_envelopes`]' check against the `eids`: `msg_id`
+/// recomputes from the copy's `body_salt`, `key_commit` and sealed body and
+/// is Submit key 16; its attachment roots, in order, are Submit key 21; and
+/// the sealed body and attachment totals sum to Submit key 20. Otherwise an
+/// origin that changed the body or an attachment in the Envelopes and the
+/// Sent copy alike would pass the rebuild. A row-21 mismatch keeps the
+/// rebuilt bodies, which the origin signed for and which prove the change;
+/// an `eids` mismatch is an error, as in [`rebuild_envelopes`]. Key 9 is
+/// checked by [`check_sent_dests`].
+#[allow(clippy::too_many_arguments)]
+pub fn rebuild_from_sent_copy(
+    mesh: &MeshId,
+    submit: &Submit,
+    origin: &NodeId,
+    envelope_hlc: u64,
+    body_salt: &[u8; 32],
+    key_commit: &[u8; 32],
+    sealed_body: &[u8],
+    dests: &[SubmissionDest],
+    attachments: &[AttachmentInfo],
+    eids: &[Eid],
+) -> Result<SentCopyRebuild, CryptoError> {
+    let bodies = rebuild_envelopes(
+        mesh,
+        submit,
+        origin,
+        envelope_hlc,
+        body_salt,
+        key_commit,
+        sealed_body,
+        dests,
+        attachments,
+        eids,
+    )?;
+    let changed = check_sent_body(submit, body_salt, key_commit, sealed_body, attachments).err();
+    Ok(SentCopyRebuild { bodies, changed })
+}
+
+/// Design v1.4 row 21: the Sent copy's body and attachment list are the
+/// ones the Submit commits to (see [`rebuild_from_sent_copy`]).
+pub fn check_sent_body(
+    submit: &Submit,
+    body_salt: &[u8; 32],
+    key_commit: &[u8; 32],
+    sealed_body: &[u8],
+    attachments: &[AttachmentInfo],
+) -> Result<(), CryptoError> {
+    if node::check_msg_id(body_salt, key_commit, sealed_body, &submit.msg_id).is_err() {
+        return Err(CryptoError::Mismatch(
+            "your server changed this message: the Sent copy's body does not give the Submit's msg_id",
+        ));
+    }
+    if attachments.len() != submit.attachments.len()
+        || attachments
+            .iter()
+            .zip(&submit.attachments)
+            .any(|(a, r)| a.root != *r)
+    {
+        return Err(CryptoError::Mismatch(
+            "your server changed this message: the Sent copy's attachments are not the Submit's",
+        ));
+    }
+    let size = attachments
+        .iter()
+        .try_fold(sealed_body.len() as u64, |sum, a| sum.checked_add(a.total));
+    if size != Some(submit.size) {
+        return Err(CryptoError::Mismatch(
+            "your server changed this message: the Sent copy's sizes do not sum to the Submit's",
+        ));
+    }
+    Ok(())
 }
 
 /// The check the sender's other devices make before they use Sent-copy key

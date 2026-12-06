@@ -1,0 +1,186 @@
+//! The client's own view of mail: what the app lists, shows and edits.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::SignatureState;
+use mm_core::MessageId;
+
+/// An object id: SHA-256 over a statement's body bytes (design §3.4).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Oid(pub [u8; 32]);
+
+impl fmt::Debug for Oid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Oid(")?;
+        for byte in &self.0[..6] {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, "…)")
+    }
+}
+
+/// A mailbox id: 16 bytes chosen by the home node (design §12.7).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct MailboxId(pub [u8; 16]);
+
+/// A message as the user wrote it, before sealing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Composed {
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    /// Plain UTF-8 text; the protocol carries no HTML (§11.2).
+    pub body: String,
+    /// The `oid` of the message this replies to.
+    pub in_reply_to: Option<Oid>,
+    /// Ask recipients' devices for a read receipt.
+    pub read_receipt: bool,
+    /// Local time the user pressed Send, ms since the epoch.
+    pub created_ms: u64,
+}
+
+impl Composed {
+    /// Every recipient, visible or not, without duplicates.
+    pub fn all_recipients(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for addr in self.to.iter().chain(&self.cc).chain(&self.bcc) {
+            if !out.contains(addr) {
+                out.push(addr.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Local id of a draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DraftId(pub i64);
+
+/// An unsent draft, as typed (addresses not yet checked).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub id: Option<DraftId>,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<Oid>,
+    pub read_receipt: bool,
+    pub updated_ms: u64,
+}
+
+/// Where a message is listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Folder {
+    Inbox,
+    /// Sent mail the home node has taken.
+    Sent,
+    /// Mail still waiting on this computer.
+    Outbox,
+}
+
+/// Where an outgoing message stands as a whole (design §12.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutboxState {
+    /// Some recipients' keys are not known yet; sealing waits for a lookup.
+    AwaitingKeys { missing: Vec<String> },
+    /// Signed and encrypted, stored locally, waiting for the home node.
+    Sealed,
+    /// The home node signed for every variant.
+    Submitted,
+    /// It cannot be sent; the reason is for the user.
+    Failed(String),
+}
+
+/// One recipient's state, from the receipts the client holds (§12.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeliveryState {
+    /// Still on this computer.
+    Waiting,
+    /// The sender's own node signed for it.
+    Sent,
+    /// The recipient's node filed it.
+    Accepted,
+    /// That many of the recipient's devices signed for it.
+    Delivered(u32),
+    /// A device signed that it showed the message.
+    Read,
+    /// A device or node refused it; the text says why.
+    Failed(String),
+}
+
+impl fmt::Display for DeliveryState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Waiting => f.write_str("waiting on this computer"),
+            Self::Sent => f.write_str("sent"),
+            Self::Accepted => f.write_str("accepted by their server"),
+            Self::Delivered(1) => f.write_str("delivered to their device"),
+            Self::Delivered(n) => write!(f, "delivered to {n} of their devices"),
+            Self::Read => f.write_str("read"),
+            Self::Failed(why) => write!(f, "failed: {why}"),
+        }
+    }
+}
+
+/// A recipient and their state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipientStatus {
+    pub address: String,
+    pub state: DeliveryState,
+}
+
+/// The local id of a message on this device. Stable for the life of the
+/// local database; unlike the content id it exists before sealing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalId(pub i64);
+
+/// A row in a message list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageSummary {
+    pub id: LocalId,
+    /// The content id; `None` while the message waits for recipients' keys.
+    pub msg_id: Option<MessageId>,
+    pub folder: Folder,
+    /// For received mail the sender; for sent mail the recipients.
+    pub counterpart: String,
+    pub subject: String,
+    pub snippet: String,
+    pub date_ms: u64,
+    pub seen: bool,
+    /// Received mail that is not open yet (its key is still to come, or it
+    /// was rejected).
+    pub locked: bool,
+    pub signature: SignatureState,
+    /// For sent mail: the least advanced recipient state.
+    pub delivery: Option<DeliveryState>,
+}
+
+/// Everything the reader shows for one message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageDetail {
+    pub id: LocalId,
+    pub msg_id: Option<MessageId>,
+    /// The inner Message's `oid`, once opened (for replies).
+    pub oid: Option<Oid>,
+    pub folder: Folder,
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub date_ms: u64,
+    pub signature: SignatureState,
+    /// Why a received message is not readable yet, if it is not.
+    pub locked_reason: Option<String>,
+    pub read_receipt_requested: bool,
+    pub read_receipt_sent: bool,
+    /// For sent mail: one line per recipient.
+    pub recipients: Vec<RecipientStatus>,
+    pub outbox: Option<OutboxState>,
+}

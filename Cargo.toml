@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/mm-core",
     "crates/mm-crypto",
+    "crates/mm-admission",
     "crates/mm-net",
     "crates/mm-node",
     "crates/mm-client",
@@ -21,10 +22,22 @@ repository = "https://github.com/ilyagvoz/mesh-mail"
 [workspace.dependencies]
 mm-core = { path = "crates/mm-core" }
 mm-crypto = { path = "crates/mm-crypto" }
+mm-admission = { path = "crates/mm-admission" }
 mm-net = { path = "crates/mm-net" }
 mm-node = { path = "crates/mm-node" }
 mm-client = { path = "crates/mm-client" }
 mm-testkit = { path = "crates/mm-testkit" }
+
+# Client storage: SQLite with SQLCipher page encryption (design §0.1, §18.2).
+# SQLCipher is compiled in. Its crypto comes from the system's OpenSSL on
+# Linux (libssl-dev to build; every distribution ships libcrypto), which
+# keeps the Linux CI build inside its time limit; on Windows and macOS
+# mm-client builds OpenSSL from source, so no packages are needed there.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher"] }
+serde = { version = "1", features = ["derive"] }
+ciborium = "0.2"
+sha2 = "0.11"
+getrandom = "0.4"
 
 # Software renderer (tiny-skia) keeps CI builds lean; enable "wgpu" when the
 # desktop app needs GPU rendering. Winit loads X11/Wayland/xkbcommon at run

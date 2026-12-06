@@ -204,6 +204,10 @@ pub struct ReleaseReceipt {
     /// `SHA-256(enc ‖ ct)` of the grant.
     pub grant_hash: [u8; 32],
     pub which: Which,
+    /// The DeviceCert whose KEM key the grant is sealed to (key 23,
+    /// design v1.4 row 31): the one the node chose at the delivery's first
+    /// release, carried in both the which-2 and the which-3 receipt.
+    pub cert: SignedObject,
 }
 
 impl Body for ReleaseReceipt {
@@ -216,10 +220,18 @@ impl Body for ReleaseReceipt {
             .put(19, self.device.0)
             .put(20, self.wrap_hash)
             .put(21, self.grant_hash)
-            .put(22, self.which as u8);
+            .put(22, self.which as u8)
+            .put(23, self.cert.to_bytes());
     }
 
     fn read_fields(f: &Fields<'_>) -> Result<Self, FormatError> {
+        let cert = f.signed(23)?;
+        if cert.t() != ObjectType::DeviceCert {
+            return Err(FormatError::Invalid {
+                key: 23,
+                why: "key 23 holds a DeviceCert",
+            });
+        }
         Ok(Self {
             predecessor: Oid(f.fixed(16)?),
             msg_id: MessageId(f.fixed(17)?),
@@ -231,6 +243,7 @@ impl Body for ReleaseReceipt {
                 key: 22,
                 why: "which must be 2 or 3",
             })?,
+            cert,
         })
     }
 }
@@ -562,10 +575,19 @@ impl Body for Bounce {
                 why: "bounce reason must be 1 to 13",
             });
         }
+        let mailbox = f.null_fixed(18)?.map(MailboxId);
+        // Reason 13 answers a whole Envelope, of which nothing was filed
+        // (§11.4 step 2, §11.7): it names no mailbox.
+        if reason == 13 && mailbox.is_some() {
+            return Err(FormatError::Invalid {
+                key: 18,
+                why: "a reason-13 bounce names no mailbox",
+            });
+        }
         Ok(Self {
             msg_id: MessageId(f.fixed(16)?),
             eid: Oid(f.fixed(17)?),
-            mailbox: f.null_fixed(18)?.map(MailboxId),
+            mailbox,
             reason,
             detail: f.map(20)?.clone(),
         })
@@ -609,7 +631,9 @@ impl ReceiptItem {
         Value::Array(items.iter().map(ReceiptItem::to_value).collect())
     }
 
-    /// Parses an opened item array: 1 to 32 items.
+    /// Parses an opened item array of 1 to 32 items. An item that does not
+    /// parse is dropped on its own, as one whose statement does not verify
+    /// is (§11.7), so that one bad item does not void the others.
     pub fn list_from(v: &Value, limits: &Limits) -> Result<Vec<Self>, FormatError> {
         let raw = as_array(v, 21)?;
         if raw.is_empty() || raw.len() > MAX_RECEIPT_ITEMS {
@@ -618,29 +642,33 @@ impl ReceiptItem {
                 why: "a receipt envelope holds 1 to 32 items",
             });
         }
-        let mut items = Vec::with_capacity(raw.len());
-        for v in raw {
-            let m = Fields::nested(v, Some(21), &[0, 1, 2, 3, 4], limits)?;
-            let kind = match m.uint(1)? {
-                1 => ReceiptItemKind::Statement,
-                2 => ReceiptItemKind::ReadCapsule,
-                3 => ReceiptItemKind::Bounce,
-                _ => {
-                    return Err(FormatError::Invalid {
-                        key: 21,
-                        why: "unknown receipt item kind",
-                    });
-                }
-            };
-            items.push(ReceiptItem {
-                msg_id: MessageId(m.fixed(0)?),
-                kind,
-                data: m.bytes(2)?.to_vec(),
-                stamp: m.null_signed(3)?,
-                mailbox: m.null_fixed(4)?.map(MailboxId),
-            });
-        }
-        Ok(items)
+        Ok(raw
+            .iter()
+            .filter_map(|v| Self::item_from(v, limits).ok())
+            .collect())
+    }
+
+    /// Parses one item of an opened array.
+    pub fn item_from(v: &Value, limits: &Limits) -> Result<Self, FormatError> {
+        let m = Fields::nested(v, Some(21), &[0, 1, 2, 3, 4], limits)?;
+        let kind = match m.uint(1)? {
+            1 => ReceiptItemKind::Statement,
+            2 => ReceiptItemKind::ReadCapsule,
+            3 => ReceiptItemKind::Bounce,
+            _ => {
+                return Err(FormatError::Invalid {
+                    key: 21,
+                    why: "unknown receipt item kind",
+                });
+            }
+        };
+        Ok(ReceiptItem {
+            msg_id: MessageId(m.fixed(0)?),
+            kind,
+            data: m.bytes(2)?.to_vec(),
+            stamp: m.null_signed(3)?,
+            mailbox: m.null_fixed(4)?.map(MailboxId),
+        })
     }
 }
 

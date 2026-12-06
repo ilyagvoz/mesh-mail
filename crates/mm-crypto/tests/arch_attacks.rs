@@ -865,16 +865,18 @@ fn released_then_rejected(
         ),
         Some(kem) => {
             let dev = &w.users[B].devices[0];
-            let sealed = mm_crypto::node::release_grant(
+            // The receipt carries the device's certificate (key 23) while
+            // the grant is sealed to `kem`.
+            let sealed = mm_crypto::grant::seal_grant(
                 &filed.k2,
+                &delivered.delivery.body().nonce,
                 Which::K2,
-                delivered.delivery.body(),
                 &dev.keys.kid(),
                 kem,
                 &w.mesh,
+                &delivered.delivery.body().msg_id,
             )
-            .unwrap()
-            .grant;
+            .unwrap();
             let home = w.users[B].home;
             w.grant_from(
                 B,
