@@ -115,21 +115,46 @@ pub fn encrypt(
     })
 }
 
-/// Decrypts one chunk after checking its id against the manifest.
+/// A manifest whose Merkle root and count match an attachment's reference.
+/// Checked once, so that decrypting every chunk stays linear.
+#[derive(Clone, Copy, Debug)]
+pub struct Manifest<'a> {
+    ids: &'a [ChunkId],
+    count: u32,
+    chunk_size: usize,
+}
+
+impl<'a> Manifest<'a> {
+    /// Checks the reference's chunk size and count, and the manifest
+    /// against its root.
+    pub fn verify(r: &AttachmentRef, ids: &'a [ChunkId]) -> Result<Self, CryptoError> {
+        let chunk_size =
+            usize::try_from(r.chunk_size).map_err(|_| CryptoError::Invalid("chunk size"))?;
+        check_chunk_size(chunk_size)?;
+        let count = u32::try_from(r.count).map_err(|_| CryptoError::Invalid("chunk count"))?;
+        if count == 0 || ids.len() as u64 != r.count || merkle_root(ids) != r.root {
+            return Err(CryptoError::Mismatch("manifest root"));
+        }
+        Ok(Self {
+            ids,
+            count,
+            chunk_size,
+        })
+    }
+}
+
+/// Decrypts one chunk after checking its id against a verified manifest.
 pub fn decrypt_chunk(
     r: &AttachmentRef,
-    manifest: &[ChunkId],
+    manifest: &Manifest<'_>,
     index: u32,
     ct: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let count = u32::try_from(r.count).map_err(|_| CryptoError::Invalid("chunk count"))?;
-    if manifest.len() as u64 != r.count || merkle_root(manifest) != r.root {
-        return Err(CryptoError::Mismatch("manifest root"));
-    }
-    if index >= count || ids::chunk_id(ct) != manifest[index as usize] {
+    let count = manifest.count;
+    if index >= count || ids::chunk_id(ct) != manifest.ids[index as usize] {
         return Err(CryptoError::Mismatch("chunk id"));
     }
-    if ct.len() > usize::try_from(r.chunk_size).unwrap_or(usize::MAX) + N_TAG {
+    if ct.len() > manifest.chunk_size + N_TAG {
         return Err(CryptoError::TooLarge("chunk"));
     }
     aead_open(
@@ -140,10 +165,12 @@ pub fn decrypt_chunk(
     )
 }
 
-/// Decrypts a whole attachment: every chunk checked, padding stripped,
-/// decompressed within the stated size, which must match exactly.
+/// Decrypts a whole attachment: the manifest checked once, every chunk
+/// checked, padding stripped, decompressed within the stated size, which
+/// must match exactly.
 pub fn decrypt(r: &AttachmentRef, chunks: &[Vec<u8>]) -> Result<Vec<u8>, CryptoError> {
-    let manifest: Vec<ChunkId> = chunks.iter().map(|c| ids::chunk_id(c)).collect();
+    let ids: Vec<ChunkId> = chunks.iter().map(|c| ids::chunk_id(c)).collect();
+    let manifest = Manifest::verify(r, &ids)?;
     let mut padded = Zeroizing::new(Vec::new());
     for (i, ct) in chunks.iter().enumerate() {
         let i = u32::try_from(i).map_err(|_| CryptoError::TooLarge("attachment"))?;
@@ -218,5 +245,11 @@ mod tests {
         assert!(enc.reference.compressed);
         assert_eq!(decrypt(&enc.reference, &enc.chunks).unwrap(), text);
         assert!(encrypt(&mut rng, "x", "y", &text, 1000, false).is_err());
+        // A reference with an unsupported chunk size is refused, not a panic.
+        let mut bad = enc.reference.clone();
+        for size in [u64::MAX, 0, 1000, 1 << 21] {
+            bad.chunk_size = size;
+            assert!(decrypt(&bad, &enc.chunks).is_err(), "chunk size {size}");
+        }
     }
 }

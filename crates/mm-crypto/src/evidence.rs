@@ -352,6 +352,7 @@ struct Statements {
     reads: Vec<Verified<ReadReceipt>>,
     stamps: Vec<Verified<Stamp>>,
     bounces: Vec<Verified<Bounce>>,
+    envelopes: Vec<Verified<Envelope>>,
 }
 
 struct Checker<'a> {
@@ -492,6 +493,7 @@ impl Checker<'_> {
             reads: vec![],
             stamps: vec![],
             bounces: vec![],
+            envelopes: vec![],
         };
         let mut seen = HashSet::new();
         for obj in objs {
@@ -543,6 +545,12 @@ impl Checker<'_> {
                     s.bounces.push(v);
                     ok
                 }),
+                // The Envelopes to other destinations of the same message.
+                ObjectType::Envelope => self.node_signed::<Envelope>(obj).map(|v| {
+                    let ok = v.body().msg_id == *msg_id;
+                    s.envelopes.push(v);
+                    ok
+                }),
                 other => {
                     self.problem(
                         Some(obj.oid()),
@@ -563,6 +571,7 @@ impl Checker<'_> {
         s.releases.retain(|v| v.body().msg_id == *msg_id);
         s.reads.retain(|v| v.body().msg_id == *msg_id);
         s.bounces.retain(|v| v.body().msg_id == *msg_id);
+        s.envelopes.retain(|v| v.body().msg_id == *msg_id);
         s
     }
 }
@@ -717,6 +726,7 @@ pub fn verify(
         &bundle.sealed_body
     };
     let mut sender_info: Option<SenderInfo> = None;
+    let mut opened: Option<SignedObject> = None;
     let content = match &bundle.cek {
         None => Content::NotDisclosed,
         Some(_)
@@ -733,7 +743,9 @@ pub fn verify(
             match body::open_body(cek, &env.body_salt, &env.key_commit, sealed_body, limits) {
                 Err(BodyError::KeyCommit) => Content::Failed(RejectCode::KeyCommitMismatch),
                 Err(BodyError::Content(_)) => Content::Failed(RejectCode::BodyInvalid),
-                Ok(sm) => match trust::verify_sender(&sm, mesh, eh.hlc, dir, limits) {
+                Ok(sm) => match trust::verify_sender(&sm, mesh, eh.hlc, dir, limits)
+                    .inspect(|_| opened = Some(sm.clone()))
+                {
                     Err(SenderFault::Format) => Content::Failed(RejectCode::BodyInvalid),
                     Err(SenderFault::Certificates) => {
                         Content::Failed(RejectCode::SenderCertInvalid)
@@ -768,6 +780,24 @@ pub fn verify(
     };
 
     let st = c.statements(&bundle.statements, &msg_id);
+
+    // The signed Envelopes in the file, by id, with their times.
+    let mut envelope_hlcs: HashMap<Oid, u64> = HashMap::from([(envelope_oid, eh.hlc)]);
+    for e in &st.envelopes {
+        let b = e.body();
+        if e.header().signer != eh.signer
+            || b.body_salt != env.body_salt
+            || b.key_commit != env.key_commit
+            || b.body != env.body
+        {
+            c.problem(
+                Some(e.oid()),
+                "an Envelope differs from the file's Envelope for this message",
+            );
+            continue;
+        }
+        envelope_hlcs.insert(e.oid(), e.header().hlc);
+    }
 
     // The sender's side.
     let mut eids: HashSet<Oid> = HashSet::from([envelope_oid]);
@@ -805,6 +835,34 @@ pub fn verify(
             );
             continue;
         }
+        // The device judges the sender at the AcceptReceipt's envelope time,
+        // so that time must be the signed Envelope's own.
+        let Some(&envelope_hlc) = envelope_hlcs.get(&ab.eid) else {
+            c.problem(
+                Some(a.oid()),
+                "AcceptReceipt names an Envelope that is not in the file",
+            );
+            continue;
+        };
+        if ab.envelope_hlc != envelope_hlc || ab.origin != eh.signer {
+            c.problem(
+                Some(a.oid()),
+                "AcceptReceipt's envelope time or origin differs from the signed Envelope",
+            );
+            continue;
+        }
+        // The sender checks at this Envelope's time.
+        let content_fail = match &opened {
+            Some(sm) if envelope_hlc != eh.hlc => {
+                match trust::verify_sender(sm, mesh, envelope_hlc, dir, limits) {
+                    Ok(_) => None,
+                    Err(SenderFault::Format) => Some(RejectCode::BodyInvalid),
+                    Err(SenderFault::Certificates) => Some(RejectCode::SenderCertInvalid),
+                    Err(SenderFault::Signature) => Some(RejectCode::BadSignature),
+                }
+            }
+            _ => content_fail,
+        };
         let mailbox = ab.mailbox;
         let home = a.header().signer;
         let user_idx = c

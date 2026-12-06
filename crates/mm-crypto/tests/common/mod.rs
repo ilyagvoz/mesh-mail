@@ -737,6 +737,8 @@ impl World {
             });
         }
         let mut all = vec![sent.submit.clone(), sent.submission_receipt.clone()];
+        // The Envelopes to the other destinations.
+        all.extend(sent.envelopes[1..].iter().cloned());
         all.extend(statements);
         EvidenceBundle {
             statements: all,

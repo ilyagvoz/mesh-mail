@@ -4,9 +4,13 @@ use hkdf::{Hkdf, HkdfExtract};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+/// The longest HKDF-SHA256 output, 255 blocks of 32 bytes (RFC 5869 §2.3).
+pub const MAX_OUTPUT: usize = 255 * 32;
+
 /// `HKDF-SHA256(salt, ikm, info, L)`: extract then expand. `ikm` and `info`
 /// are given in pieces that are concatenated.
 pub fn hkdf<const L: usize>(salt: &[u8], ikm: &[&[u8]], info: &[&[u8]]) -> Zeroizing<[u8; L]> {
+    const { assert!(L <= MAX_OUTPUT, "HKDF-SHA256 output is at most 8160 bytes") };
     let mut ext = HkdfExtract::<Sha256>::new(Some(salt));
     for part in ikm {
         ext.input_ikm(part);
@@ -19,6 +23,7 @@ pub fn hkdf<const L: usize>(salt: &[u8], ikm: &[&[u8]], info: &[&[u8]]) -> Zeroi
 
 /// `HKDF-Expand(prk, info, L)` with a 32-byte pseudorandom key.
 pub fn expand<const L: usize>(prk: &[u8; 32], info: &[&[u8]]) -> Zeroizing<[u8; L]> {
+    const { assert!(L <= MAX_OUTPUT, "HKDF-SHA256 output is at most 8160 bytes") };
     // A 32-byte PRK is always long enough for SHA-256.
     let hk = match Hkdf::<Sha256>::from_prk(prk) {
         Ok(hk) => hk,
@@ -42,9 +47,9 @@ pub fn extract(salt: &[u8], ikm: &[&[u8]]) -> Zeroizing<[u8; 32]> {
 }
 
 fn expand_with(hk: &Hkdf<Sha256>, info: &[&[u8]], okm: &mut [u8]) {
-    // Every caller asks for at most a few blocks, far below 255 × 32 bytes.
+    // The callers' const assertions keep the length within 255 × 32 bytes.
     if hk.expand_multi_info(info, okm).is_err() {
-        unreachable!("HKDF output length is a small constant");
+        unreachable!("HKDF output length is checked at compile time");
     }
 }
 

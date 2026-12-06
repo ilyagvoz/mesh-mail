@@ -48,7 +48,10 @@ fn labeled_expand<const L: usize>(
     label: &[u8],
     info: &[u8],
 ) -> Zeroizing<[u8; L]> {
-    let len = u16::try_from(L).unwrap_or(u16::MAX).to_be_bytes();
+    // HKDF-SHA256 yields at most 255 × 32 bytes, so `L` always fits the
+    // two-byte length; a larger `L` fails to compile.
+    const { assert!(L <= 255 * 32, "HKDF-SHA256 output is at most 8160 bytes") };
+    let len = (L as u16).to_be_bytes();
     kdf::expand(prk, &[&len, b"HPKE-v1", suite_id, label, info])
 }
 

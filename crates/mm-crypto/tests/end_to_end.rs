@@ -960,3 +960,70 @@ fn revoked_sender_device() {
         Content::Failed(RejectCode::SenderCertInvalid)
     );
 }
+
+/// A home node that signs an AcceptReceipt with a later envelope time than
+/// the signed Envelope's (after the sender device's revocation) makes the
+/// device reject with code 8. The checker must not count that entry, and so
+/// must not refute the rejection.
+#[test]
+fn accept_with_a_wrong_envelope_time_is_not_counted() {
+    let mut w = world();
+    let sm = w.compose(A, &[B], "late accept", read_req());
+    let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+    let mut filed = w.file(&sent, B);
+    let mut accept = filed
+        .entry
+        .accept
+        .parse::<mm_core::types::AcceptReceipt>(&w.limits)
+        .unwrap()
+        .body;
+    let env_hlc = accept.envelope_hlc;
+    accept.envelope_hlc = env_hlc + (1 << 30);
+    let home = w.users[B].home;
+    filed.entry.accept = w.sign_plain(&w.nodes[home].signing, accept);
+    w.dir.revoke(kid_of(&w.users[A].devices[0]), env_hlc + 1);
+
+    let delivered = w.deliver(&filed, B, 0).unwrap();
+    let g = w.release(
+        B,
+        0,
+        &delivered,
+        Which::K2,
+        &filed.k2,
+        delivered.delivery.oid(),
+    );
+    let k2 = w
+        .check_grant(
+            &filed,
+            B,
+            0,
+            &delivered,
+            Which::K2,
+            delivered.delivery.oid(),
+            &g,
+        )
+        .unwrap();
+    let code = w
+        .open_mail(&filed, B, 0, &delivered, &k2, None)
+        .unwrap_err();
+    assert_eq!(code, RejectCode::SenderCertInvalid);
+    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code as u64);
+    let statements = vec![
+        filed.entry.accept.clone(),
+        delivered.delivery.object().clone(),
+        g.release.clone(),
+        rej,
+        stamp,
+    ];
+    let report = check(&w, &w.evidence(A, &sent, &[B], statements, vec![]));
+    // The sender was valid at the Envelope's own time.
+    assert!(matches!(report.content, Content::Verified { .. }));
+    assert!(report.recipient(&w.users[B].mailbox).is_none());
+    assert!(!report.could_open(&w.users[B].mailbox, &kid_of(&w.users[B].devices[0])));
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.what.contains("envelope time"))
+    );
+}
