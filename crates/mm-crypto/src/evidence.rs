@@ -436,7 +436,24 @@ pub fn weigh(code: u64, before_delivery: bool, e: &Evidence) -> Verdict {
     } else {
         RejectCode::KwDoesNotOpen
     });
-    let reseal_fault = Verdict::Stands(e.reseal_blame);
+    // A failed re-seal points to `reseal_blame`. One this build could not
+    // make, though the file holds what it needs, points to nobody: it is
+    // left in dispute (unless the commitment or origin check already
+    // points to a server).
+    let reseal_fault = match &e.reseal {
+        Check::NotChecked(why)
+            if *why == RESEAL_NOT_IN_BUILD && e.reseal_blame == Blame::Sender =>
+        {
+            // Two different ReleaseReceipts for one step still prove the
+            // home node wrong for code 4.
+            if effective == RejectCode::GrantMismatch && e.node_proven_wrong {
+                Verdict::Stands(Blame::HomeNode)
+            } else {
+                Verdict::Unsettled(why)
+            }
+        }
+        _ => Verdict::Stands(e.reseal_blame),
+    };
     match effective {
         RejectCode::EntryInvalid => Verdict::Stands(Blame::Dispute),
         RejectCode::MekNotHeld => Verdict::Reported,
@@ -837,6 +854,14 @@ fn file_msg_id(st: &Statements) -> Result<MessageId, CryptoError> {
     }
 }
 
+/// Why a re-seal check was not made when the build cannot make it: the
+/// Envelope and the KeyBundle it names are of a suite this build does not
+/// seal to. The sender supplied what the check needs, so a rejection it
+/// decides is left in dispute, not counted against the sender (§11.7,
+/// design v1.4 "Open for the next revision"). A bundle of another suite
+/// than the Envelope's fails the check instead.
+pub const RESEAL_NOT_IN_BUILD: &str = "the KeyBundle's suite is not usable in this build";
+
 /// The re-seal check for one mailbox against one named bundle: the passing
 /// wrap, if any.
 #[allow(clippy::too_many_arguments)]
@@ -844,6 +869,7 @@ fn reseal(
     cek: Option<&[u8; 32]>,
     rs: &[u8; 32],
     bundle: Result<&Verified<KeyBundle>, Check>,
+    envelope_suite: u64,
     certified_hint: Option<bool>,
     mesh: &MeshId,
     mailbox: &MailboxId,
@@ -857,11 +883,20 @@ fn reseal(
         Ok(kb) => kb.body(),
         Err(check) => return (check, None),
     };
-    if Suite::from_code(kb.suite).is_err() || kb.mek_pk.len() != Suite::One.kem_pk_len() {
+    // A sender seals every wrap of a message in the suite of its sealed
+    // lists (§4.4: suite 2 only when every recipient has a suite-2
+    // bundle), so the bundle the file names must be of the Envelope's
+    // suite. Naming another is the sender's own inconsistency: without
+    // this, a sender whose wrap fails could name a recipient's bundle of a
+    // suite this build cannot check and leave its fault in dispute.
+    if kb.suite != envelope_suite {
         return (
-            Check::NotChecked("the KeyBundle's suite is not usable in this build"),
+            Check::Failed("the named KeyBundle is not of the Envelope's suite"),
             None,
         );
+    }
+    if Suite::from_code(kb.suite).is_err() || kb.mek_pk.len() != Suite::One.kem_pk_len() {
+        return (Check::NotChecked(RESEAL_NOT_IN_BUILD), None);
     }
     let Ok(mek) = KemPublicKey::from_slice(&kb.mek_pk) else {
         return (Check::Failed("the KeyBundle's key is malformed"), None);
@@ -1481,6 +1516,7 @@ pub fn verify(
                 bundle.cek.as_ref(),
                 &w.rs,
                 named,
+                env.body.suite,
                 certified_hint,
                 mesh,
                 &mailbox,
@@ -1747,9 +1783,17 @@ pub fn verify(
                     })
                     .flatten();
                 if check.passed() && at.is_none() {
+                    // Name the cause: a K3 release dated outside the node's
+                    // allied window is the node's date, not the device's
+                    // certificate.
+                    let dated_in_window = release3.iter().any(|r| in_window(r.header().hlc));
                     c.problem(
                         Some(d.oid()),
-                        "the device was not valid when the home node released K3",
+                        if dated_in_window {
+                            "the device was not valid when the home node released K3"
+                        } else {
+                            "the home node dated its K3 release outside its allied window, so it gives no open time"
+                        },
                     );
                 }
                 (Some(check), at)

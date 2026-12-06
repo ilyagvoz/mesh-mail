@@ -85,6 +85,10 @@ pub struct World {
     pub users: Vec<User>,
     pub dir: StaticDirectory,
     pub now: Cell<u64>,
+    /// When set, every sealed list states this suite (Submission key 4,
+    /// Envelope key 24) though it is sealed in suite 1: a stand-in for a
+    /// sender built with another suite, for checks that never open it.
+    pub list_suite: Option<u64>,
 }
 
 /// Everything one test message leaves behind.
@@ -144,6 +148,7 @@ impl World {
             users: vec![],
             dir: StaticDirectory::new(),
             now: Cell::new(T0_MS),
+            list_suite: None,
             rng,
         };
         for i in 0..nodes {
@@ -444,6 +449,14 @@ impl World {
                 }
             }
         }
+        if let Some(suite) = self.list_suite {
+            // The stated suite's `enc` length, the real suite-1 `enc` first.
+            let enc_len = mm_crypto::suite::enc_len_of(suite).unwrap();
+            for d in &mut new_dests {
+                d.suite = suite;
+                d.rcpts_sealed.enc.resize(enc_len, 0);
+            }
+        }
         sealed.dests = new_dests;
         let list_hashes = sealed.list_hashes().unwrap();
 
@@ -575,13 +588,17 @@ impl World {
             if e.dest != n.id() {
                 continue;
             }
+            let mut rcpts_sealed = e.rcpts_sealed.clone();
+            if self.list_suite.is_some() {
+                rcpts_sealed.enc.truncate(32);
+            }
             let entries = node::open_recipient_list(
                 &n.release,
                 &self.mesh,
                 &n.id(),
                 &e.msg_id,
                 e.release_epoch,
-                &e.rcpts_sealed,
+                &rcpts_sealed,
                 &self.limits,
             )
             .unwrap();

@@ -5,6 +5,10 @@
 //! time it claims (probe A and its control). Row 19: the sealer refuses a
 //! Message a recipient's decoder would refuse (probe C). Row 20 (probe B) is
 //! the node's to build and is ignored here until it does.
+//!
+//! The last three tests are the Architect's second-look probes of row 18's
+//! two date filters (pull request #11 at d83673c): without the which-3
+//! filter, or without the which-2 filter, one of them fails.
 
 mod common;
 
@@ -15,6 +19,7 @@ use mm_core::types::{
 };
 use mm_crypto::KemSecretKey;
 use mm_crypto::evidence::{self, Blame, Check, Report, Verdict};
+use mm_crypto::receipt;
 use mm_crypto::seal::SealOptions;
 use mm_crypto::sig::{self, Signer as _, SigningKey};
 
@@ -295,4 +300,152 @@ fn probe_c_compressed_attachment_over_the_plaintext_total() {
         seal::check_own_message(&at_max, &mesh, &tiny),
         Err(CryptoError::TooLarge(_))
     ));
+}
+
+// ---- Row 18's date filters (the Architect's second look at #11) ---------
+
+/// An honest certified message. The device opens it (status 2), then sends
+/// a false code-5 rejection embedding both of the node's releases. The
+/// node dates its correct which-3 receipt at `k3_at` (inside its window
+/// when `None`); its allied window ends at T0 + 1 day.
+fn certified_with_k3_at(k3_at: Option<u64>) -> Report {
+    let mut w = World::new(5555, 3, 1);
+    let home = w.users[B].home;
+    let node_key = w.nodes[home].signing.public_key();
+    w.dir
+        .ally(node_key, hlc(T0_MS - 10 * DAY_MS), hlc(T0_MS + DAY_MS));
+    let req = ReceiptRequest {
+        read: true,
+        certified_read: true,
+    };
+    let sm = w.compose(A, &[B], "certified", req);
+    let sent = w.submit(
+        A,
+        &sm,
+        &[B],
+        SealOptions {
+            compress: true,
+            certified: true,
+        },
+        |_: &mut RecipientEntry| {},
+    );
+    let filed = w.file(&sent, B);
+    let delivered = w.deliver(&filed, B, 0).unwrap();
+    let pred = delivered.delivery.oid();
+    let g2 = w.release(B, 0, &delivered, Which::K2, &filed.k2, pred);
+    let open = w.sign_device(
+        &w.users[B].devices[0],
+        receipt::certified_open(sent.msg_id, pred),
+    );
+    let k3_escrow = filed.k3.clone().unwrap();
+    let mut g3 = w.release(B, 0, &delivered, Which::K3, &k3_escrow, open.oid());
+    if let Some(at) = k3_at {
+        g3.release = resign_release(&w, &w.nodes[home].signing, &g3.release, at);
+    }
+    let (rej, stamp) = w.reject_with(
+        &filed,
+        B,
+        0,
+        Some(pred),
+        5,
+        vec![g2.release.clone(), g3.release.clone()],
+    );
+    let st = vec![
+        filed.entry.accept.clone(),
+        delivered.delivery.object().clone(),
+        g2.release.clone(),
+        open,
+        rej,
+        stamp,
+    ];
+    check(&w, &w.evidence(A, &sent, &[B], st, vec![]))
+}
+
+/// Row 18: a which-3 receipt dated outside the node's allied window gives
+/// no certified open time, so "could open" is withheld; the problem list
+/// names the node's date as the cause, not the device's certificate.
+#[test]
+fn which3_dated_outside_the_window_gives_no_open_time() {
+    let report = certified_with_k3_at(Some(hlc(T0_MS + 2 * DAY_MS)));
+    let r = &report.recipients[0];
+    let d = &r.devices[0];
+    assert_eq!(d.certified_grant, Some(Check::Passed));
+    assert_eq!(
+        d.certified_open_at, None,
+        "an out-of-window receipt gives no time"
+    );
+    assert!(!d.could_open, "no attested open time, so no could open");
+    assert!(
+        !matches!(r.rejections[0].verdict, Verdict::Stands(_)),
+        "the false rejection must not stand"
+    );
+    let problems: Vec<&str> = report.problems.iter().map(|p| p.what.as_str()).collect();
+    assert!(
+        problems.contains(
+            &"the home node dated its K3 release outside its allied window, so it gives no open time"
+        ),
+        "{problems:?}"
+    );
+    assert!(
+        !problems.contains(&"the device was not valid when the home node released K3"),
+        "the device's certificate is not the cause: {problems:?}"
+    );
+}
+
+/// The control: dated inside the window, the receipt gives the open time.
+#[test]
+fn which3_dated_inside_the_window_gives_the_open_time() {
+    let report = certified_with_k3_at(None);
+    let r = &report.recipients[0];
+    let d = &r.devices[0];
+    assert_eq!(d.certified_grant, Some(Check::Passed));
+    assert!(d.certified_open_at.is_some());
+    assert!(d.could_open);
+    assert!(!matches!(r.rejections[0].verdict, Verdict::Stands(_)));
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+/// Probe A's case, asking for the delivery time: the wrong which-2 receipt
+/// the device embeds is dated before the node's admission, so it gives no
+/// time (row 18), and the delivery time is the correct receipt's.
+#[test]
+fn delivery_time_ignores_an_out_of_window_release() {
+    let mut w = World::new(1111, 3, 1);
+    let home = w.users[B].home;
+    let node_key = w.nodes[home].signing.public_key();
+    w.dir.ally(node_key, hlc(T0_MS - 10 * DAY_MS), u64::MAX);
+    let sm = w.compose(A, &[B], "probe a", plain());
+    let sent = w.submit(
+        A,
+        &sm,
+        &[B],
+        SealOptions::default(),
+        |_: &mut RecipientEntry| {},
+    );
+    let filed = w.file(&sent, B);
+    let delivered = w.deliver(&filed, B, 0).unwrap();
+    let pred = delivered.delivery.oid();
+    let good = w.release(B, 0, &delivered, Which::K2, &filed.k2, pred);
+    let good_at = good.release.header(&w.limits).unwrap().hlc;
+    let mut g = w.release(B, 0, &delivered, Which::K2, &[0x77; 32], pred);
+    g.release = resign_release(&w, &w.nodes[home].signing, &g.release, hlc(1_000));
+    assert_eq!(
+        w.check_grant(&filed, B, 0, &delivered, Which::K2, pred, &g)
+            .err(),
+        Some(RejectCode::GrantMismatch)
+    );
+    let (rej, stamp) = w.reject_with(&filed, B, 0, Some(pred), 4, vec![g.release.clone()]);
+    let st = vec![
+        filed.entry.accept.clone(),
+        delivered.delivery.object().clone(),
+        good.release.clone(),
+        rej,
+        stamp,
+    ];
+    let report = check(&w, &w.evidence(A, &sent, &[B], st, vec![]));
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    let d = &r.devices[0];
+    assert_eq!(d.delivered_at, Some(good_at));
+    assert!(d.signer_valid);
+    assert_eq!(r.rejections[0].verdict, Verdict::Stands(Blame::HomeNode));
 }

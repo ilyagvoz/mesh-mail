@@ -645,10 +645,14 @@ pub fn recipient_list_from(
 ) -> Result<Vec<RecipientEntry>, FormatError> {
     let empty = Map::new();
     let f = Fields::new(&empty, &[], limits)?;
-    let entries = as_array(v, 0)?
-        .iter()
-        .map(|e| RecipientEntry::from_value(e, 0, &f))
-        .collect::<Result<Vec<_>, _>>()?;
+    // Sized once: a vector that grows moves its entries, and the escrowed
+    // key halves of the moved-from copies would stay in freed memory (an
+    // entry wipes only itself on drop).
+    let raw = as_array(v, 0)?;
+    let mut entries = Vec::with_capacity(raw.len());
+    for e in raw {
+        entries.push(RecipientEntry::from_value(e, 0, &f)?);
+    }
     let mut mailboxes: Vec<_> = entries.iter().map(|e| e.mailbox).collect();
     mailboxes.sort();
     if mailboxes.is_empty() || mailboxes.windows(2).any(|w| w[0] == w[1]) {
