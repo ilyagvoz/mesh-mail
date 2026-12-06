@@ -15,5 +15,9 @@ ciborium.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
 
+# Windows and macOS have no system OpenSSL to link: build it from source.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
 [lints]
 workspace = true

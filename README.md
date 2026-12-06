@@ -76,9 +76,11 @@ tested before the rest of the mesh exists:
   signing and verifying (§11). `mm-crypto` implements it;
   `mm_client::testing::TestCrypto` is an insecure stand-in.
 
-Building needs no system packages on any platform (SQLCipher and its
-OpenSSL are compiled from source, which needs Perl, present on every
-GitHub runner and most systems): on Linux, winit loads
+SQLCipher is compiled in. On Linux it links the system's OpenSSL, so
+building needs `libssl-dev` (or your distribution's equivalent) and
+`pkg-config`; this keeps the Linux CI build short. On Windows and macOS
+OpenSSL is compiled from source (needs Perl), so no packages are needed.
+No other system packages are needed to build: on Linux, winit loads
 X11, Wayland and xkbcommon at run time. To *run* the desktop app on Linux you
 need the usual desktop libraries, which any desktop install has
 (`libxkbcommon-x11-0`, `libx11-6`, `libxcursor1`, `libxi6`, `libxrandr2` on
