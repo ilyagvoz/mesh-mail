@@ -2495,19 +2495,27 @@ impl std::fmt::Debug for Judge<'_> {
     }
 }
 
+/// The `endorse_quota` and `quota_window` in force at `hlc` in a
+/// [`Judge::quota_schedule`]: those of the newest Charter on the chain
+/// dated no later than `hlc`, else genesis's, as [`Judge::params_at`]
+/// finds it. The schedule is in chain order, which need not be in `hlc`
+/// order: `hlc` never falls within one key's chain, but a new root key's
+/// first Charter may be dated before the Charter that brought the key in.
+fn quota_at(schedule: &[(u64, u64, u64)], hlc: u64) -> (u64, u64) {
+    let (_, q, w) = schedule
+        .iter()
+        .rev()
+        .find(|(ch, _, _)| *ch <= hlc)
+        .or(schedule.first())
+        .copied()
+        .unwrap_or_default();
+    (q, w)
+}
+
 /// The lowest `cseq` from which a key's chain stops counting: where it
 /// holds two statements at one position, or where `hlc` falls below the
 /// statement it follows (§3.2 "within one chain hlc MUST NOT decrease";
 /// both are evidence of a misused key).
-/// The `endorse_quota` and `quota_window` in force at `hlc` in a
-/// [`Judge::quota_schedule`]: those of the newest Charter dated no later
-/// than `hlc`, else genesis's.
-fn quota_at(schedule: &[(u64, u64, u64)], hlc: u64) -> (u64, u64) {
-    let i = schedule.partition_point(|(ch, _, _)| *ch <= hlc);
-    let (_, q, w) = schedule[i.saturating_sub(1)];
-    (q, w)
-}
-
 fn chain_fork_at(view: &View<'_>, signer: &Kid) -> Option<u64> {
     let mut seen: HashMap<u64, Oid> = HashMap::new();
     let mut fork: Option<u64> = None;

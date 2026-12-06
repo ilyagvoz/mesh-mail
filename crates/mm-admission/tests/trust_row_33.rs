@@ -3008,6 +3008,66 @@ fn an_endorsements_quota_is_the_charter_in_force_at_its_own_date() {
     assert!(!st.is_allied(), "{st:?}");
 }
 
+/// §6.6 rule 3 across a root-key change: endorse quota 1 in genesis. The
+/// root key A hands over to B in a Charter dated T0+20d; B's first Charter,
+/// raising `endorse_quota` to 5, is dated T0+5d (a new key's chain starts
+/// afresh, so its `hlc` may fall below A's last). The Charter in force at
+/// an endorsement's date is the newest on the chain dated no later than
+/// it, as §6.8's test finds it: b's endorsements (T0+10d) are judged under
+/// B's Charter and count; a's (T0) under genesis.
+#[test]
+fn the_quota_lookup_follows_the_chain_across_a_root_key_change() {
+    let mut m = Mesh::new_with(33_125, vec![(2, Value::Uint(1))]);
+    let mut ends = two_endorsers(&mut m);
+    let span = (T0 - DAY, T0 + 300 * DAY);
+    let (akey, a) = endorsed_node(&mut m, &mut ends, "a", span, T0);
+    let (bkey, b) = endorsed_node(&mut m, &mut ends, "b", span, T0 + 10 * DAY);
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        (m.genesis.oid(), &m.charter),
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 20 * DAY),
+    )
+    .unwrap();
+    let Body::Charter(ch2) = mm_admission::object::Statement::parse(c2.clone(), Some(&m.mesh))
+        .unwrap()
+        .body
+    else {
+        unreachable!()
+    };
+    let mut params = ch2.params.clone();
+    params.retain(|(k, _)| *k != 2);
+    params.push((2, Value::Uint(5)));
+    params.sort_by_key(|(k, _)| *k);
+    let c3 = mint::next_charter(
+        &new_root,
+        &mut Chain::new(),
+        m.mesh,
+        (c2.oid(), &ch2),
+        None,
+        Some(params),
+        hlc(T0 + 5 * DAY),
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3"]);
+    for o in ends.iter().map(|(_, _, oc)| oc).chain(&a).chain(&b) {
+        insert(&mut t, o);
+    }
+    assert!(!t.judge(T0 + 30 * DAY, SYNCED).node(&bkey.kid()).is_allied());
+    insert(&mut t, &c2);
+    insert(&mut t, &c3);
+    let j = t.judge(T0 + 30 * DAY, SYNCED);
+    assert_eq!(j.charter(), c3.oid());
+    assert!(j.node(&akey.kid()).is_allied());
+    let st = j.node(&bkey.kid());
+    assert!(st.is_allied(), "{st:?}");
+}
+
 /// A signer that counts the signatures it makes.
 struct Counting<'a>(&'a dyn Signer, std::cell::Cell<usize>);
 
