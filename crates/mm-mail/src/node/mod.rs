@@ -297,20 +297,27 @@ impl MailCore {
     /// and queues again the Envelopes of every stored submission, so a
     /// crash between storing a submission and queuing it loses nothing.
     pub fn attach(&self, node: NodeHandle) {
-        let _ = self.node.set(node.clone());
-        let stored = match self.store().submission_envelopes() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(node = %self.me.name, "cannot read stored submissions: {e}");
-                return;
-            }
+        let _ = self.node.set(node);
+        let stored = self.store().submission_envelopes();
+        let result = match stored {
+            Ok(s) => self.requeue_unknown(s),
+            Err(e) => Err(e.into()),
+        };
+        if let Err(Refuse(_, why)) = result {
+            tracing::warn!(node = %self.me.name, "cannot queue stored submissions: {why}");
+        }
+    }
+
+    /// Queues again the Envelopes among `stored` that have not expired and
+    /// that the node has never seen, or has forgotten: one it holds, filed
+    /// or knows as delivered is not sent again.
+    fn requeue_unknown(&self, stored: Vec<Vec<u8>>) -> Result<(), Refuse> {
+        let Some(node) = self.node.get() else {
+            return Err(Refuse(status::INTERNAL, "node not attached".into()));
         };
         let now = self.clock.now_ms();
         let mut lost = Vec::new();
         for env in stored {
-            // Only Envelopes the node has never seen, or has forgotten, and
-            // that have not expired: one held, filed or known delivered is
-            // not sent again.
             let Ok(obj) = SignedObject::decode(&env, &self.limits) else {
                 continue;
             };
@@ -318,14 +325,17 @@ impl MailCore {
                 .parse::<Envelope>(&self.limits)
                 .is_ok_and(|e| e.body.ttl > now);
             let eid = ItemId(obj.oid().0);
-            if live && matches!(node.lookup(&eid), Ok(mm_node::Held::Unknown)) {
+            let held = node
+                .lookup(&eid)
+                .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?;
+            if live && matches!(held, mm_node::Held::Unknown) {
                 lost.push(env);
             }
         }
         if !lost.is_empty() {
             tracing::info!(node = %self.me.name, n = lost.len(), "queuing stored Envelopes again");
-            self.queue(&lost);
         }
+        self.queue(&lost)
     }
 
     pub fn id(&self) -> NodeId {
@@ -619,8 +629,11 @@ impl MailCore {
         let submit_oid = submission.submit.oid();
         // A submission already held is answered with its stored receipt
         // before any key check, so the device does not reseal it.
-        if let Some((receipt, envelopes)) = self.store().submission(&submit_oid)? {
-            self.queue(&envelopes);
+        // The store's guard is dropped before queuing: filing an Envelope
+        // addressed here takes the store again.
+        let stored = self.store().submission(&submit_oid)?;
+        if let Some((receipt, envelopes)) = stored {
+            self.requeue_unknown(envelopes)?;
             return Ok(Value::map([(0, Value::bytes(receipt))]));
         }
         let dev = self
@@ -729,7 +742,9 @@ impl MailCore {
             tx.commit()?;
         }
         lock(&self.stats).submissions += 1;
-        self.queue(&env_bytes);
+        // A failure here fails the call, so the device submits again and
+        // the repeat queues what is missing.
+        self.queue(&env_bytes)?;
         Ok(Value::map([(0, Value::bytes(receipt_bytes))]))
     }
 
@@ -752,15 +767,24 @@ impl MailCore {
     }
 
     /// Hands items to the node to route (or file, if addressed here).
-    fn queue(&self, items: &[Vec<u8>]) {
+    /// Every item is tried; the first failure is returned.
+    fn queue(&self, items: &[Vec<u8>]) -> Result<(), Refuse> {
         let Some(node) = self.node.get() else {
-            return;
+            return Err(Refuse(status::INTERNAL, "node not attached".into()));
         };
+        let mut first = Ok(());
         for item in items {
             if let Err(e) = node.submit_local(item) {
                 tracing::warn!(node = %self.me.name, "cannot queue an item: {e}");
+                if first.is_ok() {
+                    first = Err(Refuse(
+                        status::INTERNAL,
+                        format!("cannot queue an item: {e}"),
+                    ));
+                }
             }
         }
+        first
     }
 
     /// Sends receipt items to `origin` in ReceiptEnvelopes, or files them
@@ -780,8 +804,7 @@ impl MailCore {
                 .iter()
                 .map(SignedObject::to_bytes)
                 .collect::<Vec<_>>(),
-        );
-        Ok(())
+        )
     }
 
     /// ReceiptEnvelopes to `dest` carrying `items`, at most 32 each, sealed
@@ -1028,7 +1051,9 @@ impl MailCore {
             return None;
         }
         let first = envelopes.remove(0);
-        self.queue(&envelopes);
+        // Already logged; the stored copies are handed back again on a
+        // repeat of this Envelope.
+        let _ = self.queue(&envelopes);
         Some(first)
     }
 
@@ -1191,11 +1216,16 @@ impl MailCore {
                 Refuse(status::FORBIDDEN, "not this device's mailbox".into()),
             ));
         }
-        if let Some(g) = self
+        let cached = self
             .store()
             .release(&m, &d.mailbox, device, Which::K2 as u8)
-            .map_err(|e| (m, e.into()))?
-        {
+            .map_err(|e| (m, e.into()))?;
+        if let Some(g) = cached {
+            // A repeat: the device did not get the grant, or the receipts
+            // may not have been queued before a failure or a crash. Send
+            // them again; the origin files each once.
+            self.resend_release_receipts(&m, &d.mailbox, &obj, &g)
+                .map_err(|e| (m, e))?;
             return Ok((m, g));
         }
         let row = self
@@ -1253,6 +1283,37 @@ impl MailCore {
         Ok((m, grant_bytes))
     }
 
+    /// Sends a stored release's DeliveryReceipt and ReleaseReceipt to the
+    /// origin again.
+    fn resend_release_receipts(
+        &self,
+        m: &MessageId,
+        mailbox: &MailboxId,
+        delivery: &SignedObject,
+        grant_bytes: &[u8],
+    ) -> Result<(), Refuse> {
+        let row = self.store().escrow(m, mailbox)?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
+            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
+        let item = |data: Vec<u8>| ReceiptItem {
+            msg_id: *m,
+            kind: ReceiptItemKind::Statement,
+            data,
+            stamp: None,
+            mailbox: Some(*mailbox),
+        };
+        self.send_receipts(
+            &row.origin,
+            self.clock.now_ms() + 30 * DAY_MS,
+            vec![item(delivery.to_bytes()), item(grant.release.to_bytes())],
+        )
+    }
+
     // ----- read receipts (design §11.5) -----
 
     fn send_receipt(&self, device: &Kid, body: &Value) -> Result<Value, Refuse> {
@@ -1274,8 +1335,27 @@ impl MailCore {
             }
         };
         let digest = creceipt::digest(&data);
-        if let Some(stamp) = self.store().stamp(&digest)? {
-            return Ok(Value::map([(0, Value::bytes(stamp))]));
+        let cached = self.store().stamp(&digest)?;
+        if let Some(stamp_bytes) = cached {
+            // A repeat: the device did not get the stamp, or the receipt
+            // may not have been queued before a failure or a crash. Send it
+            // again; the origin files it once.
+            let row = self.store().escrow(&msg_id, &dev.mailbox)?;
+            if let Some(row) = row {
+                let stamp = SignedObject::decode(&stamp_bytes, &self.limits).map_err(invalid)?;
+                self.send_receipts(
+                    &row.origin,
+                    self.clock.now_ms() + 30 * DAY_MS,
+                    vec![ReceiptItem {
+                        msg_id,
+                        kind: item_kind,
+                        data,
+                        stamp: Some(stamp),
+                        mailbox: Some(dev.mailbox),
+                    }],
+                )?;
+            }
+            return Ok(Value::map([(0, Value::bytes(stamp_bytes))]));
         }
         let row = self
             .store()
