@@ -16,7 +16,9 @@
 //!   simple value other than `false`, `true` and `null`;
 //! - map keys that are not unsigned integers, duplicate keys and keys out of
 //!   ascending order;
-//! - text that is not UTF-8, or not in Unicode NFC;
+//! - text that is not UTF-8, not in the Unicode Stream-Safe Text Format
+//!   (UAX #15: no run of more than [`MAX_NONSTARTERS`] non-starters), or
+//!   not in Unicode NFC;
 //! - nesting deeper than [`MAX_DEPTH`] arrays and maps;
 //! - truncated input, and trailing bytes after the top-level item.
 //!
@@ -35,6 +37,13 @@ pub const MAX_DEPTH: usize = 16;
 /// The most slots an array or map reserves before its items arrive.
 pub const PREALLOC_MAX: usize = 16;
 
+/// The longest run of non-starters (characters of nonzero canonical
+/// combining class, counted in their full decompositions) that text may
+/// hold: the Unicode Stream-Safe Text Format (UAX #15 §13). Without it, an
+/// NFC check buffers a whole run, so 2 KB of sealed combining marks made
+/// the decoder request about 500 MB.
+pub const MAX_NONSTARTERS: usize = 30;
+
 /// Bytes of the limit allowed per decoded item; see [`max_items`].
 pub const LIMIT_BYTES_PER_ITEM: usize = 32;
 
@@ -45,6 +54,15 @@ pub const LIMIT_BYTES_PER_ITEM: usize = 32;
 /// input packs one-byte items.
 pub fn max_items(limit: usize) -> usize {
     (limit / LIMIT_BYTES_PER_ITEM).saturating_add(1024)
+}
+
+/// Whether `s` is in the Stream-Safe Text Format (UAX #15 §13), checked in
+/// constant memory: the stream-safe transform inserts a combining grapheme
+/// joiner wherever a run passes [`MAX_NONSTARTERS`], so text it leaves
+/// unchanged is stream-safe. (The library's limit is the same 30.)
+fn is_stream_safe(s: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    s.chars().stream_safe().eq(s.chars())
 }
 
 /// A decoded CBOR data item, restricted to what the protocol allows.
@@ -288,6 +306,9 @@ pub enum CborError {
     InvalidUtf8,
     /// A text string that is not in Unicode NFC.
     NotNfc,
+    /// A text string with a run of more than [`MAX_NONSTARTERS`]
+    /// non-starters (not in the Stream-Safe Text Format).
+    NotStreamSafe,
     /// A map key that is not an unsigned integer.
     MapKeyNotUint,
     /// The same map key twice.
@@ -316,6 +337,10 @@ impl fmt::Display for CborError {
             Self::SimpleValue => f.write_str("CBOR simple value not allowed"),
             Self::InvalidUtf8 => f.write_str("CBOR text is not UTF-8"),
             Self::NotNfc => f.write_str("CBOR text is not in Unicode NFC"),
+            Self::NotStreamSafe => write!(
+                f,
+                "CBOR text has a run of more than {MAX_NONSTARTERS} non-starters"
+            ),
             Self::MapKeyNotUint => f.write_str("CBOR map key is not an unsigned integer"),
             Self::DuplicateKey => f.write_str("duplicate CBOR map key"),
             Self::UnorderedKeys => f.write_str("CBOR map keys are not in ascending order"),
@@ -521,6 +546,11 @@ impl Decoder<'_> {
                 let n = self.length(ai, 1)?;
                 let raw = self.take(n)?;
                 let s = std::str::from_utf8(raw).map_err(|_| CborError::InvalidUtf8)?;
+                // Stream-safe first, in constant memory: the NFC check that
+                // follows then buffers at most one short run at a time.
+                if !is_stream_safe(s) {
+                    return Err(CborError::NotStreamSafe);
+                }
                 if !unicode_normalization::is_nfc(s) {
                     return Err(CborError::NotNfc);
                 }
@@ -680,6 +710,26 @@ mod tests {
         // "é" precomposed (NFC) is accepted; "e" + combining acute is not.
         assert_eq!(dec("62c3a9"), Ok(Value::Text("\u{e9}".into())));
         assert_eq!(dec("6365cc81"), Err(CborError::NotNfc));
+    }
+
+    #[test]
+    fn text_must_be_stream_safe() {
+        let text = |s: String| encode(&Value::Text(s));
+        let marks = |k: usize| "\u{301}".repeat(k);
+        // "b" and 30 combining acutes is NFC and stream-safe; 31 is not.
+        let ok = format!("b{}", marks(MAX_NONSTARTERS));
+        assert_eq!(decode(&text(ok.clone()), 1 << 20), Ok(Value::Text(ok)));
+        let long = format!("b{}", marks(MAX_NONSTARTERS + 1));
+        assert_eq!(decode(&text(long), 1 << 20), Err(CborError::NotStreamSafe));
+        // Runs of 30 between starters are fine, however many.
+        let runs = format!("b{}", marks(MAX_NONSTARTERS)).repeat(100);
+        assert_eq!(decode(&text(runs.clone()), 1 << 20), Ok(Value::Text(runs)));
+        // A long run is refused before the NFC check, NFC or not.
+        let long_not_nfc = format!("a{}", marks(1000));
+        assert_eq!(
+            decode(&text(long_not_nfc), 1 << 20),
+            Err(CborError::NotStreamSafe)
+        );
     }
 
     #[test]

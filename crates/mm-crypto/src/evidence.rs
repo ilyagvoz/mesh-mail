@@ -31,7 +31,7 @@ use crate::error::CryptoError;
 use crate::grant;
 use crate::kem::KemPublicKey;
 use crate::receipt;
-use crate::sig::{self, Verified};
+use crate::sig::{self, PublicKey, Verified};
 use crate::suite::Suite;
 use crate::trust::{self, DeviceIdentity, Directory, SenderFault, SenderInfo, UserIdentity};
 use crate::wrap::{self, Wrap, eq32};
@@ -364,7 +364,12 @@ struct Checker<'a> {
     dir: &'a dyn Directory,
     limits: &'a Limits,
     users: Vec<UserIdentity>,
-    devices: HashMap<Kid, (DeviceIdentity, usize)>,
+    /// Every DeviceCert in the file that verifies, by device key, with the
+    /// index of the UserCert whose UIK signed it. A device may hold several
+    /// (an old one, one under the previous UIK, one with another KEM key):
+    /// each is kept, so that a certificate added to the file can only add
+    /// ways for a device to be valid, never take one away.
+    devices: HashMap<Kid, Vec<(DeviceIdentity, usize)>>,
     /// KeyBundles that verify under a UIK of some UserCert in the file,
     /// with that UIK. Whether the UIK counts for a mailbox is decided per
     /// AcceptReceipt, by [`Checker::uik_counts`].
@@ -451,19 +456,83 @@ impl Checker<'_> {
             self.problem(Some(obj.oid()), "DeviceCert is malformed");
             return;
         };
-        let Some(ui) = user_hint.or_else(|| self.user_for_uik(&h.signer)) else {
+        // The hinted UserCert first, then each one with the signing UIK:
+        // the first under which the certificate verifies for its mailbox.
+        let candidates: Vec<usize> = user_hint
+            .into_iter()
+            .chain((0..self.users.len()).filter(|&i| self.users[i].uik_kid() == h.signer))
+            .collect();
+        if candidates.is_empty() {
             self.problem(
                 Some(obj.oid()),
                 "DeviceCert signed by a UIK with no UserCert in the file",
             );
             return;
-        };
-        match trust::verify_device_cert(obj, &self.users[ui], &self.mesh, self.limits) {
-            Ok(d) => {
-                self.devices.insert(d.kid(), (d, ui));
-            }
-            Err(e) => self.problem(Some(obj.oid()), format!("DeviceCert does not verify: {e}")),
         }
+        let mut last_err = None;
+        for ui in candidates {
+            match trust::verify_device_cert(obj, &self.users[ui], &self.mesh, self.limits) {
+                Ok(d) => {
+                    let certs = self.devices.entry(d.kid()).or_default();
+                    if !certs.iter().any(|(x, _)| x.cert.oid() == d.cert.oid()) {
+                        certs.push((d, ui));
+                    }
+                    return;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            self.problem(Some(obj.oid()), format!("DeviceCert does not verify: {e}"));
+        }
+    }
+
+    /// The device's certificates for `mailbox` that make it valid at
+    /// `hlc` (§11.5, §12.7): each is valid then, under a UIK that counts
+    /// for the mailbox then (a UserCert from the accepting node `home`
+    /// names it and the directory holds it current), with neither the
+    /// device key nor the UIK revoked before then.
+    fn valid_certs(
+        &self,
+        kid: &Kid,
+        mailbox: &MailboxId,
+        home: &NodeId,
+        hlc: u64,
+    ) -> Vec<&DeviceIdentity> {
+        self.devices.get(kid).map_or_else(Vec::new, |certs| {
+            certs
+                .iter()
+                .filter(|(d, ui)| {
+                    let user = &self.users[*ui];
+                    d.mailbox() == *mailbox
+                        && self.uik_counts(mailbox, home, &user.uik_kid(), hlc)
+                        && trust::device_valid_at(d, user, hlc, self.dir).is_ok()
+                })
+                .map(|(d, _)| d)
+                .collect()
+        })
+    }
+
+    /// Whether any of the device's certificates is valid for `mailbox` at
+    /// `hlc`, as [`Checker::valid_certs`] judges them.
+    fn device_valid(&self, kid: &Kid, mailbox: &MailboxId, home: &NodeId, hlc: u64) -> bool {
+        !self.valid_certs(kid, mailbox, home, hlc).is_empty()
+    }
+
+    /// The device's signing key. Every certificate filed under a device
+    /// key carries that same key.
+    fn device_key(&self, kid: &Kid) -> Option<&PublicKey> {
+        self.devices
+            .get(kid)
+            .and_then(|certs| certs.first())
+            .map(|(d, _)| &d.key)
+    }
+
+    /// Whether the device holds a certificate for `mailbox`.
+    fn device_of(&self, kid: &Kid, mailbox: &MailboxId) -> bool {
+        self.devices
+            .get(kid)
+            .is_some_and(|certs| certs.iter().any(|(d, _)| d.mailbox() == *mailbox))
     }
 
     fn add_bundle(&mut self, obj: &SignedObject) {
@@ -509,7 +578,7 @@ impl Checker<'_> {
 
     fn device_signed<B: Body>(&mut self, obj: &SignedObject) -> Option<Verified<B>> {
         let h = obj.header(self.limits).ok()?;
-        let Some((dev, _)) = self.devices.get(&h.signer) else {
+        let Some(key) = self.device_key(&h.signer) else {
             self.problem(
                 Some(obj.oid()),
                 format!(
@@ -519,7 +588,7 @@ impl Checker<'_> {
             );
             return None;
         };
-        match sig::verify::<B>(obj, &dev.key, &self.mesh, self.limits) {
+        match sig::verify::<B>(obj, key, &self.mesh, self.limits) {
             Ok(v) => Some(v),
             Err(e) => {
                 self.problem(
@@ -529,10 +598,6 @@ impl Checker<'_> {
                 None
             }
         }
-    }
-
-    fn device_mailbox(&self, kid: &Kid) -> Option<MailboxId> {
-        self.devices.get(kid).map(|(d, _)| d.mailbox())
     }
 
     fn statements(&mut self, objs: &[SignedObject], msg_id: &MessageId) -> Statements {
@@ -681,15 +746,19 @@ fn reseal(
 }
 
 /// The grant check for one step over every ReleaseReceipt the home node
-/// signed for it. It fails only on evidence: a ReleaseReceipt whose
-/// `grant_hash` is not the recomputed grant. With no ReleaseReceipt, or
-/// no grant to recompute, it is not checked. Two ReleaseReceipts for one
-/// step that disagree fail it, whatever their order in the file.
+/// signed for it, against the KEM keys of the device's certificates that
+/// were valid at the delivery (`certs`). It passes when one of those keys
+/// recomputes the `grant_hash` of every such ReleaseReceipt, and fails
+/// only on evidence: a ReleaseReceipt that no valid KEM key recomputes, or
+/// two for one step that disagree, whatever their order in the file. With
+/// no ReleaseReceipt, no valid certificate, or no grant to recompute, it
+/// is not checked.
 fn grant_check(
     k: Option<&[u8; 32]>,
     which: Which,
     delivery: &DeliveryReceipt,
-    device: &DeviceIdentity,
+    device: &Kid,
+    certs: &[&DeviceIdentity],
     releases: &[&Verified<ReleaseReceipt>],
     mesh: &MeshId,
 ) -> Check {
@@ -699,23 +768,36 @@ fn grant_check(
     if releases.is_empty() {
         return Check::NotChecked("no matching ReleaseReceipt in the file");
     }
-    let Ok(g) = grant::seal_grant(
-        k,
-        &delivery.nonce,
-        which,
-        &device.kid(),
-        &device.kem,
-        mesh,
-        &delivery.msg_id,
-    ) else {
-        return Check::NotChecked("the grant could not be recomputed from the device's KEM key");
-    };
-    let gh = grant::grant_hash(&g);
-    if releases.iter().all(|r| eq32(&gh, &r.body().grant_hash)) {
+    if certs.is_empty() {
+        return Check::NotChecked("no certificate of the device was valid at the delivery");
+    }
+    let grants: Vec<[u8; 32]> = certs
+        .iter()
+        .filter_map(|d| {
+            grant::seal_grant(
+                k,
+                &delivery.nonce,
+                which,
+                device,
+                &d.kem,
+                mesh,
+                &delivery.msg_id,
+            )
+            .ok()
+        })
+        .map(|g| grant::grant_hash(&g))
+        .collect();
+    if grants.is_empty() {
+        return Check::NotChecked("the grant could not be recomputed from the device's KEM keys");
+    }
+    if grants
+        .iter()
+        .any(|gh| releases.iter().all(|r| eq32(gh, &r.body().grant_hash)))
+    {
         Check::Passed
     } else {
         Check::Failed(
-            "the home node signed a ReleaseReceipt whose grant_hash is not the recomputed grant",
+            "the home node signed a ReleaseReceipt whose grant_hash no valid KEM key of the device recomputes",
         )
     }
 }
@@ -991,10 +1073,10 @@ pub fn verify(
         for d in st.deliveries.iter().filter(|d| d.body().accept == a.oid()) {
             let db = d.body();
             let kid = d.header().signer;
-            let Some((dev, ui)) = c.devices.get(&kid).cloned() else {
+            if !c.devices.contains_key(&kid) {
                 continue;
-            };
-            if dev.mailbox() != mailbox
+            }
+            if !c.device_of(&kid, &mailbox)
                 || db.mailbox != mailbox
                 || !eq32(&db.wrap_hash, &ab.wrap_hash)
             {
@@ -1022,11 +1104,19 @@ pub fn verify(
             let earliest =
                 |rs: &[&Verified<ReleaseReceipt>]| rs.iter().map(|r| r.header().hlc).min();
             let release2 = release_for(Which::K2, d.oid());
+            let delivered_at = earliest(&release2);
+            let attested = delivered_at.unwrap_or(d.header().hlc);
+            // The device's certificates valid at the delivery: any one of
+            // them makes the device valid, and the grants are checked
+            // against their KEM keys.
+            let certs = c.valid_certs(&kid, &mailbox, &home, attested);
+            let signer_valid = !certs.is_empty();
             let grant = grant_check(
                 passing.as_ref().map(|(_, w)| &*w.k2),
                 Which::K2,
                 db,
-                &dev,
+                &kid,
+                &certs,
                 &release2,
                 mesh,
             );
@@ -1048,7 +1138,7 @@ pub fn verify(
                 let k3 = passing.as_ref().and_then(|(_, w)| w.k3.as_deref());
                 let check = match (k3, open) {
                     (Some(_), None) => Check::NotChecked("no certified open in the file"),
-                    _ => grant_check(k3, Which::K3, db, &dev, &release3, mesh),
+                    _ => grant_check(k3, Which::K3, db, &kid, &certs, &release3, mesh),
                 };
                 // The open time counts only once its grant checked.
                 let at = if check.passed() {
@@ -1066,9 +1156,6 @@ pub fn verify(
                     "the home node signed different ReleaseReceipts for one step",
                 );
             }
-            let delivered_at = earliest(&release2);
-            let attested = delivered_at.unwrap_or(d.header().hlc);
-            let signer_valid = trust::device_valid_at(&dev, &c.users[ui], attested, dir).is_ok();
             if !signer_valid {
                 c.problem(
                     Some(d.oid()),
@@ -1095,7 +1182,10 @@ pub fn verify(
                 let Ok(obj) = receipt::open_capsule_with_key(&key, &cap.capsule, limits) else {
                     continue;
                 };
-                let Ok(r) = sig::verify::<ReadReceipt>(&obj, &dev.key, mesh, limits) else {
+                let Some(key) = c.device_key(&kid) else {
+                    continue;
+                };
+                let Ok(r) = sig::verify::<ReadReceipt>(&obj, key, mesh, limits) else {
                     continue;
                 };
                 let rb = r.body();
@@ -1163,7 +1253,7 @@ pub fn verify(
             .filter(|r| r.body().status == ReadStatus::Rejected)
         {
             let kid = r.header().signer;
-            if c.device_mailbox(&kid) != Some(mailbox) {
+            if !c.device_of(&kid, &mailbox) {
                 continue;
             }
             let rb = r.body();
@@ -1181,15 +1271,8 @@ pub fn verify(
                 .map(|s| s.header().hlc);
             // The signer is judged at the home node's Stamp, or else at its
             // own time.
-            let signer_valid = c.devices.get(&kid).is_some_and(|(dev, ui)| {
-                trust::device_valid_at(
-                    dev,
-                    &c.users[*ui],
-                    stamped_at.unwrap_or(r.header().hlc),
-                    dir,
-                )
-                .is_ok()
-            });
+            let signer_valid =
+                c.device_valid(&kid, &mailbox, &home, stamped_at.unwrap_or(r.header().hlc));
             let verdict = if !rb.is_well_formed() {
                 Verdict::Malformed("breaks the status-3 pairing rules")
             } else if !signer_valid {

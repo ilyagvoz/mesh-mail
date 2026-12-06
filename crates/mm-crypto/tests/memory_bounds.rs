@@ -114,4 +114,53 @@ fn short_hostile_mail_cannot_make_the_recipient_allocate_much() {
     let (res, bytes) = requested(|| attach::decrypt(&enc.reference, &enc.chunks, &limits));
     assert!(res.is_err());
     assert!(bytes < MIB, "a refused attachment requested {bytes} bytes");
+    drop(enc);
+
+    // 5. One text string of combining marks (second look at the pull
+    //    request): a starter, then U+0301 to the message limit, as NFC
+    //    ("b") and not ("a"), and as runs of 1000 after their own
+    //    starters. The NFC check buffered each run: about 500 MB from a
+    //    2.4 KB mail. Text must now be stream-safe, so these are refused
+    //    before that check.
+    let acute = [0xcc, 0x81];
+    let text = |starter: u8, run: usize| {
+        let per = 1 + 2 * run;
+        let count = (n - 5) / per;
+        let mut b = Vec::with_capacity(n);
+        b.push(0x7a);
+        b.extend_from_slice(&((count * per) as u32).to_be_bytes());
+        for _ in 0..count {
+            b.push(starter);
+            for _ in 0..run {
+                b.extend_from_slice(&acute);
+            }
+        }
+        b
+    };
+    let one_run = (n - 6) / 2;
+    for (what, plain) in [
+        ("one NFC run", text(b'b', one_run)),
+        ("one non-NFC run", text(b'a', one_run)),
+        ("runs of 1000", text(b'b', 1000)),
+    ] {
+        let (padded, sm) = through_the_body(&plain, &limits);
+        drop(plain);
+        assert!(padded <= 4 * limits.min_padded_body, "{what}: a short mail");
+        let (res, bytes) = requested(|| SignedObject::decode_message(&sm, &limits));
+        assert!(bytes < MIB, "{what}: the decoder requested {bytes} bytes");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("non-starters"), "{what}: refused as {err}");
+        drop(sm);
+    }
+    // Stream-safe runs of 30 are accepted text, and the NFC check stays
+    // small: the decoder requests about one copy of the text.
+    let plain = text(b'b', mm_core::cbor::MAX_NONSTARTERS);
+    let (_, sm) = through_the_body(&plain, &limits);
+    drop(plain);
+    let (res, bytes) = requested(|| SignedObject::decode_message(&sm, &limits));
+    assert!(res.is_err(), "text is no SignedObject");
+    assert!(
+        bytes <= 2 * n,
+        "stream-safe text made the decoder request {bytes} bytes"
+    );
 }

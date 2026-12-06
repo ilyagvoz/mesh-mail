@@ -10,14 +10,14 @@ mod common;
 use common::*;
 use mm_core::types::mail::MIME_TEXT_PLAIN;
 use mm_core::types::{
-    AcceptReceipt, KeyBundle, Message, Part, ReceiptRequest, RecipientEntry, RejectCode, UserCert,
-    UserCertKind, UserRef, Which,
+    AcceptReceipt, DeviceCert, KeyBundle, Message, Part, ReceiptRequest, RecipientEntry,
+    RejectCode, UserCert, UserCertKind, UserRef, Which,
 };
 use mm_crypto::evidence::{self, Blame, Check, Report, Verdict};
 use mm_crypto::keys::MailboxKey;
 use mm_crypto::seal::SealOptions;
 use mm_crypto::sig::{Signer, SigningKey};
-use mm_crypto::{SecureRng, receipt};
+use mm_crypto::{KemPublicKey, KemSecretKey, SecureRng, receipt};
 
 const A: usize = 0;
 const B: usize = 1;
@@ -591,4 +591,255 @@ fn accept_by_a_node_other_than_the_destination_is_not_counted() {
             .iter()
             .any(|p| p.what.contains("not signed by its Envelope's destination"))
     );
+}
+
+// Second look at the pull request: the file may hold several DeviceCerts
+// for one device key. The checker keeps them all; a device is valid when
+// any one is valid under an identity key that counts, and a grant is
+// checked against the KEM keys of the certificates valid at the delivery.
+// Each case is checked with the extra certificate listed first and last.
+
+/// B's device 0 under another certificate for the same signing key.
+fn second_cert(
+    w: &World,
+    uik: &SigningKey,
+    kem_pk: [u8; 32],
+    not_before: u64,
+    not_after: u64,
+) -> mm_core::object::SignedObject {
+    let d = &w.users[B].devices[0];
+    w.sign_plain(
+        uik,
+        DeviceCert {
+            device_pk: d.keys.signing.public_key().to_bytes(),
+            kem_pk,
+            name: "device 0".to_owned(),
+            primary: true,
+            not_before,
+            not_after,
+            mailbox: w.users[B].mailbox,
+        },
+    )
+}
+
+/// The file with `extra` added before and after its own certificates.
+fn both_orders(
+    file: &mm_core::types::EvidenceBundle,
+    extra: &[mm_core::object::SignedObject],
+) -> [mm_core::types::EvidenceBundle; 2] {
+    let mut first = file.clone();
+    first.certificates.splice(0..0, extra.iter().cloned());
+    let mut last = file.clone();
+    last.certificates.extend(extra.iter().cloned());
+    [first, last]
+}
+
+/// A junk wrap for B (its `rs` zeroed in the file) and B's honest code 2
+/// before delivery.
+fn junk_wrap_rejected(w: &mut World, subject: &str) -> mm_core::types::EvidenceBundle {
+    let sm = w.compose(A, &[B], subject, req(false));
+    let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+    let filed = w.file(&sent, B);
+    let (rej, stamp) = w.reject(&filed, B, 0, None, 2);
+    let mut file = w.evidence(
+        A,
+        &sent,
+        &[B],
+        vec![filed.entry.accept.clone(), rej, stamp],
+        vec![],
+    );
+    file.wraps[0].rs = [0u8; 32];
+    file
+}
+
+fn assert_code_2_stands(w: &World, file: &mm_core::types::EvidenceBundle, case: &str) {
+    let report = check(w, file);
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    assert!(
+        matches!(r.reseal, Check::Failed(_)),
+        "{case}: {:?}",
+        r.reseal
+    );
+    assert_eq!(r.rejections.len(), 1, "{case}");
+    assert_eq!(
+        r.rejections[0].verdict,
+        Verdict::Stands(Blame::Sender),
+        "{case}"
+    );
+}
+
+/// Probe 10. B's device was certified before, with the same keys, under a
+/// certificate that expired before this mail. The sender seals a junk
+/// wrap and adds the expired certificate: B's honest code 2 still stands
+/// against the sender.
+#[test]
+fn p10_an_expired_duplicate_devicecert_does_not_void_a_rejection() {
+    let mut w = world();
+    let kem = w.users[B].devices[0].keys.kem_public().0;
+    let old = second_cert(
+        &w,
+        &w.users[B].uik,
+        kem,
+        T0_MS - 400 * DAY_MS,
+        T0_MS - 35 * DAY_MS,
+    );
+    let file = junk_wrap_rejected(&mut w, "expired duplicate");
+    assert_code_2_stands(&w, &file, "current certificate only");
+    for (i, f) in both_orders(&file, &[old]).iter().enumerate() {
+        assert_code_2_stands(&w, f, &format!("expired certificate in order {i}"));
+    }
+}
+
+/// Probe 10b. B rotated its identity key: its device was first certified
+/// by the old key (current only long before this mail) and is now
+/// certified, with the same device keys, by the current one. The sender
+/// adds B's old UserCert and the old DeviceCert: B's honest code 2 still
+/// stands against the sender.
+#[test]
+fn p10b_a_devicecert_under_a_past_identity_key_does_not_void_a_rejection() {
+    let mut w = world();
+    let uik0 = SigningKey::generate(&mut w.rng);
+    let mb = w.users[B].mailbox;
+    let old_user = w.sign_plain(
+        &w.nodes[w.users[B].home].signing,
+        UserCert {
+            local: w.users[B].local.clone(),
+            mailbox: mb,
+            uik_pk: uik0.public_key().to_bytes(),
+            prev: None,
+            kind: UserCertKind::NewAccount,
+            rot_sig: None,
+            moved: None,
+        },
+    );
+    w.dir.set_uik(mb, uik0.kid(), 0, 1);
+    let kem = w.users[B].devices[0].keys.kem_public().0;
+    let old_dev = second_cert(&w, &uik0, kem, T0_MS - 400 * DAY_MS, T0_MS + 365 * DAY_MS);
+    let file = junk_wrap_rejected(&mut w, "old identity key");
+    for (i, f) in both_orders(&file, &[old_user, old_dev]).iter().enumerate() {
+        assert_code_2_stands(&w, f, &format!("old identity key in order {i}"));
+    }
+}
+
+/// The message to B, delivered to device 0, its K2 released by the home
+/// node to `kem` (the device's own KEM key unless a faulty node picks
+/// another), and the device's rejection with `code` after delivery.
+fn released_then_rejected(
+    w: &mut World,
+    kem: Option<&KemPublicKey>,
+    code: u64,
+) -> mm_core::types::EvidenceBundle {
+    let sm = w.compose(A, &[B], "released", req(false));
+    let sent = w.submit(A, &sm, &[B], SealOptions::default(), honest);
+    let filed = w.file(&sent, B);
+    let delivered = w.deliver(&filed, B, 0).unwrap();
+    let g = match kem {
+        None => w.release(
+            B,
+            0,
+            &delivered,
+            Which::K2,
+            &filed.k2,
+            delivered.delivery.oid(),
+        ),
+        Some(kem) => {
+            let dev = &w.users[B].devices[0];
+            let sealed = mm_crypto::node::release_grant(
+                &filed.k2,
+                Which::K2,
+                delivered.delivery.body(),
+                &dev.keys.kid(),
+                kem,
+                &w.mesh,
+            )
+            .unwrap()
+            .grant;
+            let home = w.users[B].home;
+            w.grant_from(
+                B,
+                0,
+                &delivered,
+                Which::K2,
+                sealed,
+                delivered.delivery.oid(),
+                &w.nodes[home].signing,
+            )
+        }
+    };
+    let (rej, stamp) = w.reject(&filed, B, 0, Some(delivered.delivery.oid()), code);
+    let st = vec![
+        filed.entry.accept.clone(),
+        delivered.delivery.object().clone(),
+        g.release.clone(),
+        rej,
+        stamp,
+    ];
+    w.evidence(A, &sent, &[B], st, vec![])
+}
+
+/// Probe 11. B's device holds a second, valid certificate for the same
+/// signing key with another KEM key (as a suite change would make). The
+/// home node released the right K2 to the key it holds; the device falsely
+/// sends code 5. With the other certificate in the file, in either order,
+/// the grant still checks and the honest node is not blamed.
+#[test]
+fn p11_a_second_valid_devicecert_with_another_kem_key_does_not_blame_the_node() {
+    let mut w = world();
+    let other = KemSecretKey::generate(&mut w.rng);
+    let dup = second_cert(
+        &w,
+        &w.users[B].uik,
+        *other.public_key().as_bytes(),
+        T0_MS - DAY_MS,
+        T0_MS + 365 * DAY_MS,
+    );
+    let file = released_then_rejected(&mut w, None, 5);
+    let mb = w.users[B].mailbox;
+    let [first, last] = both_orders(&file, &[dup]);
+    for (case, f) in [
+        ("one certificate", file),
+        ("other KEM key first", first),
+        ("other KEM key last", last),
+    ] {
+        let report = check(&w, &f);
+        let r = report.recipient(&mb).unwrap();
+        assert_eq!(r.devices[0].grant, Check::Passed, "{case}");
+        assert!(r.devices[0].could_open, "{case}");
+        assert_eq!(r.rejections[0].verdict, Verdict::Refuted, "{case}");
+    }
+}
+
+/// The other side of probe 11: a home node that released K2 to the KEM
+/// key of a certificate that had expired before the delivery (one the
+/// device no longer holds) is blamed for the device's honest code 4, even
+/// with that certificate in the file. Only certificates valid at the
+/// delivery lend their KEM keys to the grant check.
+#[test]
+fn a_grant_to_an_expired_certificates_kem_key_stands_against_the_node() {
+    let mut w = world();
+    let old_kem = KemSecretKey::generate(&mut w.rng);
+    let old = second_cert(
+        &w,
+        &w.users[B].uik,
+        *old_kem.public_key().as_bytes(),
+        T0_MS - 400 * DAY_MS,
+        T0_MS - 35 * DAY_MS,
+    );
+    let file = released_then_rejected(&mut w, Some(&old_kem.public_key()), 4);
+    let mb = w.users[B].mailbox;
+    for (i, f) in both_orders(&file, &[old]).iter().enumerate() {
+        let report = check(&w, f);
+        let r = report.recipient(&mb).unwrap();
+        assert!(
+            matches!(r.devices[0].grant, Check::Failed(_)),
+            "order {i}: {:?}",
+            r.devices[0].grant
+        );
+        assert!(!r.devices[0].could_open, "order {i}");
+        assert_eq!(
+            r.rejections[0].verdict,
+            Verdict::Stands(Blame::HomeNode),
+            "order {i}"
+        );
+    }
 }
