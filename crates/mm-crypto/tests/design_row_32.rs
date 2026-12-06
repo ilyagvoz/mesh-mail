@@ -17,21 +17,27 @@
 //! (`reviews/crypto-row31-pr22-probes/arch_probe_pr22.rs`); the second is
 //! the Architect's row 32 probe (`arch_probe_row32.rs`): five ways a
 //! dishonest node is still blamed.
+//!
+//! The tests after "Edges" pin limits of the span that the Tester's look at
+//! pull request #23 found no test held: the tolerance and the inclusive
+//! edge on the `not_before` side, revocations judged at the span's start,
+//! which-2 receipts that must not count as held, and the time-independent
+//! checks under a directory that cannot tell whether an identity key counts.
 
 mod common;
 
 use common::*;
-use mm_core::ids::Oid;
+use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
 use mm_core::object::SignedObject;
 use mm_core::types::{
     DeviceCert, EvidenceBundle, Grant, ReceiptRequest, RecipientEntry, UserCert, UserCertKind,
     Which,
 };
 use mm_crypto::evidence::{self, Blame, Check, DeviceReport, GrantCert, Report, Verdict};
-use mm_crypto::receipt;
 use mm_crypto::seal::SealOptions;
 use mm_crypto::sig::{PublicKey, Signer as _, SigningKey};
-use mm_crypto::{KemSecretKey, SecureRng as _, SeededRng, node};
+use mm_crypto::{Directory, KemSecretKey, SecureRng as _, SeededRng, StaticDirectory, node};
+use mm_crypto::{receipt, trust};
 
 const A: usize = 0;
 const B: usize = 1;
@@ -211,20 +217,56 @@ impl Story {
         self.w.evidence(A, &self.sent, &[B], st, vec![])
     }
 
-    fn report(&self, file: &EvidenceBundle) -> Report {
-        evidence::verify(file, &self.w.mesh, &self.w.dir, &self.w.limits).unwrap()
+    fn report_in(&self, file: &EvidenceBundle, dir: &dyn Directory) -> Report {
+        evidence::verify(file, &self.w.mesh, dir, &self.w.limits).unwrap()
     }
 
     fn device(&self, file: &EvidenceBundle) -> DeviceReport {
+        self.device_in(file, &self.w.dir)
+    }
+
+    fn device_in(&self, file: &EvidenceBundle, dir: &dyn Directory) -> DeviceReport {
         let mb = self.w.users[B].mailbox;
-        self.report(file).recipient(&mb).unwrap().devices[0].clone()
+        self.report_in(file, dir).recipient(&mb).unwrap().devices[0].clone()
     }
 
     fn verdict(&self, file: &EvidenceBundle) -> Verdict {
+        self.verdict_in(file, &self.w.dir)
+    }
+
+    fn verdict_in(&self, file: &EvidenceBundle, dir: &dyn Directory) -> Verdict {
         let mb = self.w.users[B].mailbox;
-        self.report(file).recipient(&mb).unwrap().rejections[0]
+        self.report_in(file, dir).recipient(&mb).unwrap().rejections[0]
             .verdict
             .clone()
+    }
+
+    /// The AcceptReceipt's hlc: where the span starts.
+    fn accept_hlc(&self) -> u64 {
+        self.filed.entry.accept.header(&self.w.limits).unwrap().hlc
+    }
+
+    /// A second identity key for B's mailbox, current for HLCs in
+    /// `[from, until)`, and the UserCert B's home node signed for it.
+    fn second_uik(&mut self, from: u64, until: u64) -> (SigningKey, SignedObject) {
+        let home = self.w.users[B].home;
+        let node_id = self.w.nodes[home].id();
+        let mb = self.w.users[B].mailbox;
+        let u = SigningKey::generate(&mut self.w.rng);
+        self.w.dir.set_uik(node_id, mb, u.kid(), from, until);
+        let user = self.w.sign_plain(
+            &self.w.nodes[home].signing,
+            UserCert {
+                local: self.w.users[B].local.clone(),
+                mailbox: mb,
+                uik_pk: u.public_key().to_bytes(),
+                prev: None,
+                kind: UserCertKind::NewAccount,
+                rot_sig: None,
+                moved: None,
+            },
+        );
+        (u, user)
     }
 
     /// B's own UIK, as a public key.
@@ -683,6 +725,9 @@ fn the_earliest_which_3_receipt_closes_the_span() {
 /// same home node, and one for B's mailbox under a UserCert another node
 /// signed, are not B's device's for this delivery whenever it was made.
 /// Each is sealed to correctly, and each is valid at the DeliveryReceipt.
+/// The static directory already rules both out by their identity keys,
+/// which it keys by home node and mailbox; under a directory that cannot
+/// tell ([`MayCount`]) only the span's own mailbox and home tests do.
 #[test]
 fn the_tests_that_do_not_depend_on_time_still_fail() {
     for case in ["other mailbox", "other node"] {
@@ -737,15 +782,25 @@ fn the_tests_that_do_not_depend_on_time_still_fail() {
             f.certificates.push(user.clone());
             f
         };
-        let dr = s.device(&file(&st));
-        assert_eq!(dr.certified_grant, Some(Check::Failed(NOT_VALID)), "{case}");
         let mut with_rej = st.to_vec();
         with_rej.extend(s.code4(t + 3 * MIN_MS, vec![g3.release.clone()]));
-        assert_eq!(
-            s.verdict(&file(&with_rej)),
-            Verdict::Stands(Blame::HomeNode),
-            "{case}"
-        );
+        let may_count = MayCount(&s.w.dir);
+        for (name, dir) in [
+            ("static", &s.w.dir as &dyn Directory),
+            ("may count", &may_count),
+        ] {
+            let dr = s.device_in(&file(&st), dir);
+            assert_eq!(
+                dr.certified_grant,
+                Some(Check::Failed(NOT_VALID)),
+                "{case}, {name}"
+            );
+            assert_eq!(
+                s.verdict_in(&file(&with_rej), dir),
+                Verdict::Stands(Blame::HomeNode),
+                "{case}, {name}"
+            );
+        }
     }
 }
 
@@ -975,4 +1030,282 @@ fn an_identity_key_that_starts_counting_after_the_span_is_ruled_out() {
         with_rej.extend(s.code4(T0_MS + HOUR_MS + 2 * MIN_MS, vec![g3.release.clone()]));
         assert_eq!(s.verdict(&file(&with_rej)), Verdict::Stands(blame));
     }
+}
+
+// ---- Edges ----
+
+/// A directory that cannot tell whether an identity key counts over a
+/// span: it keeps [`Directory::uik_current_within`]'s default ("may
+/// count") and asks the static directory everything else. The span must
+/// then rule a certificate out by what the file itself shows.
+struct MayCount<'a>(&'a StaticDirectory);
+
+impl Directory for MayCount<'_> {
+    fn allied_node_key(&self, node: &NodeId, hlc: u64) -> Option<PublicKey> {
+        self.0.allied_node_key(node, hlc)
+    }
+
+    fn uik_current(&self, home: &NodeId, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool {
+        self.0.uik_current(home, mailbox, uik, hlc)
+    }
+
+    fn node_name_valid(&self, node: &NodeId, name: &str, at_ms: u64) -> bool {
+        self.0.node_name_valid(node, name, at_ms)
+    }
+
+    fn revoked_before(&self, kid: &Kid, hlc: u64) -> bool {
+        self.0.revoked_before(kid, hlc)
+    }
+
+    fn cert_tolerance_ms(&self) -> Option<u64> {
+        self.0.cert_tolerance_ms()
+    }
+}
+
+/// The certificate's window is widened by the tolerance (1 h) on both
+/// sides, and both edges are inclusive. A `not_after` whose tolerance
+/// ends exactly at the acceptance's ms, or a `not_before` whose tolerance
+/// starts exactly at the which-3 receipt's ms, may have been valid at an
+/// honest first release: the grant is not checked, and a code 4 embedding
+/// the which-3 receipt is a dispute. One ms further out the span rules the
+/// certificate out and the node is blamed. Without the tolerance, or with
+/// a strict edge, an honest node that sealed to a certificate valid only
+/// within the tolerance would be blamed.
+#[test]
+fn the_window_keeps_its_tolerance_and_inclusive_edges_on_both_sides() {
+    let tol = HOUR_MS;
+    for case in [
+        "not_after at",
+        "not_after before",
+        "not_before at",
+        "not_before after",
+    ] {
+        let s = story(3212, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+        let lo = trust::hlc_ms(s.accept_hlc());
+        let k3_at = T0_MS + 3 * HOUR_MS;
+        // `release` sets the clock to `k3_at`; its receipt is dated 1 s later.
+        let hi = k3_at + 1000;
+        let (nb, na) = match case {
+            "not_after at" => (T0_MS - DAY_MS, lo - tol),
+            "not_after before" => (T0_MS - DAY_MS, lo - tol - 1),
+            "not_before at" => (hi + tol, hi + DAY_MS),
+            _ => (hi + tol + 1, hi + DAY_MS),
+        };
+        let kem = KemSecretKey::generate(&mut SeededRng::from_u64(3212));
+        let cert = s.cert(&s.w.users[B].uik, &kem, nb, na);
+        let open = s.open(T0_MS + 2 * HOUR_MS);
+        let g3 = s.release(k3_at, Which::K3, &s.k3(), open.oid(), &cert, &s.uik1());
+        assert_eq!(
+            trust::hlc_ms(g3.release.header(&s.w.limits).unwrap().hlc),
+            hi,
+            "{case}: the which-3 receipt's ms"
+        );
+        let st = [open.clone(), g3.release.clone()];
+        let mut with_rej = st.to_vec();
+        with_rej.extend(s.code4(k3_at + MIN_MS, vec![g3.release.clone()]));
+        let (want, blame) = if case.ends_with(" at") {
+            (Check::NotChecked(UNDATED), Blame::Dispute)
+        } else {
+            (Check::Failed(NOT_VALID), Blame::HomeNode)
+        };
+        assert_eq!(s.device(&s.file(&st)).certified_grant, Some(want), "{case}");
+        assert_eq!(
+            s.verdict(&s.file(&with_rej)),
+            Verdict::Stands(blame),
+            "{case}"
+        );
+    }
+}
+
+/// A revocation of the carried certificate's identity key is judged at the
+/// span's start: revoked one tick before the AcceptReceipt's hlc, the
+/// certificate is ruled out over the whole span and the node is blamed;
+/// revoked exactly at that hlc, or inside the span (after the acceptance,
+/// before the DeliveryReceipt), an honest first release may have come
+/// first, so the grant is not checked. Judged at the span's end instead,
+/// the last two would blame an honest node.
+#[test]
+fn an_identity_key_revocation_is_judged_at_the_spans_start() {
+    for (case, want) in [
+        ("one tick before", Check::Failed(NOT_VALID)),
+        ("at the acceptance", Check::NotChecked(UNDATED)),
+        ("inside the span", Check::NotChecked(UNDATED)),
+    ] {
+        let mut s = story(3213, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+        let (u0, user0) = s.second_uik(0, u64::MAX);
+        let at = match case {
+            "one tick before" => s.accept_hlc() - 1,
+            "at the acceptance" => s.accept_hlc(),
+            _ => s.accept_hlc() + hlc(30_000),
+        };
+        s.w.dir.revoke(u0.kid(), at);
+        let kem = KemSecretKey::generate(&mut s.w.rng);
+        let cert = s.cert(&u0, &kem, T0_MS - DAY_MS, T0_MS + DAY_MS);
+        let open = s.open(T0_MS + HOUR_MS);
+        let g3 = s.release(
+            T0_MS + HOUR_MS + MIN_MS,
+            Which::K3,
+            &s.k3(),
+            open.oid(),
+            &cert,
+            &u0.public_key(),
+        );
+        let mut f = s.file(&[open.clone(), g3.release.clone()]);
+        f.certificates.push(user0.clone());
+        assert_eq!(s.device(&f).certified_grant, Some(want), "{case}");
+    }
+}
+
+/// The same for B's device key: revoked one tick before the acceptance,
+/// ruled out; at the acceptance or inside the span, not checked.
+#[test]
+fn a_device_key_revocation_is_judged_at_the_spans_start() {
+    for (case, want) in [
+        ("one tick before", Check::Failed(NOT_VALID)),
+        ("at the acceptance", Check::NotChecked(UNDATED)),
+        ("inside the span", Check::NotChecked(UNDATED)),
+    ] {
+        let mut s = story(3214, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+        let at = match case {
+            "one tick before" => s.accept_hlc() - 1,
+            "at the acceptance" => s.accept_hlc(),
+            _ => s.accept_hlc() + hlc(30_000),
+        };
+        let kid = s.w.users[B].devices[0].keys.kid();
+        s.w.dir.revoke(kid, at);
+        let kem = KemSecretKey::generate(&mut s.w.rng);
+        let cert = s.cert(&s.w.users[B].uik, &kem, T0_MS - DAY_MS, T0_MS + DAY_MS);
+        let open = s.open(T0_MS + HOUR_MS);
+        let g3 = s.release(
+            T0_MS + HOUR_MS + MIN_MS,
+            Which::K3,
+            &s.k3(),
+            open.oid(),
+            &cert,
+            &s.uik1(),
+        );
+        let f = s.file(&[open.clone(), g3.release.clone()]);
+        assert_eq!(s.device(&f).certified_grant, Some(want), "{case}");
+    }
+}
+
+/// Only a which-2 receipt for this delivery by its home node counts as
+/// held, in the allied window or out of it. One signed by another node, in
+/// or out of its window, or one by the home node, outside its window, for
+/// another predecessor, does not date the first release: the honest
+/// renewal of the first test stays not checked.
+#[test]
+fn which_2_receipts_for_another_delivery_or_node_are_not_held() {
+    for case in [
+        "other node, out of window",
+        "other node, in window",
+        "other predecessor, out of window",
+    ] {
+        let mut s = story(3215, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+        let kem2 = KemSecretKey::generate(&mut SeededRng::from_u64(3215));
+        let t = T0_MS + 3 * HOUR_MS;
+        let c2 = s.cert(&s.w.users[B].uik, &kem2, t - 1000, t + 365 * DAY_MS);
+        let home = s.w.users[B].home;
+        let other = (home + 1) % s.w.nodes.len();
+        let open = s.open(t + MIN_MS);
+        let g3 = s.release(
+            t + 2 * MIN_MS,
+            Which::K3,
+            &s.k3(),
+            open.oid(),
+            &c2,
+            &s.uik1(),
+        );
+        let (k2_at, pred, signer) = match case {
+            "other node, out of window" => (T0_MS + 6 * HOUR_MS, s.pred(), other),
+            "other node, in window" => (t, s.pred(), other),
+            _ => (T0_MS + 6 * HOUR_MS, open.oid(), home),
+        };
+        // A which-2 receipt made by hand, sealed to C2 as an honest one is.
+        s.w.now.set(k2_at);
+        let verified =
+            mm_crypto::sig::verify::<DeviceCert>(&c2, &s.uik1(), &s.w.mesh, &s.w.limits).unwrap();
+        let r = node::release_grant(
+            &s.filed.k2,
+            Which::K2,
+            s.delivered.delivery.body(),
+            &s.w.users[B].devices[0].keys.kid(),
+            &verified,
+            &s.w.mesh,
+        )
+        .unwrap();
+        let g2 = s.w.grant_from_cert(
+            B,
+            0,
+            &s.delivered,
+            Which::K2,
+            r.grant,
+            pred,
+            &s.w.nodes[signer].signing,
+            c2.clone(),
+        );
+        if case.ends_with("out of window") {
+            // The home node's allied window closes before the receipt.
+            let key = s.w.nodes[home].signing.public_key();
+            s.w.dir.ally(key, 0, hlc(T0_MS + 5 * HOUR_MS));
+        }
+        let st = [open.clone(), g3.release.clone(), g2.release.clone()];
+        assert_eq!(
+            s.device(&s.file(&st)).certified_grant,
+            Some(Check::NotChecked(UNDATED)),
+            "{case}"
+        );
+    }
+}
+
+/// Under a directory that cannot tell whether an identity key counts, the
+/// span keeps every certificate the static directory would keep, and its
+/// UIK test rules out nothing: a certificate under a UIK that stopped
+/// counting before the acceptance is not checked, where the static
+/// directory fails it. This is what makes the time-independent cases in
+/// `the_tests_that_do_not_depend_on_time_still_fail` reach the span's own
+/// mailbox and home tests.
+#[test]
+fn a_directory_that_cannot_tell_rules_out_no_identity_key() {
+    let mut s = story(3216, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+    // Replaced (never revoked) a day before the acceptance.
+    let (u0, user0) = s.second_uik(0, hlc(T0_MS - DAY_MS));
+    let kem = KemSecretKey::generate(&mut s.w.rng);
+    let cert = s.cert(&u0, &kem, T0_MS - DAY_MS, T0_MS + DAY_MS);
+    let open = s.open(T0_MS + HOUR_MS);
+    let g3 = s.release(
+        T0_MS + HOUR_MS + MIN_MS,
+        Which::K3,
+        &s.k3(),
+        open.oid(),
+        &cert,
+        &u0.public_key(),
+    );
+    let mut f = s.file(&[open.clone(), g3.release.clone()]);
+    f.certificates.push(user0.clone());
+    assert_eq!(s.device(&f).certified_grant, Some(Check::Failed(NOT_VALID)));
+    assert_eq!(
+        s.device_in(&f, &MayCount(&s.w.dir)).certified_grant,
+        Some(Check::NotChecked(UNDATED))
+    );
+
+    // The honest renewal of the first test is not checked either way.
+    let mut s = story(3216, T0_MS + 10 * MIN_MS, T0_MS + 11 * MIN_MS);
+    let kem2 = KemSecretKey::generate(&mut s.w.rng);
+    let t = T0_MS + 3 * HOUR_MS;
+    let c2 = s.cert(&s.w.users[B].uik, &kem2, t - 1000, t + 365 * DAY_MS);
+    let open = s.open(t + MIN_MS);
+    let g3 = s.release(
+        t + 2 * MIN_MS,
+        Which::K3,
+        &s.k3(),
+        open.oid(),
+        &c2,
+        &s.uik1(),
+    );
+    let f = s.file(&[open.clone(), g3.release.clone()]);
+    assert_eq!(
+        s.device_in(&f, &MayCount(&s.w.dir)).certified_grant,
+        Some(Check::NotChecked(UNDATED))
+    );
 }
