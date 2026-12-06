@@ -204,6 +204,10 @@ pub struct ReleaseReceipt {
     /// `SHA-256(enc ‖ ct)` of the grant.
     pub grant_hash: [u8; 32],
     pub which: Which,
+    /// The DeviceCert whose KEM key the grant is sealed to (key 23,
+    /// design v1.4 row 31): the one the node chose at the delivery's first
+    /// release, carried in both the which-2 and the which-3 receipt.
+    pub cert: SignedObject,
 }
 
 impl Body for ReleaseReceipt {
@@ -216,10 +220,18 @@ impl Body for ReleaseReceipt {
             .put(19, self.device.0)
             .put(20, self.wrap_hash)
             .put(21, self.grant_hash)
-            .put(22, self.which as u8);
+            .put(22, self.which as u8)
+            .put(23, self.cert.to_bytes());
     }
 
     fn read_fields(f: &Fields<'_>) -> Result<Self, FormatError> {
+        let cert = f.signed(23)?;
+        if cert.t() != ObjectType::DeviceCert {
+            return Err(FormatError::Invalid {
+                key: 23,
+                why: "key 23 holds a DeviceCert",
+            });
+        }
         Ok(Self {
             predecessor: Oid(f.fixed(16)?),
             msg_id: MessageId(f.fixed(17)?),
@@ -231,6 +243,7 @@ impl Body for ReleaseReceipt {
                 key: 22,
                 why: "which must be 2 or 3",
             })?,
+            cert,
         })
     }
 }

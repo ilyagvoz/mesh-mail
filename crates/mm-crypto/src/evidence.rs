@@ -16,8 +16,10 @@
 //!   recompute the wrap and the escrowed-key hashes to its `wrap_hash`);
 //! - for each device, the delivery, the *grant check* (the derived K2, and
 //!   K3 for a certified open, recompute every ReleaseReceipt's `grant_hash`,
-//!   those in the file and those a rejection embeds), whether the device
-//!   *could open* the message, and the read time;
+//!   those in the file and those a rejection embeds, with the KEM key of
+//!   the DeviceCert the receipt carries, design v1.4 row 31), the
+//!   certificate each checked grant used, whether the device *could open*
+//!   the message, and the read time;
 //! - every status-3 rejection, weighed by its code against its own
 //!   device's delivery;
 //! - conflicting statements of one node (two AcceptReceipts or two
@@ -152,6 +154,12 @@ pub struct DeviceReport {
     pub grant: Check,
     /// The K3 grant check, for a certified message.
     pub certified_grant: Option<Check>,
+    /// For each grant check that passed, the certificate whose KEM key
+    /// recomputed it: the one its ReleaseReceipts carry (key 23, design
+    /// v1.4 §11.4 "Evidence", row 31). Information, not a verdict; the
+    /// acceptance run reads it (`Verdict::grant_certs`). Empty when no
+    /// grant checked.
+    pub grant_certs: Vec<GrantCert>,
     /// When the device opened a certified message: the first which-3
     /// ReleaseReceipt's time, counted only when the K3 grant checked and
     /// the device was valid at that time.
@@ -160,6 +168,15 @@ pub struct DeviceReport {
     pub signer_valid: bool,
     pub could_open: bool,
     pub read: Option<ReadTime>,
+}
+
+/// A grant the verifier recomputed, and the certificate it used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GrantCert {
+    /// K2, or K3 for a certified open.
+    pub which: Which,
+    /// The `oid` of the DeviceCert the ReleaseReceipts carry (key 23).
+    pub cert: Oid,
 }
 
 /// One AcceptReceipt that counts, for one recipient mailbox.
@@ -403,8 +420,11 @@ pub struct Evidence {
     /// file and embedded by the device's rejections, K3 included for a
     /// certified message.
     pub grants: Check,
-    /// For code 4: an embedded ReleaseReceipt no valid KEM key of the device
-    /// recomputes, or two different ReleaseReceipts for one step.
+    /// For code 4: an embedded ReleaseReceipt fails the grant check (its
+    /// grant is not the one to the certificate it carries, or that
+    /// certificate is not the device's valid at the delivery or not the one
+    /// the delivery's other receipts carry), or two different
+    /// ReleaseReceipts for one step.
     pub node_proven_wrong: bool,
     /// The verifier's own content checks, for codes 6–10.
     pub stages: ContentStages,
@@ -919,63 +939,148 @@ fn reseal(
     )
 }
 
-/// The grant check for one step over the ReleaseReceipts for it, against
-/// the KEM keys of the device's certificates valid at the delivery
-/// (`certs`; design v1.4 row 11). It passes when one of those keys
-/// recomputes the `grant_hash` of every such ReleaseReceipt, and fails
-/// only on evidence: a ReleaseReceipt no valid KEM key recomputes, or two
-/// for one step that disagree. With no ReleaseReceipt, no valid
-/// certificate, or no grant to recompute, it is not checked.
-fn grant_check(
-    k: Option<&[u8; 32]>,
-    which: Which,
-    delivery: &DeliveryReceipt,
-    device: &Kid,
-    certs: &[&DeviceIdentity],
-    releases: &[&Verified<ReleaseReceipt>],
-    mesh: &MeshId,
-) -> Check {
-    let Some(k) = k else {
-        return Check::NotChecked("the re-seal check did not pass");
-    };
-    if releases.is_empty() {
-        return Check::NotChecked("no matching ReleaseReceipt in the file");
+/// What the grant check of one delivery needs besides the releases.
+struct GrantCtx<'a> {
+    delivery: &'a DeliveryReceipt,
+    device: Kid,
+    mailbox: MailboxId,
+    home: NodeId,
+    /// The delivery's attested time (row 18).
+    attested: u64,
+    /// The certificates every ReleaseReceipt of the delivery carries, the
+    /// file's and those its device's rejections embed, which 2 and 3.
+    carried: BTreeSet<Oid>,
+}
+
+const CERTS_DIFFER: &str = "releases of one delivery carry different certificates";
+
+impl Checker<'_> {
+    /// Adds the DeviceCert a ReleaseReceipt carries (key 23) to the file's
+    /// certificates, whatever the receipt's signature: a certificate is
+    /// judged by its own UIK signature (§11.4 "Evidence", row 31). One
+    /// whose UIK no UserCert in the file names is left for the grant check
+    /// to report as not checked.
+    fn add_carried(&mut self, obj: &SignedObject) {
+        let Ok(r) = obj.parse::<ReleaseReceipt>(self.limits) else {
+            return;
+        };
+        let Ok(h) = r.body.cert.header(self.limits) else {
+            return;
+        };
+        if self.users.iter().any(|u| u.uik_kid() == h.signer) {
+            self.add_device(&r.body.cert, None);
+        }
     }
-    if equivocates(releases) {
-        return Check::Failed("the home node signed two different ReleaseReceipts for one step");
-    }
-    if certs.is_empty() {
-        return Check::NotChecked("no certificate of the device was valid at the delivery");
-    }
-    let grants: Vec<[u8; 32]> = certs
-        .iter()
-        .filter_map(|d| d.kem.as_ref())
-        .filter_map(|kem| {
-            grant::seal_grant(
-                k,
-                &delivery.nonce,
-                which,
-                device,
-                kem,
-                mesh,
-                &delivery.msg_id,
+
+    /// The grant check for one step (§11.7, design v1.4 rows 11 and 31):
+    /// the grant is recomputed with the KEM key of the DeviceCert the
+    /// ReleaseReceipts carry, and that certificate alone. It fails on the
+    /// node's own signed word: two different receipts for one step, receipts
+    /// of the delivery that carry different certificates, a certificate
+    /// that is not the device's (its key, its mailbox, a UIK that counts
+    /// for the mailbox at the delivery, valid then, neither key revoked
+    /// before then), or a `grant_hash` that is not the grant's to it. With
+    /// no ReleaseReceipt, no derived key, or no UserCert in the file naming
+    /// the certificate's UIK, it is not checked: a missing statement never
+    /// counts against its signer (§11.5). A pass names the certificate.
+    fn grant_check(
+        &self,
+        k: Option<&[u8; 32]>,
+        which: Which,
+        g: &GrantCtx<'_>,
+        releases: &[&Verified<ReleaseReceipt>],
+    ) -> (Check, Option<Oid>) {
+        let Some(k) = k else {
+            return (Check::NotChecked("the re-seal check did not pass"), None);
+        };
+        let Some(first) = releases.first() else {
+            return (
+                Check::NotChecked("no matching ReleaseReceipt in the file"),
+                None,
+            );
+        };
+        if equivocates(releases) {
+            return (
+                Check::Failed("the home node signed two different ReleaseReceipts for one step"),
+                None,
+            );
+        }
+        if g.carried.len() > 1 {
+            return (Check::Failed(CERTS_DIFFER), None);
+        }
+        let carried = &first.body().cert;
+        let oid = carried.oid();
+        let Ok(h) = carried.header(self.limits) else {
+            return (
+                Check::Failed("the release carries a malformed certificate"),
+                None,
+            );
+        };
+        if !self.users.iter().any(|u| u.uik_kid() == h.signer) {
+            return (
+                Check::NotChecked("the UIK of the carried certificate is not in the file"),
+                None,
+            );
+        }
+        let filed_under = self
+            .devices
+            .iter()
+            .find(|(_, certs)| certs.iter().any(|(d, _)| d.cert.oid() == oid))
+            .map(|(kid, _)| *kid);
+        match filed_under {
+            None => {
+                return (
+                    Check::Failed(
+                        "the release carries a certificate that does not verify under its identity key",
+                    ),
+                    None,
+                );
+            }
+            Some(kid) if kid != g.device => {
+                return (
+                    Check::Failed(
+                        "the release carries a certificate of another key than the DeliveryReceipt's signer",
+                    ),
+                    None,
+                );
+            }
+            Some(_) => {}
+        }
+        let valid = self.valid_certs(&g.device, &g.mailbox, &g.home, g.attested);
+        let Some(cert) = valid.into_iter().find(|d| d.cert.oid() == oid) else {
+            return (
+                Check::Failed("the release carries a certificate not valid for this device"),
+                None,
+            );
+        };
+        let Some(kem) = cert.kem.as_ref() else {
+            return (
+                Check::NotChecked("the carried certificate's suite is not usable in this build"),
+                None,
+            );
+        };
+        let Ok(grant) = grant::seal_grant(
+            k,
+            &g.delivery.nonce,
+            which,
+            &g.device,
+            kem,
+            &self.mesh,
+            &g.delivery.msg_id,
+        ) else {
+            return (Check::NotChecked("the grant could not be recomputed"), None);
+        };
+        let gh = grant::grant_hash(&grant);
+        if releases.iter().all(|r| eq32(&gh, &r.body().grant_hash)) {
+            (Check::Passed, Some(oid))
+        } else {
+            (
+                Check::Failed(
+                    "the home node signed a ReleaseReceipt whose grant_hash is not that of the grant to the certificate it carries",
+                ),
+                None,
             )
-            .ok()
-        })
-        .map(|g| grant::grant_hash(&g))
-        .collect();
-    if grants.is_empty() {
-        return Check::NotChecked("the grant could not be recomputed from the device's KEM keys");
-    }
-    if grants
-        .iter()
-        .any(|gh| releases.iter().all(|r| eq32(gh, &r.body().grant_hash)))
-    {
-        Check::Passed
-    } else {
-        Check::Failed(
-            "the home node signed a ReleaseReceipt whose grant_hash no valid KEM key of the device recomputes",
-        )
+        }
     }
 }
 
@@ -1104,6 +1209,25 @@ pub fn verify(
     }
     for obj in certs.iter().filter(|o| o.t() == ObjectType::DeviceCert) {
         c.add_device(obj, None);
+    }
+    // The certificates ReleaseReceipts carry count as DeviceCerts of the
+    // file (design v1.4 row 31), those a rejection embeds included.
+    let mut carriers: Vec<SignedObject> = vec![];
+    for obj in &bundle.statements {
+        match obj.t() {
+            ObjectType::ReleaseReceipt => carriers.push(obj.clone()),
+            ObjectType::ReadReceipt => {
+                if let Ok(r) = obj.parse::<ReadReceipt>(limits) {
+                    carriers.extend(r.body.releases.into_iter().flatten());
+                }
+            }
+            _ => {}
+        }
+    }
+    carriers.sort_by_key(|o| o.oid());
+    carriers.dedup_by_key(|o| o.oid());
+    for obj in &carriers {
+        c.add_carried(obj);
     }
 
     let mut st = c.statements(&bundle.statements);
@@ -1718,46 +1842,77 @@ pub fn verify(
                 .filter(|h| in_window(*h))
                 .min();
             let attested = delivered_at.unwrap_or(d.header().hlc);
-            // The device's certificates valid at the delivery: any one of
-            // them makes the device valid, and both grants are checked
-            // against their KEM keys (design v1.4 row 11).
-            let certs = c.valid_certs(&kid, &mailbox, &home, attested);
-            let signer_valid = !certs.is_empty();
+            // Any certificate valid at the delivery makes the device valid;
+            // the grants are checked against the one their receipts carry
+            // alone (design v1.4 rows 11 and 31).
+            let signer_valid = c.device_valid(&kid, &mailbox, &home, attested);
+            // Every status-2 receipt by this device naming this delivery,
+            // and the which-3 releases that answer one.
+            let opens: Vec<&Verified<ReadReceipt>> = st
+                .reads
+                .iter()
+                .filter(|r| {
+                    r.header().signer == kid
+                        && r.body().status == ReadStatus::CertifiedOpen
+                        && r.body().delivery == Some(d.oid())
+                })
+                .collect();
+            let is_open = |p: &Oid| opens.iter().any(|o| o.oid() == *p);
+            let mut release3: Vec<&Verified<ReleaseReceipt>> = if certified {
+                st.releases
+                    .iter()
+                    .chain(embedded.iter().copied())
+                    .filter(|r| matches(r, Which::K3) && is_open(&r.body().predecessor))
+                    .collect()
+            } else {
+                vec![]
+            };
+            release3.sort_by_key(|r| r.oid());
+            release3.dedup_by_key(|r| r.oid());
+            let gctx = GrantCtx {
+                delivery: db,
+                device: kid,
+                mailbox,
+                home,
+                attested,
+                carried: release2
+                    .iter()
+                    .chain(&release3)
+                    .map(|r| r.body().cert.oid())
+                    .collect(),
+            };
+            if gctx.carried.len() > 1 {
+                c.problem(Some(d.oid()), CERTS_DIFFER);
+            }
+            let mut grant_certs = vec![];
             let k2 = passing.as_ref().map(|(_, w)| &*w.k2);
-            let grant = grant_check(k2, Which::K2, db, &kid, &certs, &release2, mesh);
+            let (grant, cert2) = c.grant_check(k2, Which::K2, &gctx, &release2);
+            if let Some(cert) = cert2 {
+                grant_certs.push(GrantCert {
+                    which: Which::K2,
+                    cert,
+                });
+            }
             let emb2: Vec<&Verified<ReleaseReceipt>> = embedded
                 .iter()
                 .copied()
                 .filter(|r| r.body().which == Which::K2)
                 .collect();
             let mut equivocal = equivocates(&release2);
-            let mut node_wrong =
-                grant_check(k2, Which::K2, db, &kid, &certs, &emb2, mesh).failed() || equivocal;
+            let mut node_wrong = c.grant_check(k2, Which::K2, &gctx, &emb2).0.failed() || equivocal;
             let (certified_grant, certified_open_at) = if certified {
-                // Every status-2 receipt by this device naming this delivery.
-                let opens: Vec<&Verified<ReadReceipt>> = st
-                    .reads
-                    .iter()
-                    .filter(|r| {
-                        r.header().signer == kid
-                            && r.body().status == ReadStatus::CertifiedOpen
-                            && r.body().delivery == Some(d.oid())
-                    })
-                    .collect();
-                let is_open = |p: &Oid| opens.iter().any(|o| o.oid() == *p);
-                let mut release3: Vec<&Verified<ReleaseReceipt>> = st
-                    .releases
-                    .iter()
-                    .chain(embedded.iter().copied())
-                    .filter(|r| matches(r, Which::K3) && is_open(&r.body().predecessor))
-                    .collect();
-                release3.sort_by_key(|r| r.oid());
-                release3.dedup_by_key(|r| r.oid());
                 let k3 = passing.as_ref().and_then(|(_, w)| w.k3.as_deref());
                 let check = if opens.is_empty() && k3.is_some() {
                     Check::NotChecked("no certified open in the file")
                 } else {
-                    grant_check(k3, Which::K3, db, &kid, &certs, &release3, mesh)
+                    let (check, cert3) = c.grant_check(k3, Which::K3, &gctx, &release3);
+                    if let Some(cert) = cert3 {
+                        grant_certs.push(GrantCert {
+                            which: Which::K3,
+                            cert,
+                        });
+                    }
+                    check
                 };
                 let emb3: Vec<&Verified<ReleaseReceipt>> = embedded
                     .iter()
@@ -1765,8 +1920,7 @@ pub fn verify(
                     .filter(|r| r.body().which == Which::K3)
                     .collect();
                 equivocal |= equivocates(&release3);
-                node_wrong |=
-                    grant_check(k3, Which::K3, db, &kid, &certs, &emb3, mesh).failed() || equivocal;
+                node_wrong |= c.grant_check(k3, Which::K3, &gctx, &emb3).0.failed() || equivocal;
                 // The open counts once its grant checked, at the first
                 // which-3 release, dated inside the node's allied window
                 // (row 18), by which the device was still valid: the
@@ -1903,6 +2057,7 @@ pub fn verify(
                 delivered_at,
                 grant,
                 certified_grant,
+                grant_certs,
                 certified_open_at,
                 signer_valid,
                 could_open,
