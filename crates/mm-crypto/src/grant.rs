@@ -4,7 +4,9 @@
 //!
 //! - `ikmG = HKDF(salt = gnonce, ikm = K, info = "MM1-GRANT-EPH" ‖ device_kid ‖ msg_id ‖ which)`
 //! - `grant = HPKE-Seal(device KEM pk, "MM1-GRANT" ‖ mesh ‖ device_kid ‖ msg_id ‖ which, "", K ‖ gnonce)`
-//!   with the ephemeral key `DeriveKeyPair(ikmG)`
+//!   with the ephemeral key `DeriveKeyPair(ikmG)` in suite 1, and the
+//!   encapsulation randomness `eseed` of `ikmG` in suite 2 (design v1.4 row
+//!   24): the suite is the device certificate's
 //! - `grant_hash = SHA-256(enc ‖ ct)`
 //!
 //! Anyone who holds K (the verifier derives it from `rs`) recomputes the
@@ -16,10 +18,9 @@ use mm_core::types::{Sealed, Which};
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
-use crate::hpke;
 use crate::info;
 use crate::kdf;
-use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::kem::{KemPublic, KemSecret};
 use crate::wrap::Secret32;
 
 /// Length of a DeliveryReceipt nonce.
@@ -36,13 +37,14 @@ pub fn grant_ikm(
     kdf::hkdf::<32>(gnonce, &[k], &[&info::grant_eph(device, msg_id, which)])
 }
 
-/// Seals a grant (the home node, on Release or OpenRelease).
+/// Seals a grant (the home node, on Release or OpenRelease), to a device
+/// KEM key of any suite this build has.
 pub fn seal_grant(
     k: &[u8; 32],
     gnonce: &[u8; NONCE_LEN],
     which: Which,
     device: &Kid,
-    device_kem: &KemPublicKey,
+    device_kem: &impl KemPublic,
     mesh: &MeshId,
     msg_id: &MessageId,
 ) -> Result<Sealed, CryptoError> {
@@ -50,8 +52,7 @@ pub fn seal_grant(
     let mut pt = Zeroizing::new([0u8; 32 + NONCE_LEN]);
     pt[..32].copy_from_slice(k);
     pt[32..].copy_from_slice(gnonce);
-    hpke::seal_derived(
-        device_kem,
+    device_kem.seal_derived(
         &info::grant(mesh, device, msg_id, which),
         b"",
         pt.as_ref(),
@@ -66,19 +67,14 @@ pub fn grant_hash(grant: &Sealed) -> [u8; 32] {
 
 /// Opens a grant on the device: the released key and the nonce it carries.
 pub fn open_grant(
-    device_kem: &KemSecretKey,
+    device_kem: &impl KemSecret,
     grant: &Sealed,
     mesh: &MeshId,
     device: &Kid,
     msg_id: &MessageId,
     which: Which,
 ) -> Result<(Secret32, [u8; NONCE_LEN]), CryptoError> {
-    let pt = hpke::open(
-        device_kem,
-        grant,
-        &info::grant(mesh, device, msg_id, which),
-        b"",
-    )?;
+    let pt = device_kem.open(grant, &info::grant(mesh, device, msg_id, which), b"")?;
     if pt.len() != 32 + NONCE_LEN {
         return Err(CryptoError::DecryptFailed);
     }
@@ -92,6 +88,7 @@ pub fn open_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kem::KemSecretKey;
     use crate::rng::SeededRng;
 
     #[test]

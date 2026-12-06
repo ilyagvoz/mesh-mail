@@ -316,6 +316,7 @@ impl Mesh {
             disc_key: Some(self.disc.clone()),
             revocations: vec![],
             renewals: vec![],
+            withheld: vec![],
         }
     }
 
@@ -335,6 +336,34 @@ impl Mesh {
             handshake_pk: n.hs.public(),
         }
     }
+}
+
+/// Signs a statement in `chain` the way a broken or hostile tool would:
+/// without the checks `mint` makes before it takes a position (design v1.4
+/// row 33 (h)), so tests can show that peers refuse what it makes.
+pub fn sign_unchecked(
+    signer: &dyn Signer,
+    chain: &mut Chain,
+    mesh: MeshId,
+    hlc: u64,
+    body: mm_admission::object::Body,
+) -> SignedObject {
+    use mm_admission::object::{ChainPos, Header};
+    let header = Header {
+        t: body.object_type(),
+        mesh,
+        signer: signer.kid(),
+        hlc,
+        chain: Some(ChainPos {
+            cseq: chain.next.max(1),
+            cprev: chain.head,
+        }),
+    };
+    let obj = mm_admission::object::sign(signer, &header, &body).unwrap();
+    chain.next = chain.next.max(1) + 1;
+    chain.head = Some(obj.oid());
+    chain.last_hlc = hlc;
+    obj
 }
 
 pub fn hello(tag: u64) -> Value {

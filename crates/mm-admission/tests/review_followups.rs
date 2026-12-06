@@ -193,15 +193,7 @@ fn j_a_failed_signature_never_advances_a_chain() {
     let broken = Broken(m.root.public_key());
     let mut chain = m.root_chain.clone();
     let before = chain.clone();
-    let r = mint::next_charter(
-        &broken,
-        &mut chain,
-        m.mesh,
-        (m.genesis.oid(), &m.charter),
-        None,
-        None,
-        hlc(T0),
-    );
+    let r = mint::next_charter(&broken, &mut chain, m.mesh, &m.genesis, None, None, hlc(T0));
     assert!(matches!(r, Err(Error::Crypto(_))), "{r:?}");
     assert_eq!(chain, before, "the chain did not advance");
 }
@@ -216,7 +208,7 @@ fn j_a_root_fork_by_cseq_freezes_the_charter() {
         &signer,
         &mut m.root_chain.clone(),
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         None,
         hlc(T0 - DAY),

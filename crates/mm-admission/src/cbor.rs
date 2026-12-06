@@ -279,6 +279,19 @@ pub fn encode(v: &Value) -> Vec<u8> {
     out
 }
 
+/// The length of the head that starts an item with argument `n` (a
+/// length, count or unsigned value): an array of `n` items takes this many
+/// bytes before its first item.
+pub fn head_len(n: u64) -> usize {
+    match n {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
 fn head(out: &mut Vec<u8>, major: u8, n: u64) {
     let m = major << 5;
     if n < 24 {
@@ -507,6 +520,35 @@ impl<'a> Fields<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `head_len` is what `head` writes, at every edge between two head
+    /// sizes (design v1.4 row 33 (c): key 7's bound counts its own head).
+    #[test]
+    fn head_len_matches_head_at_every_edge() {
+        for n in [
+            0,
+            23,
+            24,
+            25,
+            0xff,
+            0x100,
+            0xffff,
+            0x1_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            u64::MAX,
+        ] {
+            for major in [0, 2, 4, 5] {
+                let mut out = Vec::new();
+                head(&mut out, major, n);
+                assert_eq!(head_len(n), out.len(), "n = {n}, major {major}");
+            }
+        }
+        // An array of 24 items takes a two-byte head before its first item.
+        let items = vec![Value::Uint(0); 24];
+        assert_eq!(encode(&Value::Array(items)).len(), head_len(24) + 24);
+        assert_eq!(head_len(24), 2);
+    }
 
     fn rt(v: &Value) {
         let b = encode(v);

@@ -15,3 +15,34 @@ derived.ct = 77179a0949d7333980fb33acc05730d19142f50456473a9b98e52dcf816437a1b1d
 derive_keypair.ikm = 6d6573682d6d61696c2073756974652032204465726976654b65795061697220766563746f72
 derive_keypair.sk = cb9634e0351160208583ad9d7cda5d4405aff17e8e2a27079e6773c5696f4702
 derive_keypair.kid = bc3c53292e15d50114a69e6c6f8c02d182f4764830a7657e8648af23c840999f
+# pipeline.*: one certified suite-2 wrap (design 11.3 step 5 and its open item).
+# Inputs: mesh 0x4d.., mailbox 0x22.., msg_id 0x33.., home node 0x13..,
+# wrap_seed 0x99.., CEK 0x88.., MEK the X-Wing key of seed 0x77...
+# rs = HKDF(msg_id, wrap_seed, "MM1-RS" || home || mailbox): suite 2 binds
+# the home node, so namesakes on two nodes get different rs. K1, K2, K3,
+# ikm_e, kw, h2, h3 and wrap_hash follow as in suite 1; enc1 and ct1 are the
+# derived Seal of K1 with eseed of ikm_e.
+# grant.2.*: a K2 grant (11.4) of K2 = 0x02.., gnonce 0xbb.., device kid
+# 0x55.., to the device X-Wing key of seed 0xaa...
+# Every value was recomputed outside this crate before it was pinned: the
+# HKDF, SHAKE256, SHA-256 and ChaCha20-Poly1305 values in Python, and the
+# wrap and the grant opened there with ML-KEM-768 from the cryptography
+# package (OpenSSL), X25519, SHA3-256 and an RFC 9180 key schedule.
+pipeline.rs = 23c61750ebd4f529761038f13019130d8a45b41f73a1da2b19ae0fe7527d66d8
+pipeline.k1 = 85b9618e6a2490515371c1caeaf308bf261c8ea3ddc548e2b1b0de9b8d1a356d
+pipeline.k2 = 79decb57ae231d111976bfe342e99356aaec128937ca02699ea0945202b82795
+pipeline.k3 = f617bb5941709b802e8e93e2548b41fbda9ae19f1e9b701ab8c7ac47aa17fa4b
+pipeline.ikm_e = 0255e6366b0e5e4b09d6518bbd0ea15b0d21db28ac40fe41eb8b150db8a8c4d0
+pipeline.eseed = d1abaae55cf36342978f457d3d7a243a8bfb5b2a43b909983c1695846f6e34d7648aac51b9b9a0529f122b2b6b4fc2e608ce67f33b6d5c0f94bba96546aa9b18
+pipeline.mek.kid = 1244e276bc459b238e2664dba115996c6870cc4d15d71b4cd3b669075e4174e7
+pipeline.enc1.sha256 = 30bf76238f9ea59c1dcc849bf87b1a0ebc1e3122facdba1c8ca757aeea6a0294
+pipeline.ct1 = 32fd7824dd57a20f60b61d9d613e05090f10f33d72ce92eafeae6fde6aea733bf6a48b7d5ab230519c0255de4194ee9d
+pipeline.kw = fd9eead2fd226c421101b5655b4938cac1786a9cb3e767831c5f275a3f3443751d2d45df961b237ec90979a3b9d4ecf6
+pipeline.h2 = 47fdf7e1bee8cd30342fbc27085727acc50cbde2086d5b22496a38b6b301d23f
+pipeline.h3 = f99478aa7ed470503b890355db1b2f2d3b4ac8380c37e51fd6a8ef7af3e19207
+pipeline.wrap_hash = b982a67fe9e97908499e29c598774984b037061942aaba96bf807809df0d6f5a
+grant.2.ikm = 062c34750dda1093050ee6615b4b47d03cc22f34c5defb0e58ede4a3b9fd69c4
+grant.2.eseed = a97cd223e796400d00101448c1a515bf3c9e62b766f30284b830d30048ba739e610f5814a20c7297d03ea8055b7d779a3bc2796d9ae1c092305d344b0f698eb6
+grant.2.enc.sha256 = 71a78ff05d6f004bf3fcaba50953ae7038d22badc5706f033512224580b9fc38
+grant.2.ct = 6097582ae99d289d8dfcc8fda8b2a149e4f245e845681d363605eca9dff42c1258d708c3e8666608bb68354b7d9bd6c8a233993c5ca9cef1f2944788cf29da75
+grant.2.grant_hash = 05c5ece2e04b8197559049dd374e0b9ac3db474d391086a96e85f2a4d5b9842e

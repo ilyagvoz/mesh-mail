@@ -32,7 +32,7 @@ fn root_rotation_ends_the_old_keys_chain() {
         &old,
         &mut m.root_chain,
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         Some(new_root.public_key().to_bytes()),
         None,
         hlc(T0 - DAY),
@@ -104,7 +104,7 @@ fn a_root_fork_freezes_the_charter() {
         &signer,
         &mut a,
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         Some(pa),
         hlc(T0 - DAY),
@@ -114,7 +114,7 @@ fn a_root_fork_freezes_the_charter() {
         &signer,
         &mut b,
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         None,
         hlc(T0 - DAY + 7),
@@ -170,7 +170,7 @@ fn charter_parameters_come_from_the_current_charter() {
         &signer,
         &mut m.root_chain,
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         Some(p),
         hlc(T0 - 1000),
@@ -502,22 +502,34 @@ fn malformed_trust_statements_are_rejected_before_storage() {
     let m = Mesh::new(42);
     let mut t = m.genesis_trust();
     let op1 = &m.ops["op1"];
-    // An operator revocation must carry last_good.
-    let bad = mint::revoke_chained(
+    // An operator revocation must carry last_good. The operator's tool
+    // refuses to sign it (design v1.4 row 33 (h)); a broken one that does
+    // finds it refused.
+    let no_last_good = Revocation {
+        subject: op1.key.kid(),
+        subject_kind: revoke::OPERATOR,
+        reason: revoke::COMPROMISE,
+        effective: T0,
+        last_good: None,
+        evidence: vec![],
+    };
+    assert!(
+        mint::revoke_chained(
+            &op1.key,
+            &mut op1.chain.clone(),
+            m.mesh,
+            no_last_good.clone(),
+            hlc(T0),
+        )
+        .is_err()
+    );
+    let bad = sign_unchecked(
         &op1.key,
         &mut op1.chain.clone(),
         m.mesh,
-        Revocation {
-            subject: op1.key.kid(),
-            subject_kind: revoke::OPERATOR,
-            reason: revoke::COMPROMISE,
-            effective: T0,
-            last_good: None,
-            evidence: vec![],
-        },
         hlc(T0),
-    )
-    .unwrap();
+        mm_admission::object::Body::Revocation(no_last_good),
+    );
     assert!(t.insert(bad).is_err());
     // A statement of another mesh.
     let other = Mesh::new(43);
@@ -527,18 +539,39 @@ fn malformed_trust_statements_are_rejected_before_storage() {
     let k = SigningKey::generate(&mut rng);
     let mut req = mint::join_request(&k, &m.mesh, &op1.key.kid(), "honest", &mut rng);
     req.name = "evil".into();
-    let cert = mint::node_cert(
+    assert!(
+        mint::node_cert(
+            &op1.key,
+            &mut op1.chain.clone(),
+            m.mesh,
+            &req,
+            "op1",
+            1,
+            (T0, T0 + DAY),
+            None,
+            hlc(T0),
+        )
+        .is_err()
+    );
+    let cert = sign_unchecked(
         &op1.key,
         &mut op1.chain.clone(),
         m.mesh,
-        &req,
-        "op1",
-        1,
-        (T0, T0 + DAY),
-        None,
         hlc(T0),
-    )
-    .unwrap();
+        mm_admission::object::Body::NodeCert(mm_admission::object::NodeCert {
+            node_pk: req.node_pk,
+            pop: req.pop,
+            name: req.name.clone(),
+            op_label: "op1".into(),
+            roles: 1,
+            not_before: T0,
+            not_after: T0 + DAY,
+            nonce: req.nonce,
+            renews: None,
+            kit_hint: Vec::new(),
+            op_pk: op1.key.public_key().to_bytes(),
+        }),
+    );
     assert!(t.insert(cert).is_err());
     // A signature that does not verify.
     let good = m.nodes["n1"].cert.clone();

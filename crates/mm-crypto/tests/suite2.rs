@@ -8,7 +8,8 @@
 //!   Encap, key schedule and ten encryptions);
 //! - the `hpke` crate's X-Wing, sealing and opening in both directions (with
 //!   the `suite2-xcheck` feature);
-//! - `vectors/suite2.txt`: this crate's derived-ephemeral Seal, pinned.
+//! - `vectors/suite2.txt`: this crate's derived-ephemeral Seal, and one
+//!   wrap and one grant of the mail pipeline, pinned.
 //!
 //! Built only with the `suite2` feature:
 //! `cargo test -p mm-crypto --features suite2-xcheck --test suite2`.
@@ -394,6 +395,103 @@ fn pinned_derived_seal() {
         dk.public_key().kid().0.as_slice(),
         get(&v, "derive_keypair.kid")
     );
+}
+
+/// One certified suite-2 wrap and one K2 grant through the pipeline's own
+/// functions, pinned (§11.3 step 5, with its open item fixed for suite 2):
+/// `rs` binds the home node, the K1 Seal and the grant are derived Seals
+/// with `eseed`, and the commitments are suite 1's. The values were
+/// recomputed outside this crate, the wrap and the grant opened there,
+/// before they were pinned (see the file).
+#[test]
+fn pinned_pipeline() {
+    use mm_core::MessageId;
+    use mm_core::ids::{Kid, MailboxId, MeshId};
+    use mm_core::types::Which;
+    use mm_crypto::{grant, kdf, wrap};
+
+    let v = load(PINNED);
+    let mesh = MeshId([0x4d; 32]);
+    let mailbox = MailboxId([0x22; 16]);
+    let msg = MessageId([0x33; 32]);
+    let home = Kid([0x13; 32]);
+    let rs = wrap::recipient_seed_in(Suite::Two, &[0x99; 32], &msg, &home, &mailbox);
+    assert_eq!(rs.as_slice(), get(&v, "pipeline.rs"));
+    // Suite 1 keeps its seed, which binds the mailbox alone.
+    assert_eq!(
+        *wrap::recipient_seed_in(Suite::One, &[0x99; 32], &msg, &home, &mailbox),
+        *wrap::recipient_seed(&[0x99; 32], &msg, &mailbox)
+    );
+    assert_ne!(
+        *wrap::recipient_seed_in(Suite::Two, &[0x99; 32], &msg, &Kid([0x14; 32]), &mailbox),
+        *rs
+    );
+    let keys = wrap::RecipientKeys::derive(&rs, true);
+    assert_eq!(keys.k1.as_slice(), get(&v, "pipeline.k1"));
+    assert_eq!(keys.k2.as_slice(), get(&v, "pipeline.k2"));
+    assert_eq!(keys.k3.as_deref().unwrap(), get(&v, "pipeline.k3"));
+    let ikm_e = kdf::expand::<32>(&rs, &[b"MM1-RS-EPH"]);
+    assert_eq!(ikm_e.as_slice(), get(&v, "pipeline.ikm_e"));
+    assert_eq!(
+        suite2::derive_eseed(ikm_e.as_slice()).as_slice(),
+        get(&v, "pipeline.eseed")
+    );
+    let mek = SecretKey::from_bytes([0x77; 32]);
+    assert_eq!(
+        mek.public_key().kid().0.as_slice(),
+        get(&v, "pipeline.mek.kid")
+    );
+    let w = wrap::seal_wrap(
+        &rs,
+        true,
+        &[0x88; 32],
+        &mesh,
+        &mailbox,
+        &msg,
+        mek.public_key(),
+    )
+    .unwrap();
+    assert_eq!(
+        sha256(&[&w.enc1]).as_slice(),
+        get(&v, "pipeline.enc1.sha256")
+    );
+    assert_eq!(w.ct1.as_slice(), get(&v, "pipeline.ct1"));
+    assert_eq!(w.kw.as_slice(), get(&v, "pipeline.kw"));
+    assert_eq!(w.h2().as_slice(), get(&v, "pipeline.h2"));
+    assert_eq!(w.h3().unwrap().as_slice(), get(&v, "pipeline.h3"));
+    assert_eq!(w.wrap_hash().as_slice(), get(&v, "pipeline.wrap_hash"));
+    assert_eq!(
+        *wrap::open_k1(&mek, &mesh, &mailbox, &msg, &w.enc1, &w.ct1).unwrap(),
+        *keys.k1
+    );
+
+    let dev = SecretKey::from_bytes([0xaa; 32]);
+    let dev_kid = Kid([0x55; 32]);
+    let (k, gnonce) = ([0x02; 32], [0xbb; 16]);
+    let ikm_g = grant::grant_ikm(&k, &gnonce, &dev_kid, &msg, Which::K2);
+    assert_eq!(ikm_g.as_slice(), get(&v, "grant.2.ikm"));
+    assert_eq!(
+        suite2::derive_eseed(ikm_g.as_slice()).as_slice(),
+        get(&v, "grant.2.eseed")
+    );
+    let g = grant::seal_grant(
+        &k,
+        &gnonce,
+        Which::K2,
+        &dev_kid,
+        dev.public_key(),
+        &mesh,
+        &msg,
+    )
+    .unwrap();
+    assert_eq!(sha256(&[&g.enc]).as_slice(), get(&v, "grant.2.enc.sha256"));
+    assert_eq!(g.ct.as_slice(), get(&v, "grant.2.ct"));
+    assert_eq!(
+        grant::grant_hash(&g).as_slice(),
+        get(&v, "grant.2.grant_hash")
+    );
+    let (opened, nonce) = grant::open_grant(&dev, &g, &mesh, &dev_kid, &msg, Which::K2).unwrap();
+    assert_eq!((*opened, nonce), (k, gnonce));
 }
 
 /// Refusals at the suite boundary: wrong sizes, wrong suite codes and keys,

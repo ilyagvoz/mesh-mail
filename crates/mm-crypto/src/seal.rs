@@ -8,6 +8,13 @@
 //! [`check_sent_dests`] are the device's side of "Rebuilding the
 //! Envelopes". The pieces are public so that tests, and the fault-injecting
 //! test senders of §19.3, can build a message step by step.
+//!
+//! A message is sealed in one suite (§4.4): every recipient's MEK, every
+//! destination's release key and every sealed list are of it, which the
+//! evidence checker's re-seal check relies on. Suite 2 needs the `suite2`
+//! feature; the keys are then X-Wing keys, or
+//! [`AnyKemPublicKey`](crate::kem::AnyKemPublicKey)s that hold them.
+//! Suite 1 is sealed exactly as before, byte for byte.
 
 use std::collections::BTreeMap;
 
@@ -26,9 +33,8 @@ use zeroize::Zeroizing;
 
 use crate::body::{self, SealedBody};
 use crate::error::CryptoError;
-use crate::hpke;
 use crate::info;
-use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::kem::{KemPublic, KemPublicKey, KemSecret};
 use crate::node;
 use crate::pad;
 use crate::rng::SecureRng;
@@ -37,30 +43,31 @@ use crate::wrap::{self, Secret32};
 
 /// One recipient, as the sender's directory resolves it (§11.1).
 #[derive(Clone, Debug)]
-pub struct Recipient {
+pub struct Recipient<K = KemPublicKey> {
     pub mailbox: MailboxId,
     pub uik: Kid,
     /// The recipient's home node.
     pub home: NodeId,
-    /// The MEK public key of the KeyBundle chosen in §11.1 step 3. The
-    /// entry names it by key id (`mek`).
-    pub mek: KemPublicKey,
+    /// The MEK public key of the KeyBundle chosen in §11.1 step 3, of the
+    /// bundle's suite. The entry names it by key id (`mek`).
+    pub mek: K,
 }
 
-/// A destination node's current release key (from its NodeKeys).
+/// A destination node's current release key (from its NodeKeys), of the
+/// record's suite.
 #[derive(Clone, Debug)]
-pub struct Destination {
+pub struct Destination<K = KemPublicKey> {
     pub node: NodeId,
     pub release_epoch: u64,
-    pub release_pk: KemPublicKey,
+    pub release_pk: K,
 }
 
 /// The sender's own mailbox and current MEK, for the self copy (named by
 /// key id in Submission key 5, design v1.4 row 8).
 #[derive(Clone, Debug)]
-pub struct OwnMailbox {
+pub struct OwnMailbox<K = KemPublicKey> {
     pub mailbox: MailboxId,
-    pub mek: KemPublicKey,
+    pub mek: K,
 }
 
 /// Per-message choices.
@@ -85,9 +92,23 @@ impl std::fmt::Debug for SenderSecrets {
 }
 
 impl SenderSecrets {
-    /// `rs` for one recipient, as disclosed in evidence (§11.7).
+    /// `rs` for one recipient of a suite-1 message, as disclosed in
+    /// evidence (§11.7).
     pub fn recipient_seed(&self, msg_id: &MessageId, mailbox: &MailboxId) -> Secret32 {
         wrap::recipient_seed(&self.wrap_seed, msg_id, mailbox)
+    }
+
+    /// `rs` for one recipient, of `mailbox` on home node `home`, of a
+    /// message sealed in `suite`, as disclosed in evidence (§11.7): suite 2
+    /// binds the home node (see [`wrap::recipient_seed_in`]).
+    pub fn recipient_seed_in(
+        &self,
+        suite: Suite,
+        msg_id: &MessageId,
+        home: &NodeId,
+        mailbox: &MailboxId,
+    ) -> Secret32 {
+        wrap::recipient_seed_in(suite, &self.wrap_seed, msg_id, home, mailbox)
     }
 }
 
@@ -128,16 +149,17 @@ impl SealedMessage {
     }
 }
 
-/// The RecipientEntry of one recipient (§11.3 step 5).
-pub fn recipient_entry(
+/// The RecipientEntry of one recipient (§11.3 step 5), in the suite of its
+/// MEK.
+pub fn recipient_entry<K: KemPublic>(
     wrap_seed: &[u8; 32],
     cek: &[u8; 32],
     certified: bool,
     mesh: &MeshId,
     msg_id: &MessageId,
-    r: &Recipient,
+    r: &Recipient<K>,
 ) -> Result<RecipientEntry, CryptoError> {
-    let rs = wrap::recipient_seed(wrap_seed, msg_id, &r.mailbox);
+    let rs = wrap::recipient_seed_in(r.mek.suite(), wrap_seed, msg_id, &r.home, &r.mailbox);
     let w = wrap::seal_wrap(&rs, certified, cek, mesh, &r.mailbox, msg_id, &r.mek)?;
     Ok(RecipientEntry {
         mailbox: r.mailbox,
@@ -151,12 +173,13 @@ pub fn recipient_entry(
     })
 }
 
-/// Pads and seals one recipient list to a destination (§11.3 step 6). The
-/// CBOR tree and encoding that held the escrowed key halves are wiped.
-pub fn seal_recipient_list(
+/// Pads and seals one recipient list to a destination (§11.3 step 6), in
+/// the suite of its release key. The CBOR tree and encoding that held the
+/// escrowed key halves are wiped.
+pub fn seal_recipient_list<K: KemPublic>(
     rng: &mut impl SecureRng,
     mesh: &MeshId,
-    dest: &Destination,
+    dest: &Destination<K>,
     msg_id: &MessageId,
     entries: &[RecipientEntry],
     limits: &Limits,
@@ -168,15 +191,16 @@ pub fn seal_recipient_list(
     value.wipe();
     let padded = Zeroizing::new(pad::pad_padme(&list, limits.min_padded_body));
     let info = info::rcpts(mesh, &dest.node, msg_id, dest.release_epoch)?;
-    hpke::seal(rng, &dest.release_pk, &info, b"", &padded)
+    dest.release_pk.seal(rng, &info, b"", &padded)
 }
 
 /// One Submission destination entry: the sealed list with its sorted wrap
-/// hashes and wrap commitment (§11.3 step 6).
-pub fn submission_dest(
+/// hashes and wrap commitment (§11.3 step 6). Its `suite` is the release
+/// key's.
+pub fn submission_dest<K: KemPublic>(
     rng: &mut impl SecureRng,
     mesh: &MeshId,
-    dest: &Destination,
+    dest: &Destination<K>,
     msg_id: &MessageId,
     entries: &[RecipientEntry],
     limits: &Limits,
@@ -190,7 +214,7 @@ pub fn submission_dest(
     Ok(SubmissionDest {
         node: dest.node,
         release_epoch: dest.release_epoch,
-        suite: Suite::One.code(),
+        suite: dest.release_pk.suite().code(),
         rcpts_sealed: sealed,
         wraps: wrap::wraps_commitment(&wrap_hashes),
         wrap_hashes,
@@ -199,10 +223,10 @@ pub fn submission_dest(
 
 /// Seals a destination's recipients as one list, or as several when one
 /// would exceed `max_rcpts_sealed`.
-pub fn seal_recipient_lists(
+pub fn seal_recipient_lists<K: KemPublic>(
     rng: &mut impl SecureRng,
     mesh: &MeshId,
-    dest: &Destination,
+    dest: &Destination<K>,
     msg_id: &MessageId,
     entries: &[RecipientEntry],
     limits: &Limits,
@@ -221,11 +245,11 @@ pub fn seal_recipient_lists(
 }
 
 /// The self copy: `CEK ‖ wrap_seed` sealed to the sender's own MEK
-/// (§11.3 step 7).
-pub fn seal_self_copy(
+/// (§11.3 step 7), in that key's suite.
+pub fn seal_self_copy<K: KemPublic>(
     rng: &mut impl SecureRng,
     mesh: &MeshId,
-    own: &OwnMailbox,
+    own: &OwnMailbox<K>,
     msg_id: &MessageId,
     secrets: &SenderSecrets,
 ) -> Result<SelfCopy, CryptoError> {
@@ -234,9 +258,8 @@ pub fn seal_self_copy(
     pt[32..].copy_from_slice(secrets.wrap_seed.as_ref());
     Ok(SelfCopy {
         mek: own.mek.kid(),
-        sealed: hpke::seal(
+        sealed: own.mek.seal(
             rng,
-            &own.mek,
             &info::wrap1(mesh, &own.mailbox, msg_id),
             b"",
             pt.as_ref(),
@@ -244,15 +267,16 @@ pub fn seal_self_copy(
     })
 }
 
-/// Opens a self copy on any of the sender's devices.
+/// Opens a self copy on any of the sender's devices, with the MEK its
+/// `mek` names, of either suite.
 pub fn open_self_copy(
-    mek: &KemSecretKey,
+    mek: &impl KemSecret,
     mesh: &MeshId,
     own_mailbox: &MailboxId,
     msg_id: &MessageId,
     sealed: &Sealed,
 ) -> Result<SenderSecrets, CryptoError> {
-    let pt = hpke::open(mek, sealed, &info::wrap1(mesh, own_mailbox, msg_id), b"")?;
+    let pt = mek.open(sealed, &info::wrap1(mesh, own_mailbox, msg_id), b"")?;
     if pt.len() != 64 {
         return Err(CryptoError::DecryptFailed);
     }
@@ -263,15 +287,16 @@ pub fn open_self_copy(
     Ok(SenderSecrets { cek, wrap_seed })
 }
 
-/// Seals one signed Message `sm` to its recipients (§11.3 steps 2–7).
+/// Seals one signed Message `sm` to its recipients (§11.3 steps 2–7), in
+/// the suite of their MEKs ([`message_suite`]).
 #[allow(clippy::too_many_arguments)]
-pub fn seal_message(
+pub fn seal_message<R: KemPublic, D: KemPublic, O: KemPublic>(
     rng: &mut impl SecureRng,
     mesh: &MeshId,
     sm: &SignedObject,
-    recipients: &[Recipient],
-    dests: &[Destination],
-    own: &OwnMailbox,
+    recipients: &[Recipient<R>],
+    dests: &[Destination<D>],
+    own: &OwnMailbox<O>,
     options: SealOptions,
     limits: &Limits,
 ) -> Result<SealedMessage, CryptoError> {
@@ -279,9 +304,22 @@ pub fn seal_message(
         return Err(CryptoError::Invalid("no recipients"));
     }
     check_own_message(sm, mesh, limits)?;
+    let mut named: Vec<(NodeId, MailboxId)> =
+        recipients.iter().map(|r| (r.home, r.mailbox)).collect();
+    named.sort();
+    if named.windows(2).any(|w| w[0] == w[1]) {
+        return Err(CryptoError::Invalid("a mailbox is named twice"));
+    }
+    let suite = message_suite(recipients, own)?;
     let mut mailboxes: Vec<MailboxId> = recipients.iter().map(|r| r.mailbox).collect();
     mailboxes.sort();
-    if mailboxes.windows(2).any(|w| w[0] == w[1]) {
+    // Mailbox ids are unique only per node (§12.7). In suite 1 two
+    // namesakes on different nodes would share `rs` and so K1, K2, K3 and
+    // the ephemeral key (§11.3 step 5's open item, kept so that suite-1
+    // bytes do not move), so suite 1 refuses them. Suite 2's `rs` binds
+    // the home node (that open item's fix), so there they are two recipients
+    // like any others.
+    if suite == Suite::One && mailboxes.windows(2).any(|w| w[0] == w[1]) {
         return Err(CryptoError::Invalid("a mailbox is named twice"));
     }
     let secrets = SenderSecrets {
@@ -324,10 +362,14 @@ pub fn seal_message(
     for (node, entries) in &by_dest {
         let dest = dests
             .iter()
-            .find(|d| d.node == *node)
-            .ok_or(CryptoError::Invalid(
-                "no release key for a recipient's home node",
-            ))?;
+            .find(|d| d.node == *node && d.release_pk.suite() == suite)
+            .ok_or(if dests.iter().any(|d| d.node == *node) {
+                CryptoError::Invalid(
+                    "no release key of the message's suite for a recipient's home node",
+                )
+            } else {
+                CryptoError::Invalid("no release key for a recipient's home node")
+            })?;
         out.extend(seal_recipient_lists(
             rng, mesh, dest, &msg_id, entries, limits,
         )?);
@@ -348,6 +390,35 @@ pub fn seal_message(
         wrap_hashes,
         secrets,
     })
+}
+
+/// The one suite a message to `recipients` is sealed in (§4.4): their MEKs'
+/// suite, which must be the same for all, since the evidence checker
+/// re-seals each wrap in the suite of its sealed list and refuses a bundle
+/// of another. The self copy may be of a stronger suite than the message,
+/// never of a weaker one: a suite-1 self copy of a suite-2 message would
+/// leave its CEK and wrap seed open to a future quantum computer.
+pub fn message_suite<R: KemPublic, O: KemPublic>(
+    recipients: &[Recipient<R>],
+    own: &OwnMailbox<O>,
+) -> Result<Suite, CryptoError> {
+    let first = recipients
+        .first()
+        .ok_or(CryptoError::Invalid("no recipients"))?
+        .mek
+        .suite();
+    if recipients.iter().any(|r| r.mek.suite() != first) {
+        return Err(CryptoError::Invalid(
+            "the recipients' MEKs are of different suites (seal the message in one suite)",
+        ));
+    }
+    first.require_usable()?;
+    if own.mek.suite().code() < first.code() {
+        return Err(CryptoError::Invalid(
+            "the self copy would be of a weaker suite than the message",
+        ));
+    }
+    Ok(first)
 }
 
 /// §11.3 step 1 (design v1.4 row 19): decodes the device's own signed

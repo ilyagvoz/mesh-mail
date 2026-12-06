@@ -188,7 +188,7 @@ fn k_a_joiner_applies_the_revocation_from_its_kit() {
         assert!(t.insert(o).unwrap().is_stored());
     }
     let mut kit = m.kit_for("n1", &["n2"]);
-    kit.revocations = t.revocation_set();
+    kit.set_revocations(t.revocation_set());
     let kit = mm_admission::JoinKit::decode(&kit.encode()).unwrap();
     let joined = kit.trust_set().unwrap();
     assert_eq!(joined.pending_len(), 0, "every revocation verifies at once");
@@ -1201,20 +1201,22 @@ fn kind3_endorsement(
 ) -> SignedObject {
     use mm_admission::object::{Body, Endorsement, endorse_kind};
     let o = m.ops.get_mut(op).unwrap();
-    mint::sign_chained(
-        &o.key,
-        &mut o.chain,
-        m.mesh,
-        at,
-        Body::Endorsement(Endorsement {
-            subject: subject.oid(),
-            subject_node,
-            kind: endorse_kind::SUCCESSION,
-            checked: 3,
-            note: None,
-        }),
-    )
-    .unwrap()
+    let body = Body::Endorsement(Endorsement {
+        subject: subject.oid(),
+        subject_node,
+        kind: endorse_kind::SUCCESSION,
+        checked: 3,
+        note: None,
+    });
+    if subject_node == mm_admission::Kid([0; 32]) {
+        mint::sign_chained(&o.key, &mut o.chain, m.mesh, at, body).unwrap()
+    } else {
+        // Malformed (§6.5): only a tool without row 33 (h)'s check signs it.
+        let mut probe = o.chain.clone();
+        assert!(mint::sign_chained(&o.key, &mut probe, m.mesh, at, body.clone()).is_err());
+        assert_eq!(probe, o.chain, "a refused statement takes no position");
+        sign_unchecked(&o.key, &mut o.chain, m.mesh, at, body)
+    }
 }
 
 #[test]

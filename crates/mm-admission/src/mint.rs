@@ -11,7 +11,7 @@ use crate::object::{
     SuspensionVote, endorse_kind,
 };
 use crate::rng::Rng;
-use crate::sig::Signer;
+use crate::sig::{PublicKey, Signer};
 
 /// An HLC for a wall-clock time in ms with counter 0 (§13.1).
 pub fn hlc(ms: u64) -> u64 {
@@ -26,6 +26,10 @@ pub struct Chain {
     pub head: Option<Oid>,
     /// The head's `hlc` (0 before the first statement).
     pub last_hlc: u64,
+    /// The Charter's `max_object_bytes` (§16, parameter 36) that a
+    /// statement must fit before it takes a position; 0 means the default
+    /// (design v1.4 row 33 (h)).
+    pub max_object_bytes: u64,
 }
 
 impl Chain {
@@ -34,6 +38,15 @@ impl Chain {
             next: 1,
             head: None,
             last_hlc: 0,
+            max_object_bytes: 0,
+        }
+    }
+
+    /// The size limit a statement of this chain must fit.
+    pub fn limit(&self) -> usize {
+        match self.max_object_bytes {
+            0 => crate::params::Params::default().max_object_bytes as usize,
+            n => usize::try_from(n).unwrap_or(usize::MAX),
         }
     }
 
@@ -56,7 +69,11 @@ impl Chain {
 /// Refuses an `hlc` lower than the chain head's: within one chain `hlc`
 /// must not decrease (§3.2), and a node treats a falling one as a fork, so
 /// signing it would stop every later statement of the key from counting.
-/// The chain is left as it was.
+/// Refuses too a statement that does not parse or whose whole encoded
+/// object is over the chain's `max_object_bytes` (design v1.4 row 33 (h)),
+/// as a peer's [`SignedObject::decode`] measures it: peers refuse it, so it
+/// would leave a gap in the signer's own chain for good. Either way the
+/// chain is left as it was.
 pub fn sign_chained(
     signer: &dyn Signer,
     chain: &mut Chain,
@@ -77,6 +94,13 @@ pub fn sign_chained(
         chain: Some(chain.pos()),
     };
     let obj = object::sign(signer, &header, &body)?;
+    // The whole encoded object, as a peer's decode measures it.
+    let limit = chain.limit();
+    let len = obj.encode().len();
+    if len > limit {
+        return Err(crate::error::Error::TooLarge { len, limit });
+    }
+    object::Statement::parse(obj.clone(), Some(&mesh))?;
     chain.advance(obj.oid(), hlc);
     Ok(obj)
 }
@@ -103,13 +127,15 @@ pub struct CharterSpec {
 }
 
 /// The genesis Charter, signed by the stewards' root (`cseq` 1). Its oid is
-/// the mesh id.
+/// the mesh id. Refuses `params` that break a bound of §16.1
+/// ([`crate::params::Params::check_charter`]) before it signs.
 pub fn genesis_charter(
     root: &dyn Signer,
     chain: &mut Chain,
     spec: &CharterSpec,
     hlc: u64,
 ) -> Result<SignedObject> {
+    crate::params::Params::check_charter(&spec.params)?;
     let body = Body::Charter(Charter {
         name: spec.name.clone(),
         version: 1,
@@ -126,23 +152,62 @@ pub fn genesis_charter(
     sign_chained(root, chain, MeshId::default(), hlc, body)
 }
 
-/// The next Charter, signed by the current root. Passing a new `root_pk`
-/// ends the current key's chain at this Charter (§6.2).
+/// The next Charter after `prev`, signed by the current root. Passing a
+/// new `root_pk` ends the current key's chain at this Charter (§6.2).
+/// Refuses, before it signs and leaving the chain as it was, a `prev` that
+/// is not a Charter of `mesh`, `params` that break a bound of §16.1, and an
+/// `hlc` earlier than `prev`'s: a Charter takes force no earlier than the
+/// one it follows, so a date before it would only mislead (design v1.4 row
+/// 33, settled after pull request #32). Within one root key the chain
+/// already refuses a falling `hlc`; this also covers a new root key's first
+/// Charter, whose chain starts afresh. It also refuses a `root` that is not
+/// the key `prev` names (`prev`'s `root_pk`, the new key after a handover),
+/// whose Charter every node refuses (§6.2; the trust store's "Charter not
+/// signed by the previous root key"); the key is read, nothing is signed.
 pub fn next_charter(
     root: &dyn Signer,
     chain: &mut Chain,
     mesh: MeshId,
-    prev: (Oid, &Charter),
+    prev: &SignedObject,
     new_root_pk: Option<[u8; 32]>,
     params: Option<Vec<(u64, crate::cbor::Value)>>,
     hlc: u64,
 ) -> Result<SignedObject> {
-    let (prev_oid, p) = prev;
+    let prev_oid = prev.oid();
+    let prev = object::Statement::parse(prev.clone(), Some(&mesh))?;
+    let Body::Charter(p) = &prev.body else {
+        return Err(crate::error::Error::Invalid(
+            "the Charter to follow is not a Charter",
+        ));
+    };
+    if prev_oid != mesh && p.prev.is_none() {
+        return Err(crate::error::Error::Invalid(
+            "the Charter to follow is another mesh's genesis",
+        ));
+    }
+    // The same test as the trust store's: the signer's key id against the
+    // id of the key `prev` names.
+    if PublicKey::from_bytes(&p.root_pk)?.kid() != root.kid() {
+        return Err(crate::error::Error::NotAuthorised(
+            "Charter not signed by the previous root key",
+        ));
+    }
+    // The full HLC, counter bits included: two Charters in one millisecond
+    // are still ordered.
+    if hlc < prev.header.hlc {
+        return Err(crate::error::Error::Invalid(
+            "a Charter dated before the Charter it follows (design v1.4 row 33)",
+        ));
+    }
+    let params = params.unwrap_or_else(|| p.params.clone());
+    // Refused before any signing round, so no steward signs a Charter that
+    // every node refuses (design v1.4 row 33 (e)).
+    crate::params::Params::check_charter(&params)?;
     let body = Body::Charter(Charter {
         version: p.version + 1,
         prev: Some(prev_oid),
         root_pk: new_root_pk.unwrap_or(p.root_pk),
-        params: params.unwrap_or_else(|| p.params.clone()),
+        params,
         ..p.clone()
     });
     sign_chained(root, chain, mesh, hlc, body)

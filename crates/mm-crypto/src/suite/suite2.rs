@@ -132,6 +132,29 @@ impl XWingPublicKey {
         Ok(Self { bytes, ek })
     }
 
+    /// The key with these 1216 bytes, if it may be published in a KeyBundle,
+    /// DeviceCert or NodeKeys record (the Architect's look at pull request
+    /// #15): besides
+    /// [`Self::from_slice`]'s checks, its X25519 part is not of small order,
+    /// so that no sender ever holds a key it cannot seal to. A
+    /// [`CryptoError::BadPublicKey`] otherwise.
+    pub fn from_slice_published(b: &[u8]) -> Result<Self, CryptoError> {
+        let key = Self::from_slice(b)?;
+        if !key.x25519_contributory() {
+            return Err(CryptoError::BadPublicKey);
+        }
+        Ok(key)
+    }
+
+    /// Whether the X25519 part gives a non-zero shared secret: X25519 with
+    /// any clamped scalar, a multiple of the cofactor, is all zero exactly
+    /// for a point of small order.
+    fn x25519_contributory(&self) -> bool {
+        StaticSecret::from([0x5a; 32])
+            .diffie_hellman(&self.x25519())
+            .was_contributory()
+    }
+
     pub fn as_bytes(&self) -> &[u8; PK_LEN] {
         &self.bytes
     }

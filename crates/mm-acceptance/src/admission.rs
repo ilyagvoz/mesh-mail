@@ -412,7 +412,7 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
     // Revocation, each after the certificates that resolve its signer and,
     // for an operator's Revocation of a node, that node's NodeCerts the
     // operator signed with their endorsements.
-    let revocations = match &revoked_node {
+    let (revocations, withheld) = match &revoked_node {
         Some((r5, revocation)) => {
             let mut t = TrustSet::new(genesis.clone())?;
             for o in op_certs
@@ -424,12 +424,12 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
                 t.insert(o.clone())?;
             }
             let set = t.revocation_set();
-            if !set.iter().any(|o| o.oid() == revocation.oid()) {
+            if !set.objects.iter().any(|o| o.oid() == revocation.oid()) {
                 return Err("R5's revocation is not in the revocation set".into());
             }
-            set
+            (set.objects, set.withheld)
         }
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new()),
     };
 
     let kit_for = |me: &Minted, contacts: &[&Minted]| -> JoinKit {
@@ -453,6 +453,7 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
             disc_key: Some(disc.clone()),
             revocations: revocations.clone(),
             renewals: Vec::new(),
+            withheld: withheld.clone(),
         }
     };
 

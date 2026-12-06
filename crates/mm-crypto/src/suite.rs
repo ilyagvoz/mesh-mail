@@ -9,10 +9,11 @@
 //! lists carry their suite, so a mesh can move to suite 2 without a flag day.
 //!
 //! `suite2` holds the suite-2 HPKE (keys, Seal and Open, the
-//! derived-ephemeral Seal). The mail pipeline ([`crate::seal`],
-//! [`crate::node`], [`crate::open`], grants, capsules and evidence) still
-//! seals to suite-1 keys only, so [`Suite::require_usable`] still refuses
-//! suite 2.
+//! derived-ephemeral Seal). With the feature, the mail pipeline
+//! ([`crate::seal`], [`crate::node`], [`crate::open`], grants, key shares,
+//! capsules and evidence) seals to and opens with suite-2 keys through
+//! [`crate::kem::KemPublic`] and [`crate::kem::KemSecret`], and
+//! [`Suite::require_usable`] accepts suite 2.
 
 use crate::error::CryptoError;
 
@@ -70,14 +71,37 @@ impl Suite {
         }
     }
 
-    /// Fails unless the mail pipeline can seal and open with the suite.
-    /// Suite 2's HPKE exists (`suite2`), but the pipeline does not use it
-    /// yet, so suite 2 is refused here.
+    /// Whether the suite is stronger than `other`: suite 2's X-Wing is
+    /// post-quantum, suite 1's X25519 is not. A private key is never sealed
+    /// to a key of a weaker suite than its own (design v1.4 row 34 (b)).
+    pub fn stronger_than(self, other: Suite) -> bool {
+        self.code() > other.code()
+    }
+
+    /// Fails with [`CryptoError::WeakerKey`] when a private key of suite
+    /// `secret` would be sealed to a key of the weaker suite `to`: whoever
+    /// records the ciphertext and later breaks the weaker key would hold the
+    /// stronger one (design v1.4 row 34 (b), §12.5, §12.6). A KeyShare of a
+    /// suite-2 MEK goes only to a suite-2 device KEM key, and a link bundle
+    /// to a suite-1 device carries no suite-2 private key.
+    pub fn require_sealable_to(secret: Suite, to: Suite) -> Result<(), CryptoError> {
+        if secret.stronger_than(to) {
+            return Err(CryptoError::WeakerKey {
+                secret: secret.code(),
+                to: to.code(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fails unless the mail pipeline can seal and open with the suite:
+    /// every suite this build has, suite 2 only with the `suite2` feature
+    /// (without it, [`Suite::from_code`] already refuses code 2).
     pub fn require_usable(self) -> Result<(), CryptoError> {
         match self {
             Self::One => Ok(()),
             #[cfg(feature = "suite2")]
-            Self::Two => Err(CryptoError::SuiteUnsupported(2)),
+            Self::Two => Ok(()),
         }
     }
 }
@@ -112,10 +136,24 @@ mod tests {
         {
             let two = Suite::from_code(2).unwrap();
             assert_eq!(two.code(), 2);
-            assert_eq!(two.require_usable(), Err(CryptoError::SuiteUnsupported(2)));
+            assert_eq!(two.require_usable(), Ok(()));
             assert_eq!(two.kem_pk_len(), 1216);
             assert_eq!(two.enc_len(), 1120);
             assert_eq!(two.kem_id(), 0x647a);
+        }
+        assert!(!Suite::One.stronger_than(Suite::One));
+        assert_eq!(Suite::require_sealable_to(Suite::One, Suite::One), Ok(()));
+        #[cfg(feature = "suite2")]
+        {
+            assert!(Suite::Two.stronger_than(Suite::One));
+            assert!(!Suite::One.stronger_than(Suite::Two));
+            assert!(!Suite::Two.stronger_than(Suite::Two));
+            assert_eq!(
+                Suite::require_sealable_to(Suite::Two, Suite::One),
+                Err(CryptoError::WeakerKey { secret: 2, to: 1 })
+            );
+            assert_eq!(Suite::require_sealable_to(Suite::One, Suite::Two), Ok(()));
+            assert_eq!(Suite::require_sealable_to(Suite::Two, Suite::Two), Ok(()));
         }
         assert_eq!(Suite::One.enc_len(), 32);
         assert_eq!(Suite::One.kem_id(), 0x0020);

@@ -13,11 +13,15 @@ use common::*;
 use mm_core::cbor::Map;
 use mm_core::object::SignedObject;
 use mm_core::params::Limits;
+#[cfg(not(feature = "suite2"))]
+use mm_core::types::Which;
 use mm_core::types::{
     AcceptReceipt, AttachmentInfo, Bounce, EvidenceBundle, KeyBundle, ReceiptItem, ReceiptItemKind,
-    ReceiptRequest, RecipientEntry, Submit, Which,
+    ReceiptRequest, RecipientEntry, Submit,
 };
-use mm_crypto::evidence::{self, Blame, Check, RESEAL_NOT_IN_BUILD, Verdict};
+#[cfg(not(feature = "suite2"))]
+use mm_crypto::evidence::RESEAL_NOT_IN_BUILD;
+use mm_crypto::evidence::{self, Blame, Check, Verdict};
 use mm_crypto::node::{self, EnvelopeRef};
 use mm_crypto::seal::{self, SealOptions};
 use mm_crypto::sig::Signer as _;
@@ -342,13 +346,25 @@ fn a_sent_copy_the_origin_changed_is_caught_before_the_rebuild() {
 
 // ---- A re-seal the build cannot make (§11.7) -----------------------------
 
-/// A suite-2 KeyBundle of B's, signed by B's identity key.
+/// A suite-2 KeyBundle of B's, signed by B's identity key. Without the
+/// `suite2` feature its key is random bytes of the right length (the build
+/// cannot read it anyway); with it, a real X-Wing key, since a suite-2
+/// bundle must then hold one that may be published (the Architect's look at pull request #15).
 fn suite2_bundle(w: &mut World) -> SignedObject {
-    let mut pq_key = vec![0u8; 1216];
-    for chunk in pq_key.chunks_mut(32) {
-        let r: [u8; 32] = w.rng.bytes();
-        chunk.copy_from_slice(&r[..chunk.len()]);
-    }
+    #[cfg(not(feature = "suite2"))]
+    let pq_key = {
+        let mut pq_key = vec![0u8; 1216];
+        for chunk in pq_key.chunks_mut(32) {
+            let r: [u8; 32] = w.rng.bytes();
+            chunk.copy_from_slice(&r[..chunk.len()]);
+        }
+        pq_key
+    };
+    #[cfg(feature = "suite2")]
+    let pq_key = mm_crypto::suite::suite2::XWingSecretKey::generate(&mut w.rng)
+        .public_key()
+        .as_bytes()
+        .to_vec();
     w.sign_plain(
         &w.users[B].uik,
         KeyBundle {
@@ -383,7 +399,10 @@ fn code2_naming(w: &mut World, sent: &Sent, bundle: Option<SignedObject>) -> (Ch
 /// seal to, and the file names B's suite-2 bundle and discloses the CEK
 /// and wrap secret the check needs. The re-seal check is not made, and the
 /// device's code-2 rejection is left in dispute: the sender supplied what
-/// the check needs, so it does not stand against the sender.
+/// the check needs, so it does not stand against the sender. (With the
+/// `suite2` feature the build makes this check; `tests/suite2_pipeline.rs`
+/// covers it there.)
+#[cfg(not(feature = "suite2"))]
 #[test]
 fn a_reseal_the_build_cannot_make_leaves_the_rejection_in_dispute() {
     let mut w = World::new(4146, 3, 1);
@@ -399,7 +418,8 @@ fn a_reseal_the_build_cannot_make_leaves_the_rejection_in_dispute() {
 /// signed two different ReleaseReceipts for one delivery, and the device's
 /// code 4 embeds the wrong one. That proves the node wrong whatever the
 /// re-seal check, so the rejection stands against the node, not in
-/// dispute.
+/// dispute. (A build without suite 2 only.)
+#[cfg(not(feature = "suite2"))]
 #[test]
 fn two_releases_for_one_step_still_prove_the_node_wrong_without_the_reseal() {
     let mut w = World::new(4152, 3, 1);
@@ -433,7 +453,9 @@ fn two_releases_for_one_step_still_prove_the_node_wrong_without_the_reseal() {
 /// fault, the rejection stands against that server, re-seal or not: the
 /// origin swapped the suite-2 list (the origin check fails), or B's home
 /// node filed a wrap the sender did not commit to (the commitment check
-/// fails). The file names B's suite-2 bundle either way.
+/// fails). The file names B's suite-2 bundle either way. (A build without
+/// suite 2 only.)
+#[cfg(not(feature = "suite2"))]
 #[test]
 fn a_server_at_fault_is_blamed_though_the_build_cannot_reseal() {
     // The origin swaps the list.
