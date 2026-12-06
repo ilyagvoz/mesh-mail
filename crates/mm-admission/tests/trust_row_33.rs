@@ -15,10 +15,14 @@
 //! look at pull request #25 (rule (a) one level down, the hold-back gate
 //! after a root-key change, key 9 passing the maker's own hold on, and
 //! minting measuring the whole object) each showed its fault on #25's
-//! first head. The second-last section closes the smaller
-//! findings of the Architect's second look at #25, and the last builds
+//! first head. The third-last section closes the smaller
+//! findings of the Architect's second look at #25, the second-last builds
 //! (e) as settled after the look at pull request #30, with that look's
-//! smaller findings: each of their tests fails with its rule reverted.
+//! smaller findings, and the last builds the Charter in force in chain
+//! order, as settled after the look at pull request #32, with that look's
+//! two untested edges, and the two gaps in the root's Charter tool that the
+//! look at pull request #34 found: each of their tests fails with its rule
+//! reverted.
 
 mod common;
 
@@ -718,7 +722,7 @@ fn as_of_story(seed: u64, with_c2: bool) -> AsOf {
         &signer,
         &mut m.root_chain,
         mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         Some(params),
         hlc(T0 + 5 * DAY),
@@ -946,7 +950,7 @@ fn a_loose_judges_twins_use_its_root_view() {
         &old,
         &mut m.root_chain,
         mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         Some(r2.public_key().to_bytes()),
         None,
         hlc(c2_at),
@@ -1029,7 +1033,7 @@ fn root_key_change_story(seed: u64) -> (TrustSet, Kid) {
         &old,
         &mut m.root_chain,
         mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         Some(new_root.public_key().to_bytes()),
         None,
         hlc(T0 + 10 * DAY),
@@ -2429,7 +2433,7 @@ fn new_root_revokes(m: &mut Mesh, seed: u64, op: Kid, last_good: Oid) -> [Signed
         &old,
         &mut m.root_chain,
         mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         Some(new_root.public_key().to_bytes()),
         None,
         hlc(T0 + 10 * DAY),
@@ -2846,7 +2850,7 @@ fn a_lagging_node_reads_the_root_keys_of_its_68_test_on_the_whole_chain() {
         &old,
         &mut m.root_chain,
         mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         Some(new_root.public_key().to_bytes()),
         None,
         hlc(T0 + 10 * DAY),
@@ -2935,7 +2939,7 @@ fn charter_with(m: &mut Mesh, set: &[(u64, u64)], at_ms: u64) -> SignedObject {
         &signer,
         &mut m.root_chain,
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         Some(params),
         at,
@@ -3009,12 +3013,16 @@ fn an_endorsements_quota_is_the_charter_in_force_at_its_own_date() {
 }
 
 /// §6.6 rule 3 across a root-key change: endorse quota 1 in genesis. The
-/// root key A hands over to B in a Charter dated T0+20d; B's first Charter,
+/// root key A hands over to B in c2, dated T0+20d; B's first Charter c3,
 /// raising `endorse_quota` to 5, is dated T0+5d (a new key's chain starts
-/// afresh, so its `hlc` may fall below A's last). The Charter in force at
-/// an endorsement's date is the newest on the chain dated no later than
-/// it, as §6.8's test finds it: b's endorsements (T0+10d) are judged under
-/// B's Charter and count; a's (T0) under genesis.
+/// afresh, so only the root's tool stops its `hlc` falling below A's
+/// last; c3 is signed here as a key used outside that tool could sign
+/// it). Since the look at pull request #32 a Charter takes force at its
+/// own date or when the one before it did, whichever is later, so c3
+/// takes force with c2 at T0+20d: b's endorsements (T0+10d) are judged
+/// under genesis and are over quota, as they were before c2 and c3
+/// arrived, and d's (T0+21d) under c3 and count. Before that settlement
+/// the lookup read c3 by its own date and admitted b.
 #[test]
 fn the_quota_lookup_follows_the_chain_across_a_root_key_change() {
     let mut m = Mesh::new_with(33_125, vec![(2, Value::Uint(1))]);
@@ -3022,38 +3030,8 @@ fn the_quota_lookup_follows_the_chain_across_a_root_key_change() {
     let span = (T0 - DAY, T0 + 300 * DAY);
     let (akey, a) = endorsed_node(&mut m, &mut ends, "a", span, T0);
     let (bkey, b) = endorsed_node(&mut m, &mut ends, "b", span, T0 + 10 * DAY);
-    let new_root = SigningKey::generate(&mut m.rng);
-    let signer = m.root.signer(&[1, 2, 3]).unwrap();
-    let c2 = mint::next_charter(
-        &signer,
-        &mut m.root_chain,
-        m.mesh,
-        (m.genesis.oid(), &m.charter),
-        Some(new_root.public_key().to_bytes()),
-        None,
-        hlc(T0 + 20 * DAY),
-    )
-    .unwrap();
-    let Body::Charter(ch2) = mm_admission::object::Statement::parse(c2.clone(), Some(&m.mesh))
-        .unwrap()
-        .body
-    else {
-        unreachable!()
-    };
-    let mut params = ch2.params.clone();
-    params.retain(|(k, _)| *k != 2);
-    params.push((2, Value::Uint(5)));
-    params.sort_by_key(|(k, _)| *k);
-    let c3 = mint::next_charter(
-        &new_root,
-        &mut Chain::new(),
-        m.mesh,
-        (c2.oid(), &ch2),
-        None,
-        Some(params),
-        hlc(T0 + 5 * DAY),
-    )
-    .unwrap();
+    let (dkey, d) = endorsed_node(&mut m, &mut ends, "d", span, T0 + 21 * DAY);
+    let (c2, c3) = handover(&mut m, &[(2, 5)], T0 + 20 * DAY, T0 + 5 * DAY);
     let mut t = m.trust(&["n1", "n2", "n3"]);
     for o in ends.iter().map(|(_, _, oc)| oc).chain(&a).chain(&b) {
         insert(&mut t, o);
@@ -3061,11 +3039,34 @@ fn the_quota_lookup_follows_the_chain_across_a_root_key_change() {
     assert!(!t.judge(T0 + 30 * DAY, SYNCED).node(&bkey.kid()).is_allied());
     insert(&mut t, &c2);
     insert(&mut t, &c3);
+    for o in &d {
+        insert(&mut t, o);
+    }
     let j = t.judge(T0 + 30 * DAY, SYNCED);
     assert_eq!(j.charter(), c3.oid());
+    assert_eq!(j.params().endorse_quota, 5);
     assert!(j.node(&akey.kid()).is_allied());
     let st = j.node(&bkey.kid());
-    assert!(st.is_allied(), "{st:?}");
+    assert!(
+        !st.is_allied(),
+        "b judged under c3 before it took force: {st:?}"
+    );
+    let st = j.node(&dkey.kid());
+    assert!(st.is_allied(), "d is judged under c3: {st:?}");
+    // The Architect's probe: a node at T0+12d, whose own walk has not
+    // reached c2, judges b under genesis too, as its walk does.
+    let j = t.judge(T0 + 12 * DAY, SYNCED);
+    assert_eq!(
+        j.charter(),
+        m.genesis.oid(),
+        "the walk at τ stops before c2"
+    );
+    assert_eq!(j.params().endorse_quota, 1);
+    let st = j.node(&bkey.kid());
+    assert!(
+        !st.is_allied(),
+        "judged under c3, ahead of the walk: {st:?}"
+    );
 }
 
 /// A signer that counts the signatures it makes.
@@ -3111,7 +3112,7 @@ fn a_charter_with_a_quota_window_over_90_days_is_refused() {
         &signer,
         &mut m.root_chain,
         m.mesh,
-        (m.genesis.oid(), &m.charter),
+        &m.genesis,
         None,
         Some(params.clone()),
         hlc(T0),
@@ -3373,4 +3374,442 @@ fn a_node_revocation_link_keeps_the_lowest_nodecert_its_chain_does_not_exclude()
     assert!(p.contains(&rev.oid()), "the Revocation verifies");
     assert!(p.missing_links(tau).is_empty());
     assert_eq!(p.judge(tau, SYNCED).node(&n4), NodeStatus::Revoked);
+}
+
+// ---------------------------------------------------------------------------
+// Row 33, settled after the look at pull request #32: a Charter takes force
+// at its own `hlc` or when the Charter before it on the chain took force,
+// whichever is later, and every lookup by date reads it so; the root's tool
+// dates a Charter no earlier than the one it follows. With the two edges
+// that look found untested.
+// ---------------------------------------------------------------------------
+
+/// The root hands over to a new key in c2, dated `c2_at` (ms); the new
+/// key's first Charter c3, with c2's parameters and `set` (number, value)
+/// over them, is dated `c3_at`. The root's tool refuses a c3 dated before
+/// c2, so c3 is signed here without that check, as a key used outside the
+/// tool could sign it: (c2, c3).
+fn handover(
+    m: &mut Mesh,
+    set: &[(u64, u64)],
+    c2_at: u64,
+    c3_at: u64,
+) -> (SignedObject, SignedObject) {
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let at = hlc(c2_at).max(m.root_chain.last_hlc);
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.genesis,
+        Some(new_root.public_key().to_bytes()),
+        None,
+        at,
+    )
+    .unwrap();
+    let Body::Charter(ch2) = mm_admission::object::Statement::parse(c2.clone(), Some(&m.mesh))
+        .unwrap()
+        .body
+    else {
+        unreachable!()
+    };
+    let mut ch3 = ch2.clone();
+    ch3.version += 1;
+    ch3.prev = Some(c2.oid());
+    ch3.params.retain(|(k, _)| set.iter().all(|(n, _)| n != k));
+    ch3.params
+        .extend(set.iter().map(|(k, v)| (*k, Value::Uint(*v))));
+    ch3.params.sort_by_key(|(k, _)| *k);
+    let c3 = sign_unchecked(
+        &new_root,
+        &mut Chain::new(),
+        m.mesh,
+        hlc(c3_at),
+        Body::Charter(ch3),
+    );
+    (c2, c3)
+}
+
+fn charter_hlc(m: &Mesh, c: &SignedObject) -> u64 {
+    mm_admission::object::Statement::parse(c.clone(), Some(&m.mesh))
+        .unwrap()
+        .header
+        .hlc
+}
+
+/// The root's tool refuses a Charter dated before the one it follows, also
+/// a new root key's first Charter, whose own chain starts afresh: before
+/// any signing round, leaving that chain as it was. One dated exactly at
+/// it is signed. It also refuses a `prev` that is not a Charter, or is
+/// another mesh's genesis.
+#[test]
+fn the_roots_tool_refuses_a_charter_dated_before_the_one_it_follows() {
+    let mut m = Mesh::new(33_130);
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.genesis,
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 20 * DAY),
+    )
+    .unwrap();
+    let at = charter_hlc(&m, &c2);
+    let counting = Counting(&new_root, std::cell::Cell::new(0));
+    let mut chain = Chain::new();
+    let r = mint::next_charter(&counting, &mut chain, m.mesh, &c2, None, None, at - 1);
+    assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    assert_eq!(chain, Chain::new(), "the refused Charter took no position");
+    assert_eq!(counting.1.get(), 0, "the stewards signed nothing");
+    let r = mint::next_charter(
+        &counting,
+        &mut chain,
+        m.mesh,
+        &c2,
+        None,
+        None,
+        hlc(T0 + 5 * DAY),
+    );
+    assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    assert_eq!(counting.1.get(), 0);
+    // Exactly at c2's date: signed, and every node takes it.
+    let c3 = mint::next_charter(&counting, &mut chain, m.mesh, &c2, None, None, at).unwrap();
+    let mut t = m.trust(&["n1"]);
+    insert(&mut t, &c2);
+    insert(&mut t, &c3);
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).charter(), c3.oid());
+    // A `prev` that is not a Charter.
+    let oc = m.op_certs().into_iter().next().unwrap();
+    let before = chain.clone();
+    let r = mint::next_charter(&counting, &mut chain, m.mesh, &oc, None, None, at + 1);
+    assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    assert_eq!(chain, before);
+    // Another mesh's genesis Charter.
+    let other = Mesh::new(33_139);
+    let r = mint::next_charter(
+        &counting,
+        &mut chain,
+        m.mesh,
+        &other.genesis,
+        None,
+        None,
+        at + 1,
+    );
+    assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    assert_eq!(chain, before);
+    assert_eq!(counting.1.get(), 1, "only c3 was signed");
+}
+
+/// The root's tool refuses to sign a next Charter with a key that the
+/// Charter before it does not name, before any signing round and leaving
+/// the chain as it was: a stranger's key after genesis, and the old root
+/// key after a handover has named a new one. Every node refuses such a
+/// Charter ("Charter not signed by the previous root key"), so the tool
+/// refuses it too (from the Architect's look at pull request #34).
+#[test]
+fn the_roots_tool_refuses_a_key_the_charter_before_does_not_name() {
+    let mut m = Mesh::new(33_140);
+    // A stranger's key after genesis.
+    let stranger = SigningKey::generate(&mut m.rng);
+    let counting = Counting(&stranger, std::cell::Cell::new(0));
+    let mut chain = Chain::new();
+    let r = mint::next_charter(
+        &counting,
+        &mut chain,
+        m.mesh,
+        &m.genesis,
+        None,
+        None,
+        hlc(T0 + DAY),
+    );
+    assert!(matches!(r, Err(Error::NotAuthorised(_))), "{r:?}");
+    assert_eq!(chain, Chain::new(), "the refused Charter took no position");
+    assert_eq!(counting.1.get(), 0, "nothing was signed");
+    // Nodes refuse the same Charter signed outside the tool, for the same
+    // reason: the tool's rule is theirs.
+    let Body::Charter(mut ch) =
+        mm_admission::object::Statement::parse(m.genesis.clone(), Some(&m.mesh))
+            .unwrap()
+            .body
+    else {
+        unreachable!()
+    };
+    ch.version += 1;
+    ch.prev = Some(m.genesis.oid());
+    let forged = sign_unchecked(
+        &stranger,
+        &mut Chain::new(),
+        m.mesh,
+        hlc(T0 + DAY),
+        Body::Charter(ch),
+    );
+    let mut t = m.trust(&["n1"]);
+    let r = t.insert(forged);
+    assert!(matches!(r, Err(Error::NotAuthorised(_))), "{r:?}");
+
+    // After a handover: c2 names a new key, so the old root key may sign
+    // no Charter after it.
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.genesis,
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 20 * DAY),
+    )
+    .unwrap();
+    let at = charter_hlc(&m, &c2);
+    let old = Counting(&signer, std::cell::Cell::new(0));
+    let before = m.root_chain.clone();
+    let r = mint::next_charter(&old, &mut m.root_chain, m.mesh, &c2, None, None, at + 1);
+    assert!(matches!(r, Err(Error::NotAuthorised(_))), "{r:?}");
+    assert_eq!(m.root_chain, before, "the old key's chain is untouched");
+    assert_eq!(old.1.get(), 0, "the stewards signed nothing");
+    // The key c2 names signs, and nodes take it.
+    let c3 = mint::next_charter(
+        &new_root,
+        &mut Chain::new(),
+        m.mesh,
+        &c2,
+        None,
+        None,
+        at + 1,
+    )
+    .unwrap();
+    insert(&mut t, &c2);
+    insert(&mut t, &c3);
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).charter(), c3.oid());
+}
+
+/// The tool's date check compares the full HLC, counter bits included, not
+/// whole milliseconds: with the Charter before it dated at counter 5 of a
+/// millisecond, a Charter dated earlier in that same millisecond is
+/// refused, before any signing round. One dated exactly at it is signed
+/// (from the Architect's look at pull request #34).
+#[test]
+fn the_roots_tool_compares_the_whole_hlc_not_milliseconds() {
+    let mut m = Mesh::new(33_141);
+    let new_root = SigningKey::generate(&mut m.rng);
+    let signer = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        &m.genesis,
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 20 * DAY) + 5,
+    )
+    .unwrap();
+    let at = charter_hlc(&m, &c2);
+    assert_eq!(at & 0xffff, 5, "c2's counter bits are not zero");
+    let counting = Counting(&new_root, std::cell::Cell::new(0));
+    let mut chain = Chain::new();
+    for earlier in [at - 1, at - 5] {
+        assert_eq!(earlier >> 16, at >> 16, "the same millisecond");
+        let r = mint::next_charter(&counting, &mut chain, m.mesh, &c2, None, None, earlier);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{earlier}: {r:?}");
+        assert_eq!(chain, Chain::new(), "the refused Charter took no position");
+        assert_eq!(counting.1.get(), 0, "the stewards signed nothing");
+    }
+    let c3 = mint::next_charter(&counting, &mut chain, m.mesh, &c2, None, None, at).unwrap();
+    assert_eq!(counting.1.get(), 1);
+    let mut t = m.trust(&["n1"]);
+    insert(&mut t, &c2);
+    insert(&mut t, &c3);
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).charter(), c3.oid());
+}
+
+/// §6.8's test as of a Revocation's date across a root-key change, the
+/// story of [`as_of_story`]: genesis quorum 3; X, a NodeCert of v by op3
+/// endorsed by op1 and op2 (T0+6d). The root key hands over in c2
+/// (T0+20d), and the new key's first Charter c3, lowering the quorum to 2,
+/// is dated T0+5d. op3 then revokes v at the `hlc` that `rev_at` gives from
+/// c2's: (the trust set, v).
+fn revocation_across_a_handover(seed: u64, rev_at: impl Fn(u64) -> u64) -> (TrustSet, Kid) {
+    let mut m = Mesh::new_with(seed, vec![(1, Value::Uint(3))]);
+    let mesh = m.mesh;
+    let vkey = SigningKey::generate(&mut m.rng);
+    let v = vkey.kid();
+    let span = (T0 - DAY, T0 + 300 * DAY);
+    let first = cert_of(&mut m, "op4", &vkey, "v", span, None, hlc(T0));
+    let f1 = m.endorse("op1", &first, hlc(T0) + 1);
+    let f2 = m.endorse("op2", &first, hlc(T0) + 2);
+    let f3 = m.endorse("op3", &first, hlc(T0) + 3);
+    let span = (T0 + 6 * DAY, T0 + 300 * DAY);
+    let x = cert_of(&mut m, "op3", &vkey, "v", span, None, hlc(T0 + 6 * DAY));
+    let x1 = m.endorse("op1", &x, hlc(T0 + 6 * DAY) + 1);
+    let x2 = m.endorse("op2", &x, hlc(T0 + 6 * DAY) + 2);
+    let (c2, c3) = handover(&mut m, &[(1, 2)], T0 + 20 * DAY, T0 + 5 * DAY);
+    let at = rev_at(charter_hlc(&m, &c2));
+    let o3 = m.ops.get_mut("op3").unwrap();
+    let rev = mint::revoke_chained(
+        &o3.key,
+        &mut o3.chain,
+        mesh,
+        node_revocation(v, at >> 16),
+        at,
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3"]);
+    for o in [&first, &f1, &f2, &f3, &x, &x1, &x2, &rev, &c2, &c3] {
+        insert(&mut t, o);
+    }
+    (t, v)
+}
+
+/// The Revocation dated T0+7d: c3 takes force with c2, so at the
+/// Revocation's date the quorum was still 3: X never had it, and v stays
+/// allied, as it does with no Charter between. Read by c3's own date, X
+/// had its quorum and v was revoked.
+#[test]
+fn the_revocation_test_follows_the_chain_across_a_root_key_change() {
+    let (t, v) = revocation_across_a_handover(33_131, |_| hlc(T0 + 7 * DAY));
+    for tau in [T0 + 30 * DAY, T0 + 8 * DAY] {
+        for clock in every_clock() {
+            let st = t.judge(tau, clock).node(&v);
+            assert!(st.is_allied(), "τ {tau}, {clock:?}: {st:?}");
+        }
+    }
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).params().admission_quorum, 2);
+    // Control: the same quorum lowered at T0+5d by a Charter in force from
+    // its own date (as_of_story): X had its quorum, and v is revoked.
+    let s = as_of_story(33_132, true);
+    assert_eq!(
+        s.t.judge(T0 + 30 * DAY, SYNCED).node(&s.v),
+        NodeStatus::Revoked
+    );
+}
+
+/// The edge of the same test: a Revocation dated exactly where c3 takes
+/// force, at c2's `hlc`, is judged under c3, so X had its quorum and v is
+/// revoked; one tick earlier, under genesis, and v stays allied.
+#[test]
+fn a_revocation_dated_exactly_where_a_charter_takes_force_is_judged_under_it() {
+    let (t, v) = revocation_across_a_handover(33_140, |c2| c2);
+    assert_eq!(t.judge(T0 + 30 * DAY, SYNCED).node(&v), NodeStatus::Revoked);
+    let (t, v) = revocation_across_a_handover(33_141, |c2| c2 - 1);
+    let st = t.judge(T0 + 30 * DAY, SYNCED).node(&v);
+    assert!(st.is_allied(), "{st:?}");
+}
+
+/// The look at pull request #32's first untested edge, §6.6 rule 3: endorse
+/// quota 1; a is endorsed at T0. A Charter c2 raises the quota to 5. b is
+/// endorsed by op5 and op6 exactly at c2's `hlc` (the whole HLC), or one
+/// tick before it: whether b is allied.
+fn endorsed_at_a_charter_change(seed: u64, before: bool) -> bool {
+    let mut m = Mesh::new_with(seed, vec![(2, Value::Uint(1))]);
+    let mut ends = two_endorsers(&mut m);
+    let span = (T0 - DAY, T0 + 300 * DAY);
+    let (_, a) = endorsed_node(&mut m, &mut ends, "a", span, T0);
+    let c2 = charter_with(&mut m, &[(2, 5)], T0 + 20 * DAY);
+    let at = charter_hlc(&m, &c2) - u64::from(before);
+    let bkey = SigningKey::generate(&mut m.rng);
+    let nb = cert_of(&mut m, "op4", &bkey, "b", span, None, at - 5);
+    let mesh = m.mesh;
+    let [(k5, c5, _), (k6, c6, _)] = &mut ends;
+    let e5 = mint::endorse(k5, c5, mesh, &nb, 3, at).unwrap();
+    let e6 = mint::endorse(k6, c6, mesh, &nb, 3, at).unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3"]);
+    for o in ends.iter().map(|(_, _, oc)| oc).chain(&a) {
+        insert(&mut t, o);
+    }
+    for o in [&c2, &nb, &e5, &e6] {
+        insert(&mut t, o);
+    }
+    t.judge(T0 + 30 * DAY, SYNCED).node(&bkey.kid()).is_allied()
+}
+
+/// An endorsement dated exactly at a Charter change is judged under the
+/// new Charter (it has taken force by then); one tick earlier, under the
+/// old.
+#[test]
+fn an_endorsement_dated_exactly_at_a_charter_change_is_judged_under_it() {
+    assert!(
+        endorsed_at_a_charter_change(33_133, false),
+        "at c2: quota 5"
+    );
+    assert!(
+        !endorsed_at_a_charter_change(33_134, true),
+        "a tick before: quota 1"
+    );
+}
+
+/// The same edge where the new Charter is a new root key's first, dated
+/// before the Charter that brought the key in: it takes force exactly at
+/// that Charter's date, and a tick before it the old quota holds.
+#[test]
+fn an_endorsement_exactly_where_a_backdated_charter_takes_force() {
+    let story = |seed: u64, before: bool| {
+        let mut m = Mesh::new_with(seed, vec![(2, Value::Uint(1))]);
+        let mut ends = two_endorsers(&mut m);
+        let span = (T0 - DAY, T0 + 300 * DAY);
+        let (_, a) = endorsed_node(&mut m, &mut ends, "a", span, T0);
+        let (c2, c3) = handover(&mut m, &[(2, 5)], T0 + 20 * DAY, T0 + 5 * DAY);
+        let at = charter_hlc(&m, &c2) - u64::from(before);
+        let bkey = SigningKey::generate(&mut m.rng);
+        let nb = cert_of(&mut m, "op4", &bkey, "b", span, None, at - 5);
+        let mesh = m.mesh;
+        let [(k5, c5, _), (k6, c6, _)] = &mut ends;
+        let e5 = mint::endorse(k5, c5, mesh, &nb, 3, at).unwrap();
+        let e6 = mint::endorse(k6, c6, mesh, &nb, 3, at).unwrap();
+        let mut t = m.trust(&["n1", "n2", "n3"]);
+        for o in ends.iter().map(|(_, _, oc)| oc).chain(&a) {
+            insert(&mut t, o);
+        }
+        for o in [&c2, &c3, &nb, &e5, &e6] {
+            insert(&mut t, o);
+        }
+        t.judge(T0 + 30 * DAY, SYNCED).node(&bkey.kid()).is_allied()
+    };
+    assert!(story(33_135, false), "at c2: c3's quota 5");
+    assert!(!story(33_136, true), "a tick before c2: genesis's quota 1");
+}
+
+/// The look at pull request #32's second untested edge, §6.6 rule 3 and
+/// §9.1: a Charter with `quota_window` exactly 90 days; a endorsed at T0,
+/// b `gap` later. Whether b is allied for a node that holds everything,
+/// whether a's endorsement is kept as a link at T0+370d, and whether b is
+/// allied for a node that pruned then.
+fn ninety_days(seed: u64, gap: u64) -> (bool, bool, bool) {
+    let mut m = Mesh::new_with(seed, vec![(2, Value::Uint(1))]);
+    let c2 = charter_with(&mut m, &[(3, 90 * DAY)], T0 - 10 * DAY);
+    let mut ends = two_endorsers(&mut m);
+    let (_, a) = endorsed_node(&mut m, &mut ends, "a", (T0 - DAY, T0 + DAY), T0);
+    let (bkey, b) = endorsed_node(
+        &mut m,
+        &mut ends,
+        "b",
+        (T0 + gap - DAY, T0 + gap + 300 * DAY),
+        T0 + gap,
+    );
+    let mut t = m.trust(&["n1", "n2", "n3"]);
+    insert(&mut t, &c2);
+    for o in ends.iter().map(|(_, _, oc)| oc).chain(&a).chain(&b) {
+        insert(&mut t, o);
+    }
+    let later = T0 + 385 * DAY;
+    let whole = t.judge(later, SYNCED).node(&bkey.kid()).is_allied();
+    let prune_at = T0 + 370 * DAY;
+    let kept = t.kept_as_link(&a[1].oid(), prune_at);
+    let p = pruned(&t, &m.genesis, prune_at);
+    let after = p.judge(later, SYNCED).node(&bkey.kid()).is_allied();
+    (whole, kept, after)
+}
+
+/// The 90-day keep bound at its exact edge: 90 days less 1 ms apart, a's
+/// endorsements count against b, so b is over quota, and they are kept as
+/// links, so pruning changes nothing; exactly 90 days apart, they no
+/// longer count, b is allied, and they are not kept.
+#[test]
+fn the_90_day_keep_bound_holds_at_its_exact_edge() {
+    assert_eq!(ninety_days(33_137, 90 * DAY - 1), (false, true, false));
+    assert_eq!(ninety_days(33_138, 90 * DAY), (true, false, true));
 }
