@@ -316,12 +316,27 @@ impl<'a> View<'a> {
         self.list(|l| l.lifts.get(subject))
     }
 
-    /// A NodeCert's endorsements, each preceded by its signer's
-    /// OperatorCerts (none for a root key), so a joiner that inserts them in
-    /// this order resolves every signer at once.
+    /// The endorsements of NodeCert `cert` that can vouch for it: of kind 1
+    /// or 2, about the node it certifies (§6.6 rule 3, design v1.4 row
+    /// 25 (d)). A kind-3 (succession) endorsement never counts for a
+    /// NodeCert, so it is neither carried nor kept with one.
+    fn node_endorsements(&self, cert: &Oid) -> Vec<&'a Statement> {
+        let Some(Body::NodeCert(n)) = self.get(cert).map(|c| &c.body) else {
+            return Vec::new();
+        };
+        let node = n.node_id();
+        self.endorsements(cert)
+            .into_iter()
+            .filter(|e| is_node_endorsement(e, &node))
+            .collect()
+    }
+
+    /// A NodeCert's endorsements of kind 1 or 2, each preceded by its
+    /// signer's OperatorCerts (none for a root key), so a joiner that
+    /// inserts them in this order resolves every signer at once.
     fn endorsements_with_signers(&self, cert: &Oid) -> Vec<&'a Statement> {
         let mut v = Vec::new();
-        for e in self.endorsements(cert) {
+        for e in self.node_endorsements(cert) {
             v.extend(self.op_certs(&e.header.signer));
             v.push(e);
         }
@@ -350,7 +365,7 @@ impl<'a> View<'a> {
                 break;
             }
             let renewers: Vec<Kid> = self
-                .endorsements(&cur.oid())
+                .node_endorsements(&cur.oid())
                 .into_iter()
                 .filter(
                     |e| matches!(&e.body, Body::Endorsement(en) if en.kind == endorse_kind::RENEW),
@@ -358,7 +373,7 @@ impl<'a> View<'a> {
                 .map(|e| e.header.signer)
                 .collect();
             out.push(prev);
-            for e in self.endorsements(&prev_oid) {
+            for e in self.node_endorsements(&prev_oid) {
                 if renewers.contains(&e.header.signer) {
                     out.extend(self.op_certs(&e.header.signer));
                     out.push(e);
@@ -529,6 +544,18 @@ pub struct TrustSet {
 
 /// Objects that only remove trust: a pending one is never evicted, and a
 /// joiner's bundle is judged against them (§6.8).
+/// Whether `e` is an Endorsement that can vouch for a NodeCert of `node`:
+/// of kind 1 (admit) or 2 (renew), with `subject_node` naming that node
+/// (§6.5, §6.6 rule 3, design v1.4 row 25 (d)).
+fn is_node_endorsement(e: &Statement, node: &NodeId) -> bool {
+    matches!(
+        &e.body,
+        Body::Endorsement(en)
+            if en.subject_node == *node
+                && matches!(en.kind, endorse_kind::ADMIT | endorse_kind::RENEW)
+    )
+}
+
 fn removes_trust(t: ObjectType) -> bool {
     matches!(t, ObjectType::Revocation | ObjectType::SuspensionVote)
 }
@@ -1812,12 +1839,13 @@ impl<'a> Judge<'a> {
         out
     }
 
-    /// Rule 3 for one operator endorsement, apart from the quota: about the
-    /// node its subject names, in time, in the counting part of its
-    /// signer's chain, and the signer certified with right 1 at its `hlc`.
+    /// Rule 3 for one operator endorsement, apart from the quota: of a
+    /// NodeCert, of kind 1 or 2 and about the node it certifies (design
+    /// v1.4 row 25 (d)); in time, in the counting part of its signer's
+    /// chain, and the signer certified with right 1 at its `hlc`.
     fn endorsement_ok(&self, e: &Statement, en: &crate::object::Endorsement) -> bool {
         if let Some(Body::NodeCert(n)) = self.view.get(&en.subject).map(|c| &c.body)
-            && n.node_id() != en.subject_node
+            && !is_node_endorsement(e, &n.node_id())
         {
             return false;
         }
@@ -1830,10 +1858,13 @@ impl<'a> Judge<'a> {
 
     /// Whether a kind-2 endorsement by `op` at `cseq` is outside the quota
     /// (§6.6 rule 3): its subject renews a held NodeCert with the same
-    /// `node_pk`, and `op` holds a counting endorsement of that NodeCert
-    /// earlier in its chain. So an operator renews outside its quota only
-    /// a node it already vouched for, and a throwaway predecessor that no
-    /// one endorsed buys nothing.
+    /// `node_pk`, and `op` holds a counting endorsement of kind 1 or 2 of
+    /// that NodeCert earlier in its chain. So an operator renews outside
+    /// its quota only a node it already vouched for, and a throwaway
+    /// predecessor that no one endorsed buys nothing. A kind-3
+    /// (succession) endorsement is outside the quota itself, so it vouches
+    /// for no predecessor (design v1.4 row 25 (d)): otherwise each
+    /// throwaway NodeCert endorsed so would admit a node for free.
     fn renewal_vouched(
         &self,
         op: &Kid,
@@ -1855,8 +1886,10 @@ impl<'a> Judge<'a> {
         ) {
             return false;
         }
+        let node = n.node_id();
         self.view.endorsements(&prev).into_iter().any(|p| {
-            p.header.signer == *op
+            is_node_endorsement(p, &node)
+                && p.header.signer == *op
                 && p.header.chain.is_some_and(|c| c.cseq < cseq)
                 && earlier.get(&p.oid()).is_some_and(|t| t.counts)
         })
@@ -2004,6 +2037,25 @@ impl<'a> Judge<'a> {
             }
         }
         best
+    }
+
+    /// The allied rule for one NodeCert `cert` of `node` at τ: what
+    /// [`Self::node`] gives when that NodeCert is the one judged. A mode-4
+    /// responder uses it to keep the provenance of the NodeCert the joiner
+    /// presents first, when another of its NodeCerts made it allied
+    /// (§8.3, design v1.4 row 25 (f)).
+    pub fn cert(&self, node: &NodeId, cert: &Oid) -> NodeStatus {
+        if self.node_revoked(node) {
+            return NodeStatus::Revoked;
+        }
+        let certs = self.view.node_certs(node);
+        let Some(s) = certs.iter().copied().find(|c| c.oid() == *cert) else {
+            return NodeStatus::NotAllied("no such NodeCert of the node");
+        };
+        if self.revoked_by_a_vouching_operator(node, &certs) {
+            return NodeStatus::Revoked;
+        }
+        self.judge_cert(node, s)
     }
 
     /// The counting endorsements of NodeCert `s` (§6.6 rules 3 and 5): a

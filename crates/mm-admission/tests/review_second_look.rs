@@ -1166,3 +1166,214 @@ fn l_a_long_renewal_chain_keeps_the_bundle_within_its_bound() {
     assert!(bundle.contains(&nearest), "the nearest earlier NodeCert");
     assert!(!bundle.contains(&chain[0]), "the farthest is left out");
 }
+
+// Design v1.4 row 25 (d), from the Architect's look at this pull request
+// (its probe v): a kind-3 (succession) endorsement is outside the quota, so
+// if it vouched for a throwaway predecessor, the renewal's kind-2
+// endorsements escaped the quota again. With the quota already used, three
+// fresh keys were allied 3/3 before the fix.
+fn kind3_endorsement(
+    m: &mut Mesh,
+    op: &str,
+    subject: &SignedObject,
+    subject_node: mm_admission::Kid,
+    at: u64,
+) -> SignedObject {
+    use mm_admission::object::{Body, Endorsement, endorse_kind};
+    let o = m.ops.get_mut(op).unwrap();
+    mint::sign_chained(
+        &o.key,
+        &mut o.chain,
+        m.mesh,
+        at,
+        Body::Endorsement(Endorsement {
+            subject: subject.oid(),
+            subject_node,
+            kind: endorse_kind::SUCCESSION,
+            checked: 3,
+            note: None,
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn l_a_succession_endorsement_vouches_for_no_predecessor() {
+    let mut m = Mesh::new_with(825, vec![(2, Value::Uint(1))]);
+    let mut ids = Vec::new();
+    let mut objs = Vec::new();
+    let mut renewals = Vec::new();
+    for i in 0..3 {
+        let k = SigningKey::generate(&mut m.rng);
+        let at = hlc(T0) + 10 * i;
+        let validity = (T0 - DAY, T0 + 300 * DAY);
+        let x0 = cert_by(&mut m, "op4", &k, &format!("t{i}"), None, validity, at);
+        // Well formed: a succession endorsement names no node.
+        let s1 = kind3_endorsement(&mut m, "op1", &x0, mm_admission::Kid([0; 32]), at + 1);
+        let s2 = kind3_endorsement(&mut m, "op2", &x0, mm_admission::Kid([0; 32]), at + 2);
+        let x1 = cert_by(
+            &mut m,
+            "op4",
+            &k,
+            &format!("t{i}"),
+            Some(x0.oid()),
+            validity,
+            at + 3,
+        );
+        let e1 = m.endorse("op1", &x1, at + 4);
+        let e2 = m.endorse("op2", &x1, at + 5);
+        ids.push(k.kid());
+        renewals.push((x1.oid(), [s1.oid(), s2.oid()]));
+        objs.extend([x0, s1, s2, x1, e1, e2]);
+    }
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in objs {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    let j = t.judge(T0 + 10, SYNCED);
+    let allied = ids.iter().filter(|id| j.node(id).is_allied()).count();
+    assert_eq!(allied, 0, "quota 1 already used by op1 and op2");
+    assert!(j.node(&m.nodes["n4"].key.kid()).is_allied());
+    // Nor does key 8 carry them as a renewal's predecessor endorsements.
+    for (x1, succession) in &renewals {
+        let part: Vec<Oid> = t
+            .renewal_set(&[*x1])
+            .iter()
+            .map(SignedObject::oid)
+            .collect();
+        assert!(succession.iter().all(|s| !part.contains(s)), "{part:?}");
+    }
+}
+
+// Row 25 (d): a succession endorsement whose `subject_node` names a node is
+// malformed (§6.5), so the probe's form of it is never stored at all.
+#[test]
+fn l_a_succession_endorsement_naming_a_node_is_malformed() {
+    let mut m = Mesh::new_with(826, vec![(2, Value::Uint(1))]);
+    let k = SigningKey::generate(&mut m.rng);
+    let x0 = cert_by(
+        &mut m,
+        "op4",
+        &k,
+        "t0",
+        None,
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0),
+    );
+    let s = kind3_endorsement(&mut m, "op1", &x0, k.kid(), hlc(T0) + 1);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    assert!(t.insert(x0).unwrap().is_stored());
+    let err = t.insert(s.clone()).expect_err("malformed");
+    assert!(format!("{err:?}").contains("succession"), "{err:?}");
+    assert!(
+        t.insert_bytes(&s.encode(), Source::Peer(m.nodes["n1"].key.kid()))
+            .is_err()
+    );
+}
+
+/// z's earlier NodeCert, still valid for 20 days and endorsed by op1 and
+/// op2, and its renewal with their kind-2 endorsements: a renewal made
+/// before the old NodeCert expires, as nodes normally renew.
+fn renewal_before_expiry(
+    m: &mut Mesh,
+) -> (
+    SigningKey,
+    SignedObject,
+    [SignedObject; 2],
+    SignedObject,
+    [SignedObject; 2],
+) {
+    let z = SigningKey::generate(&mut m.rng);
+    let at = hlc(T0 - DAY) + 100;
+    let old = cert_by(m, "op4", &z, "z", None, (T0 - 2 * DAY, T0 + 20 * DAY), at);
+    let oe = [
+        m.endorse("op1", &old, at + 1),
+        m.endorse("op2", &old, at + 2),
+    ];
+    let at = hlc(T0 - DAY / 2);
+    let new = cert_by(
+        m,
+        "op4",
+        &z,
+        "z",
+        Some(old.oid()),
+        (T0 - DAY / 2, T0 + 300 * DAY),
+        at,
+    );
+    let ne = [
+        m.endorse("op1", &new, at + 1),
+        m.endorse("op2", &new, at + 2),
+    ];
+    (z, old, oe, new, ne)
+}
+
+// Row 25 (f), from the Architect's look at this pull request (its probe vi):
+// a responder that holds z's earlier NodeCert, still valid and with its
+// quorum, admitted z on that one and stored nothing of the renewal z
+// presented, though a mode-4 AuthAccept tells z its NodeCert is held (row
+// 13). z's next dial, in mode 1 with the renewal's oid, was refused 0x10.
+#[test]
+fn l_mode_4_stores_the_renewal_when_it_holds_a_valid_predecessor() {
+    let mut m = Mesh::new(827);
+    let mut rng = SeededRng::new(8270);
+    let (z, old, oe, new, ne) = renewal_before_expiry(&mut m);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in std::iter::once(&old).chain(&oe) {
+        assert!(t.insert(o.clone()).unwrap().is_stored());
+    }
+    let mut bundle = vec![new.clone()];
+    bundle.extend(ne.iter().cloned());
+    bundle.extend(m.op_certs());
+    bundle.push(old.clone());
+    bundle.extend(oe.iter().cloned());
+    let a = {
+        let init = initiator(&m, &z, Creds::Bundle(bundle), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        handshake(&init, &resp, &mut rng).expect("z admitted in mode 4")
+    };
+    for o in std::iter::once(&new).chain(&ne) {
+        assert!(
+            a.to_store.iter().any(|s| s.oid() == o.oid()),
+            "the renewal and its endorsements are kept"
+        );
+    }
+    t.absorb(a.to_store);
+    assert!(t.contains(&new.oid()));
+    let init = initiator(&m, &z, Creds::Cert(new.oid()), m.raw_target("n1"));
+    let resp = responder(&m, "n1", &t, T0, SYNCED);
+    handshake(&init, &resp, &mut rng).expect("the next dial, in mode 1, is accepted");
+    match t.judge(T0, SYNCED).node(&z.kid()) {
+        NodeStatus::Allied(_) => {}
+        other => panic!("z allied: {other:?}"),
+    }
+}
+
+// Row 25 (f): the NodeCert the bundle starts with is stored even when it is
+// not allied on the bundle and another NodeCert of the node, held here,
+// admitted it; so the mode-1 dial that follows names a NodeCert held here.
+#[test]
+fn l_mode_4_stores_the_first_cert_when_another_admitted_the_node() {
+    let mut m = Mesh::new(828);
+    let mut rng = SeededRng::new(8280);
+    let (z, old, oe, new, _ne) = renewal_before_expiry(&mut m);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in std::iter::once(&old).chain(&oe) {
+        assert!(t.insert(o.clone()).unwrap().is_stored());
+    }
+    // The renewal without its endorsements: not allied by itself.
+    let a = {
+        let init = initiator(&m, &z, Creds::Bundle(vec![new.clone()]), m.raw_target("n1"));
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        handshake(&init, &resp, &mut rng).expect("z admitted on its held NodeCert")
+    };
+    assert_eq!(a.provenance.node_cert, old.oid());
+    assert_eq!(
+        a.to_store.iter().map(SignedObject::oid).collect::<Vec<_>>(),
+        vec![new.oid()],
+        "only the presented NodeCert is new here"
+    );
+    t.absorb(a.to_store);
+    let init = initiator(&m, &z, Creds::Cert(new.oid()), m.raw_target("n1"));
+    let resp = responder(&m, "n1", &t, T0, SYNCED);
+    handshake(&init, &resp, &mut rng).expect("the next dial, in mode 1, is accepted");
+}
