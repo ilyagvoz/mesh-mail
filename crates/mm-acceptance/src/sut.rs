@@ -66,10 +66,45 @@ pub enum Part {
     /// Feature: a client implements [`ClientImpl::send_false_rejection`]
     /// (design §19.3 step 7).
     FalseRejection,
+    /// Feature: a client honours [`Draft::junk_k2_uncommitted_for`] (design
+    /// §19.3 step 7, v1.3: the destination refuses with Bounce reason 13).
+    UncommittedJunkK2,
+    /// Feature: a client honours [`Draft::mislabel_mek_for`] (design §19.3
+    /// step 7, v1.3).
+    MislabelledMek,
+    /// Feature: a node implements [`NodeImpl::arm_swap_k2`] (design §19.3
+    /// step 7, v1.3).
+    SwapK2,
+    /// Feature: a node implements [`NodeImpl::arm_two_releases`] (design
+    /// §19.3 step 7, v1.3).
+    TwoReleases,
+    /// Feature: a client honours [`Draft::forge_from`] and shows such mail
+    /// as unverified in [`Received::unverified`] (design §19.3 step 7, v1.3).
+    ForgedFrom,
+    /// Feature: a node implements [`NodeImpl::arm_lose_acceptance`] and
+    /// reports [`NodeView::acceptances_dropped`] and
+    /// [`NodeView::acceptances_resent`] (design §19.3 step 7, v1.4).
+    LoseAcceptance,
+    /// Feature: a client implements [`ClientImpl::send_false_code4`]
+    /// (design §19.3 step 7, v1.4).
+    FalseCode4,
+    /// Feature: a client implements [`ClientImpl::send_foreign_release`]
+    /// (design §19.3 step 7, v1.4).
+    ForeignRelease,
+    /// Feature: a node implements [`NodeImpl::arm_swap_list`] and the
+    /// sender's other devices report [`Sent::server_changed`] (design §19.3
+    /// step 7, v1.4).
+    SwapList,
+    /// Feature: a client implements [`ClientImpl::renew_device`] and
+    /// reports [`ClientView::device_cert`], honours [`Draft::certified_read`]
+    /// (design §11.5, certified read), and the verifier reports
+    /// [`Verdict::grant_certs`] (design v1.4 row 11: which certificate's KEM
+    /// key a grant uses).
+    DeviceRenewal,
 }
 
 impl Part {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 23] = [
         Self::Admin,
         Self::Node,
         Self::Client,
@@ -83,6 +118,16 @@ impl Part {
         Self::JunkK2,
         Self::WrongRelease,
         Self::FalseRejection,
+        Self::UncommittedJunkK2,
+        Self::MislabelledMek,
+        Self::SwapK2,
+        Self::TwoReleases,
+        Self::ForgedFrom,
+        Self::LoseAcceptance,
+        Self::FalseCode4,
+        Self::ForeignRelease,
+        Self::SwapList,
+        Self::DeviceRenewal,
     ];
 
     pub fn key(self) -> &'static str {
@@ -100,21 +145,24 @@ impl Part {
             Self::JunkK2 => "junk_k2",
             Self::WrongRelease => "wrong_release",
             Self::FalseRejection => "false_rejection",
+            Self::UncommittedJunkK2 => "uncommitted_junk_k2",
+            Self::MislabelledMek => "mislabelled_mek",
+            Self::SwapK2 => "swap_k2",
+            Self::TwoReleases => "two_releases",
+            Self::ForgedFrom => "forged_from",
+            Self::LoseAcceptance => "lose_acceptance",
+            Self::FalseCode4 => "false_code4",
+            Self::ForeignRelease => "foreign_release",
+            Self::SwapList => "swap_list",
+            Self::DeviceRenewal => "device_renewal",
         }
     }
 
     /// Whether this part is a feature flag rather than a trait object.
     pub fn is_feature(self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::Beacons
-                | Self::ClockSkew
-                | Self::DiskFull
-                | Self::CrashPoint
-                | Self::JunkWrap
-                | Self::JunkK2
-                | Self::WrongRelease
-                | Self::FalseRejection
+            Self::Admin | Self::Node | Self::Client | Self::Evidence | Self::Rogue
         )
     }
 }
@@ -141,14 +189,22 @@ pub enum RogueVariant {
     /// (d) The joiner's join kit and the current discovery key, with the
     /// rogue's own node key.
     StolenKitAndDiscoveryKey,
+    /// (e) A complete NodeCert bundle (its own key, NodeCert and
+    /// endorsements) that its own operator revoked before the joiner's kit
+    /// was exported, so that kit carries the revocation and the
+    /// certificates that resolve its signer, but not this node's
+    /// endorsements (design v1.4 §19.3 step 6, row 14). It dials the joiner
+    /// first, in joiner mode, then every other node.
+    RevokedViaJoiner,
 }
 
 impl RogueVariant {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::NoCert,
         Self::UncertifiedOperator,
         Self::StolenKit,
         Self::StolenKitAndDiscoveryKey,
+        Self::RevokedViaJoiner,
     ];
 
     /// The rogue's node name in the run.
@@ -158,12 +214,22 @@ impl RogueVariant {
             Self::UncertifiedOperator => "Rb",
             Self::StolenKit => "Rc",
             Self::StolenKitAndDiscoveryKey => "Rd",
+            Self::RevokedViaJoiner => "Re",
         }
     }
 
     /// Whether this rogue holds the discovery key, so may read beacons.
     pub fn has_discovery_key(self) -> bool {
         matches!(self, Self::StolenKitAndDiscoveryKey)
+    }
+
+    /// The close code every node must refuse it with (design §8.3): 0x11
+    /// for a key that is the subject of a counting Revocation, else 0x10.
+    pub fn refusal_code(self) -> u64 {
+        match self {
+            Self::RevokedViaJoiner => 0x11,
+            _ => 0x10,
+        }
     }
 }
 
@@ -208,6 +274,10 @@ pub struct Plan {
     /// Real time per protocol second. The run compresses outages by this
     /// factor; the Charter may shorten its timers by the same factor.
     pub time_scale: f64,
+    /// Users who hold two current MEKs (two KeyBundles, both private keys
+    /// on every device, as after a rotation), so a cheating sender can seal
+    /// to one and name the other ([`Draft::mislabel_mek_for`]).
+    pub two_meks: Vec<String>,
 }
 
 /// What genesis produced: opaque kits, read only by the adapters.
@@ -222,6 +292,12 @@ pub struct Founding {
     pub devices: BTreeMap<String, Vec<u8>>,
     /// Per rogue variant: the rogue's credentials.
     pub rogues: BTreeMap<RogueVariant, Vec<u8>>,
+    /// Per user: the mailbox id (16 bytes, design §11.1) as it appears on
+    /// the wire. The run looks for it in what relays store (design v1.4
+    /// §19.3 step 4: relays hold no receipt in clear).
+    pub mailbox_ids: BTreeMap<String, Vec<u8>>,
+    /// Per device name: its device key id (32 bytes, design §3.4), as above.
+    pub device_kids: BTreeMap<String, Vec<u8>>,
 }
 
 /// Founds the test mesh.
@@ -265,6 +341,13 @@ pub struct NodeSpec {
     pub crash_at: Option<CrashPoint>,
     /// As [`Plan::time_scale`].
     pub time_scale: f64,
+    /// The per-host refusal bound (design §8.3 `refusal_limit`, normally
+    /// 20 a minute) the node must use in this run. Every peer reaches a
+    /// node through the harness's loopback relays, so all share one host;
+    /// the run sets this above what the rogues and the honest nodes'
+    /// retries can reach, so a rogue's refusals never block an honest node
+    /// (design v1.4 §19.3 step 6). The per-socket-address bound stays.
+    pub refusal_host_limit: u32,
 }
 
 /// A node's own time state (design §13.2).
@@ -307,6 +390,19 @@ pub struct Refusal {
     pub code: u64,
 }
 
+/// A ReceiptEnvelope (design §11.7, t = 39) a node holds as a relay: in
+/// custody on its way, or kept with a delivered-set entry (design v1.4
+/// §10.7). Not one addressed to the node itself, nor one it signed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredReceipt {
+    /// For an acceptance (key 22 set): the message of the Envelope it
+    /// answers, which the relay saw in clear. `None` for other receipts,
+    /// whose message a relay cannot see.
+    pub msg: Option<MsgId>,
+    /// The ReceiptEnvelope's bytes exactly as the node stores them.
+    pub bytes: Vec<u8>,
+}
+
 /// What a node holds now. Reading it must not change the node.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeView {
@@ -335,14 +431,29 @@ pub struct NodeView {
     /// never samples mesh time has `None`, and fails the clock check. N1
     /// and N2 must stay near zero: the run expects a node not to adopt (or
     /// step to) an offset that only one far-off source, or a one-against-one
-    /// tie, supports. Design §13.2 does not yet say so in words.
+    /// tie, supports, as design v1.4 §13.2 (row 12) says.
     pub mesh_offset_ms: Option<i64>,
     /// Refusals in its log, in order.
     pub refusals: Vec<Refusal>,
     /// Times it answered "busy" because its disk was full.
     pub busy_answers: u64,
+    /// Times its per-host refusal bound (design §8.3) blocked a host. In
+    /// the run every peer shares one host, so any block locks out honest
+    /// nodes too (design v1.4 §19.3 step 6).
+    pub hosts_blocked: u64,
     pub first_contact: Option<Contact>,
     pub crash_point_reached: bool,
+    /// Every ReceiptEnvelope it holds now as a relay (design v1.4 §19.3
+    /// step 4). The run scans these for mailbox ids and device kids, and
+    /// compares the sizes of acceptances for one and for two recipients.
+    pub relayed_receipts: Vec<StoredReceipt>,
+    /// Messages whose acceptance this node dropped after signing custody,
+    /// as [`NodeImpl::arm_lose_acceptance`] asked ([`Part::LoseAcceptance`]).
+    pub acceptances_dropped: Vec<MsgId>,
+    /// Messages for which it answered `have` to an Offer from its delivered
+    /// set and queued the stored acceptance toward the origin again (design
+    /// v1.4 §10.7), once per such answer.
+    pub acceptances_resent: Vec<MsgId>,
 }
 
 /// Runs and observes nodes.
@@ -400,6 +511,51 @@ pub trait NodeImpl: Send + Sync {
         let _ = (spec, msg, mailbox);
         Err("wrong-release hook not built".into())
     }
+
+    /// Test hook ([`Part::SwapK2`]): when this node, as destination, files
+    /// message `msg` for `mailbox`, it swaps the escrowed K2 for one of its
+    /// own and hashes the swap into `h2` and `wrap_hash`, as a node framing
+    /// the sender would (design §19.3 step 7, v1.3). The device then
+    /// rejects with code 5. Scoped to that one filing, like
+    /// [`arm_wrong_release`](Self::arm_wrong_release); the run arms it
+    /// before the sender's device can submit.
+    fn arm_swap_k2(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let _ = (spec, msg, mailbox);
+        Err("swap-K2 hook not built".into())
+    }
+
+    /// Test hook ([`Part::TwoReleases`]): when this node releases K2 of
+    /// message `msg` to a device of `mailbox`, it sends the origin a correct
+    /// ReleaseReceipt but gives the device a wrong grant with a second
+    /// ReleaseReceipt that matches the wrong grant (design §19.3 step 7,
+    /// v1.3). The device rejects with code 4, embedding the second receipt.
+    fn arm_two_releases(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let _ = (spec, msg, mailbox);
+        Err("two-releases hook not built".into())
+    }
+
+    /// Test hook ([`Part::LoseAcceptance`]): the first time this node takes
+    /// custody of the acceptance ReceiptEnvelope of message `msg`, it signs
+    /// the CustodyReceipt and then loses the item, as a node whose disk was
+    /// restored from an older copy would (design §19.3 step 7, v1.4). It
+    /// records the loss in [`NodeView::acceptances_dropped`] and otherwise
+    /// behaves honestly, as an origin re-sending the Envelope too.
+    fn arm_lose_acceptance(&self, spec: &NodeSpec, msg: &MsgId) -> Result<(), Error> {
+        let _ = (spec, msg);
+        Err("lose-acceptance hook not built".into())
+    }
+
+    /// Test hook ([`Part::SwapList`]): this node, as origin of message
+    /// `msg`, puts a sealed list of its own in place of the one the sender's
+    /// device sealed for `mailbox`'s destination, with a junk `kw` for that
+    /// mailbox (so its device rejects with code 5), recomputes `wraps` to
+    /// match, and files a Sent-copy key 9 that matches its own Envelopes
+    /// (design §19.3 step 7, v1.4). It signs the SubmissionReceipt over the
+    /// Envelopes it built.
+    fn arm_swap_list(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let _ = (spec, msg, mailbox);
+        Err("swap-list hook not built".into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -451,15 +607,39 @@ pub struct Draft {
     pub junk_wrap_for: Option<String>,
     /// Test hook ([`Part::JunkK2`]): for this recipient address, wrap K1 and
     /// `kw` correctly but escrow a junk K2, as a cheating sender would. The
-    /// device must reject it with code 5.
+    /// device must reject it with code 5. The wrap commitment covers the
+    /// junk escrow (design v1.3), so the destination files it.
     pub junk_k2_for: Option<String>,
+    /// Test hook ([`Part::UncommittedJunkK2`]): as `junk_k2_for`, but the
+    /// Envelope's wrap commitment covers the wrap hash derived from `rs`,
+    /// not the junk escrow. The destination must refuse the whole Envelope
+    /// with Bounce reason 13 and file nothing (design §19.3 step 7, v1.3).
+    pub junk_k2_uncommitted_for: Option<String>,
+    /// Test hook ([`Part::MislabelledMek`]): for this recipient address, seal
+    /// K1 to one of the recipient's two MEKs ([`Plan::two_meks`]) but name
+    /// the other in the entry's `mek`, committing to the wrap as sealed. The
+    /// device must reject it with code 2 (design §19.3 step 7, v1.3).
+    pub mislabel_mek_for: Option<String>,
+    /// Test hook ([`Part::ForgedFrom`]): put this address, another user's on
+    /// another node, in the Message's `from` (with that user's mailbox, UIK
+    /// and node), while signing with the sender's own certificates (design
+    /// §19.3 step 7, v1.3). Recipients must show it as unverified, code 8.
+    pub forge_from: Option<String>,
+    /// [`Part::DeviceRenewal`]: ask for certified read (design §11.5: the
+    /// Submit's `receipts` key 1). Each recipient device signs its
+    /// DeliveryReceipt and is released K2 when it pulls the message, but
+    /// cannot open it until [`ClientImpl::display`] makes the certified open:
+    /// a status-2 ReadReceipt with OpenRelease, which releases K3. Until then
+    /// the message is not in [`ClientView::inbox`].
+    pub certified_read: bool,
 }
 
 /// A message as a recipient device holds it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Received {
     pub msg: MsgId,
-    /// The sender's address, as the verified signature names it.
+    /// The sender's address, built from the verified records (UserCert and
+    /// its node's NodeCert), never from the Message's `from` text.
     pub from: String,
     /// To and Cc as the message shows them.
     pub visible_recipients: Vec<String>,
@@ -474,6 +654,10 @@ pub struct Received {
     pub signature_ok: bool,
     /// The sender's certificate chain verifies to the mesh root.
     pub chain_ok: bool,
+    /// The message is shown as unverified with this status-3 reason code
+    /// (design §11.4 step 7: 8 for a `from` that the sender's records do
+    /// not back); `None` when it is shown as authentic.
+    pub unverified: Option<u8>,
 }
 
 /// The receipts of design §11.7.
@@ -511,15 +695,29 @@ pub struct Receipt {
     pub status: Option<u8>,
     /// The reason code of a status-3 ReadReceipt (design §11.5: 2 the wrap
     /// does not open, 4 the granted K2 does not match `h2`, 5 `kw` does not
-    /// open, ...).
+    /// open, 8 the sender's records do not back it, ...), or a Bounce's
+    /// reason (§11.7: 13 commitment mismatch, ...).
+    ///
+    /// A reason-13 Bounce names no mailbox, so its `recipient` is `None`.
     pub code: Option<u8>,
 }
 
-/// A message as its sender's device holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A message as one of its sender's devices holds it: the sealing device's
+/// outbox record, or the Sent copy on the sender's other devices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sent {
     pub msg: MsgId,
     pub receipts: Vec<Receipt>,
+    /// Envelopes this device rebuilt byte for byte from the Submission (or,
+    /// on another device, from a Sent-copy key 9 it checked against the
+    /// Submit) and the SubmissionReceipt's `envelope_hlc`, whose oids are
+    /// the receipt's `eids` (design §11.3, "Rebuilding the Envelopes"). No
+    /// Envelope travels back to the sender.
+    pub rebuilt_envelopes: u32,
+    /// The device shows "your server changed this message": a rebuilt
+    /// Envelope's oid is not in the receipt's `eids`, or a Sent-copy key 9
+    /// fails its check against the Submit (design v1.4 §11.3).
+    pub server_changed: bool,
 }
 
 /// What a client device holds now.
@@ -527,7 +725,14 @@ pub struct Sent {
 pub struct ClientView {
     /// Every message shown in its mailbox; one shown twice appears twice.
     pub inbox: Vec<Received>,
+    /// Its user's sent mail: the messages it sent and, synced, the Sent
+    /// copies of those its user's other devices sent.
     pub sent: Vec<Sent>,
+    /// [`Part::DeviceRenewal`]: the `oid` of this device's newest
+    /// DeviceCert, the one a release first made now uses (design §11.4,
+    /// v1.4 rows 30 and 31), in the same form as [`GrantCert::cert`];
+    /// `None` if the device does not report it.
+    pub device_cert: Option<Vec<u8>>,
 }
 
 /// Runs and drives client devices.
@@ -540,13 +745,20 @@ pub trait ClientImpl: Send + Sync {
     fn send(&self, spec: &ClientSpec, draft: Draft) -> BoxFut<'_, Result<MsgId, Error>>;
 
     /// Show a received message on screen (the trigger for its ReadReceipt).
+    /// For a certified message ([`Draft::certified_read`]) that the device
+    /// holds unopened, this is the certified open of design §11.5 step 2:
+    /// status-2 ReadReceipt, OpenRelease, the K3 grant, then the display and
+    /// its status-1 ReadReceipt.
     fn display(&self, spec: &ClientSpec, msg: &MsgId) -> BoxFut<'_, Result<(), Error>>;
 
     /// What the device holds now.
     fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>>;
 
     /// Export the evidence bundle (`.mmevidence`) for one sent message and
-    /// one recipient address, disclosing that recipient's wrap secret.
+    /// one recipient address, disclosing that recipient's wrap secret. Any
+    /// device of the sender may be asked, as its own records allow (design
+    /// §11.7: the sealing device from its outbox record, another from the
+    /// Sent copy).
     fn export_evidence(
         &self,
         spec: &ClientSpec,
@@ -568,6 +780,55 @@ pub trait ClientImpl: Send + Sync {
             "false-rejection hook not built".into(),
         )))
     }
+
+    /// Test hook ([`Part::FalseCode4`]): send a stamped status-3 ReadReceipt
+    /// with code 4 for a message this device opened, embedding the correct
+    /// ReleaseReceipt it was given, as a device claiming a bad key would
+    /// (design §19.3 step 7, v1.4).
+    fn send_false_code4(&self, spec: &ClientSpec, msg: &MsgId) -> BoxFut<'_, Result<(), Error>> {
+        let _ = (spec, msg);
+        Box::pin(std::future::ready(Err::<(), Error>(
+            "false-code-4 hook not built".into(),
+        )))
+    }
+
+    /// Test hook ([`Part::ForeignRelease`]): send a stamped status-3
+    /// ReadReceipt with code 4 for message `msg`, which this device opened,
+    /// embedding the genuine ReleaseReceipt it was given for another
+    /// delivery, message `other` (design §19.3 step 7, v1.4). The verifier
+    /// must find it malformed.
+    fn send_foreign_release(
+        &self,
+        spec: &ClientSpec,
+        msg: &MsgId,
+        other: &MsgId,
+    ) -> BoxFut<'_, Result<(), Error>> {
+        let _ = (spec, msg, other);
+        Box::pin(std::future::ready(Err::<(), Error>(
+            "foreign-release hook not built".into(),
+        )))
+    }
+
+    /// Renew this device's DeviceCert with a fresh KEM key, keeping its
+    /// signing key and the old certificate valid until it expires
+    /// ([`Part::DeviceRenewal`], design v1.4 row 11). Return only once the
+    /// home node has accepted the new certificate (op 28) with status 0, or
+    /// 12 if it already held it: the renewal is done then (design v1.4 rows
+    /// 30 and 31). While the node answers status 23 (not yet valid: the
+    /// certificate's `not_before` is ahead of the node's clock) keep
+    /// retrying; the renewal is not done. Releases first made after it use
+    /// the new certificate, and [`ClientView::device_cert`] names it. Grants
+    /// of a delivery, its K3 grant included, stay sealed to the certificate
+    /// chosen at its first release, and the evidence of mail delivered
+    /// before the renewal must still verify. Each ReleaseReceipt carries
+    /// the DeviceCert its grant is sealed to (key 23, row 31), so the
+    /// evidence of mail delivered after the renewal carries the new one.
+    fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
+        let _ = spec;
+        Box::pin(std::future::ready(Err::<(), Error>(
+            "device renewal not built".into(),
+        )))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -578,10 +839,26 @@ pub trait ClientImpl: Send + Sync {
 pub enum Party {
     /// The sender: a junk wrap, a junk escrowed key, a failed re-seal.
     Sender,
-    /// The recipient's home node: the grant check failed.
+    /// The recipient's home node: the grant check failed, it gave two
+    /// different releases, or the commitment check shows it filed a wrap
+    /// the sender did not commit to.
     HomeNode,
+    /// The sender's server (the origin): the origin check shows an
+    /// Envelope's sealed list is not the one the sender's device committed
+    /// to (design v1.3 §11.7).
+    SenderServer,
     /// A dispute between the recipient and its home node.
     Dispute,
+}
+
+/// How one of the verifier's checks came out (design v1.3 §11.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CheckResult {
+    /// The file lacks what the check needs.
+    #[default]
+    NotMade,
+    Passed,
+    Failed,
 }
 
 /// What the evidence verifier concluded about one message and recipient.
@@ -607,6 +884,45 @@ pub struct Verdict {
     /// Whom a standing rejection points to; `None` when there is no
     /// rejection or it is refuted.
     pub blames: Option<Party>,
+    /// Envelope bodies in the file that count (key 4: rebuilt on the
+    /// sender's device, each among the SubmissionReceipt's `eids`).
+    pub envelopes: u32,
+    /// The file carries the Submission's list hashes (key 9) and they give
+    /// the Submit's `lists`.
+    pub list_hashes: bool,
+    /// The file carries the committed wrap hashes (key 10) for this
+    /// recipient's Envelope, sorted, and they give its `wraps`.
+    pub committed_wraps: bool,
+    /// The origin check: every counting Envelope's list is the one the
+    /// sender's device committed to (from key 9, or from every Envelope).
+    pub origin_check: CheckResult,
+    /// The commitment check: the AcceptReceipt's `wrap_hash` is among the
+    /// committed wrap hashes.
+    pub commitment_check: CheckResult,
+    /// Two different ReleaseReceipts from one node for one predecessor and
+    /// `which`, the file's and those a rejection embeds, flagged as that
+    /// node's misbehaviour.
+    pub two_releases: bool,
+    /// A stamped status-3 receipt is present but malformed (design v1.4
+    /// §11.5: for example it embeds another delivery's ReleaseReceipt), so
+    /// it is listed and not counted.
+    pub malformed_rejection: bool,
+    /// [`Part::DeviceRenewal`]: for each grant the grant check recomputed,
+    /// the DeviceCert whose KEM key recomputed it: the one its
+    /// ReleaseReceipt carries in key 23, which the verifier uses alone
+    /// (design v1.4 §11.7, row 31). Empty when no grant recomputes.
+    pub grant_certs: Vec<GrantCert>,
+}
+
+/// One grant the verifier recomputed, and the certificate it used.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrantCert {
+    /// The ReleaseReceipt's `which`: 2 for the K2 grant, 3 for the K3 grant
+    /// of a certified open.
+    pub which: u8,
+    /// The `oid` of the DeviceCert whose KEM key recomputed the grant: the
+    /// one the ReleaseReceipt carries (key 23, design v1.4 row 31).
+    pub cert: Vec<u8>,
 }
 
 pub trait EvidenceVerifier: Send + Sync {
@@ -626,7 +942,8 @@ pub struct RogueSpec {
     /// The LAN segment it listens on for beacons.
     pub lan: LanPort,
     pub data_dir: PathBuf,
-    /// Names of the nodes to dial; reach each with `ctx.peer(name)`.
+    /// Names of the nodes to dial, in this order; reach each with
+    /// `ctx.peer(name)`.
     pub targets: Vec<String>,
 }
 
@@ -638,6 +955,8 @@ pub struct RogueSession {
     pub close_code: Option<u64>,
     /// Bytes it received on any application stream.
     pub app_bytes: u64,
+    /// The peer sent it an AuthAccept (design §8.3).
+    pub auth_accepted: bool,
 }
 
 /// What a rogue saw.
