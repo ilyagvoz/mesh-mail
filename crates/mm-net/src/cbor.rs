@@ -18,6 +18,12 @@ use std::fmt;
 /// Deepest nesting accepted (design §3.1).
 pub const MAX_DEPTH: usize = 16;
 
+/// Most elements a container reserves before its items are read. A peer
+/// can claim as many items as there are bytes left at every nesting level,
+/// so reserving the claimed count would let one 1 MiB frame make a node
+/// reserve gigabytes; past this many, the vector grows as items arrive.
+const PREALLOC_ITEMS: usize = 64;
+
 /// A CBOR data item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
@@ -263,6 +269,21 @@ fn head(major: u8, v: u64, out: &mut Vec<u8>) {
     }
 }
 
+/// A vector for a container that claims `n` items: at most
+/// [`PREALLOC_ITEMS`] reserved up front, the rest as items are read.
+fn reserve<T>(n: usize) -> Vec<T> {
+    let cap = n.min(PREALLOC_ITEMS);
+    #[cfg(test)]
+    RESERVED.with(|r| r.set(r.get() + cap));
+    Vec::with_capacity(cap)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Elements reserved up front on this thread, for the tests.
+    static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -347,7 +368,7 @@ impl Decoder<'_> {
             }
             4 => {
                 let n = self.len(arg)?;
-                let mut items = Vec::with_capacity(n);
+                let mut items = reserve(n);
                 for _ in 0..n {
                     items.push(self.item(depth + 1)?);
                 }
@@ -355,7 +376,7 @@ impl Decoder<'_> {
             }
             5 => {
                 let n = self.len(arg)?;
-                let mut entries = Vec::with_capacity(n);
+                let mut entries = reserve(n);
                 let mut prev_key: Option<&[u8]> = None;
                 for _ in 0..n {
                     let key_start = self.pos;
@@ -486,5 +507,48 @@ mod tests {
         ]);
         let bytes = v.encode();
         assert_eq!(Value::decode(&bytes).unwrap().encode(), bytes);
+    }
+
+    /// 16 nested arrays (or maps), each claiming as many elements as there
+    /// are bytes left in a full 1 MiB frame, used to make every level
+    /// reserve that many: about 16 million elements, hundreds of MiB, for
+    /// one frame from an unadmitted peer. Now each level reserves at most
+    /// `PREALLOC_ITEMS` before its items are read.
+    #[test]
+    fn nested_containers_reserve_only_a_few_elements_each() {
+        let frame = crate::frame::ABSOLUTE_MAX_FRAME;
+        for head in [0x9au8, 0xba] {
+            let is_map = head == 0xba;
+            // An array (or a map) with a 4-byte count, at every level.
+            let mut b = Vec::with_capacity(frame);
+            for _ in 0..MAX_DEPTH {
+                let left = (frame - b.len() - 5) / if is_map { 2 } else { 1 };
+                b.push(head);
+                b.extend_from_slice(&(left as u32).to_be_bytes());
+                if is_map {
+                    b.push(0x00); // the key of the entry that holds the next map
+                }
+            }
+            b.resize(frame, 0x00);
+            RESERVED.with(|r| r.set(0));
+            assert!(Value::decode(&b).is_err());
+            let reserved = RESERVED.with(|r| r.get());
+            assert!(
+                reserved <= MAX_DEPTH * PREALLOC_ITEMS,
+                "{head:#x}: {reserved} elements reserved up front"
+            );
+        }
+    }
+
+    /// Containers longer than the up-front reservation still decode whole.
+    #[test]
+    fn long_containers_still_decode() {
+        let n = PREALLOC_ITEMS as u64 * 3 + 1;
+        let v = Value::map([
+            (0, Value::Array((0..n).map(Value::Uint).collect())),
+            (1, Value::map((0..n).map(|i| (i, Value::Null)))),
+        ]);
+        let bytes = v.encode();
+        assert_eq!(Value::decode(&bytes).unwrap(), v);
     }
 }
