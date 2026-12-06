@@ -40,8 +40,8 @@ fails does, with the board in the panic message.
 | `send_receipts` | Signed, linked Submit and SubmissionReceipt for every message | admin, node, client |
 | `delivery_receipts` | AcceptReceipt per recipient; DeliveryReceipt and ReleaseReceipt per recipient device (user a1 has two devices) | admin, node, client |
 | `read_receipts` | A stamped ReadReceipt per recipient once a device displays the message | admin, node, client |
-| `evidence_verifies` | The evidence verifier, re-seal and grant checks included, passes for every message and recipient, with no rejection, and reports every displayed message's read time as attested (capsule keys included). [v1.3] The sender's device rebuilt every Envelope from its SubmissionReceipt; each bundle carries them all, the list hashes and the committed wrap hashes; the origin and commitment checks pass. Once A2 has renewed, mail to A2 is left to the next check | + evidence |
-| `evidence_survives_device_renewal` | [v1.4 row 11] Once the mail has arrived, A2 renews its device certificate and one more message reaches it; the evidence of the mail A2 held before the renewal and of that message all verifies, as above (the renewal fails the check if A2 held none) | + evidence, device_renewal |
+| `evidence_verifies` | The evidence verifier, re-seal and grant checks included, passes for every message and recipient, with no rejection, and reports every displayed message's read time as attested (capsule keys included). [v1.3] The sender's device rebuilt every Envelope from its SubmissionReceipt; each bundle carries them all, the list hashes and the committed wrap hashes; the origin and commitment checks pass | + evidence |
+| `evidence_survives_device_renewal` | [v1.4 row 11] After the mail phase is scored, B1 sends A2 a certified-read message, which A2 signs for (K2 released) but does not open. A2 renews its device certificate: the certificate it reports must change. B1 sends it one more message; A2 then makes the certified open, so that message's K3 grant is released after the renewal. The evidence of the mail A2 held before, of the certified message and of the later one all verifies, as above, and the verifier names the certificate each grant used: the old one for the earlier mail and for both of the certified message's grants, the new one for the later message (the check fails if A2 held no mail) | + evidence, device_renewal |
 | `converged` | Origin copies deleted; every node's mesh-state fingerprint equal | admin, node, client |
 | `crash_safe` | N2 crashes between commit and receipt; nothing lost or duplicated | + crash_point |
 | `clock_skew` | N3, a day ahead, reports loose or unsynced time and estimates its mesh-time offset at about −1 day; N1's and N2's HLCs are not dragged forward; N3's users' mail still flows | + clock_skew |
@@ -76,8 +76,9 @@ Design v1.4 row 12 (when a node may adopt a clock offset) is what
 `clock_skew` already checks: N3 finds about −1 day, N1 and N2 keep about 0.
 Rows 13 and 15 change no step of the run. Row 11's table entry says it
 changes no step either; `evidence_survives_device_renewal` checks it all the
-same, as a check of its own, so a system without renewal still gets
-`evidence_verifies`. Rogue (e)'s list in §19.3 names no log, so the check
+same, as a check of its own and after the mail phase, so a system without
+renewal still gets `evidence_verifies` and the mail phase's timing is the
+same with or without it. Rogue (e)'s list in §19.3 names no log, so the check
 asks for none, only that any refusal it logs carries 0x11.
 
 Every peer reaches a node through the harness's loopback relays, so all
@@ -101,9 +102,9 @@ the rogues share a fast LAN segment with N2.
    1–30 design minutes, scaled), every node and client is pulled offline
    once, N1's disk fills, and N2 crashes at its crash point.
 3. Heal, then wait (bounded by T = bytes / slowest bandwidth + 50 × RTT)
-   until every copy shows. With `device_renewal`, A2 then renews its device
-   certificate and B1 sends it one more message, which must show too.
-   Display each once per recipient, wait for every receipt, then score.
+   until every copy shows. Display each once per recipient, wait for every
+   receipt, then score. Last, with `device_renewal`, the renewal check above
+   runs on the healed mesh, with deadlines of its own.
 4. The cheating cases, one at a time on the healed mesh, each one message
    (sender device, then recipient): junk K2 (A2, c2); uncommitted junk K2
    (B1, c2); wrong release by N1 (C1, a2); false code 5 (A2, c1);
@@ -112,8 +113,8 @@ the rogues share a fast LAN segment with N2.
    code 4 (B1, c2); a foreign release, after an earlier message (C1, b1);
    a list swapped by N1 (A1, b2, exported from A1b). A node hook is armed
    while the sender's device is offline, so it always comes first. Each
-   waits for the stamped rejection (or the Bounce) in the sender's client,
-   then asks the verifier.
+   waits until the exporting device holds the stamped rejection with the
+   receipts it rests on (or the Bounce), then asks the verifier once.
 5. A relayed acceptance: with the N1–N3 link cut, A2 sends c1 one message
    and c1 and c2 another; N1 drops the first acceptance once. The relay N2
    must answer the re-send. What the relays hold is scanned until c1's and
@@ -148,7 +149,7 @@ The run drives Mesh Mail only through the seams in `src/sut.rs`:
 | `false_code4` | feature: `ClientImpl::send_false_code4(spec, msg)` | client |
 | `foreign_release` | feature: `ClientImpl::send_foreign_release(spec, msg, other)` | client |
 | `swap_list` | feature: `NodeImpl::arm_swap_list(spec, msg, mailbox)`; the sender's other devices check key 9 and set `Sent::server_changed` | node, client |
-| `device_renewal` | feature: `ClientImpl::renew_device(spec)` | client |
+| `device_renewal` | feature: `ClientImpl::renew_device(spec)`; `ClientView::device_cert` names the device's newest certificate; honour `Draft::certified_read` (the message waits outside the inbox until `display` makes the certified open); the verdict's `grant_certs` names the certificate that recomputed each grant | client, evidence |
 
 Plain data that every built part fills in, with no feature of its own:
 `Founding::mailbox_ids` and `device_kids` (what the relay scan looks for),
@@ -243,7 +244,7 @@ checks that no check is left without one):
 | other device trusts key 9; no origin check from the Envelopes | list swap |
 | relay swallows the re-send | lost acceptance |
 | relays store receipts in clear; later receipts cross relays in clear; unpadded | relays hold no receipt in clear |
-| verifier uses only the newest certificate | evidence after renewal |
+| verifier uses only the newest certificate; renewal only returns Ok; renewal shows a new certificate but releases keep the old; the node seals K3 to the newest certificate | evidence after renewal |
 | text not stream-safe (the recipient rejects it) | mail delivered, encrypted, signatures, read receipts, evidence, crash, disk |
 | marks dropped instead of U+034F | encrypted |
 | N4 admits rogue (e); rogue (e) refused with 0x10 | rogue (e) |

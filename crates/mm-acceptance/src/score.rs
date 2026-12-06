@@ -173,10 +173,13 @@ impl CheckId {
                  hashes, and the origin and commitment checks pass."
             }
             Self::EvidenceAfterRenewal => {
-                "After A2 renews its DeviceCert, mail delivered to it before the \
-                 renewal and mail delivered after it both still verify: each grant \
-                 uses the KEM key of a certificate valid at the first release, and \
-                 the verifier tries every such certificate (design v1.4 row 11)."
+                "A2 renews its DeviceCert between a certified message's delivery and \
+                 its certified open, and the certificate it reports changes. The \
+                 evidence of mail delivered before, of the certified message and of \
+                 a message delivered after all verifies, and the verifier names the \
+                 certificate each grant used: the old one for earlier mail and both \
+                 grants of the certified message, the new one for later mail \
+                 (design v1.4 row 11)."
             }
             Self::Converged => {
                 "After healing, origin copies are deleted and every node's mesh-state \

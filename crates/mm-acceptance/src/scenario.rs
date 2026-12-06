@@ -310,6 +310,15 @@ impl Cheat {
     const FORGED_AS: &'static str = "b1";
     /// The sender's second device, which exports the list swap's evidence.
     const SECOND_DEVICE: &'static str = "A1b";
+
+    /// The sender's device that exports the case's evidence.
+    fn exporter(self, m: &ExpMsg) -> &str {
+        if self == Self::ListSwap {
+            Self::SECOND_DEVICE
+        } else {
+            m.sender_device.as_str()
+        }
+    }
 }
 
 /// Problems found by one check; reported as a count and the first few.
@@ -355,14 +364,18 @@ struct FaultRecord {
     saw_unsynced: AtomicBool,
     disk_error: Mutex<Option<String>>,
     busy_before: AtomicU64,
-    /// Why the mid-window device renewal failed, if it did.
-    renew_error: Mutex<Option<String>>,
-    renewed: AtomicBool,
 }
 
-/// The device that renews its DeviceCert after the mail phase's mail has
-/// arrived (design v1.4 row 11); one more message reaches it after.
+/// The device that renews its DeviceCert once the mail phase is scored
+/// (design v1.4 row 11), and its user, who has no other device: every grant
+/// for that user's mail is this device's.
 const RENEWING_DEVICE: &str = "A2";
+const RENEWING_USER: &str = "a2";
+/// A certified-read message delivered to A2 before its renewal and opened
+/// after it, so its K3 grant is released under the new certificate's
+/// lifetime and must still use the old one (design v1.4 row 11).
+const CERTIFIED_ACROSS: &str = "certified, opened after A2's renewal";
+/// A message delivered to A2 after its renewal, under the new certificate.
 const AFTER_RENEWAL: &str = "after A2's renewal";
 
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -712,7 +725,7 @@ impl Run {
 
     // ---- phase 2 and 3: mail under faults, heal, check ----------------------
 
-    const MAIL_CHECKS: [CheckId; 12] = [
+    const MAIL_CHECKS: [CheckId; 13] = [
         CheckId::MailDelivered,
         CheckId::EndToEndEncrypted,
         CheckId::SenderSignatures,
@@ -725,6 +738,7 @@ impl Run {
         CheckId::ClockSkew,
         CheckId::DiskFull,
         CheckId::JunkWrapRefused,
+        CheckId::EvidenceAfterRenewal,
     ];
 
     async fn mail(&mut self) {
@@ -917,62 +931,10 @@ impl Run {
 
         // Wait for every copy to show, display each once per recipient, then
         // wait for every receipt.
-        let mut deadline = healed + bound;
+        let deadline = healed + bound;
         let _ = self
             .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
             .await;
-        // Design v1.4 row 11: once the mail has arrived, A2 renews its
-        // DeviceCert; then one more message reaches it under the new
-        // certificate. Only the mail A2 holds before the renewal had its
-        // first release under the old one, so only that counts as before.
-        let mut before_renewal: Vec<MsgId> = Vec::new();
-        if self.sys.has(Part::DeviceRenewal)
-            && let Ok(v) = self.inspect_client(RENEWING_DEVICE).await
-        {
-            before_renewal = msgs
-                .iter()
-                .filter(|m| {
-                    m.normal_rcpts()
-                        .any(|r| r.devices.iter().any(|d| d == RENEWING_DEVICE))
-                })
-                .filter(|m| v.inbox.iter().any(|x| x.msg == m.id))
-                .map(|m| m.id.clone())
-                .collect();
-        }
-        if self.sys.has(Part::DeviceRenewal) && before_renewal.is_empty() {
-            *lock(&faults.renew_error) =
-                Some("no mail had reached A2 when its renewal was due".into());
-        } else if self.sys.has(Part::DeviceRenewal) {
-            let spec = self.clients[RENEWING_DEVICE].clone();
-            match timeout(INSPECT_TIMEOUT * 3, client.renew_device(&spec)).await {
-                Ok(Ok(())) => {
-                    faults.renewed.store(true, Ordering::Relaxed);
-                    match self
-                        .send_one(AFTER_RENEWAL, "B1", &["a2"], Draft::default())
-                        .await
-                    {
-                        Ok(m) => {
-                            let more = self.bound(heal_bound(std::slice::from_ref(&m)));
-                            deadline = deadline.max(Instant::now() + more);
-                            msgs.push(m);
-                            let _ = self
-                                .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
-                                .await;
-                        }
-                        Err(e) => {
-                            *lock(&faults.renew_error) =
-                                Some(format!("sending to A2 after its renewal: {e}"));
-                        }
-                    }
-                }
-                Ok(Err(e)) => {
-                    *lock(&faults.renew_error) = Some(format!("renewing A2's certificate: {e}"));
-                }
-                Err(_) => {
-                    *lock(&faults.renew_error) = Some("renewing A2's certificate timed out".into());
-                }
-            }
-        }
         let mut display_errors = Problems::default();
         for m in &msgs {
             for r in m.normal_rcpts() {
@@ -1035,30 +997,11 @@ impl Run {
             .and_then(|()| check_read_receipts(&msgs, &clients));
         self.score(CheckId::ReadReceipts, read);
 
-        // Once A2 has renewed, mail to it is the renewal check's alone, so a
-        // system without renewal still gets its main evidence check.
-        let renewed = faults.renewed.load(Ordering::Relaxed);
-        let to_renewer = |r: &ExpRcpt| r.devices.iter().any(|d| d == RENEWING_DEVICE);
-        let across_renewal = |m: &ExpMsg, r: &ExpRcpt| {
-            renewed && to_renewer(r) && (m.label == AFTER_RENEWAL || before_renewal.contains(&m.id))
-        };
         if self.board_open(CheckId::EvidenceVerifies) {
             let r = self
-                .check_evidence(&msgs, &clients, |m, r| !across_renewal(m, r))
+                .check_evidence(&msgs, &clients, |_, _| true, |_, _| Ok(()))
                 .await;
             self.score(CheckId::EvidenceVerifies, r);
-        }
-        if self.board_open(CheckId::EvidenceAfterRenewal) {
-            let r = if let Some(e) = lock(&faults.renew_error).clone() {
-                Err(e)
-            } else if !renewed {
-                Err("A2 never renewed its certificate".into())
-            } else if !msgs.iter().any(|m| m.label == AFTER_RENEWAL) {
-                Err("no message reached A2 after its renewal".into())
-            } else {
-                self.check_evidence(&msgs, &clients, across_renewal).await
-            };
-            self.score(CheckId::EvidenceAfterRenewal, r);
         }
         if self.board_open(CheckId::CrashSafe) {
             let r = if faults.crashed.load(Ordering::Relaxed) {
@@ -1109,7 +1052,152 @@ impl Run {
                 .await;
             self.score(CheckId::Converged, r);
         }
+        // Last, on the healed and scored mesh, so it changes no timing above.
+        if self.board_open(CheckId::EvidenceAfterRenewal) {
+            let r = self.renewal(&msgs).await;
+            self.score(CheckId::EvidenceAfterRenewal, r);
+        }
         Ok(())
+    }
+
+    /// Design v1.4 row 11, on its own after the mail phase: A2 holds the
+    /// mail phase's mail and a certified message it has not opened, all
+    /// released to it under its current DeviceCert. It renews; a new
+    /// message reaches it; it opens the certified one. Every grant must use
+    /// the certificate valid at that delivery's first release: the old one
+    /// for the earlier mail, the certified message's K3 grant included, the
+    /// new one for the later message. The verifier must say so, and every
+    /// bundle must still verify.
+    async fn renewal(&mut self, msgs: &[ExpMsg]) -> Result<(), String> {
+        let client = self.sys.client.clone().ok_or("no client")?;
+        let a2 = RENEWING_DEVICE;
+        let to_a2 = |r: &ExpRcpt| r.user == RENEWING_USER;
+        let held = self.inspect_client(a2).await?;
+        let mut before: Vec<ExpMsg> = msgs
+            .iter()
+            .filter(|m| m.normal_rcpts().any(to_a2))
+            .filter(|m| held.inbox.iter().any(|x| x.msg == m.id))
+            .cloned()
+            .collect();
+        if before.is_empty() {
+            return Err("no mail had reached A2 when its renewal was due".into());
+        }
+        // The certified message: delivered and its K2 released before the
+        // renewal, as the sender's receipts show, but not opened.
+        let certified = self
+            .send_one(
+                CERTIFIED_ACROSS,
+                "B1",
+                &[RENEWING_USER],
+                Draft {
+                    certified_read: true,
+                    ..Draft::default()
+                },
+            )
+            .await?;
+        let deadline = Instant::now() + self.bound(heal_bound(std::slice::from_ref(&certified)));
+        loop {
+            let v = self.inspect_client(&certified.sender_device).await?;
+            let one = BTreeMap::from([(certified.sender_device.clone(), v)]);
+            let r = check_delivery_receipts(std::slice::from_ref(&certified), &one);
+            if r.is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return r.map_err(|e| format!("before A2's renewal: {e}"));
+            }
+            sleep(POLL).await;
+        }
+        let old = self
+            .inspect_client(a2)
+            .await?
+            .device_cert
+            .ok_or("A2 reports no device certificate")?;
+        let spec = self.clients[a2].clone();
+        match timeout(INSPECT_TIMEOUT * 3, client.renew_device(&spec)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("renewing A2's certificate: {e}")),
+            Err(_) => return Err("renewing A2's certificate timed out".into()),
+        }
+        let new = self
+            .inspect_client(a2)
+            .await?
+            .device_cert
+            .ok_or("A2 reports no device certificate after its renewal")?;
+        if new == old {
+            return Err(format!(
+                "A2's device certificate is still {} after its renewal",
+                hex(&old)
+            ));
+        }
+        let after = self
+            .send_one(AFTER_RENEWAL, "B1", &[RENEWING_USER], Draft::default())
+            .await?;
+        // Its own deadline: the mail phase's is long past and stays so.
+        let deadline = Instant::now() + self.bound(heal_bound(std::slice::from_ref(&after)));
+        self.wait_views(deadline, |_, clients| {
+            check_arrived(std::slice::from_ref(&after), clients)
+        })
+        .await
+        .map_err(|e| format!("after A2's renewal: {e}"))?;
+        // Opening the certified message releases its K3 now, after the
+        // renewal.
+        let spec = &self.clients[a2];
+        for m in [&certified, &after] {
+            match timeout(INSPECT_TIMEOUT, client.display(spec, &m.id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(format!("{}: A2 could not open it: {e}", m.label)),
+                Err(_) => return Err(format!("{}: A2 timed out opening it", m.label)),
+            }
+        }
+        let both = [certified.clone(), after.clone()];
+        let deadline = Instant::now() + self.bound(topology::LONGEST_RTT * 20);
+        self.wait_views(deadline, |_, clients| {
+            check_e2e_received(&both, clients)?;
+            check_delivery_receipts(&both, clients)?;
+            check_read_receipts(&both, clients)?;
+            check_certified_open(&certified, clients)
+        })
+        .await?;
+        before.push(certified);
+        let clients = self.inspect_clients().await?;
+        let mut all = before;
+        all.push(after);
+        self.check_evidence(
+            &all,
+            &clients,
+            |_, r| to_a2(r),
+            |m, v| {
+                let (want, which_cert) = if m.label == AFTER_RENEWAL {
+                    (&new, "the new")
+                } else {
+                    (&old, "the old")
+                };
+                let mut whiches = vec![2];
+                if m.draft.certified_read {
+                    whiches.push(3);
+                }
+                for which in whiches {
+                    let used: BTreeSet<&[u8]> = v
+                        .grant_certs
+                        .iter()
+                        .filter(|g| g.which == which)
+                        .map(|g| g.cert.as_slice())
+                        .collect();
+                    if used != BTreeSet::from([want.as_slice()]) {
+                        let named: Vec<String> = used.iter().map(|c| hex(c)).collect();
+                        return Err(format!(
+                            "its which-{which} grant should recompute with {which_cert} \
+                             certificate {} alone; the verifier names [{}]",
+                            hex(want),
+                            named.join(", ")
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     fn board_open(&self, check: CheckId) -> bool {
@@ -1339,6 +1427,7 @@ impl Run {
         msgs: &[ExpMsg],
         clients: &BTreeMap<String, ClientView>,
         keep: impl Fn(&ExpMsg, &ExpRcpt) -> bool,
+        more: impl Fn(&ExpMsg, &Verdict) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut p = Problems::default();
         let mut pairs = 0;
@@ -1377,7 +1466,9 @@ impl Run {
                                 "{}, for {}: read time only the device's claim, not attested",
                                 m.label, r.user
                             ));
-                        } else if let Err(e) = check_bundle_complete(&v, envelopes) {
+                        } else if let Err(e) =
+                            check_bundle_complete(&v, envelopes).and_then(|()| more(m, &v))
+                        {
                             p.push(format!("{}, for {}: {e}", m.label, r.user));
                         }
                     }
@@ -1642,38 +1733,32 @@ impl Run {
                 Err(_) => return Err(format!("{dev} timed out sending its lie")),
             }
         }
-        // Wait for the outcome in the sender's client: the stamped rejection,
-        // or the Bounce; and, for the list swap, the second device's warning.
+        // Wait until the exporting device holds the whole outcome: the
+        // stamped rejection with what it rests on, or the Bounce; and, for the
+        // list swap, the second device's warning. Then the bundle is complete
+        // and the verifier is asked once.
+        let exporter = cheat.exporter(&m);
         loop {
-            let got = match self.inspect_client(sender).await {
-                Ok(v) => {
-                    let one = BTreeMap::from([(sender.to_string(), v)]);
-                    let rs = sent_receipts(&one, &m).unwrap_or_default();
-                    match cheat.code() {
-                        Some(code) => check_rejection_receipt(rs, &r.addr, code),
-                        None => check_bounce_13(rs),
+            let got = match self.inspect_client(exporter).await {
+                Ok(v) => match sent_in(&v, &m.id) {
+                    None => Err(format!("not in {exporter}'s sent mail")),
+                    Some(s) => {
+                        let outcome = match cheat.code() {
+                            Some(code) => check_rejection_receipt(&s.receipts, &r.addr, code)
+                                .and_then(|()| check_rejection_rests_on(&s.receipts, &r, code)),
+                            None => check_bounce_13(&s.receipts),
+                        };
+                        match outcome {
+                            Ok(()) if cheat == Cheat::ListSwap && !s.server_changed => {
+                                Err(format!(
+                                    "{exporter} does not show 'your server changed this message'"
+                                ))
+                            }
+                            other => other.map_err(|e| format!("{e} on {exporter}")),
+                        }
                     }
-                }
+                },
                 Err(e) => Err(e),
-            };
-            let got = match (got, cheat) {
-                (Ok(()), Cheat::ListSwap) => {
-                    match self.inspect_client(Cheat::SECOND_DEVICE).await {
-                        Ok(v) => match sent_in(&v, &m.id) {
-                            Some(s) if s.server_changed => Ok(()),
-                            Some(_) => Err(format!(
-                                "{} does not show 'your server changed this message'",
-                                Cheat::SECOND_DEVICE
-                            )),
-                            None => Err(format!(
-                                "the Sent copy never reached {}",
-                                Cheat::SECOND_DEVICE
-                            )),
-                        },
-                        Err(e) => Err(e),
-                    }
-                }
-                (got, _) => got,
             };
             if got.is_ok() {
                 break;
@@ -1692,28 +1777,15 @@ impl Run {
                 .await
                 .map_err(|e| format!("{label}: {e}"));
         }
-        // The outcome reached the sender; the evidence of it may still be on
-        // its way to the exporting device, so ask again until it settles.
-        let verdict_deadline =
-            deadline.max(Instant::now() + self.bound(self.cfg.mode.settle() * 5));
-        loop {
-            let r = self.cheat_outcome(cheat, &m, &r).await;
-            if r.is_ok() || Instant::now() >= verdict_deadline {
-                return r.map_err(|e| format!("{label}: {e}"));
-            }
-            sleep(POLL).await;
-        }
+        self.cheat_outcome(cheat, &m, &r)
+            .await
+            .map_err(|e| format!("{label}: {e}"))
     }
 
     /// What each cheating case promises, once its outcome reached the
     /// sender.
     async fn cheat_outcome(&self, cheat: Cheat, m: &ExpMsg, r: &ExpRcpt) -> Result<(), String> {
-        let exporter = if cheat == Cheat::ListSwap {
-            Cheat::SECOND_DEVICE
-        } else {
-            m.sender_device.as_str()
-        };
-        let v = self.verdict(m, r, exporter).await?;
+        let v = self.verdict(m, r, cheat.exporter(m)).await?;
         match cheat {
             Cheat::JunkK2 | Cheat::MislabelledMek => {
                 check_standing_rejection(&v, Party::Sender)?;
@@ -2768,6 +2840,24 @@ fn check_read_receipts(
     p.result()
 }
 
+/// The certified open reached the sender: a status-2 ReadReceipt from each
+/// recipient device (design §11.5 step 2).
+fn check_certified_open(m: &ExpMsg, clients: &BTreeMap<String, ClientView>) -> Result<(), String> {
+    let rs = sent_receipts(clients, m)
+        .ok_or_else(|| format!("{}: not in {}'s sent mail", m.label, m.sender_device))?;
+    let mut p = Problems::default();
+    for r in m.normal_rcpts() {
+        for d in &r.devices {
+            if !has_receipt(rs, ReceiptKind::ReadReceipt, Some(&r.addr), Some(d), |x| {
+                x.status == Some(2)
+            }) {
+                p.push(format!("{}: no status-2 ReadReceipt from {d}", m.label));
+            }
+        }
+    }
+    p.result()
+}
+
 /// The junk-wrap recipient's device sent a stamped status-3 receipt.
 fn check_junk_receipt(
     msgs: &[ExpMsg],
@@ -2816,6 +2906,27 @@ fn check_rejection_receipt(rs: &[Receipt], addr: &str, code: u8) -> Result<(), S
             codes.join(", ")
         ))
     }
+}
+
+/// What a rejection with `code` rests on is in the sender's receipts too:
+/// the AcceptReceipt, and after delivery (codes 4 and up) each device's
+/// DeliveryReceipt and ReleaseReceipt.
+fn check_rejection_rests_on(rs: &[Receipt], r: &ExpRcpt, code: u8) -> Result<(), String> {
+    if !has_receipt(rs, ReceiptKind::AcceptReceipt, Some(&r.addr), None, |_| {
+        true
+    }) {
+        return Err("no AcceptReceipt".into());
+    }
+    if code >= 4 {
+        for d in &r.devices {
+            for kind in [ReceiptKind::DeliveryReceipt, ReceiptKind::ReleaseReceipt] {
+                if !has_receipt(rs, kind, Some(&r.addr), Some(d), |_| true) {
+                    return Err(format!("no {kind:?} from {d}"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The verifier shows a valid bundle whose rejection stands and points to
@@ -2892,6 +3003,11 @@ fn sent_record<'a>(
     msg: &MsgId,
 ) -> Option<&'a Sent> {
     sent_in(clients.get(device)?, msg)
+}
+
+/// Bytes as lower-case hex.
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn sent_in<'a>(view: &'a ClientView, msg: &MsgId) -> Option<&'a Sent> {

@@ -119,6 +119,15 @@ struct Flaws {
     /// The verifier recomputes grants only with a device's newest
     /// certificate (design v1.4 row 11).
     verifier_newest_cert_only: bool,
+    /// A device's renewal reports success and changes nothing.
+    renew_no_op: bool,
+    /// A device's renewal shows a new certificate, but releases keep
+    /// sealing to the old one: the renewal is for show.
+    renew_view_only: bool,
+    /// Home nodes seal a certified open's K3 grant to the device's newest
+    /// certificate, not the one of the delivery's first release (design v1.4
+    /// row 11).
+    k3_to_newest_cert: bool,
     /// Clients sign text as drafted, not stream-safe: the recipients'
     /// decoders reject it (code 7) (design v1.4 row 10).
     not_stream_safe: bool,
@@ -174,6 +183,9 @@ struct ClientState {
     spec: Option<ClientSpec>,
     outbox: Vec<MsgId>,
     inbox: Vec<Received>,
+    /// Certified messages delivered here (K2 released) and not yet opened;
+    /// each moves to `inbox` at its certified open.
+    unopened: Vec<Received>,
     /// Copies filed for this device, waiting for it to pull them.
     waiting: Vec<MsgId>,
     sent: BTreeMap<MsgId, Vec<Receipt>>,
@@ -211,10 +223,15 @@ struct World {
     /// release.
     false_code4: BTreeSet<(MsgId, String)>,
     foreign_release: BTreeSet<(MsgId, String)>,
-    /// Each device's certificate generation (renewals so far), and the
-    /// generation each (message, device) was delivered under.
+    /// Each device's certificate generation (renewals so far): the one its
+    /// home node releases to, and the one the device shows (they differ
+    /// only under `renew_view_only`).
     cert_gen: BTreeMap<String, u32>,
+    shown_gen: BTreeMap<String, u32>,
+    /// The generation each (message, device)'s K2 grant was sealed to (its
+    /// first release), and its K3 grant, once a certified open released it.
     delivered_gen: BTreeMap<(MsgId, String), u32>,
+    k3_gen: BTreeMap<(MsgId, String), u32>,
     /// Exported bundles: a bundle's bytes are its index here.
     bundles: Vec<Facts>,
 }
@@ -336,19 +353,30 @@ fn rejection(rcpt: &str, device: &str, code: u8, flaws: Flaws) -> Receipt {
 }
 
 /// A ReleaseReceipt as the stand-in's verifier sees it: whether it names
-/// this delivery (its predecessor, message, mailbox and device), and which
-/// grant it states (0: the grant recomputed from the derived K2; anything
-/// else: another grant).
+/// this delivery (its predecessor, message, mailbox and device), its
+/// `which` (2 for K2, 3 for K3), which grant it states (0: the grant
+/// recomputed from the derived key; anything else: another grant), and the
+/// generation of the device certificate whose KEM key that grant was sealed
+/// to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Rel {
     this_delivery: bool,
+    which: u8,
     grant: u8,
+    cert: u32,
 }
 
 const GOOD: Rel = Rel {
     this_delivery: true,
+    which: 2,
     grant: 0,
+    cert: 0,
 };
+
+/// The key id of a device's certificate of generation `cert_gen`.
+fn cert_kid(device: &str, cert_gen: u32) -> Vec<u8> {
+    format!("cert:{device:<8}:{cert_gen:08}").into_bytes()
+}
 
 /// A stamped status-3 receipt in the file.
 #[derive(Clone, Debug)]
@@ -393,9 +421,12 @@ struct Facts {
     rejection: Option<Rej>,
     /// The Message's `from` is not backed by the sender's records.
     forged_from: bool,
-    /// The grants were sealed to a certificate older than the device's
-    /// newest (it renewed after the delivery).
-    older_cert: bool,
+    /// The recipient device the releases are for (the stand-in folds a
+    /// user's devices into one), the newest generation of its certificates
+    /// valid at the delivery (all up to it count), and its newest now.
+    device: String,
+    delivery_cert: u32,
+    newest_cert: u32,
     // What some planted verifier flaws key on.
     junk_wrap: bool,
     device_lied_code5: bool,
@@ -446,10 +477,33 @@ fn weigh(f: &Facts, flaws: Flaws) -> Verdict {
     }
     all.sort();
     all.dedup();
-    let preds: BTreeSet<bool> = all.iter().map(|r| r.this_delivery).collect();
+    let preds: BTreeSet<(bool, u8)> = all.iter().map(|r| (r.this_delivery, r.which)).collect();
     v.two_releases = preds.len() < all.len();
-    let good = |r: &Rel| r.grant == 0 && !(f.older_cert && flaws.verifier_newest_cert_only);
+    // The certificates tried: each valid at the delivery (design v1.4
+    // §11.7), or, flawed, only the newest.
+    let tried = |c: u32| {
+        if flaws.verifier_newest_cert_only {
+            c == f.newest_cert
+        } else {
+            c <= f.delivery_cert
+        }
+    };
+    let good = |r: &Rel| r.grant == 0 && tried(r.cert);
     let grant_ok = reseal_ok && !all.is_empty() && all.iter().all(good) && !v.two_releases;
+    // The grant check runs only after the re-seal check passed.
+    if reseal_ok {
+        let mut certs: Vec<GrantCert> = all
+            .iter()
+            .filter(|r| r.this_delivery && good(r))
+            .map(|r| GrantCert {
+                which: r.which,
+                cert: cert_kid(&f.device, r.cert),
+            })
+            .collect();
+        certs.sort();
+        certs.dedup();
+        v.grant_certs = certs;
+    }
     let reseal_fault = if node_commit_fault && !flaws.uncommitted_blamed_on_sender {
         Party::HomeNode
     } else if origin_fault {
@@ -1028,7 +1082,7 @@ impl StandIn {
             let forged = draft.forge_from.is_some();
             let trusted = forged && flaws.forged_from_trusted;
             let bad_signature = w.flaws.forged_signature;
-            w.clients.get_mut(device).unwrap().inbox.push(Received {
+            let shown = Received {
                 msg: msg.clone(),
                 from: if trusted {
                     draft.forge_from.clone().unwrap_or_default()
@@ -1044,7 +1098,15 @@ impl StandIn {
                 signature_ok: !bad_signature,
                 chain_ok: true,
                 unverified: (forged && !trusted).then_some(8),
-            });
+            };
+            let c = w.clients.get_mut(device).unwrap();
+            if draft.certified_read {
+                // Delivered and K2 released; it opens only at its certified
+                // open (design §11.5).
+                c.unopened.push(shown);
+            } else {
+                c.inbox.push(shown);
+            }
             if flaws.second_device_silent && device == "A1b" {
                 continue;
             }
@@ -1254,11 +1316,34 @@ impl ClientImpl for StandIn {
         let (device, addr, msg) = (spec.name.clone(), spec.address.clone(), msg.clone());
         Box::pin(async move {
             let mut w = self.w();
+            let flaws = w.flaws;
+            let c = w.clients.get_mut(&device).ok_or("not started")?;
+            if let Some(i) = c.unopened.iter().position(|r| r.msg == msg) {
+                // The certified open: a status-2 receipt, and the home node
+                // releases K3, sealed to the certificate of the delivery's
+                // first release (or, flawed, the newest).
+                let x = c.unopened.remove(i);
+                c.inbox.push(x);
+                let key = (msg.clone(), device.clone());
+                let newest = w.cert_gen.get(&device).copied().unwrap_or(0);
+                let first = w.delivered_gen.get(&key).copied().unwrap_or(newest);
+                let k3 = if flaws.k3_to_newest_cert {
+                    newest
+                } else {
+                    first
+                };
+                w.k3_gen.insert(key, k3);
+                let mut r = receipt(ReceiptKind::ReadReceipt, Some(&addr), Some(&device));
+                r.status = Some(2);
+                w.receipt_to_sender(&msg, r);
+                let r = receipt(ReceiptKind::ReleaseReceipt, Some(&addr), Some(&device));
+                w.receipt_to_sender(&msg, r);
+            }
             let shown = w.clients[&device].inbox.iter().any(|r| r.msg == msg);
             if !shown {
                 return Err("no such message".into());
             }
-            if !w.flaws.no_read_receipts {
+            if !flaws.no_read_receipts {
                 let mut r = receipt(ReceiptKind::ReadReceipt, Some(&addr), Some(&device));
                 r.stamped = true;
                 r.status = Some(1);
@@ -1324,7 +1409,13 @@ impl ClientImpl for StandIn {
     fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
         let device = spec.name.clone();
         Box::pin(async move {
-            *self.w().cert_gen.entry(device).or_default() += 1;
+            let mut w = self.w();
+            if !w.flaws.renew_no_op {
+                *w.shown_gen.entry(device.clone()).or_default() += 1;
+                if !w.flaws.renew_view_only {
+                    *w.cert_gen.entry(device).or_default() += 1;
+                }
+            }
             Ok(())
         })
     }
@@ -1362,6 +1453,10 @@ impl ClientImpl for StandIn {
             Ok(ClientView {
                 inbox: c.inbox.clone(),
                 sent,
+                device_cert: Some(cert_kid(
+                    &device,
+                    w.shown_gen.get(&device).copied().unwrap_or(0),
+                )),
             })
         })
     }
@@ -1415,22 +1510,31 @@ impl ClientImpl for StandIn {
                 .user_of_addr(&recipient)
                 .map(|(_, _, d)| d)
                 .unwrap_or_default();
-            let older_cert = devices.iter().any(|d| {
-                w.delivered_gen
-                    .get(&(msg.clone(), d.clone()))
-                    .is_some_and(|g| *g < w.cert_gen.get(d).copied().unwrap_or(0))
-            });
+            // The releases' certificates, as the first of the recipient's
+            // devices was given them.
+            let device = devices.first().cloned().unwrap_or_default();
+            let dkey = (msg.clone(), device.clone());
+            let newest_cert = w.cert_gen.get(&device).copied().unwrap_or(0);
+            let delivery_cert = w.delivered_gen.get(&dkey).copied().unwrap_or(newest_cert);
+            let k2 = Rel {
+                cert: delivery_cert,
+                ..GOOD
+            };
             let delivered = has(ReceiptKind::DeliveryReceipt, None);
-            let file_releases = if !delivered {
+            let mut file_releases = if !delivered {
                 Vec::new()
             } else if wrong {
-                vec![Rel {
-                    this_delivery: true,
-                    grant: 1,
-                }]
+                vec![Rel { grant: 1, ..k2 }]
             } else {
-                vec![GOOD]
+                vec![k2]
             };
+            if let Some(g) = w.k3_gen.get(&dkey) {
+                file_releases.push(Rel {
+                    which: 3,
+                    cert: *g,
+                    ..k2
+                });
+            }
             // The device's status-3 receipt, as it reached the sender.
             let code = rs
                 .iter()
@@ -1448,18 +1552,16 @@ impl ClientImpl for StandIn {
                     vec![Rel {
                         this_delivery: false,
                         grant: 2,
+                        ..k2
                     }]
                 } else if (wrong && !w.false_code4.contains(&key)) || two {
                     if flaws.device_embeds_no_release {
                         Vec::new()
                     } else {
-                        vec![Rel {
-                            this_delivery: true,
-                            grant: 1,
-                        }]
+                        vec![Rel { grant: 1, ..k2 }]
                     }
                 } else {
-                    vec![GOOD]
+                    vec![k2]
                 };
                 Rej {
                     code,
@@ -1497,7 +1599,9 @@ impl ClientImpl for StandIn {
                 file_releases,
                 rejection,
                 forged_from: draft.forge_from.is_some(),
-                older_cert,
+                device,
+                delivery_cert,
+                newest_cert,
                 junk_wrap,
                 device_lied_code5: w.false_rejected.contains(&key),
             };
@@ -2106,6 +2210,41 @@ fn cases() -> Vec<Case> {
             fails: &[EvidenceAfterRenewal],
         },
         Case {
+            name: "renew-no-op",
+            flaws: Flaws {
+                renew_no_op: true,
+                ..f()
+            },
+            fails: &[EvidenceAfterRenewal],
+        },
+        Case {
+            name: "renew-view-only",
+            flaws: Flaws {
+                renew_view_only: true,
+                ..f()
+            },
+            fails: &[EvidenceAfterRenewal],
+        },
+        Case {
+            // Faked renewal and the very verifier fault the check targets,
+            // together: still caught.
+            name: "renew-no-op-and-newest-cert-only",
+            flaws: Flaws {
+                renew_no_op: true,
+                verifier_newest_cert_only: true,
+                ..f()
+            },
+            fails: &[EvidenceAfterRenewal],
+        },
+        Case {
+            name: "k3-to-newest-cert",
+            flaws: Flaws {
+                k3_to_newest_cert: true,
+                ..f()
+            },
+            fails: &[EvidenceAfterRenewal],
+        },
+        Case {
             // The stream-safe message, b2 to a1, never shows: rejected with
             // code 7 after delivery, so it is neither displayed nor clean.
             name: "not-stream-safe",
@@ -2227,13 +2366,11 @@ async fn each_flaw_fails_exactly_its_own_checks() {
 /// the design's, not the stand-in's.
 #[test]
 fn the_stand_in_verifier_gives_the_models_verdicts() {
-    let bad = Rel {
-        this_delivery: true,
-        grant: 1,
-    };
+    let bad = Rel { grant: 1, ..GOOD };
     let foreign = Rel {
         this_delivery: false,
         grant: 2,
+        ..GOOD
     };
     let honest = Facts {
         accepted: true,
@@ -2517,4 +2654,53 @@ fn the_stand_in_pads_receipts_like_the_model() {
     assert_eq!((padme(0), padme(1), padme(2), padme(3)), (0, 1, 2, 3));
     assert_eq!(padme(1201), 1216);
     assert_eq!(padme(1801), 1856);
+}
+
+/// Design v1.4 §11.7 on renewals: the verifier tries each certificate valid
+/// at the delivery and names the one that recomputed each grant; a grant
+/// sealed to a later certificate fails the grant check, and so does an old
+/// one when only the newest is tried.
+#[test]
+fn the_stand_in_verifier_names_the_certificate_of_each_grant() {
+    let k2 = GOOD;
+    let k3 = Rel { which: 3, ..GOOD };
+    let facts = |releases: Vec<Rel>, newest_cert: u32| Facts {
+        accepted: true,
+        delivery_receipt: true,
+        reseal_ok: true,
+        key10: Some((true, true)),
+        key9: Some((true, true)),
+        envelopes: 1,
+        every_envelope: true,
+        envelopes_committed: true,
+        file_releases: releases,
+        device: "A2".into(),
+        delivery_cert: 0,
+        newest_cert,
+        ..Facts::default()
+    };
+    let named = |v: &Verdict| -> Vec<(u8, Vec<u8>)> {
+        v.grant_certs
+            .iter()
+            .map(|g| (g.which, g.cert.clone()))
+            .collect()
+    };
+    let old = cert_kid("A2", 0);
+    // Delivered under certificate 0, opened after a renewal to 1.
+    let v = weigh(&facts(vec![k2, k3], 1), Flaws::default());
+    assert!(v.could_open && !v.two_releases, "{v:?}");
+    assert_eq!(named(&v), vec![(2, old.clone()), (3, old)]);
+    // The K3 grant sealed to the newer certificate.
+    let v = weigh(&facts(vec![k2, Rel { cert: 1, ..k3 }], 1), Flaws::default());
+    assert!(!v.could_open, "{v:?}");
+    assert_eq!(named(&v), vec![(2, cert_kid("A2", 0))]);
+    // Only the newest certificate tried.
+    let newest_only = Flaws {
+        verifier_newest_cert_only: true,
+        ..Flaws::default()
+    };
+    let v = weigh(&facts(vec![k2, k3], 1), newest_only);
+    assert!(!v.could_open && v.grant_certs.is_empty(), "{v:?}");
+    let v = weigh(&facts(vec![k2], 0), newest_only);
+    assert!(v.could_open, "{v:?}");
 }

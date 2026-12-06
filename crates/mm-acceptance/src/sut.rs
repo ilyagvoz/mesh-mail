@@ -95,8 +95,11 @@ pub enum Part {
     /// sender's other devices report [`Sent::server_changed`] (design §19.3
     /// step 7, v1.4).
     SwapList,
-    /// Feature: a client implements [`ClientImpl::renew_device`] (design
-    /// v1.4 row 11: which certificate's KEM key a grant uses).
+    /// Feature: a client implements [`ClientImpl::renew_device`] and
+    /// reports [`ClientView::device_cert`], honours [`Draft::certified_read`]
+    /// (design §11.5, certified read), and the verifier reports
+    /// [`Verdict::grant_certs`] (design v1.4 row 11: which certificate's KEM
+    /// key a grant uses).
     DeviceRenewal,
 }
 
@@ -622,6 +625,13 @@ pub struct Draft {
     /// and node), while signing with the sender's own certificates (design
     /// §19.3 step 7, v1.3). Recipients must show it as unverified, code 8.
     pub forge_from: Option<String>,
+    /// [`Part::DeviceRenewal`]: ask for certified read (design §11.5: the
+    /// Submit's `receipts` key 1). Each recipient device signs its
+    /// DeliveryReceipt and is released K2 when it pulls the message, but
+    /// cannot open it until [`ClientImpl::display`] makes the certified open:
+    /// a status-2 ReadReceipt with OpenRelease, which releases K3. Until then
+    /// the message is not in [`ClientView::inbox`].
+    pub certified_read: bool,
 }
 
 /// A message as a recipient device holds it.
@@ -718,6 +728,10 @@ pub struct ClientView {
     /// Its user's sent mail: the messages it sent and, synced, the Sent
     /// copies of those its user's other devices sent.
     pub sent: Vec<Sent>,
+    /// [`Part::DeviceRenewal`]: the key id of this device's newest
+    /// DeviceCert, the one a release made now uses (design §11.4); `None`
+    /// if the device does not report it.
+    pub device_cert: Option<Vec<u8>>,
 }
 
 /// Runs and drives client devices.
@@ -730,6 +744,10 @@ pub trait ClientImpl: Send + Sync {
     fn send(&self, spec: &ClientSpec, draft: Draft) -> BoxFut<'_, Result<MsgId, Error>>;
 
     /// Show a received message on screen (the trigger for its ReadReceipt).
+    /// For a certified message ([`Draft::certified_read`]) that the device
+    /// holds unopened, this is the certified open of design §11.5 step 2:
+    /// status-2 ReadReceipt, OpenRelease, the K3 grant, then the display and
+    /// its status-1 ReadReceipt.
     fn display(&self, spec: &ClientSpec, msg: &MsgId) -> BoxFut<'_, Result<(), Error>>;
 
     /// What the device holds now.
@@ -792,9 +810,11 @@ pub trait ClientImpl: Send + Sync {
 
     /// Renew this device's DeviceCert with a fresh KEM key, keeping its
     /// signing key and the old certificate valid until it expires
-    /// ([`Part::DeviceRenewal`], design v1.4 row 11). Grants of a delivery
-    /// stay sealed to the certificate valid at its first release, and the
-    /// evidence of mail delivered before the renewal must still verify.
+    /// ([`Part::DeviceRenewal`], design v1.4 row 11). Releases made after it
+    /// use the new certificate, and [`ClientView::device_cert`] names it.
+    /// Grants of a delivery, its K3 grant included, stay sealed to the
+    /// certificate valid at its first release, and the evidence of mail
+    /// delivered before the renewal must still verify.
     fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
         let _ = spec;
         Box::pin(std::future::ready(Err::<(), Error>(
@@ -879,6 +899,21 @@ pub struct Verdict {
     /// §11.5: for example it embeds another delivery's ReleaseReceipt), so
     /// it is listed and not counted.
     pub malformed_rejection: bool,
+    /// [`Part::DeviceRenewal`]: for each grant the grant check recomputed,
+    /// the DeviceCert whose KEM key recomputed it (design v1.4 §11.7: the
+    /// verifier tries each certificate of the device valid at the delivery).
+    /// Empty when no grant recomputes.
+    pub grant_certs: Vec<GrantCert>,
+}
+
+/// One grant the verifier recomputed, and the certificate it used.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrantCert {
+    /// The ReleaseReceipt's `which`: 2 for the K2 grant, 3 for the K3 grant
+    /// of a certified open.
+    pub which: u8,
+    /// The key id of the DeviceCert whose KEM key recomputed the grant.
+    pub cert: Vec<u8>,
 }
 
 pub trait EvidenceVerifier: Send + Sync {
