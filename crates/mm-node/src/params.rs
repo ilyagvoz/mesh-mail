@@ -22,6 +22,11 @@ pub struct NodeParams {
     /// `backoff_base` / `backoff_cap` (§8.7).
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
+    /// A session must last this long to count as a successful contact that
+    /// starts the peer's backoff over (§8.7); a shorter one counts as a
+    /// failure, so a peer that accepts and then drops is not redialled in
+    /// a tight loop.
+    pub stable_session: Duration,
     /// `retry_bucket`: dials per second and burst (§8.7).
     pub retry_rate: f64,
     pub retry_burst: u32,
@@ -40,6 +45,13 @@ pub struct NodeParams {
     pub max_envelope_bytes: usize,
     /// `chunk_size` (Charter 27) for objects this node splits.
     pub chunk_size: usize,
+    /// The smallest chunk size a Charter may choose (design §11.6: 16 KiB
+    /// to 1 MiB, powers of two). An item naming another is refused.
+    pub min_chunk_size: u64,
+    /// `max_message_bytes` (Charter): an object referenced by an item may
+    /// hold at most this many bytes, so at most this over its chunk size
+    /// (plus one) chunks.
+    pub max_message_bytes: u64,
     /// Queue space offered to neighbours as credit (§10.4). The last
     /// sixteenth is kept for receipts (see [`NodeParams::room_limit`]).
     pub max_queue_bytes: u64,
@@ -60,6 +72,12 @@ pub struct NodeParams {
     /// below this window); if it
     /// does not, its peer restarted and the new session replaces it.
     pub dup_window: Duration,
+    /// A fixed probe timeout in place of the one computed from
+    /// `dup_window` and the round trip. Tests set it to make probes fail.
+    pub probe_timeout: Option<Duration>,
+    /// Holds every Status answer this long. Zero but in tests, which use
+    /// it to make a probe from one end slower than the other's.
+    pub status_answer_delay: Duration,
     /// The ephemeral TLS certificate is replaced this often (§8.1).
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
@@ -75,6 +93,7 @@ impl Default for NodeParams {
             auth_timeout_min: Duration::from_secs(10),
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(15 * 60),
+            stable_session: Duration::from_secs(30),
             retry_rate: 10.0,
             retry_burst: 50,
             custody_batch_delay: Duration::from_secs(2),
@@ -84,12 +103,16 @@ impl Default for NodeParams {
             max_hops: 16,
             max_envelope_bytes: 14 * 1024,
             chunk_size: 64 * 1024,
+            min_chunk_size: 16 * 1024,
+            max_message_bytes: 25 * 1024 * 1024,
             max_queue_bytes: 1 << 30,
             request_timeout: Duration::from_secs(60),
             assumed_rate_bytes_per_sec: 1200,
             tick: Duration::from_secs(1),
             reclassify_interval: Duration::from_secs(60),
             dup_window: Duration::from_secs(10),
+            probe_timeout: None,
+            status_answer_delay: Duration::ZERO,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
         }

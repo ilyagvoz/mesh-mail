@@ -18,7 +18,7 @@ use mm_net::cbor::Value;
 use mm_net::{NodeId, PeerId};
 use sha2::{Digest, Sha256};
 
-use crate::chunks::Root;
+use crate::chunks::ChunkRef;
 
 /// Content id of a routable item. Every copy of the same bytes has the same
 /// id, so a resend never makes a duplicate.
@@ -78,7 +78,7 @@ pub struct ItemMeta {
     pub mailboxes: Vec<MailboxId>,
     /// Chunked objects (long bodies, attachments) it references; a node
     /// takes custody only once it holds all of them.
-    pub chunk_roots: Vec<Root>,
+    pub chunks: Vec<ChunkRef>,
     /// Items this one reports as accepted at their destination.
     pub accepts: Vec<ItemId>,
 }
@@ -102,6 +102,10 @@ impl fmt::Display for ItemError {
 }
 
 impl std::error::Error for ItemError {}
+
+/// A Bounce to file for a local sender: the sender's mailbox, the Bounce's
+/// id and its bytes.
+pub type Bounce = (MailboxId, ItemId, Vec<u8>);
 
 /// Reads, checks and names routable items.
 pub trait ItemCodec: Send + Sync + fmt::Debug + 'static {
@@ -140,12 +144,24 @@ pub trait ItemCodec: Send + Sync + fmt::Debug + 'static {
             None
         }
     }
+
+    /// The Bounce (reason 1, TTL expired) that this node, the origin of
+    /// mail `id`, files for its own sender when its copy expires with no
+    /// acceptance (design §10.5): the sender's mailbox, the Bounce's id and
+    /// its bytes. It is filed here, never routed. `None` when there is no
+    /// local sender to tell. The real codec finds the sender from its own
+    /// Submit records and signs the Bounce.
+    fn ttl_bounce(&self, id: ItemId, bytes: &[u8], meta: &ItemMeta) -> Option<Bounce> {
+        let _ = (id, bytes, meta);
+        None
+    }
 }
 
 /// TEST ONLY: items as plain CBOR maps, id = SHA-256 of the bytes.
 ///
 /// `{0: kind, 1: origin, 2: dest, 3: ttl_ms, 4: prio, 5: [mailbox],
-///   6: [chunk root], 7: payload, 8: [accepted id]}`
+///   6: [{0: root, 1: count, 2: chunk_size}], 7: payload, 8: [accepted id],
+///   9: sender mailbox (optional)}`
 ///
 /// It checks shape and size but nothing cryptographic: it stands in for
 /// the signed Envelope until the core and crypto crates provide it.
@@ -157,6 +173,8 @@ pub struct TestCodec;
 pub struct TestItem {
     pub meta: ItemMeta,
     pub payload: Vec<u8>,
+    /// The local sender's mailbox at the origin, for its TTL bounce.
+    pub sender: Option<MailboxId>,
 }
 
 impl TestItem {
@@ -175,15 +193,21 @@ impl TestItem {
                 ttl_ms,
                 prio: 0,
                 mailboxes: vec![mailbox],
-                chunk_roots: Vec::new(),
+                chunks: Vec::new(),
                 accepts: Vec::new(),
             },
             payload: payload.into(),
+            sender: None,
         }
     }
 
-    pub fn with_chunks(mut self, roots: Vec<Root>) -> Self {
-        self.meta.chunk_roots = roots;
+    pub fn with_sender(mut self, mailbox: MailboxId) -> Self {
+        self.sender = Some(mailbox);
+        self
+    }
+
+    pub fn with_chunks(mut self, chunks: Vec<ChunkRef>) -> Self {
+        self.meta.chunks = chunks;
         self
     }
 
@@ -195,7 +219,7 @@ impl TestItem {
     pub fn encode(&self) -> Vec<u8> {
         let m = &self.meta;
         let ids = |v: &[[u8; 32]]| Value::Array(v.iter().map(|x| Value::bytes(*x)).collect());
-        Value::map([
+        let mut entries = vec![
             (0, Value::Uint(m.kind as u64)),
             (1, Value::bytes(m.origin.0)),
             (2, Value::bytes(m.dest.0)),
@@ -205,11 +229,28 @@ impl TestItem {
                 5,
                 Value::Array(m.mailboxes.iter().map(|x| Value::bytes(*x)).collect()),
             ),
-            (6, ids(&m.chunk_roots)),
+            (
+                6,
+                Value::Array(
+                    m.chunks
+                        .iter()
+                        .map(|c| {
+                            Value::map([
+                                (0, Value::bytes(c.root)),
+                                (1, Value::Uint(c.count)),
+                                (2, Value::Uint(c.chunk_size)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
             (7, Value::bytes(self.payload.clone())),
             (8, ids(&m.accepts.iter().map(|a| a.0).collect::<Vec<_>>())),
-        ])
-        .encode()
+        ];
+        if let Some(mb) = self.sender {
+            entries.push((9, Value::bytes(mb)));
+        }
+        Value::map(entries).encode()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ItemError> {
@@ -248,13 +289,28 @@ impl TestItem {
                 ttl_ms: v.req_u64(3).map_err(bad)?,
                 prio: prio as u8,
                 mailboxes,
-                chunk_roots: fixed(v.opt_array(6).map_err(bad)?)?,
+                chunks: v
+                    .opt_array(6)
+                    .map_err(bad)?
+                    .iter()
+                    .map(|c| {
+                        Ok(ChunkRef {
+                            root: c.req_array_n(0).map_err(bad)?,
+                            count: c.req_u64(1).map_err(bad)?,
+                            chunk_size: c.req_u64(2).map_err(bad)?,
+                        })
+                    })
+                    .collect::<Result<_, ItemError>>()?,
                 accepts: fixed(v.opt_array(8).map_err(bad)?)?
                     .into_iter()
                     .map(ItemId)
                     .collect(),
             },
             payload: v.req_bytes(7).map_err(bad)?.to_vec(),
+            sender: v
+                .get(9)
+                .and_then(Value::as_bytes)
+                .and_then(|b| <[u8; 16]>::try_from(b).ok()),
         })
     }
 }
@@ -280,12 +336,38 @@ impl ItemCodec for TestCodec {
                 ttl_ms: meta.ttl_ms,
                 prio: 0,
                 mailboxes: Vec::new(),
-                chunk_roots: Vec::new(),
+                chunks: Vec::new(),
                 accepts: vec![id],
             },
             payload: Vec::new(),
+            sender: None,
         };
         Some(receipt.encode())
+    }
+
+    fn ttl_bounce(&self, id: ItemId, bytes: &[u8], meta: &ItemMeta) -> Option<Bounce> {
+        let sender = TestItem::decode(bytes).ok()?.sender?;
+        if meta.kind != ItemKind::Mail {
+            return None;
+        }
+        let mut payload = b"bounce reason 1 ".to_vec();
+        payload.extend_from_slice(&id.0);
+        let bounce = TestItem {
+            meta: ItemMeta {
+                kind: ItemKind::Receipt,
+                origin: meta.origin,
+                dest: meta.origin,
+                ttl_ms: meta.ttl_ms,
+                prio: 0,
+                mailboxes: vec![sender],
+                chunks: Vec::new(),
+                accepts: Vec::new(),
+            },
+            payload,
+            sender: None,
+        }
+        .encode();
+        Some((sender, self.id(&bounce), bounce))
     }
 }
 
@@ -298,7 +380,11 @@ mod tests {
         let a = PeerId::for_test_name("a");
         let b = PeerId::for_test_name("b");
         let item = TestItem::mail(a, b, [7; 16], 1_000, b"hello".to_vec())
-            .with_chunks(vec![[3; 32]])
+            .with_chunks(vec![ChunkRef {
+                root: [3; 32],
+                count: 2,
+                chunk_size: 4096,
+            }])
             .with_prio(2);
         let bytes = item.encode();
         assert_eq!(TestItem::decode(&bytes).unwrap(), item);

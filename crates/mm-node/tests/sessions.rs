@@ -1,6 +1,7 @@
 //! One session per pair of nodes (design §7.4): simultaneous dials on a
-//! slow link settle on one session at both ends, and a restarted peer that
-//! dials in the losing direction replaces the dead session it left behind.
+//! slow link settle on one session at both ends, and a restarted node,
+//! whichever end it is and whoever dialled the session it left behind,
+//! replaces that dead session as fast as the tie-break allows.
 
 mod common;
 
@@ -241,4 +242,196 @@ async fn a_restarted_peer_dialling_in_the_losing_direction_gets_through() {
     tokio::time::sleep(secs(5)).await;
     assert!(up(&reg, lo, hi) && up(&reg, hi, lo));
     mesh.shutdown().await;
+}
+
+/// Simultaneous dials where the two ends would judge the probe of the
+/// lower-id end's session differently. The higher end's probe is answered
+/// in one round trip (3 s); the lower end's waits for an answer held back
+/// 3 s and gives up after 4.5 s, i.e. after the higher end has already
+/// decided but before that decision reaches it. On a slow, lossy link one
+/// lost exchange does the same. Each end judging alone, the lower end kept
+/// the higher dialler's session and the higher end the lower dialler's:
+/// each closed the one the other kept, and the link dropped. Only the lower
+/// end decides now, so every run settles on one session at both ends and
+/// never drops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_that_fails_at_one_end_still_leaves_one_session() {
+    let _t = TIMING.lock().await;
+    let (lo, hi) = if id("a") < id("b") {
+        ("a", "b")
+    } else {
+        ("b", "a")
+    };
+    let link = LinkProfile::perfect()
+        .with_latency(ms(1500))
+        .with_jitter(ms(20))
+        .with_bandwidth(32 * 1024);
+    // The higher id dials after the lower one's session is half set up,
+    // so that session is held at both ends when the higher id's arrives.
+    let es: Vec<u64> = std::env::var("DUP_ES")
+        .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or(vec![2000, 2500]);
+    let mut bad = Vec::new();
+    for e in es {
+        let mesh = Mesh::builder()
+            .seed(Seed::from_env_or(91 + e))
+            .default_profile(link)
+            .build();
+        let dir = tempfile::tempdir().unwrap();
+        let reg: Reg = Arc::default();
+        let mut p_lo = NodeParams::for_tests();
+        p_lo.probe_timeout = Some(ms(4500));
+        let mut p_hi = NodeParams::for_tests();
+        p_hi.status_answer_delay = ms(3000);
+        add(&mesh, dir.path().to_path_buf(), reg.clone(), lo, p_lo);
+        add(&mesh, dir.path().to_path_buf(), reg.clone(), hi, p_hi);
+        while reg.lock().unwrap().len() < 2 {
+            tokio::time::sleep(ms(20)).await;
+        }
+        get(&reg, lo).1.store(true, Ordering::SeqCst);
+        tokio::time::sleep(ms(e)).await;
+        get(&reg, hi).1.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        let mut up_at = None;
+        let mut dropped = false;
+        let mut timeline = String::new();
+        let mut last = String::new();
+        while start.elapsed() < secs(30) {
+            let (a, b) = (up(&reg, lo, hi), up(&reg, hi, lo));
+            if a && b && up_at.is_none() {
+                up_at = Some(start.elapsed());
+            }
+            // Down at either end once up: one end alone counts too.
+            if up_at.is_some() && !(a && b) {
+                dropped = true;
+            }
+            let st = format!("{}{}", if a { "L" } else { "-" }, if b { "H" } else { "-" });
+            if st != last {
+                timeline += &format!(" {:.1}s:{st}", start.elapsed().as_secs_f32());
+                last = st;
+            }
+            tokio::time::sleep(ms(250)).await;
+        }
+        let sl = get(&reg, lo).0.stats().unwrap();
+        let sh = get(&reg, hi).0.stats().unwrap();
+        let line = format!(
+            "e={e}ms up_at={up_at:?} dropped={dropped} lo(opened {}, closed {}) \
+             hi(opened {}, closed {}) timeline:{timeline}",
+            sl.sessions_opened, sl.sessions_closed, sh.sessions_opened, sh.sessions_closed
+        );
+        eprintln!("{line}");
+        let held = |s: &mm_node::NodeStats| s.sessions_opened - s.sessions_closed;
+        if up_at.is_none()
+            || dropped
+            || held(&sl) != 1
+            || held(&sh) != 1
+            || !(up(&reg, lo, hi) && up(&reg, hi, lo))
+        {
+            bad.push(line);
+        }
+        mesh.shutdown().await;
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Crashes `restarting` while the only session, dialled by `dialler`, is
+/// up; it comes back after a second and dials at once. Returns when the
+/// restarted end first reported the link up and when both ends did (the
+/// other end with a new session), counted from the moment it is back, and
+/// whether both ends still hold it 5 s later.
+async fn restart_once(
+    restarting: &str,
+    dialler: &str,
+    seed: u64,
+) -> (Option<Duration>, Option<Duration>, bool) {
+    let other = if restarting == "a" { "b" } else { "a" };
+    let mut p = NodeParams::for_tests();
+    // The dead session lingers for two minutes unless it is replaced.
+    p.link.idle_timeout = Some(secs(120));
+    p.server_idle_timeout = secs(120);
+    let mesh = Mesh::builder().seed(Seed::from_env_or(seed)).build();
+    let dir = tempfile::tempdir().unwrap();
+    let reg: Reg = Arc::default();
+    for n in ["a", "b"] {
+        add(&mesh, dir.path().to_path_buf(), reg.clone(), n, p.clone());
+    }
+    while reg.lock().unwrap().len() < 2 {
+        tokio::time::sleep(ms(20)).await;
+    }
+    get(&reg, dialler).1.store(true, Ordering::SeqCst);
+    assert!(wait_both_up(&reg, secs(30)).await.is_some());
+    // Both may dial from now on; a live session keeps either from it.
+    get(&reg, restarting).1.store(true, Ordering::SeqCst);
+    let opened_before = get(&reg, other).0.stats().unwrap().sessions_opened;
+    // A crash: the old run's close never reaches the other end.
+    mesh.set_offline(restarting, true);
+    reg.lock().unwrap().remove(restarting);
+    mesh.restart(restarting).await.unwrap();
+    while !reg.lock().unwrap().contains_key(restarting) {
+        tokio::time::sleep(ms(20)).await;
+    }
+    tokio::time::sleep(secs(1)).await;
+    mesh.set_offline(restarting, false);
+    let start = Instant::now();
+    let (mut first_up, mut both_up) = (None, None);
+    while start.elapsed() < secs(60) && both_up.is_none() {
+        let mine = up(&reg, restarting, other);
+        if mine && first_up.is_none() {
+            first_up = Some(start.elapsed());
+        }
+        if mine
+            && up(&reg, other, restarting)
+            && get(&reg, other).0.stats().unwrap().sessions_opened > opened_before
+        {
+            both_up = Some(start.elapsed());
+        }
+        tokio::time::sleep(ms(50)).await;
+    }
+    tokio::time::sleep(secs(5)).await;
+    let kept = up(&reg, restarting, other) && up(&reg, other, restarting);
+    mesh.shutdown().await;
+    (first_up, both_up, kept)
+}
+
+/// A restart of either end, with the session it left behind dialled by
+/// either end, is replaced as fast as the tie-break allows, and the two
+/// ends agree soon after the restarted one takes the link for up.
+///
+/// Where the new dial wins the tie-break (it is the lower id's, or the same
+/// node dialled the held one) the other end takes it at once. Where it
+/// loses (the higher id restarted and the lower id's session is held) the
+/// lower end first probes its held session, which takes up to its probe
+/// timeout (3 s plus four round trips in tests). Before only the lower end
+/// probed, the higher end also held back a lower-id restart's dial behind
+/// a session it had dialled itself, for two probe timeouts (6.6 s on this
+/// link), the restarted end taking the link for up all along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_of_either_end_is_replaced_without_waiting() {
+    let _t = TIMING.lock().await;
+    let (lo, hi) = if id("a") < id("b") {
+        ("a", "b")
+    } else {
+        ("b", "a")
+    };
+    let mut bad = Vec::new();
+    for (restarting, dialler, bound) in [
+        (lo, hi, secs(3)),
+        (lo, lo, secs(3)),
+        (hi, hi, secs(3)),
+        (hi, lo, secs(8)),
+    ] {
+        let who = |n: &str| if n == lo { "lower" } else { "higher" };
+        let (first_up, both_up, kept) = restart_once(restarting, dialler, 41).await;
+        let line = format!(
+            "{} id restarts, session dialled by the {} id: restarted end up after \
+             {first_up:?}, both after {both_up:?}, kept 5 s later: {kept}",
+            who(restarting),
+            who(dialler)
+        );
+        eprintln!("{line}");
+        if !both_up.is_some_and(|t| t < bound) || !kept {
+            bad.push(line);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }

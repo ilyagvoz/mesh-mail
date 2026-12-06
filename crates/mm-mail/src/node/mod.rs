@@ -757,11 +757,10 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
         let bytes = mm_core::cbor::encode(&SubmissionDest::list_value(dests));
         let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
-        let root = node.put_blob(&bytes).map_err(internal)?;
-        let chunk = node.chunk_size().map_err(internal)?.max(1);
+        let r = node.put_blob(&bytes).map_err(internal)?;
         Ok(BlobRef {
-            root,
-            count: bytes.len().div_ceil(chunk) as u64,
+            root: r.root,
+            count: r.count,
             total: bytes.len() as u64,
         })
     }
@@ -1729,7 +1728,15 @@ impl ItemCodec for MailCodec {
                     ttl_ms: e.ttl,
                     prio: e.prio,
                     mailboxes: Vec::new(),
-                    chunk_roots: e.attachments.iter().map(|a| a.root).collect(),
+                    chunks: e
+                        .attachments
+                        .iter()
+                        .map(|a| mm_node::chunks::ChunkRef {
+                            root: a.root,
+                            count: a.count,
+                            chunk_size: a.chunk_size,
+                        })
+                        .collect(),
                     accepts: Vec::new(),
                 })
             }
@@ -1748,7 +1755,7 @@ impl ItemCodec for MailCodec {
                     ttl_ms: r.ttl,
                     prio: 0,
                     mailboxes: Vec::new(),
-                    chunk_roots: Vec::new(),
+                    chunks: Vec::new(),
                     accepts,
                 })
             }

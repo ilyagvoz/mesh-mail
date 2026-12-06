@@ -183,7 +183,8 @@ async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
     let data: Vec<u8> = (0..100 * 1024u32)
         .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
         .collect();
-    let root = m.node("s1").put_blob(&data).unwrap();
+    let object = m.node("s1").put_blob(&data).unwrap();
+    let root = object.root;
     let item = TestItem::mail(
         id("s1"),
         id("s3"),
@@ -191,7 +192,7 @@ async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
         now_ms() + 86_400_000,
         b"relayed attachment".to_vec(),
     )
-    .with_chunks(vec![root]);
+    .with_chunks(vec![object]);
     let eid = m.node("s1").submit(&item.encode()).unwrap();
 
     // The relay fetches the chunks from s1, takes custody, and s3 fetches
@@ -208,6 +209,46 @@ async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
         "{relay:?}"
     );
     assert_eq!(m.mesh.net().stats("s1", "s3").packets_out, 0);
+}
+
+/// A holder's stored chunk size is its own cap on what it held of each
+/// chunk, not the object's: the root fixes the chunk ids and their count,
+/// not the size, and another item may have widened (or understated) it.
+/// Here the holder split the object at 32 KiB while the item names 64 KiB.
+/// The fetcher compares only the count with the holder's manifest, so the
+/// object still travels; comparing the size too, a holder whose size an
+/// item had widened refused every honest fetcher of that object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_with_another_chunk_size_still_serves_the_object() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(28, LinkProfile::perfect().with_latency(ms(50)));
+    let mut p = params();
+    p.chunk_size = 32 * 1024;
+    m.add_node("s1", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[]);
+    for n in ["s1", "s3"] {
+        m.wait_started(n).await;
+    }
+    let data: Vec<u8> = (0..100 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let held = m.node("s1").put_blob(&data).unwrap();
+    assert_eq!((held.count, held.chunk_size), (4, 32 * 1024));
+    let named = mm_node::chunks::ChunkRef {
+        chunk_size: 64 * 1024,
+        ..held
+    };
+    let item = TestItem::mail(
+        id("s1"),
+        id("s3"),
+        mailbox("s3", 2),
+        now_ms() + 86_400_000,
+        b"attachment".to_vec(),
+    )
+    .with_chunks(vec![named]);
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+    wait_filed(&m, "s3", &[eid], secs(30)).await;
+    assert_eq!(m.node("s3").blob(&held.root).unwrap().unwrap(), data);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,7 +357,8 @@ async fn a_chunked_transfer_resumes_where_it_was_cut() {
     let data: Vec<u8> = (0..200 * 1024u32)
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
-    let root = m.node("s1").put_blob(&data).unwrap();
+    let object = m.node("s1").put_blob(&data).unwrap();
+    let root = object.root;
     let item = TestItem::mail(
         id("s1"),
         id("s2"),
@@ -324,7 +366,7 @@ async fn a_chunked_transfer_resumes_where_it_was_cut() {
         now_ms() + 86_400_000,
         b"see attachment".to_vec(),
     )
-    .with_chunks(vec![root]);
+    .with_chunks(vec![object]);
     let eid = m.node("s1").submit(&item.encode()).unwrap();
 
     // Let a good part arrive, then cut s2 off and restart it from disk.
@@ -563,4 +605,118 @@ async fn an_acceptance_lost_beyond_a_relay_comes_back_from_it() {
     for n in ["s1", "s2", "s3", "s4"] {
         wait_empty(&net, n, secs(90)).await;
     }
+}
+
+/// Review F3: the neighbour an item came from goes away for good while the
+/// destination is fetching the item's chunks from it. Another neighbour
+/// holds the same object (here s4, which stored the same bytes), and the
+/// destination completes the object from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunks_come_from_another_holder_when_their_source_is_gone() {
+    let _t = TIMING.lock().await;
+    let link = LinkProfile::perfect()
+        .with_latency(ms(150))
+        .with_jitter(ms(30))
+        .with_bandwidth(24 * 1024);
+    let m = TestMesh::new(17, link);
+    // s1 – s2 – s3 – s4: mail goes s1 → s2 → s3; s4 talks only to s3.
+    for (a, b) in [("s1", "s3"), ("s1", "s4"), ("s2", "s4")] {
+        m.mesh.net().cut(a, b);
+    }
+    let mut p = params();
+    p.chunk_size = 32 * 1024;
+    m.add_node("s1", p.clone(), &[("s3", &["s2"])]);
+    m.add_node("s2", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[("s1", &["s2"])]);
+    m.add_node("s4", p.clone(), &[]);
+    for n in ["s1", "s2", "s3", "s4"] {
+        m.wait_started(n).await;
+    }
+
+    let data: Vec<u8> = (0..200 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8)
+        .collect();
+    let object = m.node("s1").put_blob(&data).unwrap();
+    assert_eq!(m.node("s4").put_blob(&data).unwrap(), object);
+    let root = object.root;
+    let item = TestItem::mail(
+        id("s1"),
+        id("s3"),
+        mailbox("s3", 4),
+        now_ms() + 86_400_000,
+        b"attachment, source lost".to_vec(),
+    )
+    .with_chunks(vec![object]);
+    // An item that misstates its object beyond what any Charter allows
+    // (more chunks than 25 MiB holds) is refused before anything is
+    // fetched for it.
+    let misstated = TestItem::mail(
+        id("s1"),
+        id("s3"),
+        mailbox("s3", 4),
+        now_ms() + 86_400_000,
+        b"misstated".to_vec(),
+    )
+    .with_chunks(vec![mm_node::chunks::ChunkRef {
+        count: 1 << 40,
+        ..object
+    }]);
+    assert!(m.node("s1").submit(&misstated.encode()).is_err());
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+    m.wait_connected("s3", "s4", secs(30)).await;
+
+    // s3 is fetching from s2 when s2 goes away for good.
+    m.wait(secs(90), "s3 to fetch a quarter of the object", || {
+        m.node("s3")
+            .blob_progress(&root)
+            .is_ok_and(|b| b >= data.len() as u64 / 4)
+    })
+    .await;
+    m.mesh.set_offline("s2", true);
+    let held = m.node("s3").blob_progress(&root).unwrap();
+    assert!(held < data.len() as u64, "cut too late: {held}");
+
+    wait_filed(&m, "s3", &[eid], secs(120)).await;
+    assert_eq!(m.node("s3").blob(&root).unwrap().unwrap(), data);
+    let s3 = m.node("s3").stats().unwrap();
+    assert!(s3.chunk_fallbacks >= 1, "{s3:?}");
+}
+
+/// Review F5 (design §10.5): mail that cannot reach its destination before
+/// its ttl comes back to its sender as one Bounce, filed at the origin, and
+/// the origin's copy goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undeliverable_mail_bounces_to_its_sender_at_ttl() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(18, LinkProfile::perfect().with_latency(ms(50)));
+    m.add_node("s1", params(), &[]);
+    m.add_node("s2", params(), &[]);
+    m.wait_started("s1").await;
+    m.mesh.set_offline("s2", true);
+    let sender = mailbox("s1", 7);
+    let item = TestItem::mail(
+        id("s1"),
+        id("s2"),
+        mailbox("s2", 1),
+        now_ms() + 3_000,
+        b"never arrives".to_vec(),
+    )
+    .with_sender(sender);
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+    m.wait(secs(20), "the bounce to be filed for the sender", || {
+        m.node("s1").mailbox(&sender).is_ok_and(|v| v.len() == 1)
+    })
+    .await;
+    wait_empty(&m, "s1", secs(10)).await;
+    tokio::time::sleep(secs(1)).await;
+    let s1 = m.node("s1");
+    let filed = s1.mailbox(&sender).unwrap();
+    assert_eq!(filed.len(), 1, "exactly one bounce");
+    assert!(
+        TestItem::decode(&filed[0].body)
+            .unwrap()
+            .payload
+            .ends_with(&eid.0)
+    );
+    assert_eq!(s1.stats().unwrap().bounced, 1);
 }
