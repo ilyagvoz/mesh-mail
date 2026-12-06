@@ -728,9 +728,10 @@ pub struct ClientView {
     /// Its user's sent mail: the messages it sent and, synced, the Sent
     /// copies of those its user's other devices sent.
     pub sent: Vec<Sent>,
-    /// [`Part::DeviceRenewal`]: the key id of this device's newest
-    /// DeviceCert, the one a release made now uses (design §11.4); `None`
-    /// if the device does not report it.
+    /// [`Part::DeviceRenewal`]: the `oid` of this device's newest
+    /// DeviceCert, the one a release first made now uses (design §11.4,
+    /// v1.4 rows 30 and 31), in the same form as [`GrantCert::cert`];
+    /// `None` if the device does not report it.
     pub device_cert: Option<Vec<u8>>,
 }
 
@@ -811,14 +812,17 @@ pub trait ClientImpl: Send + Sync {
     /// Renew this device's DeviceCert with a fresh KEM key, keeping its
     /// signing key and the old certificate valid until it expires
     /// ([`Part::DeviceRenewal`], design v1.4 row 11). Return only once the
-    /// home node has accepted the new certificate (op 28): the renewal is
-    /// done then (design v1.4 row 30). Releases first made after it use the
-    /// new certificate, and [`ClientView::device_cert`] names it. Grants of
-    /// a delivery, its K3 grant included, stay sealed to the certificate
+    /// home node has accepted the new certificate (op 28) with status 0, or
+    /// 12 if it already held it: the renewal is done then (design v1.4 rows
+    /// 30 and 31). While the node answers status 23 (not yet valid: the
+    /// certificate's `not_before` is ahead of the node's clock) keep
+    /// retrying; the renewal is not done. Releases first made after it use
+    /// the new certificate, and [`ClientView::device_cert`] names it. Grants
+    /// of a delivery, its K3 grant included, stay sealed to the certificate
     /// chosen at its first release, and the evidence of mail delivered
-    /// before the renewal must still verify. The sender's evidence bundle
-    /// carries every DeviceCert of the device valid at a delivery (key 2),
-    /// so the new one for mail delivered after the renewal.
+    /// before the renewal must still verify. Each ReleaseReceipt carries
+    /// the DeviceCert its grant is sealed to (key 23, row 31), so the
+    /// evidence of mail delivered after the renewal carries the new one.
     fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
         let _ = spec;
         Box::pin(std::future::ready(Err::<(), Error>(
@@ -904,9 +908,9 @@ pub struct Verdict {
     /// it is listed and not counted.
     pub malformed_rejection: bool,
     /// [`Part::DeviceRenewal`]: for each grant the grant check recomputed,
-    /// the DeviceCert whose KEM key recomputed it (design v1.4 §11.7: the
-    /// verifier tries each certificate of the device valid at the delivery).
-    /// Empty when no grant recomputes.
+    /// the DeviceCert whose KEM key recomputed it: the one its
+    /// ReleaseReceipt carries in key 23, which the verifier uses alone
+    /// (design v1.4 §11.7, row 31). Empty when no grant recomputes.
     pub grant_certs: Vec<GrantCert>,
 }
 
@@ -916,7 +920,8 @@ pub struct GrantCert {
     /// The ReleaseReceipt's `which`: 2 for the K2 grant, 3 for the K3 grant
     /// of a certified open.
     pub which: u8,
-    /// The key id of the DeviceCert whose KEM key recomputed the grant.
+    /// The `oid` of the DeviceCert whose KEM key recomputed the grant: the
+    /// one the ReleaseReceipt carries (key 23, design v1.4 row 31).
     pub cert: Vec<u8>,
 }
 

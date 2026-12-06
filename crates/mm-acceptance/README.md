@@ -149,7 +149,7 @@ The run drives Mesh Mail only through the seams in `src/sut.rs`:
 | `false_code4` | feature: `ClientImpl::send_false_code4(spec, msg)` | client |
 | `foreign_release` | feature: `ClientImpl::send_foreign_release(spec, msg, other)` | client |
 | `swap_list` | feature: `NodeImpl::arm_swap_list(spec, msg, mailbox)`; the sender's other devices check key 9 and set `Sent::server_changed` | node, client |
-| `device_renewal` | feature: `ClientImpl::renew_device(spec)`, returning once the home node accepted the new certificate (op 28); `ClientView::device_cert` names the device's newest certificate; honour `Draft::certified_read` (the message waits outside the inbox until `display` makes the certified open); the verdict's `grant_certs` names the certificate that recomputed each grant | client, evidence |
+| `device_renewal` | feature: `ClientImpl::renew_device(spec)`, returning once the home node accepted the new certificate (op 28, status 0 or 12; it retries while the node answers 23, not yet valid); `ClientView::device_cert` names the `oid` of the device's newest certificate; honour `Draft::certified_read` (the message waits outside the inbox until `display` makes the certified open); the verdict's `grant_certs` names, by `oid`, the certificate that recomputed each grant, the one its ReleaseReceipt carries (key 23) | client, evidence |
 
 Plain data that every built part fills in, with no feature of its own:
 `Founding::mailbox_ids` and `device_kids` (what the relay scan looks for),

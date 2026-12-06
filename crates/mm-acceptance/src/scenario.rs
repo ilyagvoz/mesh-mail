@@ -1213,10 +1213,10 @@ impl Run {
                         .collect();
                     if used != BTreeSet::from([want.as_slice()]) {
                         let named: Vec<String> = used.iter().map(|c| hex(c)).collect();
-                        // For mail after the renewal this also needs the
-                        // sender's bundle to carry the new DeviceCert (design
-                        // v1.4 row 30: key 2 holds every DeviceCert valid at
-                        // the delivery).
+                        // The verifier uses the DeviceCert each
+                        // ReleaseReceipt carries (key 23, design v1.4 row
+                        // 31), so for mail after the renewal the node's own
+                        // signed receipts must name the new one.
                         return Err(format!(
                             "its which-{which} grant should recompute with {which_cert} \
                              certificate {} alone; the verifier names [{}]",
