@@ -386,6 +386,93 @@ async fn learning_of_a_revocation_rotates_the_key_after_a_short_wait() {
     assert!(!s.disc.is_allied(&s.net.id("N3")));
 }
 
+/// A beacon that arrives first refreshes the allied list; the revocation
+/// it brought must still start a rotation at the next tick.
+#[tokio::test]
+async fn a_revocation_is_noticed_even_when_a_beacon_refreshes_first() {
+    let s = setup(false, None, fast_params());
+    let boot = s.net.boot("N3");
+    let n3 = boot.identity();
+    let now = now_ms();
+    let rev = mm_admission::mint::revoke_self(
+        &n3,
+        boot.kit.trust_set().unwrap().mesh_id(),
+        Revocation {
+            subject: n3.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: now - 60_000,
+            last_good: None,
+            evidence: Vec::new(),
+        },
+        mm_admission::mint::hlc(now - 60_000),
+    )
+    .unwrap();
+    // Beacon-shaped, so the listener reads that far, with a tag that fails.
+    let mut junk = [0u8; beacon::BEACON_LEN];
+    junk[..4].copy_from_slice(beacon::MAGIC);
+    s.trust.write().unwrap().insert(rev).unwrap();
+    s.disc.on_datagram(from("10.0.0.7:47701"), &junk);
+    let t0 = std::time::Instant::now();
+    while s.disc.epoch() == 1 && t0.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.disc.epoch(), 2, "rotated to epoch 2");
+}
+
+/// A kit contact whose PeerRecord lists two addresses: the node keeps the
+/// first as the neighbour's, and the second is tried once after a wait.
+#[tokio::test]
+async fn every_recorded_address_of_a_contact_is_tried() {
+    let net = Net::new(42, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = boot.kit.trust_set().unwrap();
+    let mesh = trust.mesh_id();
+    let n2 = net.boot("N2").identity();
+    let addr = |last: u8| mm_admission::object::PeerAddr {
+        ip: vec![192, 0, 2, last],
+        port: 47700,
+        kind: 2,
+    };
+    let record = mm_admission::mint::peer_record(
+        &n2,
+        mesh,
+        mm_admission::object::PeerRecord {
+            seq: 2,
+            addrs: vec![addr(10), addr(11)],
+            links: Vec::new(),
+            queue: None,
+            time: None,
+            disc_epoch: 1,
+            sw: String::new(),
+            elog: None,
+        },
+        mm_admission::mint::hlc(now_ms()),
+    )
+    .unwrap();
+    let trust = Arc::new(std::sync::RwLock::new(trust));
+    trust.write().unwrap().insert(record).unwrap();
+    let mut dc = DiscoveryConfig::new(boot.identity().kid());
+    dc.params = fast_params();
+    dc.contacts = vec![n2.kid()];
+    let disc = Discovery::new(dc, boot.kit.disc_key.clone(), trust, system_clock());
+    let dialer = Arc::new(Recorder::default());
+    disc.start(dialer.clone(), None, None, mm_node::tokio_spawner());
+    assert_eq!(
+        dialer.beacon_dials(),
+        vec![(n2.kid(), from("192.0.2.10:47700"))]
+    );
+    assert!(
+        dialer.probes.lock().unwrap().is_empty(),
+        "not before the wait"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(
+        dialer.probes.lock().unwrap().clone(),
+        vec![(n2.kid(), from("192.0.2.11:47700"))]
+    );
+}
+
 /// The real LAN: two nodes' discovery over UDP multicast on loopback. N1
 /// hears N2's beacon and dials N2's QUIC port at the interface address.
 #[tokio::test]

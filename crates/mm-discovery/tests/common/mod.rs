@@ -86,6 +86,7 @@ pub fn fast_params() -> DiscoveryParams {
         allied_refresh: ms(500),
         rotation_jitter: ms(300),
         stale_gap: ms(300),
+        contact_fallback: ms(300),
         review_interval: secs(2),
         tick: ms(100),
         request_timeout: secs(10),

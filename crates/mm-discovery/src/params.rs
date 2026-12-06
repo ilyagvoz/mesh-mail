@@ -41,6 +41,9 @@ pub struct DiscoveryParams {
     /// responder's per-address refusal limit (§8.3: 5 a minute) is never
     /// reached.
     pub stale_gap: Duration,
+    /// How long a kit contact's first recorded address is given before
+    /// its other addresses are tried, one at a time.
+    pub contact_fallback: Duration,
     /// Beacon source addresses tracked for stale-key attempts at most.
     pub stale_sources: usize,
     /// `max_active_peers` (§7.4, §16.2: 8).
@@ -71,6 +74,7 @@ impl Default for DiscoveryParams {
             stale_attempts: 8,
             stale_give_up: Duration::from_secs(1800),
             stale_gap: Duration::from_secs(15),
+            contact_fallback: Duration::from_secs(10),
             stale_sources: 256,
             max_active_peers: 8,
             max_candidates: 32,

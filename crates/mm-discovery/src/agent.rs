@@ -166,6 +166,9 @@ struct State {
     trust_len: usize,
     /// Revocations and suspension votes held, to notice new ones.
     revocations: usize,
+    /// The trust set's size when they were last counted. Kept apart from
+    /// `trust_len`, which a beacon's allied refresh may update first.
+    revocations_at_len: usize,
     /// Last beacon address and dial time per node heard.
     beacon_dials: HashMap<NodeId, (SocketAddr, Instant)>,
     /// Nodes reached, or being tried, by a stale-key attempt.
@@ -234,6 +237,7 @@ impl Discovery {
                 allied_at: None,
                 trust_len: usize::MAX,
                 revocations: 0,
+                revocations_at_len: 0,
                 beacon_dials: HashMap::new(),
                 probed: HashSet::new(),
                 live: Vec::new(),
@@ -257,6 +261,7 @@ impl Discovery {
             let mut st = d.lock();
             d.refresh_allied(&mut st, true);
             st.revocations = d.count_revocations();
+            st.revocations_at_len = st.trust_len;
         }
         d
     }
@@ -337,10 +342,36 @@ impl Discovery {
                 })
                 .collect()
         };
+        // The node keeps one address per neighbour: the first becomes the
+        // neighbour's, and the others are each tried once, in order, until
+        // a session is up.
+        let mut others: Vec<(NodeId, String, Vec<SocketAddr>)> = Vec::new();
         let mut st = self.lock();
         for (node, name, addr) in targets {
-            st.dialled.insert(node, addr);
-            dialer.dial(node, &name, addr);
+            match others.iter_mut().find(|(n, _, _)| *n == node) {
+                Some((_, _, rest)) => rest.push(addr),
+                None => {
+                    st.dialled.insert(node, addr);
+                    dialer.dial(node, &name, addr);
+                    others.push((node, name, Vec::new()));
+                }
+            }
+        }
+        drop(st);
+        for (node, name, rest) in others {
+            if rest.is_empty() {
+                continue;
+            }
+            let dialer = dialer.clone();
+            let wait = self.config.params.contact_fallback;
+            self.go(async move {
+                tokio::time::sleep(wait).await;
+                for addr in rest {
+                    if dialer.connected().contains(&node) || dialer.probe(node, &name, addr).await {
+                        break;
+                    }
+                }
+            });
         }
     }
 
@@ -491,8 +522,10 @@ impl Discovery {
             // at the address of a beacon it cannot verify.
             let ours = st.ring.as_ref().map_or(0, KeyRing::epoch);
             if !st.joined && stated > ours {
-                let port = u16::from_be_bytes([datagram[6], datagram[7]]);
-                let addr = SocketAddr::new(from.ip(), port);
+                // Only the port changes: a link-local sender keeps its
+                // interface scope.
+                let mut addr = from;
+                addr.set_port(u16::from_be_bytes([datagram[6], datagram[7]]));
                 self.stale_attempt(&mut st, addr, now_ms);
             }
             return;
@@ -688,7 +721,14 @@ impl Discovery {
         let params = &self.config.params;
         let (rotate, review) = {
             let mut st = self.lock();
-            if self.refresh_allied(&mut st, false) {
+            self.refresh_allied(&mut st, false);
+            let len = self
+                .trust
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            if len != st.revocations_at_len {
+                st.revocations_at_len = len;
                 let n = self.count_revocations();
                 if n > st.revocations {
                     // §7.3: a revoked node must stop recognising beacons.
