@@ -53,18 +53,22 @@ fn attachments(rng: &mut impl SecureRng, n: usize) -> Vec<AttachmentInfo> {
 
 // ---- Envelope size (§11.3 step 6, origin step 6) ------------------------
 
-/// A message with an inline body and 300 attachment references: every
-/// Envelope built from it is over `max_envelope_bytes` (14 KiB), though
-/// the message is within `max_submit_refs` and `max_message_bytes`. The
-/// sender's client refuses to submit it (it would send the body as
-/// `message/x-mm1-body` or split the message), and the origin refuses a
-/// Submission that still carries it, rather than sign an Envelope no link
-/// takes. With 100 references the same message fits.
+/// A message with a long inline body and as many attachment references as
+/// `max_attachments` (128, design v1.4 row 29) allows: every Envelope
+/// built from it is over `max_envelope_bytes` (14 KiB), though the message
+/// is within every count and `max_message_bytes`. The sender's client
+/// refuses to submit it (it would send the body as `message/x-mm1-body`),
+/// and the origin refuses a Submission that still carries it, rather than
+/// sign an Envelope no link takes. With 16 references the same message
+/// fits.
 #[test]
 fn an_envelope_over_max_envelope_bytes_is_refused_at_client_and_origin() {
     let mut w = World::new(4141, 3, 1);
     let limits = w.limits;
-    let sm = w.compose(A, &[B], "many attachments", plain());
+    let text: String = (0..LONG_TEXT)
+        .map(|_| char::from(b'a' + w.rng.bytes::<1>()[0] % 26))
+        .collect();
+    let sm = w.compose(A, &[B], &text, plain());
     let recipients = [w.recipient(B)];
     let own = seal::OwnMailbox {
         mailbox: w.users[A].mailbox,
@@ -78,17 +82,20 @@ fn an_envelope_over_max_envelope_bytes_is_refused_at_client_and_origin() {
         &recipients,
         &dests,
         &own,
-        SealOptions::default(),
+        SealOptions {
+            compress: false,
+            certified: false,
+        },
         &limits,
     )
     .unwrap();
+    assert!(sealed.body.is_inline(&limits));
     let ttl = T0_MS + DAY_MS;
 
-    let few = attachments(&mut w.rng, 100);
+    let few = attachments(&mut w.rng, 16);
     assert!(seal::submit_for(&sealed, &few, 1, ttl, &limits).is_ok());
 
-    let many = attachments(&mut w.rng, 300);
-    assert!(sealed.dests.len() + many.len() <= limits.max_submit_refs);
+    let many = attachments(&mut w.rng, limits.max_attachments);
     let refused = seal::submit_for(&sealed, &many, 1, ttl, &limits);
     assert!(
         matches!(refused, Err(CryptoError::TooLarge(why)) if why.contains("max_envelope_bytes")),
@@ -120,6 +127,9 @@ fn an_envelope_over_max_envelope_bytes_is_refused_at_client_and_origin() {
     );
     assert!(node::check_submission(&submission, &submit, &sealed.dests, &roomy).is_ok());
 }
+
+/// Characters of body text that, uncompressed and padded, still go inline.
+const LONG_TEXT: usize = 6_000;
 
 /// The bound is the size of the Envelope an origin signs, at most: the
 /// harness's origin signs each Envelope, and none is longer.
@@ -409,6 +419,63 @@ fn two_releases_for_one_step_still_prove_the_node_wrong_without_the_reseal() {
         rej,
         stamp,
     ];
+    let mut file = w.evidence(A, &sent, &[B], st, vec![]);
+    file.wraps[0].key_bundle = bundle.oid();
+    file.certificates.push(bundle);
+    let report = evidence::verify(&file, &w.mesh, &w.dir, &w.limits).unwrap();
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    assert_eq!(r.reseal, Check::NotChecked(RESEAL_NOT_IN_BUILD));
+    assert_eq!(r.rejections[0].verdict, Verdict::Stands(Blame::HomeNode));
+}
+
+/// The not-in-build rule leaves a rejection in dispute only where the
+/// re-seal would point to the sender. Where a server is already proven at
+/// fault, the rejection stands against that server, re-seal or not: the
+/// origin swapped the suite-2 list (the origin check fails), or B's home
+/// node filed a wrap the sender did not commit to (the commitment check
+/// fails). The file names B's suite-2 bundle either way.
+#[test]
+fn a_server_at_fault_is_blamed_though_the_build_cannot_reseal() {
+    // The origin swaps the list.
+    let mut w = World::new(4153, 3, 1);
+    w.list_suite = Some(2);
+    let sm = w.compose(A, &[B], "swapped", plain());
+    let sent = w.submit_with(
+        A,
+        &sm,
+        &[B],
+        SealOptions::default(),
+        honest,
+        Commit::Sealed,
+        true,
+    );
+    let bundle = suite2_bundle(&mut w);
+    let filed = w.file(&sent, B);
+    let (rej, stamp) = w.reject(&filed, B, 0, None, 2);
+    let st = vec![filed.entry.accept.clone(), rej, stamp];
+    let mut file = w.evidence(A, &sent, &[B], st, vec![]);
+    file.wraps[0].key_bundle = bundle.oid();
+    file.certificates.push(bundle);
+    let report = evidence::verify(&file, &w.mesh, &w.dir, &w.limits).unwrap();
+    let r = report.recipient(&w.users[B].mailbox).unwrap();
+    assert_eq!(r.reseal, Check::NotChecked(RESEAL_NOT_IN_BUILD));
+    assert!(r.origin.failed(), "{:?}", r.origin);
+    assert_eq!(
+        r.rejections[0].verdict,
+        Verdict::Stands(Blame::SenderServer)
+    );
+
+    // B's home node files a wrap the sender did not commit to.
+    let mut w = World::new(4154, 3, 1);
+    w.list_suite = Some(2);
+    let sent = sent_plain(&mut w);
+    let bundle = suite2_bundle(&mut w);
+    let filed = match w.file_with(&sent, B, |e| e.kw[0] ^= 1) {
+        Ok(f) => f,
+        Err(b) => panic!("bounced: {b:?}"),
+    };
+    let (rej, stamp) = w.reject(&filed, B, 0, None, 2);
+    let st = vec![filed.entry.accept.clone(), rej, stamp];
     let mut file = w.evidence(A, &sent, &[B], st, vec![]);
     file.wraps[0].key_bundle = bundle.oid();
     file.certificates.push(bundle);

@@ -121,6 +121,7 @@ pub const PARAMS: &[Param] = &[
     p(45, "bundle_key_retention", Unit::Millis, 365 * DAY, None),
     p(46, "min_padded_receipts", Unit::Bytes, 1280, None),
     p(47, "max_submit_refs", Unit::Count, 320, None),
+    p(48, "max_attachments", Unit::Count, 128, None),
 ];
 
 /// The largest any single protocol item may be: the smallest `max_frame`
@@ -191,6 +192,9 @@ pub struct Limits {
     pub min_padded_receipts: usize,
     /// Most sealed recipient lists plus attachments in one message (47).
     pub max_submit_refs: usize,
+    /// Most attachment references in one message, the body's own
+    /// `message/x-mm1-body` included (48, design v1.4 row 29).
+    pub max_attachments: usize,
 }
 
 impl Default for Limits {
@@ -205,6 +209,7 @@ impl Default for Limits {
             max_message_bytes: 25 * 1024 * 1024,
             min_padded_receipts: 1280,
             max_submit_refs: 320,
+            max_attachments: 128,
         }
     }
 }
@@ -228,6 +233,7 @@ impl Limits {
             max_rcpts_sealed: get(44)?,
             min_padded_receipts: get(46)?,
             max_submit_refs: get(47)?,
+            max_attachments: get(48)?,
         };
         // The design's own invariant (§0 decision 13): no item is larger
         // than the smallest frame less 1 KiB, no part outgrows an Envelope,
@@ -251,7 +257,40 @@ impl Limits {
         if limits.min_padded_receipts >= limits.max_envelope_bytes {
             return Err(ParamError::Unusable(46));
         }
+        // Design v1.4 row 29: with at most `max_attachments` references, a
+        // stub body and a sealed list up to `max_rcpts_sealed`, every
+        // Envelope fits `max_envelope_bytes`, so sending the body as
+        // `message/x-mm1-body` always suffices. A Charter that breaks this
+        // would let a sender seal a message no origin can carry.
+        if Self::envelope_floor(
+            limits.max_attachments,
+            limits.max_rcpts_sealed,
+            limits.min_padded_body,
+        )
+        .is_none_or(|floor| floor > limits.max_envelope_bytes)
+        {
+            return Err(ParamError::Unusable(48));
+        }
         Ok(limits)
+    }
+
+    /// The bound design v1.4 row 29 puts on a Charter: 400 + 52 ×
+    /// `max_attachments` + `max_rcpts_sealed` + `min_padded_body` + 16,
+    /// the largest Envelope with that many of the widest attachment
+    /// references (52 bytes), the longest sealed list and the smallest
+    /// padded body with its tag (400 bytes bound the Envelope's other
+    /// fields, header and signature). `None` on overflow.
+    pub fn envelope_floor(
+        max_attachments: usize,
+        max_rcpts_sealed: usize,
+        min_padded_body: usize,
+    ) -> Option<usize> {
+        max_attachments
+            .checked_mul(52)?
+            .checked_add(400)?
+            .checked_add(max_rcpts_sealed)?
+            .checked_add(min_padded_body)?
+            .checked_add(16)
     }
 
     /// The largest protocol item, used as the cap before an item's type is
@@ -268,7 +307,7 @@ mod tests {
 
     #[test]
     fn registry_is_complete_and_ordered() {
-        assert_eq!(PARAMS.len(), 47);
+        assert_eq!(PARAMS.len(), 48);
         for (i, p) in PARAMS.iter().enumerate() {
             assert_eq!(p.number, i as u64 + 1, "{}", p.name);
         }
@@ -285,6 +324,7 @@ mod tests {
         assert_eq!(Limits::default().max_rcpts_sealed, 4_096);
         assert_eq!(Limits::default().min_padded_receipts, 1_280);
         assert_eq!(Limits::default().max_submit_refs, 320);
+        assert_eq!(Limits::default().max_attachments, 128);
     }
 
     #[test]
@@ -341,6 +381,54 @@ mod tests {
         }
         let mut b = MapBuilder::new();
         b.put(36, 15_360u64).put(37, 15_360u64);
+        assert!(Limits::from_params(&b.build()).is_ok());
+    }
+
+    /// Design v1.4 row 29: a Charter is invalid unless 400 + 52 ×
+    /// `max_attachments` + `max_rcpts_sealed` + `min_padded_body` + 16 ≤
+    /// `max_envelope_bytes`, so no Charter can let a message carry more
+    /// attachment references than an Envelope holds.
+    #[test]
+    fn max_attachments_is_bound_by_the_envelope_size() {
+        // The defaults: 400 + 52 × 128 + 4096 + 1024 + 16 = 12 192.
+        let d = Limits::default();
+        assert_eq!(
+            Limits::envelope_floor(d.max_attachments, d.max_rcpts_sealed, d.min_padded_body),
+            Some(12_192)
+        );
+        // The largest cap the default sizes allow: (14 336 − 5 536) / 52.
+        for (v, ok) in [(169u64, true), (170, false), (0, false), (u64::MAX, false)] {
+            let mut b = MapBuilder::new();
+            b.put(48, v);
+            let got = Limits::from_params(&b.build());
+            if ok {
+                assert_eq!(got.unwrap().max_attachments, v as usize);
+            } else {
+                assert_eq!(got, Err(ParamError::Unusable(48)), "max_attachments = {v}");
+            }
+        }
+        // Each other term of the bound can break it too, with the cap kept.
+        for (n, v) in [(37u64, 12_191u64), (44, 6_241), (26, 3_169)] {
+            let mut b = MapBuilder::new();
+            b.put(n, v);
+            assert_eq!(
+                Limits::from_params(&b.build()),
+                Err(ParamError::Unusable(48)),
+                "parameter {n} = {v}"
+            );
+        }
+        // At the edge, each holds.
+        for (n, v) in [(37u64, 12_192u64), (44, 6_240), (26, 3_168)] {
+            let mut b = MapBuilder::new();
+            b.put(n, v);
+            assert!(
+                Limits::from_params(&b.build()).is_ok(),
+                "parameter {n} = {v}"
+            );
+        }
+        // A mesh may lower the cap to raise another size.
+        let mut b = MapBuilder::new();
+        b.put(48, 64u64).put(44, 9_000u64);
         assert!(Limits::from_params(&b.build()).is_ok());
     }
 }

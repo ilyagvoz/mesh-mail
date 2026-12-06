@@ -382,14 +382,27 @@ pub fn check_own_message(
     if statement.header.mesh != *mesh {
         return Err(CryptoError::WrongMesh);
     }
+    // Design v1.4 row 29: more than `max_attachments` references are
+    // refused before sealing. [`submit_for`] counts the body's own
+    // `message/x-mm1-body` attachment too, when the body goes that way.
+    if statement.body.attachments.len() > limits.max_attachments {
+        return Err(CryptoError::TooLarge(TOO_MANY_ATTACHMENTS));
+    }
     Ok(())
 }
+
+/// The refusal of a message with more than `max_attachments` attachment
+/// references (design v1.4 row 29): the client asks the user to split the
+/// message, or to put the files in one archive.
+pub const TOO_MANY_ATTACHMENTS: &str =
+    "more attachments than max_attachments (split the message, or put the files in one archive)";
 
 /// The Submit body for a sealed message (§11.3 step 9): `dests` names one
 /// node per sealed list, in the order of Submission key 4 (a destination
 /// whose list was split appears once per list), and `lists` commits to
 /// every list. Refused over `max_submit_refs` lists and attachments
-/// together, over `max_message_bytes`, or, for an inline body, when an
+/// together, over `max_attachments` attachments (design v1.4 row 29), over
+/// `max_message_bytes`, or, for an inline body, when an
 /// Envelope the origin builds from it would exceed `max_envelope_bytes`
 /// (§11.3 step 6): the client then sends the body as `message/x-mm1-body`
 /// (§11.6), or asks the user to split the message.
@@ -404,6 +417,12 @@ pub fn submit_for(
         return Err(CryptoError::TooLarge(
             "more sealed lists and attachments than max_submit_refs (split the message)",
         ));
+    }
+    // Design v1.4 row 29: within `max_attachments`, the body's own
+    // `message/x-mm1-body` attachment included, every Envelope fits once
+    // the body goes that way.
+    if attachments.len() > limits.max_attachments {
+        return Err(CryptoError::TooLarge(TOO_MANY_ATTACHMENTS));
     }
     let size = attachments
         .iter()
