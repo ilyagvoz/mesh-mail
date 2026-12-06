@@ -1,8 +1,8 @@
 name: CI
 
 # The owner's rule (see CLAUDE.md): CI runs on Linux only, never macOS or
-# Windows, and every run finishes within 4 minutes. Slow suites and other-OS
-# testing run locally. Do not add jobs, OSes or schedules here.
+# Windows, and every run finishes within 4 minutes. Slow suites, the desktop
+# app and other-OS testing run locally. Do not add jobs, OSes or schedules.
 
 on:
   pull_request:
@@ -22,8 +22,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # No debug info in CI: smaller, faster builds and a smaller cache.
-  CARGO_PROFILE_DEV_DEBUG: "0"
   RUST_BACKTRACE: short
 
 jobs:
@@ -42,9 +40,10 @@ jobs:
 
       # Caches ~/.cargo and compiled dependencies. Saved even when a step
       # fails, so a cold run that hits a step limit still leaves the next
-      # run warm.
+      # run warm. The key follows the CI build settings file.
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ hashFiles('.github/cargo-ci.toml') }}
           cache-on-failure: true
 
       - name: Format
@@ -52,13 +51,13 @@ jobs:
 
       # Step limits sit inside the 4-minute job limit, so a slow step fails
       # on its own and the cache step above still has time to save.
+      # The desktop app (mm-desktop) is left out of CI: its GUI and keychain
+      # stack alone would take most of a cold run. Lint and test it locally.
       - name: Clippy
         timeout-minutes: 2
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --config .github/cargo-ci.toml --workspace --exclude mm-desktop --all-targets --locked -- -D warnings
 
-      # Fast suites only. The desktop app (mm-desktop) is linted above but
-      # not built for tests here: its GUI stack is too heavy for the budget.
-      # Its tests, the slow suites and other OSes run locally (CLAUDE.md).
+      # Fast suites only; the slow ones need --features slow-tests (CLAUDE.md).
       - name: Test
-        timeout-minutes: 2
-        run: cargo test --workspace --exclude mm-desktop --locked
+        timeout-minutes: 1
+        run: cargo test --config .github/cargo-ci.toml --workspace --exclude mm-desktop --locked

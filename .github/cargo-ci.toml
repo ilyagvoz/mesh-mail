@@ -1,0 +1,64 @@
+# Build settings for CI only, passed as `cargo --config .github/cargo-ci.toml`.
+# They keep a cold Linux run well inside the 4-minute limit (see CLAUDE.md).
+# Local builds don't read this file.
+
+[profile.dev]
+# No debug info: smaller, faster builds and a smaller cache.
+debug = 0
+
+# Dependencies build unoptimised in CI, including build scripts, proc-macros
+# and bundled C code: that halves a cold build.
+[profile.dev.package."*"]
+opt-level = 0
+
+# Except the code the tests spend their time in: crypto, hashing,
+# compression, the TLS stack and the test generators. Unoptimised, a single
+# crypto property test takes 30+ seconds instead of under one.
+[profile.dev.package.aes]
+opt-level = 1
+[profile.dev.package.block-buffer]
+opt-level = 1
+[profile.dev.package.chacha20]
+opt-level = 1
+[profile.dev.package.chacha20poly1305]
+opt-level = 1
+[profile.dev.package.cpufeatures]
+opt-level = 1
+[profile.dev.package.crypto-common]
+opt-level = 1
+[profile.dev.package.curve25519-dalek]
+opt-level = 1
+[profile.dev.package.digest]
+opt-level = 1
+[profile.dev.package.ed25519-dalek]
+opt-level = 1
+[profile.dev.package.generic-array]
+opt-level = 1
+[profile.dev.package.hkdf]
+opt-level = 1
+[profile.dev.package.hmac]
+opt-level = 1
+[profile.dev.package.hpke]
+opt-level = 1
+[profile.dev.package.poly1305]
+opt-level = 1
+[profile.dev.package.proptest]
+opt-level = 1
+[profile.dev.package.quinn-proto]
+opt-level = 1
+[profile.dev.package.ring]
+opt-level = 1
+[profile.dev.package.rustls]
+opt-level = 1
+[profile.dev.package.ruzstd]
+opt-level = 1
+[profile.dev.package.sha2]
+opt-level = 1
+[profile.dev.package.subtle]
+opt-level = 1
+[profile.dev.package.universal-hash]
+opt-level = 1
+[profile.dev.package.x25519-dalek]
+opt-level = 1
+[profile.dev.package.zstd-sys]
+opt-level = 1
