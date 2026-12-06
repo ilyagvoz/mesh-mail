@@ -11,7 +11,7 @@ use crate::object::{
     SuspensionVote, endorse_kind,
 };
 use crate::rng::Rng;
-use crate::sig::Signer;
+use crate::sig::{PublicKey, Signer};
 
 /// An HLC for a wall-clock time in ms with counter 0 (§13.1).
 pub fn hlc(ms: u64) -> u64 {
@@ -160,7 +160,10 @@ pub fn genesis_charter(
 /// one it follows, so a date before it would only mislead (design v1.4 row
 /// 33, settled after pull request #32). Within one root key the chain
 /// already refuses a falling `hlc`; this also covers a new root key's first
-/// Charter, whose chain starts afresh.
+/// Charter, whose chain starts afresh. It also refuses a `root` that is not
+/// the key `prev` names (`prev`'s `root_pk`, the new key after a handover),
+/// whose Charter every node refuses (§6.2; the trust store's "Charter not
+/// signed by the previous root key"); the key is read, nothing is signed.
 pub fn next_charter(
     root: &dyn Signer,
     chain: &mut Chain,
@@ -182,6 +185,15 @@ pub fn next_charter(
             "the Charter to follow is another mesh's genesis",
         ));
     }
+    // The same test as the trust store's: the signer's key id against the
+    // id of the key `prev` names.
+    if PublicKey::from_bytes(&p.root_pk)?.kid() != root.kid() {
+        return Err(crate::error::Error::NotAuthorised(
+            "Charter not signed by the previous root key",
+        ));
+    }
+    // The full HLC, counter bits included: two Charters in one millisecond
+    // are still ordered.
     if hlc < prev.header.hlc {
         return Err(crate::error::Error::Invalid(
             "a Charter dated before the Charter it follows (design v1.4 row 33)",
