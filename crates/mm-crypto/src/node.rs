@@ -39,8 +39,9 @@ pub fn check_msg_id(
 
 /// Origin checks 2 and 3 (§11.3 "On the origin node") on a Submission whose
 /// Submit verified, with its destination list (inline, or fetched from its
-/// chunked blob): lists and attachments within `max_submit_refs` and the
-/// size within `max_message_bytes` (status 3); `msg_id` recomputes; the
+/// chunked blob): lists and attachments within `max_submit_refs`,
+/// attachments within `max_attachments` (design v1.4 row 29) and the size
+/// within `max_message_bytes` (status 3); `msg_id` recomputes; the
 /// Submission's `prio`, `ttl` and attachment roots are the Submit's; Submit
 /// `dests` lists the node ids of `dests` in order; each entry's `wraps`
 /// recomputes from its `wrap_hashes`; and Submit `lists` recomputes from
@@ -58,6 +59,12 @@ pub fn check_submission(
         return Err(CryptoError::TooLarge(
             "sealed lists and attachments over max_submit_refs",
         ));
+    }
+    // Design v1.4 row 29: at most `max_attachments` references, the body's
+    // own `message/x-mm1-body` included (status 3, as for
+    // `max_submit_refs`).
+    if submission.attachments.len() > limits.max_attachments {
+        return Err(CryptoError::TooLarge("attachments over max_attachments"));
     }
     let size = submission
         .attachments

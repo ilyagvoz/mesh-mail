@@ -483,6 +483,13 @@ impl World {
             built[0] =
                 seal::submission_dest(&mut self.rng, &mesh, dest, &msg_id, &swapped, &limits)
                     .unwrap();
+            // The swapped list states the message's suite too, as the
+            // sender's lists do above.
+            if let Some(suite) = self.list_suite {
+                let enc_len = mm_crypto::suite::enc_len_of(suite).unwrap();
+                built[0].suite = suite;
+                built[0].rcpts_sealed.enc.resize(enc_len, 0);
+            }
         }
         let envelope_hlc = self.tick();
         let envs = node::envelopes(
