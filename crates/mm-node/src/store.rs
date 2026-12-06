@@ -1225,15 +1225,20 @@ impl Store {
         })
     }
 
-    /// Raises a complete manifest's chunk size to `object`'s. The root
-    /// commits to the chunk ids and their count, not to the chunk size, so
-    /// an earlier item could have understated it; the size only caps the
-    /// pieces held of a chunk (each chunk is checked against its id), so
-    /// it is never lowered, and an honest item's chunks always fit.
+    /// Raises a complete manifest's chunk size to `object`'s, if `object`
+    /// states the manifest's own count. The root commits to the chunk ids
+    /// and their count, not to the chunk size, so an earlier item could
+    /// have understated it; the size only caps the pieces held of a chunk
+    /// (each chunk is checked against its id), so it is never lowered, and
+    /// an honest item's chunks always fit. A wrong count shows the item
+    /// misstates the object: it widens nothing, so the object's size stays
+    /// within what the node checked for an item with the right count
+    /// (count × chunk size within `max_message_bytes`).
     pub fn widen_chunk_size(&mut self, object: &ChunkRef) -> Result<()> {
         self.conn.execute(
-            "UPDATE manifests SET chunk_size = ?2 WHERE root = ?1 AND complete = 1 AND chunk_size < ?2",
-            params![&object.root[..], object.chunk_size],
+            "UPDATE manifests SET chunk_size = ?2
+             WHERE root = ?1 AND complete = 1 AND total = ?3 AND chunk_size < ?2",
+            params![&object.root[..], object.chunk_size, object.count],
         )?;
         Ok(())
     }
@@ -2089,6 +2094,16 @@ mod tests {
         assert_eq!(info.chunk_size, 4096);
         // And directly, as when the fetch finds it complete; never lowered.
         s.widen_chunk_size(&understated).unwrap();
+        assert_eq!(s.manifest(&root).unwrap().unwrap().chunk_size, 4096);
+        // Never by an item that misstates the count (the Tester's probe):
+        // with count 1 the node's bound on count × size would allow 1 MiB.
+        let miscounted = ChunkRef {
+            count: 1,
+            chunk_size: 1 << 20,
+            ..object
+        };
+        s.widen_chunk_size(&miscounted).unwrap();
+        s.put_manifest_page(&miscounted, 0, &ids).unwrap();
         assert_eq!(s.manifest(&root).unwrap().unwrap().chunk_size, 4096);
         for (i, c) in chunks.iter().enumerate() {
             assert_eq!(

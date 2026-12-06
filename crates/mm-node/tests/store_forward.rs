@@ -211,6 +211,46 @@ async fn a_large_object_is_relayed_in_chunks_through_a_middle_node() {
     assert_eq!(m.mesh.net().stats("s1", "s3").packets_out, 0);
 }
 
+/// A holder's stored chunk size is its own cap on what it held of each
+/// chunk, not the object's: the root fixes the chunk ids and their count,
+/// not the size, and another item may have widened (or understated) it.
+/// Here the holder split the object at 32 KiB while the item names 64 KiB.
+/// The fetcher compares only the count with the holder's manifest, so the
+/// object still travels; comparing the size too, a holder whose size an
+/// item had widened refused every honest fetcher of that object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_holder_with_another_chunk_size_still_serves_the_object() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(28, LinkProfile::perfect().with_latency(ms(50)));
+    let mut p = params();
+    p.chunk_size = 32 * 1024;
+    m.add_node("s1", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[]);
+    for n in ["s1", "s3"] {
+        m.wait_started(n).await;
+    }
+    let data: Vec<u8> = (0..100 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let held = m.node("s1").put_blob(&data).unwrap();
+    assert_eq!((held.count, held.chunk_size), (4, 32 * 1024));
+    let named = mm_node::chunks::ChunkRef {
+        chunk_size: 64 * 1024,
+        ..held
+    };
+    let item = TestItem::mail(
+        id("s1"),
+        id("s3"),
+        mailbox("s3", 2),
+        now_ms() + 86_400_000,
+        b"attachment".to_vec(),
+    )
+    .with_chunks(vec![named]);
+    let eid = m.node("s1").submit(&item.encode()).unwrap();
+    wait_filed(&m, "s3", &[eid], secs(30)).await;
+    assert_eq!(m.node("s3").blob(&held.root).unwrap().unwrap(), data);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_relay_takes_no_more_than_its_room_and_the_rest_waits() {
     let _t = TIMING.lock().await;

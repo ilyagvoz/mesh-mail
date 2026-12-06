@@ -633,28 +633,30 @@ impl Inner {
     /// both ends: that node redialled because it lost the old one (or
     /// restarted).
     ///
-    /// Between two dialled by different nodes, only the end with the lower
-    /// node id decides, and the other follows what it closes. Each end
-    /// judging alone was not enough: the lower dialler's session is meant
-    /// to win, but it is first probed (a restarted higher-id peer dials in
-    /// the losing direction while our old session to it is dead but not
-    /// yet timed out), and a probe's result is local. On a slow or lossy
-    /// link one end's probe could time out while the other's passed, and
-    /// each end then closed the session the other kept.
+    /// Between two dialled by different nodes the lower dialler's session
+    /// wins, but where it is the held one it is first probed (a restarted
+    /// higher-id peer dials in the losing direction while our old session
+    /// to it is dead but not yet timed out). A probe's result is local, so
+    /// only the end with the lower node id probes, and the other follows
+    /// what it closes. Each end probing alone was not enough: on a slow or
+    /// lossy link one end's probe could time out while the other's passed,
+    /// and each end then closed the session the other kept.
     ///
-    /// - At the lower end: its own new dial replaces the peer's session;
-    ///   the peer's new dial is probed against its own held one.
-    /// - At the higher end: the new session waits, unserved, until the
-    ///   lower end closes one of the two; the one left is kept. If neither
-    ///   closes in time, the lower dialler's session is kept.
+    /// - A new session dialled by the lower id replaces the higher id's at
+    ///   both ends, at once: the lower end does the same, so the two agree
+    ///   without waiting, and a restarted lower-id peer, whose old session
+    ///   is dead, gets through as fast as any redial.
+    /// - A new session dialled by the higher id, while the lower id's is
+    ///   held: the lower end probes its held session; the higher end
+    ///   waits, not serving the new one, until the lower end closes one of
+    ///   the two, and keeps the other. If neither closes in time it keeps
+    ///   the lower dialler's session, as a passed probe would.
     fn judge(&self, new: &Session, old: &Session) -> Verdict {
         let (n, o) = (self.initiator(new), self.initiator(old));
-        if n == o {
+        if n <= o {
             Verdict::Replace
         } else if self.id > new.peer() {
             Verdict::Defer
-        } else if n < o {
-            Verdict::Replace
         } else {
             Verdict::Probe
         }
@@ -1107,12 +1109,14 @@ impl Inner {
                 .iter()
                 .filter_map(|v| v.as_bytes().and_then(|x| <[u8; 32]>::try_from(x).ok()))
                 .collect();
-            let chunk_size = b.req_u64(1).map_err(bad)?;
+            // The served chunk size is the holder's own cap (another item
+            // may have widened it, or understated it): only the count is
+            // the object's, fixed by the root. Ours comes from our item.
             let total = b.req_u64(2).map_err(bad)?;
-            if (chunk_size, total) != (object.chunk_size, object.count) {
+            if total != object.count {
                 return Err(FetchError::Bad(format!(
-                    "manifest of {total} chunks of {chunk_size} bytes; the item says {} of {}",
-                    object.count, object.chunk_size
+                    "manifest of {total} chunks; the item says {}",
+                    object.count
                 )));
             }
             if ids.is_empty() && total > start {
@@ -1916,24 +1920,21 @@ async fn probe_then_register(inner: Arc<Inner>, new: Session, old: Session) {
     }
 }
 
-/// `new` and `old` were dialled by different nodes and the peer, with the
-/// lower id, decides between them (see [`Inner::judge`]): it closes the one
-/// it does not keep. `old` stays in use meanwhile; `new` is not served.
+/// `new`, our own dial, arrived while `old`, dialled by the peer, is held.
+/// The peer has the lower id and decides between them by probing `old`
+/// (see [`Inner::judge`]): it closes the one it does not keep. `old` stays
+/// in use meanwhile; `new` is not served.
 async fn defer_to_peer(inner: Arc<Inner>, new: Session, old: Session) {
-    // The peer decides at once or after one probe: allow two.
+    // The peer decides after one probe: allow two.
     let wait = inner.probe_timeout(&old) * 2;
     let promote = tokio::select! {
         _ = old.closed() => true,
         _ = new.closed() => false,
         _ = tokio::time::sleep(wait) => {
-            // No word from the peer: keep the lower dialler's session, as
-            // the peer does when it decides without a probe.
-            let keep_new = inner.initiator(&new) < inner.initiator(&old);
-            tracing::debug!(node = %inner.name, peer = %new.peer(), keep_new, "no decision from the peer");
-            if keep_new {
-                old.close(close::DUPLICATE_SESSION, b"");
-            }
-            keep_new
+            // No word from the peer: keep its session, the lower dialler's,
+            // as a passed probe would.
+            tracing::debug!(node = %inner.name, peer = %new.peer(), "no decision from the peer");
+            false
         }
     };
     if promote {
