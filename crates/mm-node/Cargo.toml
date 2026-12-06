@@ -19,6 +19,19 @@ tracing = "0.1.44"
 [lints]
 workspace = true
 
+[features]
+# Slow suites run on request only, never in CI (see CLAUDE.md):
+#   cargo test --workspace --locked --features slow-tests
+slow-tests = []
+
+[[test]]
+name = "auth"
+required-features = ["slow-tests"]
+
+[[test]]
+name = "store_forward"
+required-features = ["slow-tests"]
+
 [dev-dependencies]
 mm-testkit.workspace = true
 tempfile = "3.27.0"
