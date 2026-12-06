@@ -136,7 +136,9 @@ struct ExpMsg {
     sender_device: String,
     sender_addr: String,
     draft: Draft,
-    marker: Vec<u8>,
+    /// Plaintext pieces no node may store: the body's marker line and a
+    /// slice of each attachment.
+    markers: Vec<Vec<u8>>,
     rcpts: Vec<ExpRcpt>,
 }
 
@@ -656,34 +658,44 @@ impl Run {
         let started = Instant::now();
         let plan = self.mail_plan();
         let mut msgs = Vec::new();
+        let mut send_error = None;
         for (at, label, sender_device, draft, rcpts) in plan {
             tokio::time::sleep_until(started + at).await;
             let spec = self.clients[&sender_device].clone();
-            let id = timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone()))
-                .await
-                .map_err(|_| format!("sending {label} timed out"))?
-                .map_err(|e| format!("sending {label} failed: {e}"))?;
-            let marker = marker_of(&draft);
+            let id = match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
+                Ok(Ok(id)) => id,
+                Ok(Err(e)) => {
+                    send_error = Some(format!("sending {label} failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    send_error = Some(format!("sending {label} timed out"));
+                    break;
+                }
+            };
+            let markers = markers_of(&draft);
             msgs.push(ExpMsg {
                 label,
                 id,
                 sender_device,
                 sender_addr: spec.address.clone(),
                 draft,
-                marker,
+                markers,
                 rcpts,
             });
         }
-        tokio::time::sleep_until(started + window).await;
+        if send_error.is_none() {
+            tokio::time::sleep_until(started + window).await;
+        }
 
-        // Heal: every link up, everyone online, disk free.
+        // Heal, on every path: every link up, everyone online, disk free, no
+        // fault task left running into later phases.
         for t in &offline_tasks {
             t.abort();
         }
         if let Some(t) = disk_task {
             t.abort();
-            if self.sys.has(Part::DiskFull) {
-                let node = self.sys.node.clone().ok_or("no node")?;
+            if let Some(node) = self.sys.node.clone() {
                 let s = lock(&self.nodes["N1"]).clone();
                 let _ = node.set_disk_full(&s, false);
             }
@@ -693,6 +705,10 @@ impl Run {
         }
         for name in &who {
             self.mesh.set_offline(name, false);
+        }
+        if let Some(e) = send_error {
+            monitor.abort();
+            return Err(e);
         }
         let healed = Instant::now();
         let bound = self.bound(heal_bound(&msgs));
@@ -1048,8 +1064,8 @@ impl Run {
                     Ok(v) if v.could_open => {
                         p.push(format!("verifier says {} could open the junk wrap", r.user));
                     }
-                    Ok(v) if !v.rejected => {
-                        p.push(format!("verifier shows no stamped rejection: {v:?}"));
+                    Ok(v) if !v.valid || !v.rejected => {
+                        p.push(format!("verifier shows no valid, stamped rejection: {v:?}"));
                     }
                     Ok(_) => {}
                     Err(e) => p.push(format!("junk wrap evidence: {e}")),
@@ -1165,7 +1181,7 @@ impl Run {
                 id,
                 sender_device: device.to_string(),
                 sender_addr: spec.address.clone(),
-                marker: marker_of(&draft),
+                markers: markers_of(&draft),
                 draft,
                 rcpts: vec![self.rcpt(to, false)],
             });
@@ -1352,14 +1368,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The marker line of a body: what the plaintext scan looks for.
-fn marker_of(draft: &Draft) -> Vec<u8> {
-    draft
+/// What the plaintext scan looks for: the body's marker line, and 32 bytes
+/// from the middle of each attachment (random, so they occur nowhere else).
+fn markers_of(draft: &Draft) -> Vec<Vec<u8>> {
+    let body = draft
         .body
         .split(|b| *b == b'\n')
         .find(|l| l.starts_with(b"mm-accept-"))
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default()
+        .map(<[u8]>::to_vec);
+    let attachments = draft.attachments.iter().filter_map(|(_, a)| {
+        let mid = a.len() / 2;
+        a.get(mid.saturating_sub(16)..mid + 16).map(<[u8]>::to_vec)
+    });
+    body.into_iter()
+        .chain(attachments)
+        .filter(|m| !m.is_empty())
+        .collect()
 }
 
 /// §19.3 step 3: T = bytes queued / slowest bandwidth + k × RTT. Bytes are
@@ -1505,7 +1529,7 @@ fn check_e2e(
                 continue;
             };
             for m in msgs {
-                if !m.marker.is_empty() && contains(&bytes, &m.marker) {
+                if m.markers.iter().any(|mk| contains(&bytes, mk)) {
                     p.push(format!(
                         "{}: plaintext found in {n}'s {}",
                         m.label,

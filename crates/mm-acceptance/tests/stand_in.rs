@@ -23,6 +23,7 @@ struct Flaws {
     file_twice: bool,
     no_read_receipts: bool,
     leak_plaintext: bool,
+    leak_attachments: bool,
     rogue_gets_data: bool,
     forged_signature: bool,
 }
@@ -236,6 +237,14 @@ impl StandIn {
         if flaws.leak_plaintext {
             let bodies: Vec<Vec<u8>> = w.drafts.values().map(|(_, d)| d.body.clone()).collect();
             let _ = std::fs::write(spec.data_dir.join("leak.bin"), bodies.concat());
+        }
+        if flaws.leak_attachments {
+            let files: Vec<Vec<u8>> = w
+                .drafts
+                .values()
+                .flat_map(|(_, d)| d.attachments.iter().map(|(_, a)| a.clone()))
+                .collect();
+            let _ = std::fs::write(spec.data_dir.join("chunks.bin"), files.concat());
         }
     }
 
@@ -638,7 +647,7 @@ async fn a_failed_genesis_blocks_everything_after_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_flaw_fails_its_own_checks() {
     let parts = Part::ALL;
-    let cases: [(&str, Flaws, &[CheckId]); 5] = [
+    let cases: [(&str, Flaws, &[CheckId]); 6] = [
         (
             "twice",
             Flaws {
@@ -670,6 +679,14 @@ async fn each_flaw_fails_its_own_checks() {
             "leak",
             Flaws {
                 leak_plaintext: true,
+                ..Flaws::default()
+            },
+            &[CheckId::EndToEndEncrypted],
+        ),
+        (
+            "leak-attachment",
+            Flaws {
+                leak_attachments: true,
                 ..Flaws::default()
             },
             &[CheckId::EndToEndEncrypted],
