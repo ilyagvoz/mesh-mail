@@ -39,7 +39,7 @@ use crate::ids::{self, Kid, MeshId, NodeId, Oid};
 use crate::object::{Body, SignedObject, Statement};
 use crate::rng::{Rc10, Rng};
 use crate::sig::{PublicKey, Signer};
-use crate::trust::{ClockState, NodeStatus, Provenance, TrustSet};
+use crate::trust::{ClockState, NeverVerifies, NodeStatus, Provenance, TrustSet};
 
 type Kdf = hpke::kdf::HkdfSha256;
 type Aead = hpke::aead::ChaCha20Poly1305;
@@ -129,6 +129,10 @@ pub struct Refusal {
     /// revocations that the presented bundle resolved, with the
     /// certificates that resolved them (§6.6). Usually empty.
     pub store: Vec<SignedObject>,
+    /// Waiting revocations the presented bundle showed can never verify,
+    /// to drop with [`crate::trust::TrustSet::discard_waiting`]. Usually
+    /// empty.
+    pub discard: Vec<NeverVerifies>,
 }
 
 impl Refusal {
@@ -137,6 +141,7 @@ impl Refusal {
             code: CLOSE_REFUSED,
             reason,
             store: Vec::new(),
+            discard: Vec::new(),
         }
     }
 }
@@ -446,6 +451,8 @@ pub struct Admitted {
     /// The joiner's verified bundle objects, to store as mesh state and
     /// gossip (§6.7 step 5). Empty in mode 1.
     pub to_store: Vec<SignedObject>,
+    /// As [`Refusal::discard`].
+    pub discard: Vec<NeverVerifies>,
 }
 
 impl Responder<'_> {
@@ -558,7 +565,7 @@ impl Responder<'_> {
         let creds = creds
             .as_array()
             .ok_or(Refusal::generic("creds is not an array"))?;
-        let (status, to_store, resolved) = match mode {
+        let (status, to_store, resolved, discard) = match mode {
             Mode::NodeToNode => {
                 let [oid] = creds else {
                     return Err(Refusal::generic("mode 1 creds"));
@@ -575,7 +582,7 @@ impl Responder<'_> {
                     _ => return Err(Refusal::generic("NodeCert unknown or not the initiator's")),
                 }
                 let status = self.trust.judge(self.tau_ms, self.clock).node(&peer);
-                (status, Vec::new(), Vec::new())
+                (status, Vec::new(), Vec::new(), Vec::new())
             }
             Mode::Joining => {
                 if creds.is_empty() || creds.len() > MAX_BUNDLE {
@@ -648,7 +655,7 @@ impl Responder<'_> {
                     .into_iter()
                     .filter(|o| keep.contains(&o.oid()) || resolved.contains(o))
                     .collect();
-                (status, to_store, resolved)
+                (status, to_store, resolved, overlay.discard())
             }
         };
         let provenance = match status {
@@ -657,6 +664,7 @@ impl Responder<'_> {
             NodeStatus::NotAllied(why) => {
                 return Err(Refusal {
                     store: resolved,
+                    discard,
                     ..Refusal::generic(why)
                 });
             }
@@ -665,6 +673,7 @@ impl Responder<'_> {
                     code: other.refusal_code().unwrap_or(CLOSE_REFUSED),
                     reason: "proven key whose status forbids service",
                     store: resolved,
+                    discard,
                 });
             }
         };
@@ -703,6 +712,7 @@ impl Responder<'_> {
             peer_hello,
             provenance,
             to_store,
+            discard,
         })
     }
 }

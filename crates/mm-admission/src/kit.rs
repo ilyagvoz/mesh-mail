@@ -178,6 +178,7 @@ impl JoinKit {
                             | ObjectType::NodeCert
                             | ObjectType::OperatorCert
                             | ObjectType::Endorsement
+                            | ObjectType::PendingAdmission
                     )
                 }) {
                     return Err(Error::Malformed("kit revocations hold another type"));
@@ -277,7 +278,30 @@ impl JoinKit {
             })
             .cloned()
             .collect();
-        let mut v = crate::auth::joiner_bundle(&self.node_cert, &own, &self.operator_certs);
+        // Only the OperatorCerts of the node's own endorsers and of its
+        // operator: key 4 also holds the contacts' endorsers', which in a
+        // mesh with many operators would crowd the renewal part out of the
+        // responder's bound, and then the bundle itself.
+        let mut wanted: Vec<crate::ids::Kid> = own
+            .iter()
+            .chain(std::iter::once(&self.node_cert))
+            .filter_map(|o| parse(o).map(|s| s.header.signer))
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        let op_certs: Vec<SignedObject> = self
+            .operator_certs
+            .iter()
+            .filter(|o| {
+                matches!(
+                    parse(o).map(|s| s.body),
+                    Some(Body::OperatorCert(c))
+                        if wanted.contains(&crate::ids::kid(crate::ids::KeyAlg::Ed25519, &c.op_pk))
+                )
+            })
+            .cloned()
+            .collect();
+        let mut v = crate::auth::joiner_bundle(&self.node_cert, &own, &op_certs);
         let Some(Body::NodeCert(me)) = parse(&self.node_cert).map(|s| s.body) else {
             return v;
         };

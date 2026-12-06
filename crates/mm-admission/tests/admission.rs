@@ -569,7 +569,15 @@ fn kit_round_trip_and_its_own_check() {
     let bytes = kit.encode();
     let back = JoinKit::decode(&bytes).unwrap();
     assert_eq!(back, kit);
-    assert_eq!(back.bundle().len(), 1 + 2 + 3, "own endorsements only");
+    // Its NodeCert, its own two endorsements, and the OperatorCerts of
+    // those two endorsers only (op4 has none): key 4 also holds op3's,
+    // which the bundle leaves out (the bundle bound of the review of pull
+    // request #13).
+    assert_eq!(
+        back.bundle().len(),
+        1 + 2 + 2,
+        "own endorsements and their endorsers' OperatorCerts only"
+    );
     // Another key cannot use it.
     let other = SigningKey::generate(&mut SeededRng::new(160));
     assert!(back.check(&other.public_key(), T0, SYNCED).is_err());

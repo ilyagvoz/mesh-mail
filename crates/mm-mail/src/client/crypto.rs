@@ -532,27 +532,23 @@ impl MailCrypto for CoreCrypto {
             ));
         };
         let releases = vec![g.release.clone()];
-        let k2 = open::check_grant(
-            &ctx,
-            std::slice::from_ref(&self.s.device_kem),
-            &entry,
-            &delivery,
-            d_oid,
-            Which::K2,
-            &g,
-        )
-        .map_err(|c| {
-            self.reject(
-                mail.msg_id,
-                &entry,
-                Some(d_oid),
-                c,
-                releases.clone(),
-                counter,
-            )
-        })?;
+        let own = [open::OwnKem {
+            cert: self.device_cert.oid(),
+            secret: self.s.device_kem.clone(),
+        }];
+        let k2 = open::check_grant(&ctx, &own, &entry, &delivery, d_oid, Which::K2, &g, None)
+            .map_err(|c| {
+                self.reject(
+                    mail.msg_id,
+                    &entry,
+                    Some(d_oid),
+                    c,
+                    releases.clone(),
+                    counter,
+                )
+            })?;
         let dir = self.sender_directory();
-        let opened = open::open_mail(&ctx, &entry, &accepted, &k2, None, &dir)
+        let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
         Ok(self.opened(
             opened.sender.message.body(),

@@ -1063,11 +1063,20 @@ impl MailCore {
         let cert = SignedObject::decode(&dev.cert, &self.limits).map_err(invalid)?;
         let device_pk =
             crate::devauth::device_key(&cert, &self.limits).ok_or_else(|| invalid("cert"))?;
-        let kem = mm_crypto::KemPublicKey(dev.kem);
+        // The grant is sealed to the KEM key of the DeviceCert the
+        // ReleaseReceipt carries (design v1.4 rows 30 and 31): the device's
+        // enrolled certificate, checked again against its account's UIK.
+        let account = self
+            .accounts
+            .get(&dev.mailbox)
+            .ok_or_else(|| Refuse(status::FORBIDDEN, "no such account here".into()))?;
+        let uik = PublicKey::from_bytes(&account.uik_pk).map_err(invalid)?;
+        let cert = sig::verify::<DeviceCert>(&cert, &uik, &self.me.mesh, &self.limits)
+            .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
         let mut out = Vec::new();
         for d in proto::array_at(body, 0, "delivery receipts")? {
             let bytes = d.as_bytes().ok_or(proto::WireError("delivery receipt"))?;
-            let (msg_id, result) = match self.release_one(device, &dev, &device_pk, &kem, bytes) {
+            let (msg_id, result) = match self.release_one(device, &dev, &device_pk, &cert, bytes) {
                 Ok((m, g)) => (m, Ok(g)),
                 Err((m, Refuse(code, why))) => {
                     tracing::debug!(node = %self.me.name, code, "release refused: {why}");
@@ -1096,7 +1105,7 @@ impl MailCore {
         device: &Kid,
         dev: &DeviceRow,
         device_pk: &PublicKey,
-        kem: &mm_crypto::KemPublicKey,
+        cert: &mm_crypto::sig::Verified<DeviceCert>,
         bytes: &[u8],
     ) -> Result<(MessageId, Vec<u8>), (MessageId, Refuse)> {
         let none = MessageId([0; 32]);
@@ -1126,7 +1135,7 @@ impl MailCore {
         if row.accept_oid != d.accept || row.wrap_hash != d.wrap_hash {
             return Err((m, invalid("receipt does not match the filing")));
         }
-        let release = cnode::release_grant(&row.k2, Which::K2, d, device, kem, &self.me.mesh)
+        let release = cnode::release_grant(&row.k2, Which::K2, d, device, cert, &self.me.mesh)
             .map_err(|e| (m, Refuse(status::INTERNAL, e.to_string())))?;
         let rr = cnode::release_receipt(obj.oid(), d, *device, Which::K2, &release);
         let hlc = self.tick();
