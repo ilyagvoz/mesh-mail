@@ -1,5 +1,5 @@
 //! Keys, end-to-end encryption, signatures and signed receipts for Mesh Mail
-//! (protocol suite 1; design v1.2 §4, §5, §11, §12.5).
+//! (protocol suite 1, and suite 2's HPKE behind the `suite2` feature; design v1.2 §4, §5, §11, §12.5).
 //!
 //! - [`sig`]: strict Ed25519 and signed statements; [`sig::Signer`] is the
 //!   seam for hardware keys and the FROST mesh root.
@@ -13,7 +13,8 @@
 //! - [`trust`]: the [`trust::Directory`] seam through which signers are
 //!   judged (the admission task supplies the real one).
 //! - [`attach`]: attachment STREAM encryption and Merkle roots.
-//! - [`suite`]: suite codes; suite 2 (X-Wing) is a stub behind `suite2`.
+//! - [`suite`]: suite codes; `suite::suite2` is the suite-2 HPKE with the
+//!   X-Wing post-quantum KEM, built with the `suite2` feature (off by default).
 //!
 //! No other crate should call a primitive directly (§4.5).
 

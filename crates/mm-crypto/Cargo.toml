@@ -1,6 +1,6 @@
 [package]
 name = "mm-crypto"
-description = "Keys, end-to-end encryption, signatures and signed receipts for Mesh Mail (protocol suite 1)"
+description = "Keys, end-to-end encryption, signatures and signed receipts for Mesh Mail (protocol suite 1; suite 2 behind a feature)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +9,15 @@ repository.workspace = true
 
 [features]
 default = []
-# Suite 2 (HPKE with the X-Wing hybrid post-quantum KEM). Off by default and
-# off in every test Charter: only the seam exists in this build.
-suite2 = []
+# Suite 2: HPKE with the X-Wing hybrid post-quantum KEM (X25519 +
+# ML-KEM-768, design 4.4). Off by default and off in every test Charter: it
+# adds about 1.1 KB per recipient. Without it the normal build graph and every
+# suite-1 byte are exactly as before. It adds suite 2's HPKE only; the mail
+# pipeline still seals to suite-1 keys.
+suite2 = ["dep:x-wing", "dep:shake"]
+# Suite 2 plus a cross-check against the independent `hpke` crate's X-Wing.
+# Tests only: kept out of the default test build so CI compiles no ML-KEM.
+suite2-xcheck = ["suite2", "dep:hpke", "hpke/mlkem"]
 # The deterministic SeededRng, for tests, simulations and fixed vectors
 # only: never in a production build (review finding). This crate's own
 # integration tests turn it on through the dev-dependency below.
@@ -30,6 +36,16 @@ subtle = "2.6.1"
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 zstd = { version = "0.14.5", default-features = false }
+# Suite 2 only. RustCrypto's X-Wing over its ML-KEM-768 (FIPS 203);
+# `hazmat` exposes the derandomised encapsulation that the derived-ephemeral
+# Seal (for the 11.3 wraps and 11.4 grants, once the pipeline uses suite 2)
+# and the published vectors need.
+x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "zeroize"], optional = true }
+# SHAKE256 for the hybrid KEM's DeriveKeyPair (draft-ietf-hpke-pq).
+shake = { version = "0.1.0", default-features = false, optional = true }
+# Only with `suite2-xcheck`, only for tests: the dev-dependency below, here
+# so that feature can turn on its X-Wing.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "chacha"], optional = true }
 
 [dev-dependencies]
 mm-crypto = { path = ".", features = ["test-rng"] }
