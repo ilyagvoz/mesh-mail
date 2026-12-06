@@ -57,6 +57,8 @@ fn key9_hold_survives_a_restart_from_the_store() {
     // back: the store's hold counts.
     let nt = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
     assert_eq!(nt.withheld(), vec![n3]);
+    // And is alerted at once, before any sync.
+    assert_eq!(nt.alerts().withheld, vec![n3]);
     let st = nt.read().judge(T0, SYNCED).node(&n3);
     assert!(held_back(&st), "{st:?}");
     // Everything it stored came back.

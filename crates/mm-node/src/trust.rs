@@ -155,8 +155,10 @@ pub struct TrustAlerts {
     /// would settle (a dispute, a walk ending at a link signed by another
     /// key, a `last_good` not held where no fetch is due).
     pub chain_alerts: Vec<ChainAlert>,
-    /// Subjects still held back under kit key 9 after a complete trust
-    /// sync: the peers synced with did not hold their Revocations either.
+    /// Subjects held back under kit key 9: from opening the store (the
+    /// kit's names on first start, the stored hold after a restart) until
+    /// a complete trust sync brings their Revocations; after each sync,
+    /// those its peers did not hold Revocations for either.
     pub withheld: Vec<Kid>,
 }
 
@@ -310,13 +312,18 @@ impl NodeTrust {
                 .filter_map(|r| r.ok().and_then(|b| oid_from(&b)))
                 .collect()
         };
+        // The hold is alerted from the start, not only after a sync.
+        let alerts = TrustAlerts {
+            withheld: set.withheld(),
+            ..TrustAlerts::default()
+        };
         Ok(Self {
             shared: Arc::new(Shared {
                 set: Arc::new(RwLock::new(set)),
                 db: Mutex::new(Db { conn, logged }),
                 epoch,
                 genesis,
-                alerts: Mutex::default(),
+                alerts: Mutex::new(alerts),
                 dir: data_dir.to_path_buf(),
             }),
         })
