@@ -36,6 +36,22 @@ pub trait Directory {
     /// (design v1.3 row 7e).
     fn uik_current(&self, home: &NodeId, mailbox: &MailboxId, uik: &Kid, hlc: u64) -> bool;
 
+    /// Whether `uik` counts for the mailbox at some HLC in `[from, to]`,
+    /// by the rule of [`Directory::uik_current`]. A directory that cannot
+    /// tell answers `true`, so that a certificate is never ruled out by its
+    /// UIK on a guess (the span of design v1.4 row 32).
+    fn uik_current_within(
+        &self,
+        home: &NodeId,
+        mailbox: &MailboxId,
+        uik: &Kid,
+        from: u64,
+        to: u64,
+    ) -> bool {
+        let _ = (home, mailbox, uik, from, to);
+        true
+    }
+
     /// Whether `name` is the name in a NodeCert of `node` valid at `at_ms`
     /// (§11.4 check 5; design v1.4 row 7).
     fn node_name_valid(&self, node: &NodeId, name: &str, at_ms: u64) -> bool;
@@ -137,6 +153,20 @@ impl Directory for StaticDirectory {
         self.uiks.get(&(*home, *mailbox)).is_some_and(|v| {
             v.iter()
                 .any(|(k, from, until)| k == uik && (*from..*until).contains(&hlc))
+        })
+    }
+
+    fn uik_current_within(
+        &self,
+        home: &NodeId,
+        mailbox: &MailboxId,
+        uik: &Kid,
+        from: u64,
+        to: u64,
+    ) -> bool {
+        self.uiks.get(&(*home, *mailbox)).is_some_and(|v| {
+            v.iter()
+                .any(|(k, start, until)| k == uik && *start <= to && from < *until)
         })
     }
 
