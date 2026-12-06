@@ -804,8 +804,9 @@ impl Run {
         monitor.abort();
 
         // Score.
-        let nodes = self.inspect_nodes(&GENESIS).await?;
+        // Taken just before the read: an HLC can only be later than this.
         let nodes_read_at_ms = wall_clock_ms();
+        let nodes = self.inspect_nodes(&GENESIS).await?;
         let clients = self.inspect_clients().await?;
         let offline_done = lock(&faults.offline_done).clone();
         let fault_plan = {
@@ -1759,15 +1760,17 @@ fn check_no_plaintext(msgs: &[ExpMsg], data_root: &Path, nodes: &[&str]) -> Resu
             let frames = zstd_frames(&bytes);
             for m in msgs {
                 let found = |hay: &[u8]| m.markers.iter().any(|mk| contains(hay, mk));
-                if found(&bytes) {
+                // A marker inside a frame names the leak's form, even when
+                // its random token also shows as a raw literal.
+                if frames.iter().any(|fr| found(fr)) {
                     p.push(format!(
-                        "{}: plaintext found in {n}'s {}",
+                        "{}: compressed plaintext found in {n}'s {}",
                         m.label,
                         f.display()
                     ));
-                } else if frames.iter().any(|fr| found(fr)) {
+                } else if found(&bytes) {
                     p.push(format!(
-                        "{}: compressed plaintext found in {n}'s {}",
+                        "{}: plaintext found in {n}'s {}",
                         m.label,
                         f.display()
                     ));

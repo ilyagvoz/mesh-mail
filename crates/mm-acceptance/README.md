@@ -136,6 +136,11 @@ Rules for adapters, so the faults are real:
 
 ## How the run itself is tested
 
+It is a slow suite (several minutes), so it runs on request and not in CI:
+`cargo test -p mm-acceptance --features slow-tests --test stand_in`. Run it
+on a change to this crate, with a few seeds (`MM_TEST_SEED`) and once on one
+CPU (`taskset -c 0` on Linux): timing faults show there first.
+
 `tests/stand_in.rs` runs the whole scenario, in a short `smoke` mode,
 against an in-memory stand-in that implements every seam and moves mail only
 while the harness's links are up. An honest stand-in scores 22 of 22. Every
