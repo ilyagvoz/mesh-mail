@@ -2158,6 +2158,46 @@ mod tests {
         assert_eq!(here.heard_inbound(from), heard, "no longer counted, kept");
     }
 
+    /// A handshake begun is not the peer's dial heard: on a flapping link
+    /// an Initial gets through now and then, and holding back for it kept
+    /// back the fresh attempt that would have come through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handshake_begun_is_not_the_peers_dial_heard() {
+        use crate::SharedSecretTrust;
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, [1; 32], [2; 32])),
+                seed,
+            )
+            .unwrap()
+        };
+        let (here, peer) = (Arc::new(transport(a, 1)), transport(b, 2));
+        tokio::spawn({
+            let here = here.clone();
+            async move {
+                while let Some(incoming) = here.incoming().await {
+                    let here = here.clone();
+                    tokio::spawn(async move { drop(here.admit(incoming).await) });
+                }
+            }
+        });
+        // The peer's Initials get here; the rest of its handshake does not.
+        let (relay, attempts) = stalling_relay(here.local_addr().unwrap(), ms(5000)).await;
+        let dial =
+            tokio::spawn(async move { peer.dial(relay, a, LinkClass::Lan.settings()).await });
+        let start = Instant::now();
+        while lock(&attempts).is_empty() {
+            assert!(start.elapsed() < ms(2000), "no Initial got through");
+            tokio::time::sleep(ms(10)).await;
+        }
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(here.heard_inbound(relay), 0);
+        dial.abort();
+    }
+
     /// A relay to `peer` that for the first `stall` holds up the dialler's
     /// side of every handshake: it drops the dialler's datagrams beyond
     /// its Initials. Its authentication waits unconfirmed, while the
