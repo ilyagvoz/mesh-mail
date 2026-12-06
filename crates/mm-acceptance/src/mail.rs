@@ -358,7 +358,9 @@ async fn run_node(
     };
     // Neighbours are dialled at relay addresses, by node id.
     let mut known: HashSet<String> = HashSet::new();
+    let mut neighbours: Vec<[u8; 32]> = Vec::new();
     loop {
+        let mut added = false;
         for (peer, addr) in ctx.peers(Proto::Udp) {
             let pid = lock(&state).ids.get(&peer).copied();
             if let Some(pid) = pid
@@ -371,6 +373,22 @@ async fn run_node(
                     addr,
                     link_rate_kbps: None,
                 });
+                neighbours.push(pid);
+                added = true;
+            }
+        }
+        if added {
+            // mm-node routes only by static next hops until the link-state
+            // routes of design §10.2 land: reach each node through any
+            // other neighbour when its own link is down. The router never
+            // picks a node already on the item's path.
+            for dest in &neighbours {
+                let via = neighbours
+                    .iter()
+                    .filter(|n| *n != dest)
+                    .map(|n| PeerId(*n))
+                    .collect();
+                let _ = node.handle.set_route(PeerId(*dest), via);
             }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

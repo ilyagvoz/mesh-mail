@@ -354,3 +354,99 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
+
+/// With no direct link between the origin and the destination, the mail
+/// and its acceptance cross a relay; the relay holds the acceptance only
+/// sealed (design v1.4 §19.3 step 4), and reports it with its message.
+#[test]
+fn acceptance_crosses_a_relay_sealed() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh relay"));
+    let kits = [NodeKit::new("n1"), NodeKit::new("n2"), NodeKit::new("n3")];
+    let users = [UserKit::new("a1", 0), UserKit::new("c1", 2)];
+    let nodes: Vec<MailNode> = (0..3)
+        .map(|i| start(&rt, mesh, &kits, &users, i, tmp.path()))
+        .collect();
+    // A line: n1 - n2 - n3.
+    for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+        nodes[a]
+            .handle
+            .add_peer(PeerAddr {
+                id: PeerId(nodes[b].core.id().0),
+                name: nodes[b].core.name().to_owned(),
+                addr: nodes[b].handle.local_addr().unwrap(),
+                link_rate_kbps: None,
+            })
+            .unwrap();
+    }
+    // mm-node routes by static next hops (design §10.2 comes later).
+    let id = |i: usize| PeerId(nodes[i].core.id().0);
+    nodes[0].handle.set_route(id(2), vec![id(1)]).unwrap();
+    nodes[2].handle.set_route(id(0), vec![id(1)]).unwrap();
+    let (mut alice, _ad) = device(
+        &rt,
+        mesh,
+        &kits,
+        &users[0],
+        "A1",
+        nodes[0].handle.local_addr().unwrap(),
+        tmp.path(),
+    );
+    let (mut carol, _cd) = device(
+        &rt,
+        mesh,
+        &kits,
+        &users[1],
+        "C1",
+        nodes[2].handle.local_addr().unwrap(),
+        tmp.path(),
+    );
+    alice.sync_now().unwrap();
+    carol.sync_now().unwrap();
+    wait_for("the directory to converge", Duration::from_secs(30), || {
+        nodes.iter().all(|n| n.core.records().len() == 2)
+            && nodes[0].core.fingerprint() == nodes[2].core.fingerprint()
+            && nodes[0].core.fingerprint() == nodes[1].core.fingerprint()
+    });
+    let sent_id = alice
+        .send(&Draft {
+            to: "c1@n3".into(),
+            subject: "via n2".into(),
+            body: "relayed".into(),
+            ..Draft::default()
+        })
+        .unwrap();
+    let mut variants = Vec::new();
+    wait_for("A1 to seal it", Duration::from_secs(30), || {
+        alice.sync_now().unwrap();
+        variants = alice.variants(sent_id).unwrap();
+        !variants.is_empty()
+    });
+    let msg_id = variants[0];
+    wait_for("the acceptance at A1", Duration::from_secs(60), || {
+        alice.sync_now().unwrap();
+        carol.sync_now().unwrap();
+        let got = alice.receipts(&msg_id).unwrap();
+        got.iter().any(|r| r.kind == StatementKind::Accept)
+    });
+    let relayed = nodes[1]
+        .core
+        .relayed_receipts(nodes[1].handle.held_receipts().unwrap());
+    assert!(
+        relayed.iter().any(|(m, _)| *m == Some(msg_id)),
+        "n2 reports the acceptance it relayed, with its message"
+    );
+    for (_, bytes) in &relayed {
+        for id in [&users[0].mailbox.0[..], &users[1].mailbox.0[..]] {
+            assert!(!contains(bytes, id), "a mailbox id in clear at n2");
+        }
+    }
+    for n in &nodes {
+        n.handle.shutdown();
+    }
+}
