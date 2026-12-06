@@ -6,6 +6,8 @@
 //! - [`store`]: the SQLite store (queue, custody, mailboxes, chunks).
 //! - [`item`]: how routable items look to the node, behind [`ItemCodec`].
 //! - [`chunks`]: chunk ids and Merkle roots of large objects.
+//! - [`hook`]: [`SessionHook`], for node-to-node features kept in their
+//!   own crates (discovery).
 //! - [`router`]: next-hop choice.
 //! - [`params`]: every timer and limit, with the design's defaults.
 
@@ -14,12 +16,14 @@
 #![deny(clippy::significant_drop_in_scrutinee)]
 
 pub mod chunks;
+pub mod hook;
 pub mod item;
 pub mod node;
 pub mod params;
 pub mod router;
 pub mod store;
 
+pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
 pub use node::{
     Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Spawner, SystemClock,

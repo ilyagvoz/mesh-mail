@@ -33,6 +33,7 @@ use mm_net::{
 use tokio::sync::Notify;
 
 use crate::chunks::{self, ChunkRef, MAX_CHUNK_SIZE, Root};
+use crate::hook::SessionHook;
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
@@ -91,6 +92,9 @@ pub struct NodeConfig {
     pub params: NodeParams,
     /// Neighbours to keep sessions with.
     pub peers: Vec<PeerAddr>,
+    /// Features that serve their own operations on every neighbour
+    /// session (discovery's op 13, say): see [`SessionHook`].
+    pub hooks: Vec<Arc<dyn SessionHook>>,
     /// Static next hops per destination.
     pub routes: Vec<(NodeId, Vec<NodeId>)>,
     /// Seed for jitter and backoff.
@@ -106,6 +110,7 @@ impl NodeConfig {
             data_dir: data_dir.into(),
             params: NodeParams::default(),
             peers: Vec::new(),
+            hooks: Vec::new(),
             routes: Vec::new(),
             seed: Rng::from_entropy().next_u64(),
         }
@@ -323,6 +328,7 @@ struct Inner {
     transport: Transport,
     store: Mutex<Store>,
     codec: Arc<dyn ItemCodec>,
+    hooks: Vec<Arc<dyn SessionHook>>,
     clock: Arc<dyn Clock>,
     router: Mutex<StaticRouter>,
     peers: Mutex<HashMap<NodeId, Peer>>,
@@ -397,6 +403,7 @@ impl Node {
             transport,
             store: Mutex::new(store),
             codec,
+            hooks: config.hooks.clone(),
             clock,
             router: Mutex::new(router),
             peers: Mutex::new(HashMap::new()),
@@ -517,6 +524,40 @@ impl NodeHandle {
     pub fn add_peer(&self, peer: PeerAddr) -> Result<(), NodeError> {
         self.get()?.add_peer(peer);
         Ok(())
+    }
+
+    /// Dials `peer.addr` once, expecting `peer.id`, outside the
+    /// neighbour's backoff: discovery's attempt at an address it is not
+    /// sure of (design §7.6). On success the session is registered and
+    /// `peer` becomes a neighbour at that address, as with
+    /// [`Self::add_peer`]; on failure nothing is kept. True if a session
+    /// with the peer is up afterwards.
+    pub async fn dial_once(&self, peer: PeerAddr) -> Result<bool, NodeError> {
+        let inner = self.get()?;
+        if peer.id == inner.id {
+            return Ok(false);
+        }
+        if lock(&inner.peers).get(&peer.id).is_some_and(Peer::busy) {
+            return Ok(true);
+        }
+        let wait = lock(&inner.bucket).take(Instant::now());
+        if let Err(w) = wait {
+            tokio::time::sleep(w).await;
+        }
+        let link = inner.dial_link(peer.id);
+        let limit = link.idle_timeout + inner.params.auth_timeout_min.max(link.initial_rtt * 4);
+        match tokio::time::timeout(limit, inner.transport.dial(peer.addr, peer.id, link)).await {
+            Ok(Ok(s)) => {
+                inner.register_session(s);
+                inner.add_peer(peer);
+                Ok(true)
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(node = %inner.name, peer = %peer.id, "one-off dial failed: {e}");
+                Ok(false)
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     pub fn set_route(&self, dest: NodeId, via: Vec<NodeId>) -> Result<(), NodeError> {
@@ -1283,7 +1324,7 @@ impl Inner {
             op::MANIFEST_GET => self.on_manifest_get(s, &req.body),
             op::CHUNK_HAVE => self.on_chunk_have(&req.body),
             op::STATUS => self.on_status(&req.body),
-            _ => return Response::error(status::UNKNOWN_OP),
+            _ => return self.serve_hook(peer, req),
         };
         result.unwrap_or_else(|e| match e {
             ServeError::Bad => Response::error(status::BAD_REQUEST),
@@ -1292,6 +1333,14 @@ impl Inner {
                 Response::error(status::INTERNAL)
             }
         })
+    }
+
+    /// A request for an operation the node does not serve itself.
+    fn serve_hook(&self, peer: NodeId, req: &Request) -> Response {
+        match self.hooks.iter().find(|h| h.ops().contains(&req.op)) {
+            Some(h) => h.serve(peer, req),
+            None => Response::error(status::UNKNOWN_OP),
+        }
     }
 
     fn on_offer(&self, peer: NodeId, body: &Value) -> Result<Response, ServeError> {
@@ -1989,6 +2038,9 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
 
 async fn serve_loop(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
+    for h in &inner.hooks {
+        h.session_up(&s);
+    }
     while let Ok(stream) = s.accept_stream().await {
         let me = inner.clone();
         let session = s.clone();

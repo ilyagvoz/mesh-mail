@@ -16,7 +16,7 @@
 //! with 0x10 may simply lack the NodeCert, so the dialer falls back to
 //! mode 4 toward it and retries once ([`dial`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +41,13 @@ use crate::trust::{ClockState, TrustSet};
 /// This node's clock: milliseconds since the epoch, and how far to trust it.
 pub type Clock = Arc<dyn Fn() -> (u64, ClockState) + Send + Sync>;
 
+/// Builds this node's Hello (§8.4) for each handshake.
+pub type HelloSource = Arc<dyn Fn() -> Value + Send + Sync>;
+
+/// Most peers whose last Hello is remembered; past it the map starts over
+/// (a Hello is only advice, read once as a session comes up).
+const MAX_PEER_HELLOS: usize = 4096;
+
 /// The system clock, taken as synchronised.
 pub fn system_clock() -> Clock {
     Arc::new(|| {
@@ -64,6 +71,10 @@ pub struct AlliedAuthenticator {
     holds_cert: Mutex<HashSet<PeerId>>,
     trust: Arc<RwLock<TrustSet>>,
     clock: Clock,
+    /// This node's Hello; an empty map until set.
+    hello: RwLock<Option<HelloSource>>,
+    /// The Hello each authenticated peer sent in its last handshake.
+    peer_hellos: Mutex<HashMap<PeerId, Value>>,
 }
 
 #[derive(Debug)]
@@ -119,7 +130,49 @@ impl AlliedAuthenticator {
             holds_cert: Mutex::default(),
             trust,
             clock,
+            hello: RwLock::new(None),
+            peer_hellos: Mutex::default(),
         }
+    }
+
+    /// Sets what this node's Hello carries (§8.4), such as its newest
+    /// discovery-key epoch (key 7, §7.3). Without one the Hello is an
+    /// empty map.
+    pub fn set_hello(&self, source: HelloSource) {
+        *self.hello.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    /// The Hello `peer` sent in its last handshake with this node, as
+    /// initiator (in its AuthInit) or responder (in its AuthAccept).
+    pub fn peer_hello(&self, peer: &PeerId) -> Option<Value> {
+        self.peer_hellos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(peer)
+            .cloned()
+    }
+
+    fn hello(&self) -> Value {
+        let source = self
+            .hello
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match source {
+            Some(f) => f(),
+            None => Value::Map(Vec::new()),
+        }
+    }
+
+    fn note_hello(&self, peer: PeerId, hello: Value) {
+        let mut map = self
+            .peer_hellos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_PEER_HELLOS && !map.contains_key(&peer) {
+            map.clear();
+        }
+        map.insert(peer, hello);
     }
 
     /// From a node's bootstrap file.
@@ -209,7 +262,7 @@ impl AlliedAuthenticator {
             trust: &trust,
             tau_ms: tau,
             clock,
-            hello: hello(),
+            hello: self.hello(),
         }
         .respond(&init, e_i, e_r, &mut OsRng);
         drop(trust);
@@ -289,10 +342,6 @@ pub async fn dial(
     }
 }
 
-fn hello() -> Value {
-    Value::Map(Vec::new())
-}
-
 fn conn_err(e: impl fmt::Display) -> AuthError {
     AuthError::Connection(e.to_string())
 }
@@ -368,7 +417,7 @@ impl Authenticator for AlliedAuthenticator {
                 identity: &self.identity,
                 creds,
                 target,
-                hello: hello(),
+                hello: self.hello(),
             }
             .auth_init(&e_i, &mut OsRng)
             .map_err(|e| refused(&e.to_string()))?;
@@ -411,6 +460,7 @@ impl Authenticator for AlliedAuthenticator {
                 // step 5), so it holds the NodeCert now.
                 self.note_cert_held(expected);
             }
+            self.note_hello(expected, accepted.hello);
             Ok(Authenticated { peer: expected })
         })
     }
@@ -450,9 +500,9 @@ impl Authenticator for AlliedAuthenticator {
             let _ = send.set_priority(mm_net::rpc::prio::AUTH);
             write_raw_frame(&mut send, &admitted.accept).await?;
             let _ = send.finish();
-            Ok(Authenticated {
-                peer: PeerId(admitted.peer.0),
-            })
+            let peer = PeerId(admitted.peer.0);
+            self.note_hello(peer, admitted.peer_hello);
+            Ok(Authenticated { peer })
         })
     }
 }

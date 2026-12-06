@@ -2361,6 +2361,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-discovery"
+version = "0.1.0"
+dependencies = [
+ "mm-acceptance",
+ "mm-admission",
+ "mm-net",
+ "mm-node",
+ "mm-testkit",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "mm-net"
 version = "0.1.0"
 dependencies = [
