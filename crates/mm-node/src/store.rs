@@ -124,6 +124,17 @@ pub struct PeerRow {
     pub backoff: u32,
 }
 
+/// Outcome of filing an item here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filing {
+    /// Newly filed anywhere (a mail's first mailbox entry, a receipt's
+    /// first delivery).
+    pub newly: bool,
+    /// For a receipt: origin copies its acceptances ended, in the same
+    /// transaction as the filing.
+    pub accepted: usize,
+}
+
 /// Outcome of a custody notice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CustodyOutcome {
@@ -133,7 +144,8 @@ pub struct CustodyOutcome {
     pub awaiting: usize,
 }
 
-const SCHEMA_VERSION: i64 = 1;
+/// 2: `delivered.acceptance` (design v1.4 §10.7).
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
@@ -216,7 +228,10 @@ CREATE TABLE IF NOT EXISTS mailbox_log (
 );
 CREATE TABLE IF NOT EXISTS delivered (
     eid_prefix BLOB PRIMARY KEY,
-    expires_ms INTEGER NOT NULL
+    expires_ms INTEGER NOT NULL,
+    -- The acceptance (receipt) bytes that put the entry here; null for a
+    -- receipt's own id (receipts are not acknowledged).
+    acceptance BLOB
 );
 CREATE TABLE IF NOT EXISTS peers (
     node_id BLOB PRIMARY KEY,
@@ -276,6 +291,9 @@ impl Store {
             )));
         }
         conn.execute_batch(SCHEMA)?;
+        if version == 1 {
+            conn.execute_batch("ALTER TABLE delivered ADD COLUMN acceptance BLOB")?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         Ok(Self { conn })
     }
@@ -456,7 +474,9 @@ impl Store {
 
     /// Files an item here, at its destination: one mailbox entry per named
     /// mailbox, at most once per (item, mailbox); records it as delivered;
-    /// owes custody to `from`. True if it was newly filed anywhere.
+    /// applies a receipt's acceptances; owes custody to `from`. All in one
+    /// transaction: a crash leaves either none of it or all of it, so a
+    /// receipt that is answered "have" later has always been applied.
     pub fn file(
         &mut self,
         eid: &ItemId,
@@ -464,7 +484,7 @@ impl Store {
         meta: &ItemMeta,
         from: Option<NodeId>,
         now: u64,
-    ) -> Result<bool> {
+    ) -> Result<Filing> {
         let tx = self.tx()?;
         let mut new = false;
         let mailboxes: Vec<MailboxId> = match (meta.kind, meta.mailboxes.is_empty()) {
@@ -504,8 +524,11 @@ impl Store {
             "INSERT OR IGNORE INTO delivered (eid_prefix, expires_ms) VALUES (?1, ?2)",
             params![prefix(eid), meta.ttl_ms],
         )? == 1;
+        let mut accepted = 0;
         if meta.kind == ItemKind::Receipt {
             new = first_delivery;
+            // Applied on every filing, not only the first: idempotent.
+            accepted = Self::apply_accepts(&tx, bytes, meta)?;
         }
         for root in &meta.chunk_roots {
             tx.execute(
@@ -520,7 +543,10 @@ impl Store {
             Self::owe(&tx, from, &[*eid], now)?;
         }
         tx.commit()?;
-        Ok(new)
+        Ok(Filing {
+            newly: new,
+            accepted,
+        })
     }
 
     /// The item's bytes and facts, if held in the queue.
@@ -698,33 +724,97 @@ impl Store {
         Ok(out)
     }
 
-    /// The destination accepted `eids`: origin copies are done.
-    pub fn accepted(&mut self, eids: &[ItemId], expires_ms: u64) -> Result<usize> {
+    /// An acceptance (a receipt, `receipt` with its `meta`) passed
+    /// through or reached this node: see [`Store::apply_accepts`].
+    pub fn accepted(&mut self, receipt: &[u8], meta: &ItemMeta) -> Result<usize> {
         let tx = self.tx()?;
+        let n = Self::apply_accepts(&tx, receipt, meta)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Records the items a receipt accepts as delivered, keeping the
+    /// receipt's bytes with each entry until its `ttl` (design v1.4
+    /// §10.7; the first one kept stays, unless a later one is known to come
+    /// from the held item's destination). Ends origin copies, and a
+    /// relay's still-queued stray copies, but only those whose `dest`
+    /// issued the receipt, so a receipt forged by another node ends
+    /// nothing. Returns origin copies ended.
+    fn apply_accepts(tx: &Transaction<'_>, receipt: &[u8], meta: &ItemMeta) -> Result<usize> {
         let mut n = 0;
-        for eid in eids {
+        for eid in &meta.accepts {
             tx.execute(
-                "INSERT OR IGNORE INTO delivered (eid_prefix, expires_ms) VALUES (?1, ?2)",
-                params![prefix(eid), expires_ms],
+                "INSERT INTO delivered (eid_prefix, expires_ms, acceptance) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (eid_prefix)
+                 DO UPDATE SET acceptance = COALESCE(delivered.acceptance, excluded.acceptance)",
+                params![prefix(eid), meta.ttl_ms, receipt],
             )?;
-            // Origin copies end; a relay's stray copy that is still only
-            // queued is dropped too (design §10.7).
-            let held: Option<(bool, u8)> = tx
+            let held: Option<(bool, u8, Vec<u8>)> = tx
                 .query_row(
-                    "SELECT is_origin, state FROM items WHERE eid = ?1",
+                    "SELECT is_origin, state, dest FROM items WHERE eid = ?1",
                     [&eid.0[..]],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            if let Some((is_origin, st)) = held
+            let from_dest = held.as_ref().is_some_and(|h| h.2 == meta.origin.0);
+            if from_dest {
+                // Known to come from the item's destination: it replaces an
+                // acceptance kept earlier from anyone else.
+                tx.execute(
+                    "UPDATE delivered SET acceptance = ?2 WHERE eid_prefix = ?1",
+                    params![prefix(eid), receipt],
+                )?;
+            }
+            if let Some((is_origin, st, _)) = held
+                && from_dest
                 && (is_origin || st == state::QUEUED)
             {
-                Self::delete_item(&tx, eid)?;
+                Self::delete_item(tx, eid)?;
                 n += usize::from(is_origin);
             }
         }
-        tx.commit()?;
         Ok(n)
+    }
+
+    /// The acceptance kept with a delivered-set entry, if any.
+    pub fn delivered_acceptance(&self, eid: &ItemId) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT acceptance FROM delivered WHERE eid_prefix = ?1",
+                [prefix(eid)],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Queues a kept acceptance toward its destination again (design v1.4
+    /// §10.7), unless a copy is already held. True if queued now.
+    pub fn requeue_acceptance(
+        &mut self,
+        eid: &ItemId,
+        bytes: &[u8],
+        meta: &ItemMeta,
+        budget: u32,
+        now: u64,
+    ) -> Result<bool> {
+        let tx = self.tx()?;
+        let new = Self::insert_item(
+            &tx,
+            eid,
+            bytes,
+            meta,
+            &[],
+            budget,
+            state::QUEUED,
+            false,
+            None,
+            None,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(new)
     }
 
     fn delete_item(tx: &Transaction<'_>, eid: &ItemId) -> Result<()> {
@@ -1372,7 +1462,11 @@ mod tests {
             .unwrap();
         assert!(s.owed_custody(node("a"), 10).unwrap().0.is_empty());
         assert_eq!(s.chunk_source(&eid).unwrap(), Some(node("a")));
-        assert!(s.file(&eid, &bytes, &meta, Some(node("a")), 6).unwrap());
+        assert!(
+            s.file(&eid, &bytes, &meta, Some(node("a")), 6)
+                .unwrap()
+                .newly
+        );
         // One step: filed, out of the queue, custody owed. No state in
         // between for a crash to strand.
         assert_eq!(s.lookup(&eid).unwrap(), Held::Filed);
@@ -1398,8 +1492,200 @@ mod tests {
         assert_eq!(s.resend_overdue(102, 100, 2).unwrap(), vec![eid]);
         let v = s.item_view(&eid).unwrap().unwrap();
         assert_eq!((v.state, v.attempts), (state::QUEUED, 1));
-        assert_eq!(s.accepted(&[eid], 10_000).unwrap(), 1);
+        // Issued by another node than the mail's destination: ends nothing.
+        let forged = TestCodec.accept_receipt(eid, &meta, node("x")).unwrap();
+        let forged_meta = TestCodec.parse(&forged).unwrap();
+        assert_eq!(s.accepted(&forged, &forged_meta).unwrap(), 0);
+        assert_eq!(s.item_view(&eid).unwrap().unwrap().state, state::QUEUED);
+        let r = TestCodec.accept_receipt(eid, &meta, node("c")).unwrap();
+        let r_meta = TestCodec.parse(&r).unwrap();
+        assert_eq!(s.accepted(&r, &r_meta).unwrap(), 1);
         assert_eq!(s.lookup(&eid).unwrap(), Held::Delivered);
+    }
+
+    /// The tester's crash-window case (review of the node links change,
+    /// F1): the acceptance is applied in the filing's own transaction, so
+    /// no crash can leave the receipt "delivered" (answered "have" from
+    /// then on) with the origin copy still waiting for it.
+    #[test]
+    fn filing_an_acceptance_ends_the_origin_copy_in_the_same_transaction() {
+        let (s1, s2, s3) = (node("s1"), node("s2"), node("s3"));
+        let codec = TestCodec;
+        let mail = TestItem::mail(s1, s3, [3; 16], 10_000_000, b"hi".to_vec()).encode();
+        let m_id = codec.id(&mail);
+        let m_meta = codec.parse(&mail).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let mut origin = Store::open(&path).unwrap();
+        origin
+            .insert_origin(&m_id, &mail, &m_meta, 2, Some(1_000), 0)
+            .unwrap();
+        origin.claim(&[m_id], s2, 1).unwrap();
+        origin.custody_received(&[m_id], s2, 2, 1_000).unwrap();
+        assert_eq!(
+            origin.lookup(&m_id).unwrap(),
+            Held::Item {
+                state: state::AWAITING_ACCEPT,
+                is_origin: true
+            }
+        );
+
+        let r = codec.accept_receipt(m_id, &m_meta, s3).unwrap();
+        let r_id = codec.id(&r);
+        let r_meta = codec.parse(&r).unwrap();
+        let filing = origin.file(&r_id, &r, &r_meta, Some(s2), 3).unwrap();
+        assert_eq!(
+            filing,
+            Filing {
+                newly: true,
+                accepted: 1
+            }
+        );
+        // The process dies right after the filing commits: nothing else
+        // runs. On reopen the origin copy is gone, not stranded.
+        drop(origin);
+        let mut origin = Store::open(&path).unwrap();
+        assert_eq!(origin.lookup(&r_id).unwrap(), Held::Delivered);
+        assert_eq!(origin.lookup(&m_id).unwrap(), Held::Delivered);
+        assert_eq!(origin.queue_size().unwrap(), (0, 0));
+        assert!(origin.resend_overdue(5_000, 1_000, 2).unwrap().is_empty());
+        assert_eq!(origin.owed_custody(s2, 10).unwrap().0, vec![r_id]);
+        // A duplicate of the receipt changes nothing and ends nothing more.
+        assert_eq!(
+            origin.file(&r_id, &r, &r_meta, Some(s2), 4).unwrap(),
+            Filing::default()
+        );
+    }
+
+    /// A failed filing applies nothing: the receipt stays unknown (so a
+    /// re-issue is taken again) and the origin copy keeps waiting.
+    #[test]
+    fn a_failed_filing_applies_no_acceptance() {
+        let (s1, s2, s3) = (node("s1"), node("s2"), node("s3"));
+        let codec = TestCodec;
+        let mail = TestItem::mail(s1, s3, [4; 16], 10_000_000, b"yo".to_vec()).encode();
+        let m_id = codec.id(&mail);
+        let m_meta = codec.parse(&mail).unwrap();
+        let mut origin = Store::open_in_memory().unwrap();
+        origin
+            .insert_origin(&m_id, &mail, &m_meta, 2, Some(1_000), 0)
+            .unwrap();
+        origin.claim(&[m_id], s2, 1).unwrap();
+        origin.custody_received(&[m_id], s2, 2, 1_000).unwrap();
+        let r = codec.accept_receipt(m_id, &m_meta, s3).unwrap();
+        let r_id = codec.id(&r);
+        let r_meta = codec.parse(&r).unwrap();
+        // Make the last write of the filing (the custody it owes) fail.
+        origin
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_owe BEFORE INSERT ON custody_owed
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert!(origin.file(&r_id, &r, &r_meta, Some(s2), 3).is_err());
+        assert_eq!(origin.lookup(&r_id).unwrap(), Held::Unknown);
+        assert_eq!(
+            origin.lookup(&m_id).unwrap(),
+            Held::Item {
+                state: state::AWAITING_ACCEPT,
+                is_origin: true
+            }
+        );
+        origin.conn.execute_batch("DROP TRIGGER fail_owe;").unwrap();
+        assert_eq!(
+            origin
+                .file(&r_id, &r, &r_meta, Some(s2), 4)
+                .unwrap()
+                .accepted,
+            1
+        );
+        assert_eq!(origin.lookup(&m_id).unwrap(), Held::Delivered);
+    }
+
+    /// Design v1.4 §10.7: the delivered set keeps the acceptance, which
+    /// a relay hands back when the origin re-sends; the first acceptance
+    /// kept stays unless one known to come from the destination follows.
+    #[test]
+    fn the_delivered_set_keeps_the_acceptance_and_requeues_it_once() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (eid, bytes, meta) = mail("v14");
+        let forged = TestCodec.accept_receipt(eid, &meta, node("x")).unwrap();
+        let forged_meta = TestCodec.parse(&forged).unwrap();
+        let r = TestCodec.accept_receipt(eid, &meta, node("c")).unwrap();
+        let r_meta = TestCodec.parse(&r).unwrap();
+        let r_id = TestCodec.id(&r);
+
+        // A relay that never held the mail keeps the first acceptance.
+        assert_eq!(s.accepted(&forged, &forged_meta).unwrap(), 0);
+        assert_eq!(s.lookup(&eid).unwrap(), Held::Delivered);
+        assert_eq!(s.delivered_acceptance(&eid).unwrap(), Some(forged.clone()));
+        s.accepted(&r, &r_meta).unwrap();
+        assert_eq!(s.delivered_acceptance(&eid).unwrap(), Some(forged));
+
+        // One holding a stray copy knows the destination: the real one wins.
+        let mut s = Store::open_in_memory().unwrap();
+        s.insert_received(&eid, &bytes, &meta, &[node("a")], 2, node("a"), false, 1)
+            .unwrap();
+        let forged = TestCodec.accept_receipt(eid, &meta, node("x")).unwrap();
+        s.accepted(&forged, &TestCodec.parse(&forged).unwrap())
+            .unwrap();
+        assert!(matches!(s.lookup(&eid).unwrap(), Held::Item { .. }));
+        s.accepted(&r, &r_meta).unwrap();
+        assert_eq!(s.lookup(&eid).unwrap(), Held::Delivered);
+        assert_eq!(s.delivered_acceptance(&eid).unwrap(), Some(r.clone()));
+
+        // Requeued toward the origin once, however often it is asked.
+        assert!(s.requeue_acceptance(&r_id, &r, &r_meta, 2, 5).unwrap());
+        assert!(!s.requeue_acceptance(&r_id, &r, &r_meta, 2, 6).unwrap());
+        let q = s.queued(10, u64::MAX).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            (q[0].eid, q[0].kind, q[0].dest),
+            (r_id, ItemKind::Receipt, node("a"))
+        );
+        // A receipt's own id is delivered with no acceptance kept.
+        let mut s = Store::open_in_memory().unwrap();
+        s.file(&r_id, &r, &r_meta, Some(node("b")), 1).unwrap();
+        assert_eq!(s.lookup(&r_id).unwrap(), Held::Delivered);
+        assert_eq!(s.delivered_acceptance(&r_id).unwrap(), None);
+    }
+
+    /// A store written by the previous schema opens and gains the column.
+    #[test]
+    fn a_version_1_store_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&SCHEMA.replace(
+                "    expires_ms INTEGER NOT NULL,\n    -- The acceptance (receipt) bytes that put the entry here; null for a\n    -- receipt's own id (receipts are not acknowledged).\n    acceptance BLOB\n",
+                "    expires_ms INTEGER NOT NULL\n",
+            ))
+            .unwrap();
+            let cols: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('delivered')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cols, 2, "the old shape");
+            conn.execute_batch(
+                "INSERT INTO delivered (eid_prefix, expires_ms) VALUES (x'00', 5);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.delivered_acceptance(&ItemId([0; 32])).unwrap(), None);
+        let v: i64 = s
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(s);
+        Store::open(&path).unwrap();
     }
 
     #[test]
@@ -1407,8 +1693,16 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let (eid, bytes, mut meta) = mail("z");
         meta.mailboxes = vec![[1; 16], [2; 16]];
-        assert!(s.file(&eid, &bytes, &meta, Some(node("b")), 1).unwrap());
-        assert!(!s.file(&eid, &bytes, &meta, Some(node("b")), 2).unwrap());
+        assert!(
+            s.file(&eid, &bytes, &meta, Some(node("b")), 1)
+                .unwrap()
+                .newly
+        );
+        assert!(
+            !s.file(&eid, &bytes, &meta, Some(node("b")), 2)
+                .unwrap()
+                .newly
+        );
         assert_eq!(s.filed_count(&eid).unwrap(), 2);
         assert_eq!(s.mailbox(&[1; 16]).unwrap()[0].seq, 1);
         assert_eq!(s.lookup(&eid).unwrap(), Held::Filed);
