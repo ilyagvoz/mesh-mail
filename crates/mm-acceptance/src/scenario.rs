@@ -921,11 +921,28 @@ impl Run {
         let _ = self
             .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
             .await;
-        // Design v1.4 row 11: once the mail has arrived, so every copy to A2
-        // had its first release, A2 renews its DeviceCert; then one more
-        // message reaches it under the new certificate. The evidence of
-        // both must verify.
-        if self.sys.has(Part::DeviceRenewal) {
+        // Design v1.4 row 11: once the mail has arrived, A2 renews its
+        // DeviceCert; then one more message reaches it under the new
+        // certificate. Only the mail A2 holds before the renewal had its
+        // first release under the old one, so only that counts as before.
+        let mut before_renewal: Vec<MsgId> = Vec::new();
+        if self.sys.has(Part::DeviceRenewal)
+            && let Ok(v) = self.inspect_client(RENEWING_DEVICE).await
+        {
+            before_renewal = msgs
+                .iter()
+                .filter(|m| {
+                    m.normal_rcpts()
+                        .any(|r| r.devices.iter().any(|d| d == RENEWING_DEVICE))
+                })
+                .filter(|m| v.inbox.iter().any(|x| x.msg == m.id))
+                .map(|m| m.id.clone())
+                .collect();
+        }
+        if self.sys.has(Part::DeviceRenewal) && before_renewal.is_empty() {
+            *lock(&faults.renew_error) =
+                Some("no mail had reached A2 when its renewal was due".into());
+        } else if self.sys.has(Part::DeviceRenewal) {
             let spec = self.clients[RENEWING_DEVICE].clone();
             match timeout(INSPECT_TIMEOUT * 3, client.renew_device(&spec)).await {
                 Ok(Ok(())) => {
@@ -1022,9 +1039,12 @@ impl Run {
         // system without renewal still gets its main evidence check.
         let renewed = faults.renewed.load(Ordering::Relaxed);
         let to_renewer = |r: &ExpRcpt| r.devices.iter().any(|d| d == RENEWING_DEVICE);
+        let across_renewal = |m: &ExpMsg, r: &ExpRcpt| {
+            renewed && to_renewer(r) && (m.label == AFTER_RENEWAL || before_renewal.contains(&m.id))
+        };
         if self.board_open(CheckId::EvidenceVerifies) {
             let r = self
-                .check_evidence(&msgs, &clients, |r| !(renewed && to_renewer(r)))
+                .check_evidence(&msgs, &clients, |m, r| !across_renewal(m, r))
                 .await;
             self.score(CheckId::EvidenceVerifies, r);
         }
@@ -1035,13 +1055,8 @@ impl Run {
                 Err("A2 never renewed its certificate".into())
             } else if !msgs.iter().any(|m| m.label == AFTER_RENEWAL) {
                 Err("no message reached A2 after its renewal".into())
-            } else if !msgs
-                .iter()
-                .any(|m| m.label != AFTER_RENEWAL && m.normal_rcpts().any(to_renewer))
-            {
-                Err("no message reached A2 before its renewal".into())
             } else {
-                self.check_evidence(&msgs, &clients, to_renewer).await
+                self.check_evidence(&msgs, &clients, across_renewal).await
             };
             self.score(CheckId::EvidenceAfterRenewal, r);
         }
@@ -1323,11 +1338,11 @@ impl Run {
         &self,
         msgs: &[ExpMsg],
         clients: &BTreeMap<String, ClientView>,
-        keep: impl Fn(&ExpRcpt) -> bool,
+        keep: impl Fn(&ExpMsg, &ExpRcpt) -> bool,
     ) -> Result<(), String> {
         let mut p = Problems::default();
         let mut pairs = 0;
-        for m in msgs.iter().filter(|m| m.normal_rcpts().any(&keep)) {
+        for m in msgs.iter().filter(|m| m.normal_rcpts().any(|r| keep(m, r))) {
             let envelopes = m.envelopes();
             match sent_record(clients, &m.sender_device, &m.id) {
                 None => p.push(format!(
@@ -1349,7 +1364,7 @@ impl Run {
                     }
                 }
             }
-            for r in m.normal_rcpts().filter(|r| keep(r)) {
+            for r in m.normal_rcpts().filter(|r| keep(m, r)) {
                 pairs += 1;
                 match self.verdict(m, r, &m.sender_device).await {
                     Ok(v) => {

@@ -539,6 +539,10 @@ fn pass_fail(ok: bool) -> CheckResult {
 
 /// Padmé (design §11.3 step 3).
 fn padme(n: usize) -> usize {
+    // log2 is undefined at 0 and gives E = 0 at 1: nothing to round.
+    if n < 2 {
+        return n;
+    }
     let e = usize::BITS - 1 - n.leading_zeros();
     let s = (u32::BITS - 1 - e.leading_zeros()) + 1;
     let m = (1usize << (e - s)) - 1;
@@ -2510,6 +2514,7 @@ fn the_stand_in_pads_receipts_like_the_model() {
         })
         .collect();
     assert_eq!(sizes.len(), 1, "{sizes:?}");
+    assert_eq!((padme(0), padme(1), padme(2), padme(3)), (0, 1, 2, 3));
     assert_eq!(padme(1201), 1216);
     assert_eq!(padme(1801), 1856);
 }
