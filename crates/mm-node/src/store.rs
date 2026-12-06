@@ -801,7 +801,10 @@ impl Store {
     }
 
     /// Queues a kept acceptance toward its destination again (design v1.4
-    /// §10.7), unless a copy is already held. True if queued now.
+    /// §10.7), unless a copy is already held. `Some(true)` if queued now,
+    /// `Some(false)` if already held, `None` if the queue would grow past
+    /// `limit` bytes.
+    #[allow(clippy::too_many_arguments)]
     pub fn requeue_acceptance(
         &mut self,
         eid: &ItemId,
@@ -809,8 +812,22 @@ impl Store {
         meta: &ItemMeta,
         budget: u32,
         now: u64,
-    ) -> Result<bool> {
+        limit: u64,
+    ) -> Result<Option<bool>> {
         let tx = self.tx()?;
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE eid = ?1)",
+            [&eid.0[..]],
+            |r| r.get(0),
+        )?;
+        if held {
+            return Ok(Some(false));
+        }
+        let queued: u64 =
+            tx.query_row("SELECT COALESCE(SUM(size), 0) FROM items", [], |r| r.get(0))?;
+        if queued + bytes.len() as u64 > limit {
+            return Ok(None);
+        }
         let new = Self::insert_item(
             &tx,
             eid,
@@ -825,7 +842,7 @@ impl Store {
             now,
         )?;
         tx.commit()?;
-        Ok(new)
+        Ok(Some(new))
     }
 
     fn delete_item(tx: &Transaction<'_>, eid: &ItemId) -> Result<()> {
@@ -1647,8 +1664,21 @@ mod tests {
         assert_eq!(s.delivered_acceptance(&eid).unwrap(), Some(r.clone()));
 
         // Requeued toward the origin once, however often it is asked.
-        assert!(s.requeue_acceptance(&r_id, &r, &r_meta, 2, 5).unwrap());
-        assert!(!s.requeue_acceptance(&r_id, &r, &r_meta, 2, 6).unwrap());
+        // No room: nothing queued, and the caller is told.
+        assert_eq!(
+            s.requeue_acceptance(&r_id, &r, &r_meta, 2, 5, r.len() as u64 - 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            s.requeue_acceptance(&r_id, &r, &r_meta, 2, 5, u64::MAX)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            s.requeue_acceptance(&r_id, &r, &r_meta, 2, 6, 0).unwrap(),
+            Some(false)
+        );
         let q = s.queued(10, u64::MAX).unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(

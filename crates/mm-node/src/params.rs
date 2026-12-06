@@ -122,8 +122,6 @@ impl NodeParams {
         }
     }
 
-    /// Time allowed for a request carrying `bytes` over a link moving
-    /// about `rate` bytes a second.
     /// How full the queue may get with an item of this kind. Receipts may
     /// use all of `max_queue_bytes`; mail (and an offer that names no kind)
     /// stops a sixteenth short, so a relay full of mail still takes the
@@ -135,6 +133,8 @@ impl NodeParams {
         }
     }
 
+    /// Time allowed for a request carrying `bytes` over a link moving
+    /// about `rate` bytes a second.
     pub fn timeout_for(&self, bytes: usize, rate: Option<u64>) -> Duration {
         let rate = rate.unwrap_or(self.assumed_rate_bytes_per_sec).max(1);
         self.request_timeout + Duration::from_millis(bytes as u64 * 1000 / rate)

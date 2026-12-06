@@ -1125,7 +1125,7 @@ impl Inner {
         let mut have = Vec::new();
         let mut refuse = Vec::new();
         let mut reissue = Vec::new();
-        let mut resend = Vec::new();
+        let mut requeued = false;
         for it in body.req_array(0).map_err(|_| ServeError::Bad)? {
             let eid = ItemId(it.req_array_n(0).map_err(|_| ServeError::Bad)?);
             let size = it.req_u64(1).map_err(|_| ServeError::Bad)?;
@@ -1148,11 +1148,36 @@ impl Inner {
                     .and_then(Value::as_bytes)
                     .and_then(|b| <[u8; 32]>::try_from(b).ok())
                     .map(PeerId);
-                match self.store().delivered_acceptance(&eid)? {
+                // Bound first: a guard in the match head would be held
+                // through the arms, which lock the store again.
+                let kept = self.store().delivered_acceptance(&eid)?;
+                match kept {
                     // A receipt's own id: receipts are not acknowledged.
                     None => {}
                     Some(acc) => match self.codec.parse(&acc) {
-                        Ok(m) if Some(m.origin) == dest => resend.push((acc, m)),
+                        Ok(m) if Some(m.origin) == dest => {
+                            // The acceptance was lost beyond us: queue it
+                            // again, within the receipts' room. With no
+                            // room, refuse the offer rather than answer
+                            // "have" with no acceptance on its way.
+                            if m.dest != self.id {
+                                let r_id = self.codec.id(&acc);
+                                match self.store().requeue_acceptance(
+                                    &r_id,
+                                    &acc,
+                                    &m,
+                                    self.params.spray_budget,
+                                    now,
+                                    self.params.room_limit(Some(ItemKind::Receipt)),
+                                )? {
+                                    Some(new) => requeued |= new,
+                                    None => {
+                                        refuse.push((eid, status::QUOTA_EXCEEDED));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         _ => held = Held::Unknown,
                     },
                 }
@@ -1188,19 +1213,8 @@ impl Inner {
                 self.on_filed(eid, &meta, Filing::default());
             }
         }
-        // An origin re-sending mail whose acceptance passed through here:
-        // the acceptance was lost beyond us, so send it again.
-        for (acc, meta) in resend {
-            if meta.dest == self.id {
-                continue;
-            }
-            let r_id = self.codec.id(&acc);
-            if self
-                .store()
-                .requeue_acceptance(&r_id, &acc, &meta, self.params.spray_budget, now)?
-            {
-                self.queue_changed.notify_waiters();
-            }
+        if requeued {
+            self.queue_changed.notify_waiters();
         }
         // Custody last: once owed, the origin waits for the acceptance
         // queued above.
