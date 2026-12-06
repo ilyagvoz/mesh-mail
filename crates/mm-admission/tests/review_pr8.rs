@@ -487,6 +487,8 @@ fn c_a_true_renewal_is_outside_the_quota() {
 #[test]
 fn d_a_falling_hlc_is_a_fork_and_escapes_no_quota() {
     let mut m = Mesh::new_with(seed(804), vec![(2, Value::Uint(1))]);
+    // The falling hlc is the point: mint refuses it unless told.
+    m.backdating = true;
     let mut ids = Vec::new();
     let mut objs = Vec::new();
     for i in 0..3u64 {
@@ -636,6 +638,8 @@ fn kit_key_7_carries_the_certificates_that_resolve_each_revocation() {
 fn kit_key_7_refuses_other_object_types() {
     let m = Mesh::new(seed(814));
     let mut kit = m.kit_for("n4", &["n1"]);
-    kit.revocations = vec![m.nodes["n4"].endorsements[0].clone()];
+    // Design v1.4 row 22 lets key 7 carry Endorsements (those behind an
+    // operator's node revocation); NodeKeys stay another type.
+    kit.revocations = vec![m.nodes["n4"].keys.clone()];
     assert!(JoinKit::decode(&kit.encode()).is_err());
 }

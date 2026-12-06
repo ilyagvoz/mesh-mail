@@ -710,6 +710,12 @@ impl Body {
                 if !(1..=3).contains(&e.kind) {
                     return Err(Error::Malformed("endorsement kind"));
                 }
+                // A succession endorsement signs a proposal, not a node:
+                // its `subject_node` is 32 zero bytes (§6.5, design v1.4
+                // row 25 (d)).
+                if e.kind == endorse_kind::SUCCESSION && e.subject_node != Kid([0; 32]) {
+                    return Err(Error::Malformed("succession endorsement names a node"));
+                }
                 Self::Endorsement(e)
             }
             ObjectType::NodeKeys => Self::NodeKeys(NodeKeys {

@@ -11,7 +11,7 @@ use mm_admission::mint::{self, Chain};
 use mm_admission::object::{Revocation, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
-use mm_admission::trust::{ClockState, Inserted, NodeStatus, TrustSet};
+use mm_admission::trust::{ClockState, Inserted, NodeStatus, Source, TrustSet};
 use mm_admission::{JoinKit, Responder};
 
 #[test]
@@ -144,6 +144,9 @@ fn rogue_without_any_certificate_is_refused() {
 #[test]
 fn self_signed_certificate_is_refused() {
     let mut m = Mesh::new(5);
+    // Dated before the operators' chain heads; this trust set never holds
+    // those heads.
+    m.backdating = true;
     let t = m.genesis_trust();
     let mut rng = SeededRng::new(50);
     let rogue = SigningKey::generate(&mut rng);
@@ -181,6 +184,9 @@ fn self_signed_certificate_is_refused() {
 #[test]
 fn too_few_endorsements_are_refused_and_quorum_admits() {
     let mut m = Mesh::new(6);
+    // Dated before the operators' chain heads; this trust set never holds
+    // those heads.
+    m.backdating = true;
     let t = m.genesis_trust();
     let mut rng = SeededRng::new(60);
     let key = SigningKey::generate(&mut rng);
@@ -248,6 +254,9 @@ fn endorsements_by_non_operators_are_refused() {
 #[test]
 fn expired_and_not_yet_valid_certificates() {
     let mut m = Mesh::new(8);
+    // Dated before the operators' chain heads; this trust set never holds
+    // those heads.
+    m.backdating = true;
     let t = m.genesis_trust();
     let mut rng = SeededRng::new(80);
     let key = SigningKey::generate(&mut rng);
@@ -389,15 +398,18 @@ fn node_can_revoke_itself_and_strangers_cannot_revoke_it() {
         last_good: None,
         evidence: vec![],
     };
-    // op1 did not sign n3's NodeCert: not authorised.
+    // op1 did not sign n3's NodeCert: never stored. It waits for a NodeCert
+    // of n3 signed by op1, which needs n3's own proof of possession naming
+    // op1, so it never counts (a node may move to another operator, so such
+    // a revocation is kept rather than dropped, §6.6).
     let op1 = &m.ops["op1"];
     let bad =
         mint::revoke_chained(&op1.key, &mut op1.chain.clone(), m.mesh, r.clone(), hlc(T0)).unwrap();
-    assert!(t.insert(bad).is_err());
-    // A random key: never stored (it is not a key the set knows).
+    assert_eq!(t.insert(bad).unwrap(), Inserted::Pending);
+    // A random key: never stored either.
     let k = SigningKey::generate(&mut rng);
     let bad = mint::revoke_chained(&k, &mut Chain::new(), m.mesh, r.clone(), hlc(T0)).unwrap();
-    assert!(t.insert(bad).is_err());
+    assert_eq!(t.insert(bad).unwrap(), Inserted::Pending);
     assert!(t.judge(T0, SYNCED).node(&n3).is_allied());
     // n3 revokes itself.
     let own = mint::revoke_self(&m.nodes["n3"].key, m.mesh, r, hlc(T0)).unwrap();
@@ -523,7 +535,7 @@ fn hostile_bytes_never_panic_or_allocate_wildly() {
     let mut huge_map = vec![0xba, 0x7f, 0xff, 0xff, 0xff];
     huge_map.resize(1024, 0);
     for b in [&huge, &huge_map] {
-        assert!(t.insert_bytes(b).is_err());
+        assert!(t.insert_bytes(b, Source::Local).is_err());
         assert_refused_cleanly(&m, &t, b, CLOSE_REFUSED, &mut rng);
     }
     // Random inputs and random mutations of real objects.
@@ -542,7 +554,7 @@ fn hostile_bytes_never_panic_or_allocate_wildly() {
             v[at] ^= 1 << (i % 8);
             v
         };
-        let _ = TrustSet::insert_bytes(&mut t, &input);
+        let _ = TrustSet::insert_bytes(&mut t, &input, Source::Local);
         assert!(resp.respond(&input, &[0; 32], &[0; 32], &mut rng).is_err());
     }
     // Oversized frames are refused before decoding.
