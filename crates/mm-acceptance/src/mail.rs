@@ -167,6 +167,15 @@ impl Admin for MailAdmin {
         let mut hosted: BTreeMap<String, Vec<Hosted>> = BTreeMap::new();
         for kit in founding.devices.values() {
             let k = DeviceKit::decode(kit)?;
+            // What the run looks for in relays' stores (design v1.4 §19.3
+            // step 4), as it goes on the wire.
+            founding
+                .mailbox_ids
+                .insert(k.user.clone(), k.mailbox_id.to_vec());
+            founding.device_kids.insert(
+                k.device.clone(),
+                SigningKey::from_seed(&k.device_seed).kid().0.to_vec(),
+            );
             let local = k.address.split('@').next().unwrap_or_default().to_owned();
             let uik = SigningKey::from_seed(&k.uik_seed).public_key().to_bytes();
             let list = hosted.entry(k.home.clone()).or_default();
