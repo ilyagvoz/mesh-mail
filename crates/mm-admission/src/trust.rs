@@ -1019,7 +1019,9 @@ impl TrustSet {
     /// that key only (rows 23 and 26 (d)), and only down to the lowest
     /// statement of the key that the kit carries elsewhere (`carried`) or
     /// here; a key the kit carries nothing else of gets no run (row 27
-    /// (g)).
+    /// (g)). A node Revocation on a run brings a NodeCert of its node by
+    /// that key ahead of the run, so the link verifies even when its own
+    /// group is left out.
     ///
     /// Key 7 is grouped by subject: one key's or node's Revocations, votes
     /// and lifts, with their resolvers and runs. It holds at most
@@ -1166,14 +1168,35 @@ impl TrustSet {
                 .map(|s| s.oid())
                 .chain(carried.iter().copied())
                 .collect();
+            // A node Revocation on a run verifies only under a NodeCert
+            // of its node signed by the run's key, so that NodeCert
+            // travels with the run, ahead of it, whether or not the
+            // Revocation's own group does.
             let run_objs: Vec<Vec<&Statement>> = runs
                 .iter()
                 .map(|(key, lg)| match low.get(key) {
                     None => Vec::new(),
-                    Some(l) => chain_run(&view, key, lg, *l)
-                        .into_iter()
-                        .filter(|s| !in_base.contains(&s.oid()))
-                        .collect(),
+                    Some(l) => {
+                        let run = chain_run(&view, key, lg, *l);
+                        let resolvers: Vec<&Statement> = run
+                            .iter()
+                            .filter_map(|s| match &s.body {
+                                Body::Revocation(r)
+                                    if r.subject_kind == revoke::NODE && r.subject != *key =>
+                                {
+                                    view.node_certs(&r.subject)
+                                        .into_iter()
+                                        .find(|c| c.header.signer == *key)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        resolvers
+                            .into_iter()
+                            .chain(run)
+                            .filter(|s| !in_base.contains(&s.oid()))
+                            .collect()
+                    }
                 })
                 .collect();
             // Each kept group's objects, and all of them together.

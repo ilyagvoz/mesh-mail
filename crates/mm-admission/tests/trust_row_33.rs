@@ -913,6 +913,79 @@ fn key_9s_names_are_held_back_until_the_first_trust_sync_ends() {
     assert_eq!(j.node(&n2), NodeStatus::Revoked);
 }
 
+/// Row 33 (c), from the review of pull request #25: a run that a kept
+/// group carries can hold an operator's node Revocation whose own group
+/// key 7 left out. op3 signs x's NodeCert, then the kit's NodeCert (k),
+/// then a Revocation of x; the root revokes op3 with that Revocation as
+/// `last_good`. x's group, grown past the bound by x's own Revocations, is
+/// left out, but the root's run down to k carries op3's Revocation of x,
+/// so it carries x's NodeCert by op3 with it: without it the joiner could
+/// not verify that link, the root's walk would break above k's NodeCert,
+/// and the kit would refuse its own node.
+#[test]
+fn a_run_link_keeps_its_resolver_when_its_subjects_group_is_left_out() {
+    let mut m = Mesh::new(33_029);
+    let mesh = m.mesh;
+    let op3 = m.ops["op3"].key.kid();
+    let xkey = SigningKey::generate(&mut m.rng);
+    let x = xkey.kid();
+    let x_cert = cert_of(
+        &mut m,
+        "op3",
+        &xkey,
+        "x",
+        (T0 - DAY, T0 + 300 * DAY),
+        None,
+        hlc(T0),
+    );
+    m.add_node(
+        "k",
+        "op3",
+        &["op1", "op2"],
+        false,
+        (T0 - DAY, T0 + 300 * DAY),
+        hlc(T0) + 10,
+    );
+    let o3 = m.ops.get_mut("op3").unwrap();
+    let rev_x = mint::revoke_chained(
+        &o3.key,
+        &mut o3.chain,
+        mesh,
+        node_revocation(x, T0),
+        hlc(T0) + 20,
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4", "k"]);
+    insert(&mut t, &x_cert);
+    insert(&mut t, &rev_x);
+    for i in 0..50u64 {
+        let mut r = node_revocation(x, T0 + i);
+        r.evidence = (0..340u32)
+            .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
+            .collect();
+        insert(
+            &mut t,
+            &mint::revoke_self(&xkey, mesh, r, hlc(T0 + DAY) + i).unwrap(),
+        );
+    }
+    let root = root_revokes(&mut m, op3, rev_x.oid(), T0 + 2 * DAY);
+    insert(&mut t, &root);
+    let mut kit = m.kit_for("k", &[]);
+    kit.fill_revocations(&t).unwrap();
+    assert_eq!(kit.withheld, vec![x]);
+    assert!(key7_bytes(&kit.revocations) <= KIT_REVOCATIONS_MAX_BYTES);
+    let has = |o: &SignedObject| kit.revocations.iter().any(|y| y.oid() == o.oid());
+    assert!(has(&root) && has(&rev_x));
+    assert!(has(&x_cert), "the run's link comes with its resolver");
+    let kit = JoinKit::decode(&kit.encode()).unwrap();
+    let tau = T0 + 5 * DAY;
+    let k = m.nodes["k"].key.public_key();
+    kit.check(&k, tau, SYNCED)
+        .expect("the kit admits its own node");
+    let joined = kit.trust_set().unwrap();
+    assert!(joined.missing_links(tau).is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // (d) Every undecided revoked key that no fetch settles raises an alert.
 // ---------------------------------------------------------------------------
