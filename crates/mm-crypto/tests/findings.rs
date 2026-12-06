@@ -385,6 +385,60 @@ fn a_rejection_naming_a_delivery_not_in_the_file_is_unsettled() {
     );
 }
 
+/// A rejection is weighed against its own device's delivery only. One
+/// that names the DeliveryReceipt of another device of the same mailbox is
+/// malformed: it used to be weighed with that device's grant, so an
+/// unknown code was refuted and a code 4 stood as a dispute on another
+/// device's evidence. Found by an automated review of this change.
+#[test]
+fn a_rejection_naming_another_devices_delivery_is_malformed() {
+    let mut w = world();
+    let b2 = w.add_user("two-devices", w.users[B].home, 2);
+    let sm = w.compose(A, &[b2], "two devices", req(false));
+    let sent = w.submit(A, &sm, &[b2], SealOptions::default(), honest);
+    let filed = w.file(&sent, b2);
+    let d0 = w.deliver(&filed, b2, 0).unwrap();
+    let g0 = w.release(b2, 0, &d0, Which::K2, &filed.k2, d0.delivery.oid());
+    let d1 = w.deliver(&filed, b2, 1).unwrap();
+    let g1 = w.release(b2, 1, &d1, Which::K2, &filed.k2, d1.delivery.oid());
+    let kid0 = kid_of(&w.users[b2].devices[0]);
+    for (case, device, code, malformed) in [
+        (
+            "an unknown code naming the other device's delivery",
+            0,
+            200,
+            true,
+        ),
+        ("a code 4 naming the other device's delivery", 0, 4, true),
+        ("an unknown code naming its own delivery", 1, 200, false),
+    ] {
+        let (rej, stamp) = w.reject(&filed, b2, device, Some(d1.delivery.oid()), code);
+        let st = vec![
+            filed.entry.accept.clone(),
+            d0.delivery.object().clone(),
+            g0.release.clone(),
+            d1.delivery.object().clone(),
+            g1.release.clone(),
+            rej,
+            stamp,
+        ];
+        let report = check(&w, &w.evidence(A, &sent, &[b2], st, vec![]));
+        let r = report.recipient(&w.users[b2].mailbox).unwrap();
+        assert_eq!(r.rejections.len(), 1, "{case}");
+        let verdict = &r.rejections[0].verdict;
+        if malformed {
+            assert!(
+                matches!(verdict, Verdict::Malformed(_)),
+                "{case}: {verdict:?}"
+            );
+            let dr = r.devices.iter().find(|d| d.device == kid0).unwrap();
+            assert!(dr.could_open, "{case}");
+        } else {
+            assert_eq!(*verdict, Verdict::Refuted, "{case}");
+        }
+    }
+}
+
 /// The time a rejection is judged at comes from a Stamp of kind 1
 /// (receipt) for this message only. A revocation Stamp whose digest is the
 /// rejection's bytes, dated before the device's revocation, does not make

@@ -18,7 +18,8 @@
 //!   K3 for a certified open, recompute every ReleaseReceipt's `grant_hash`,
 //!   those in the file and those a rejection embeds), whether the device
 //!   *could open* the message, and the read time;
-//! - every status-3 rejection, weighed by its code;
+//! - every status-3 rejection, weighed by its code against its own
+//!   device's delivery;
 //! - conflicting statements of one node (two AcceptReceipts or two
 //!   ReleaseReceipts for one step, a release and an abort for one row, a
 //!   Bounce that contradicts an acceptance), flagged as its misbehaviour.
@@ -1549,6 +1550,15 @@ pub fn verify(
             let mut releases = vec![];
             let counted = (|| {
                 rb.well_formed(limits)?;
+                // Weighed against this device's own delivery only.
+                if let Some(dl) = rb.delivery
+                    && st
+                        .deliveries
+                        .iter()
+                        .any(|d| d.oid() == dl && d.header().signer != kid)
+                {
+                    return Err("names a DeliveryReceipt of another device");
+                }
                 for obj in rb.releases.iter().flatten() {
                     let rel = c
                         .dir
@@ -1607,7 +1617,9 @@ pub fn verify(
 
         // Deliveries.
         let mut devices = Vec::new();
-        let mut grant_by_delivery: HashMap<Oid, (Check, bool)> = HashMap::new();
+        // Keyed by (delivery, device): a rejection is weighed only with
+        // its own device's grant.
+        let mut grant_by_delivery: HashMap<(Oid, Kid), (Check, bool)> = HashMap::new();
         for d in st.deliveries.iter().filter(|d| d.body().accept == a.oid()) {
             let db = d.body();
             let kid = d.header().signer;
@@ -1741,7 +1753,7 @@ pub fn verify(
                 );
             }
             let combined = combined_grants(&grant, certified_grant.as_ref());
-            grant_by_delivery.insert(d.oid(), (combined, node_wrong));
+            grant_by_delivery.insert((d.oid(), kid), (combined, node_wrong));
             let could_open = reseal_check.passed()
                 && grant.passed()
                 && certified_grant.as_ref().is_none_or(Check::passed)
@@ -1855,7 +1867,7 @@ pub fn verify(
                         stages,
                     },
                 ),
-                (Ok(()), Some(dl)) => match grant_by_delivery.get(&dl) {
+                (Ok(()), Some(dl)) => match grant_by_delivery.get(&(dl, x.device)) {
                     None => Verdict::Unsettled(
                         "names a DeliveryReceipt of this device that is not in the file",
                     ),
