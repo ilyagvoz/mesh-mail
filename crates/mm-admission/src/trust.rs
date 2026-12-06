@@ -1257,6 +1257,11 @@ impl TrustSet {
                 }
             }
         }
+        // Key 9 also names what the maker itself still holds back from its
+        // own kit's key 9 (row 33 (c)): a kit made before the maker's first
+        // trust sync ends passes the hold on, so the next joiner does not
+        // admit what the maker would not.
+        left_out.extend(view.layers().flat_map(|l| l.withheld.iter().copied()));
         Ok(RevocationSet {
             objects,
             withheld: left_out.into_iter().collect(),
@@ -1369,8 +1374,9 @@ impl TrustSet {
                             WalkEnd::NoHead(oid) => (oid, Unknown::Alert),
                             // No fetch settles a link signed by another
                             // key: alert while the key's statement that
-                            // names it, at `m` + 1, is kept.
-                            WalkEnd::Foreign(m, oid) if plan.keeps_position(&key, m + 1) => {
+                            // names it, at `m` + 1, is kept, also as the
+                            // one the run is kept from.
+                            WalkEnd::Foreign(m, oid) if plan.keeps_from(&key, m + 1) => {
                                 (oid, Unknown::Alert)
                             }
                             WalkEnd::Foreign(_, oid) => (oid, Unknown::Released),
@@ -2345,6 +2351,10 @@ struct RootView {
     frozen_at: Option<u64>,
 }
 
+/// One suspension question: subject, kind, at, votes before, and whether
+/// an undecided vote counts toward it (design v1.4 row 33 (a)).
+type SuspensionAsk = (Kid, u64, u64, u64, bool);
+
 /// The allied rule evaluated over a view at one mesh time.
 pub struct Judge<'a> {
     view: View<'a>,
@@ -2353,8 +2363,8 @@ pub struct Judge<'a> {
     root: Arc<RootView>,
     params: Params,
     tol: u64,
-    /// Suspension answers by (subject, kind, at, votes before).
-    suspensions: RefCell<HashMap<(Kid, u64, u64, u64), bool>>,
+    /// Suspension answers by [`SuspensionAsk`].
+    suspensions: RefCell<HashMap<SuspensionAsk, bool>>,
     /// Each operator key's endorsements, judged once per judge (§6.6
     /// rule 3).
     tallies: RefCell<HashMap<Kid, Arc<HashMap<Oid, Tally>>>>,
@@ -2383,6 +2393,9 @@ pub struct Judge<'a> {
     /// row 33 (b)). Built when first needed, and handed to the judges made
     /// from this one.
     full_root: OnceCell<Arc<RootView>>,
+    /// Whether some revoked operator key has undecided statements on that
+    /// whole root view ([`Self::disputed`]).
+    full_disputed: OnceCell<bool>,
     /// §6.8's test of an operator's node Revocation, by (NodeCert,
     /// Revocation): whether that NodeCert gave the Revocation rule K's
     /// power (design v1.4 rows 22, 25 (b) and 27 (d)).
@@ -2586,6 +2599,14 @@ impl KeepPlan {
             && cseq <= self.cap.get(key).copied().unwrap_or(u64::MAX)
     }
 
+    /// Whether a statement of `key` at `cseq` is kept by the run rule or is
+    /// the one it keeps the run from (`from` ≤ `cseq`, that one live by its
+    /// own row), and not above the run's cap.
+    fn keeps_from(&self, key: &Kid, cseq: u64) -> bool {
+        self.from.get(key).is_some_and(|f| *f <= cseq)
+            && cseq <= self.cap.get(key).copied().unwrap_or(u64::MAX)
+    }
+
     /// Whether the `last_good` of `key`'s Revocation `r`, not held, is
     /// fetched: its place is unknown, so it is taken as below the
     /// Revocation's own for the key's own, and the run rule must keep a
@@ -2681,6 +2702,7 @@ impl<'a> Judge<'a> {
             mesh,
             synced: OnceCell::new(),
             full_root: OnceCell::new(),
+            full_disputed: OnceCell::new(),
             vouching: RefCell::default(),
         }
     }
@@ -2774,10 +2796,12 @@ impl<'a> Judge<'a> {
     /// `None` when no revoked operator key has undecided statements, so the
     /// twin would judge as this one does. Not so votes: here an undecided
     /// vote counts toward no suspension (design v1.4 row 33 (a)), so it
-    /// never suspends an endorser and so never lifts a hold. The twin uses
-    /// this judge's root view (row 33 (b)).
+    /// never suspends an endorser and so never lifts a hold; in the check
+    /// that a voter was not suspended when it voted, one against that voter
+    /// counts (see [`Self::suspended_by_votes_before`]). The twin uses this
+    /// judge's root view (row 33 (b)).
     fn lenient(&self) -> Option<&Judge<'a>> {
-        if self.gapped().is_empty() {
+        if !self.disputed() {
             return None;
         }
         if self.lenient && self.clock == ClockState::Synced {
@@ -2787,6 +2811,37 @@ impl<'a> Judge<'a> {
             self.lenient_twin
                 .get_or_init(|| Box::new(self.twin(ClockState::Synced, true))),
         )
+    }
+
+    /// Whether the hold-back twin is needed: some revoked operator key has
+    /// undecided statements on this judge's root view ([`Self::gapped`]) or
+    /// on the root view §6.8's test reads, the whole held Charter chain
+    /// ([`Self::as_of`]; design v1.4 row 33 (b)). So a node whose τ lags
+    /// behind a Charter that changed the root key, and whose §6.8 test
+    /// sees the new root's Revocation of a key, holds back what that test
+    /// relies on as synced nodes do.
+    fn disputed(&self) -> bool {
+        if !self.gapped().is_empty() {
+            return true;
+        }
+        *self.full_disputed.get_or_init(|| {
+            let root = self.whole_root();
+            if root.chain == self.root.chain && root.frozen_at == self.root.frozen_at {
+                return false;
+            }
+            let params = Params::from_charter(&root.current.params);
+            let j = Judge::with_root(
+                self.view,
+                self.mesh,
+                self.tau,
+                ClockState::Synced,
+                false,
+                Arc::clone(&root),
+                params,
+            );
+            let _ = j.full_root.set(root);
+            !j.gapped().is_empty()
+        })
     }
 
     /// Revoked operator keys with undecided statements (design v1.4 rows
@@ -3157,9 +3212,11 @@ impl<'a> Judge<'a> {
         Some(c)
     }
 
-    /// Whether `subject` is suspended at `at` (§6.8).
+    /// Whether `subject` is suspended at `at` (§6.8). An undecided vote
+    /// counts toward it in the allied rule and toward none on the hold-back
+    /// twin (design v1.4 row 33 (a)).
     fn suspended_at(&self, subject: &Kid, kind: u64, at: u64) -> bool {
-        self.suspended_by_votes_before(subject, kind, at, at.saturating_add(1))
+        self.suspended_by_votes_before(subject, kind, at, at.saturating_add(1), !self.lenient)
     }
 
     /// Whether `subject` is suspended at `at` by votes whose `hlc` is below
@@ -3168,17 +3225,39 @@ impl<'a> Judge<'a> {
     /// §6.8): judged by votes strictly earlier than that vote, so the
     /// question always moves back in time and two operators voting against
     /// each other cannot loop. Results are kept for the life of the judge.
-    fn suspended_by_votes_before(&self, subject: &Kid, kind: u64, at: u64, before: u64) -> bool {
-        let key = (*subject, kind, at, before);
+    ///
+    /// `undecided_counts`: whether an undecided vote counts toward this
+    /// suspension. Each undecided vote is taken the way that cannot add
+    /// trust (design v1.4 row 33 (a)): a voter that counts as suspended
+    /// loses its vote, so in the check that a voter was not suspended when
+    /// it voted, an undecided vote against that voter is taken the other
+    /// way from the suspension the voter's vote counts toward, and so on
+    /// down.
+    fn suspended_by_votes_before(
+        &self,
+        subject: &Kid,
+        kind: u64,
+        at: u64,
+        before: u64,
+        undecided_counts: bool,
+    ) -> bool {
+        let key = (*subject, kind, at, before, undecided_counts);
         if let Some(r) = self.suspensions.borrow().get(&key) {
             return *r;
         }
-        let r = self.suspended_uncached(subject, kind, at, before);
+        let r = self.suspended_uncached(subject, kind, at, before, undecided_counts);
         self.suspensions.borrow_mut().insert(key, r);
         r
     }
 
-    fn suspended_uncached(&self, subject: &Kid, kind: u64, at: u64, before: u64) -> bool {
+    fn suspended_uncached(
+        &self,
+        subject: &Kid,
+        kind: u64,
+        at: u64,
+        before: u64,
+        undecided_counts: bool,
+    ) -> bool {
         let own_ops: BTreeSet<Kid> = if kind == revoke::NODE {
             self.view
                 .node_certs(subject)
@@ -3213,16 +3292,21 @@ impl<'a> Judge<'a> {
                 let h = s.header.hlc_ms();
                 self.certification(&s.header.signer, h, rights::VOTE)
                     .is_some()
-                    && !self.suspended_by_votes_before(&s.header.signer, revoke::OPERATOR, h, h)
+                    && !self.suspended_by_votes_before(
+                        &s.header.signer,
+                        revoke::OPERATOR,
+                        h,
+                        h,
+                        !undecided_counts,
+                    )
             })
             // Design v1.4 row 33 (a): an undecided vote is taken the way
-            // that cannot add trust, for the suspension itself: in the
-            // allied rule it counts toward it (and is not listed for its
-            // signer's quota); on the hold-back twin it counts toward none
-            // (and is listed). An excluded vote never counts.
+            // that cannot add trust: where it counts toward this suspension
+            // it is not listed for its signer's quota, and where it counts
+            // toward none it is listed. An excluded vote never counts.
             .filter(|s| match self.op_chain(s) {
-                ChainVerdict::Counts => self.within_vote_quota(s),
-                ChainVerdict::Undecided => !self.lenient,
+                ChainVerdict::Counts => self.within_vote_quota(s, undecided_counts),
+                ChainVerdict::Undecided => undecided_counts,
                 ChainVerdict::Excluded => false,
             })
             .map(|s| (s.header.hlc_ms(), s.header.signer))
@@ -3248,9 +3332,12 @@ impl<'a> Judge<'a> {
     /// Whether a vote is within its signer's `suspend_quota` (§6.8): fewer
     /// than that many of its earlier votes (lower `cseq`) fall within 30
     /// days before it. An excluded vote is never listed, and an undecided
-    /// one is taken the way that cannot add trust: not listed in the allied
-    /// rule, listed on the lenient twin (design v1.4 row 27 (e)).
-    fn within_vote_quota(&self, vote: &Statement) -> bool {
+    /// one is taken the way that cannot add trust: not listed where an
+    /// undecided vote counts toward the suspension (`undecided_counts`, the
+    /// allied rule's own test), listed where it counts toward none (the
+    /// lenient twin's, and a voter's check one level down; design v1.4 rows
+    /// 27 (e) and 33 (a)).
+    fn within_vote_quota(&self, vote: &Statement, undecided_counts: bool) -> bool {
         let Some(pos) = vote.header.chain else {
             return false;
         };
@@ -3264,7 +3351,7 @@ impl<'a> Judge<'a> {
             .filter(|s| s.header.hlc_ms().saturating_add(SUSPEND_QUOTA_WINDOW) > h)
             .filter(|s| match self.op_chain(s) {
                 ChainVerdict::Counts => true,
-                ChainVerdict::Undecided => self.lenient,
+                ChainVerdict::Undecided => !undecided_counts,
                 ChainVerdict::Excluded => false,
             })
             .count() as u64;

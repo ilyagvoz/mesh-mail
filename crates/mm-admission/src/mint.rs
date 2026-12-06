@@ -69,8 +69,9 @@ impl Chain {
 /// Refuses an `hlc` lower than the chain head's: within one chain `hlc`
 /// must not decrease (§3.2), and a node treats a falling one as a fork, so
 /// signing it would stop every later statement of the key from counting.
-/// Refuses too a statement that does not parse or is over the chain's
-/// `max_object_bytes` (design v1.4 row 33 (h)): peers refuse it, so it
+/// Refuses too a statement that does not parse or whose whole encoded
+/// object is over the chain's `max_object_bytes` (design v1.4 row 33 (h)),
+/// as a peer's [`SignedObject::decode`] measures it: peers refuse it, so it
 /// would leave a gap in the signer's own chain for good. Either way the
 /// chain is left as it was.
 pub fn sign_chained(
@@ -93,12 +94,11 @@ pub fn sign_chained(
         chain: Some(chain.pos()),
     };
     let obj = object::sign(signer, &header, &body)?;
+    // The whole encoded object, as a peer's decode measures it.
     let limit = chain.limit();
-    if obj.body().len() > limit {
-        return Err(crate::error::Error::TooLarge {
-            len: obj.body().len(),
-            limit,
-        });
+    let len = obj.encode().len();
+    if len > limit {
+        return Err(crate::error::Error::TooLarge { len, limit });
     }
     object::Statement::parse(obj.clone(), Some(&mesh))?;
     chain.advance(obj.oid(), hlc);

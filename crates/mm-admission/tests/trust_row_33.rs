@@ -11,7 +11,11 @@
 //! none.
 //!
 //! The tests named `probe_` turn round the Architect's probes of that
-//! review: each showed its fault on #20's code.
+//! review: each showed its fault on #20's code. Those from the Architect's
+//! look at pull request #25 (rule (a) one level down, the hold-back gate
+//! after a root-key change, key 9 passing the maker's own hold on, and
+//! minting measuring the whole object) each showed its fault on #25's
+//! first head.
 
 mod common;
 
@@ -20,8 +24,8 @@ use mm_admission::cbor::{self, Value};
 use mm_admission::ids::Kid;
 use mm_admission::mint::{self, Chain};
 use mm_admission::object::{
-    Body, PendingAdmission, Revocation, SignedObject, SuspensionLift, SuspensionVote, revoke,
-    rights,
+    Body, MAX_OBJECT_BYTES, PendingAdmission, Revocation, SignedObject, SuspensionLift,
+    SuspensionVote, revoke, rights,
 };
 use mm_admission::rng::SeededRng;
 use mm_admission::root::ThresholdRoot;
@@ -357,6 +361,321 @@ fn an_excluded_vote_counts_toward_no_suspension() {
 }
 
 // ---------------------------------------------------------------------------
+// (a), one level down: an undecided vote against a voter. From the
+// Architect's look at pull request #25.
+// ---------------------------------------------------------------------------
+
+const HOUR: u64 = 3_600_000;
+
+/// The clock states a node can judge in.
+fn every_clock() -> [ClockState; 3] {
+    [
+        SYNCED,
+        ClockState::Loose {
+            half_width_ms: 3_600_000,
+        },
+        ClockState::Unsynced,
+    ]
+}
+
+/// A retired operator key: certified, one honest statement (an
+/// endorsement of n1's NodeCert, its `last_good`), then its own
+/// retirement. `fork` is its chain just above `last_good`, where a thief
+/// of the key signs.
+struct Retired {
+    key: SigningKey,
+    objs: Vec<SignedObject>,
+    fork: Chain,
+}
+
+fn retired(m: &mut Mesh, label: &str) -> Retired {
+    let (key, cert) = new_operator(m, label, hlc(T0 - DAY));
+    let mut c = Chain::new();
+    let n1 = m.nodes["n1"].cert.clone();
+    let lg = mint::endorse(&key, &mut c, m.mesh, &n1, 3, hlc(T0 - DAY / 2)).unwrap();
+    let fork = c.clone();
+    let kid = key.kid();
+    let end = mint::revoke_chained(
+        &key,
+        &mut c,
+        m.mesh,
+        op_revocation(kid, lg.oid(), revoke::RETIRED, T0 - DAY / 4),
+        hlc(T0 - DAY / 4),
+    )
+    .unwrap();
+    Retired {
+        key,
+        objs: vec![cert, lg, end],
+        fork,
+    }
+}
+
+/// A thief of `r`'s key votes to suspend `subject` at the fork, dated
+/// `at`, then signs a second own Revocation of the key whose `last_good`
+/// is that vote: the key's own Revocations disagree on the vote, so it is
+/// undecided.
+fn thiefs_vote(m: &Mesh, r: &Retired, subject: Kid, kind: u64, at: u64) -> Vec<SignedObject> {
+    let mut f = r.fork.clone();
+    let v = mint::suspension_vote(&r.key, &mut f, m.mesh, suspend(subject, kind), at).unwrap();
+    let kid = r.key.kid();
+    let again = mint::revoke_chained(
+        &r.key,
+        &mut f,
+        m.mesh,
+        op_revocation(kid, v.oid(), revoke::COMPROMISE, T0 + 2 * DAY),
+        hlc(T0 + 2 * DAY),
+    )
+    .unwrap();
+    vec![v, again]
+}
+
+/// op1 and op2 vote to suspend n4 (T0+1d; quorum 2). With
+/// `honest_vote_against_op1`, op3 voted once against op1 just before:
+/// not enough to suspend op1 alone.
+fn voter_story(seed: u64, honest_vote_against_op1: bool) -> (Mesh, TrustSet, Kid, Kid) {
+    let mut m = Mesh::new(seed);
+    let n4 = m.nodes["n4"].key.kid();
+    let op1 = m.ops["op1"].key.kid();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    if honest_vote_against_op1 {
+        let v = vote_as(
+            &mut m,
+            "op3",
+            op1,
+            revoke::OPERATOR,
+            hlc(T0 + DAY - 2 * HOUR),
+        );
+        insert(&mut t, &v);
+    }
+    let v1 = vote_as(&mut m, "op1", n4, revoke::NODE, hlc(T0 + DAY));
+    let v2 = vote_as(&mut m, "op2", n4, revoke::NODE, hlc(T0 + DAY) + 1);
+    insert(&mut t, &v1);
+    insert(&mut t, &v2);
+    (m, t, n4, op1)
+}
+
+/// Probe "voter dispute, one key": a thief of retired op5's key votes
+/// against op1, one of n4's voters, where op3 had voted against op1 once.
+/// In the check that op1 was not suspended when it voted, the allied rule
+/// counts that undecided vote toward no suspension of op1, so op1's vote
+/// stands and n4 stays suspended in every clock state. op1's own
+/// suspension, as the allied rule judges op1's node, still counts it.
+#[test]
+fn probe_a_thiefs_vote_against_a_voter_does_not_lift_a_suspension() {
+    let (mut m, mut t, n4, op1) = voter_story(33_040, true);
+    let tau = T0 + 5 * DAY;
+    let r5 = retired(&mut m, "op5");
+    for o in &r5.objs {
+        insert(&mut t, o);
+    }
+    for clock in every_clock() {
+        assert_eq!(t.judge(tau, clock).node(&n4), NodeStatus::Suspended);
+    }
+    for o in thiefs_vote(&m, &r5, op1, revoke::OPERATOR, hlc(T0 + DAY - HOUR)) {
+        insert(&mut t, &o);
+    }
+    for clock in every_clock() {
+        assert_eq!(
+            t.judge(tau, clock).node(&n4),
+            NodeStatus::Suspended,
+            "{clock:?}"
+        );
+    }
+    let n1 = m.nodes["n1"].key.kid();
+    assert_eq!(
+        t.judge(T0 + DAY + HOUR, SYNCED).node(&n1),
+        NodeStatus::Suspended
+    );
+}
+
+/// Probe "voter dispute, two keys": thieves of two retired keys vote
+/// against op1, with no honest vote: n4 stays suspended.
+#[test]
+fn probe_two_stolen_keys_do_not_lift_a_suspension_through_its_voter() {
+    let (mut m, mut t, n4, op1) = voter_story(33_041, false);
+    let tau = T0 + 5 * DAY;
+    let r5 = retired(&mut m, "op5");
+    let r6 = retired(&mut m, "op6");
+    for o in r5.objs.iter().chain(&r6.objs) {
+        insert(&mut t, o);
+    }
+    for o in thiefs_vote(&m, &r5, op1, revoke::OPERATOR, hlc(T0 + DAY - 2 * HOUR))
+        .into_iter()
+        .chain(thiefs_vote(
+            &m,
+            &r6,
+            op1,
+            revoke::OPERATOR,
+            hlc(T0 + DAY - HOUR),
+        ))
+    {
+        insert(&mut t, &o);
+    }
+    for clock in every_clock() {
+        assert_eq!(
+            t.judge(tau, clock).node(&n4),
+            NodeStatus::Suspended,
+            "{clock:?}"
+        );
+    }
+}
+
+/// The vote quota one level down: in the check that a voter was not
+/// suspended when it voted, a vote against that voter is judged against
+/// its signer's `suspend_quota` with an undecided earlier vote of that
+/// signer listed, the way that cannot add trust there. Quota 1. op5 voted
+/// against n3, then its chain has a link this node does not hold, then op5
+/// voted against op1, one of n4's voters, and retired with that vote as
+/// `last_good`: the first vote is undecided, the second counts. Listed,
+/// the first puts the second over op5's quota, so op3's vote alone does
+/// not suspend op1, op1's vote stands and n4 stays suspended; once the
+/// link arrives the first vote counts and is listed everywhere.
+#[test]
+fn a_voters_check_lists_an_undecided_earlier_vote_for_the_quota() {
+    let mut m = Mesh::new_with(33_048, vec![(5, Value::Uint(1))]);
+    let mesh = m.mesh;
+    let n3 = m.nodes["n3"].key.kid();
+    let n4 = m.nodes["n4"].key.kid();
+    let op1 = m.ops["op1"].key.kid();
+    let n1_cert = m.nodes["n1"].cert.clone();
+    let (op5, cert5) = new_operator(&mut m, "op5", hlc(T0 - DAY));
+    let mut c = Chain::new();
+    let first = mint::suspension_vote(
+        &op5,
+        &mut c,
+        mesh,
+        suspend(n3, revoke::NODE),
+        hlc(T0 + DAY - 4 * HOUR),
+    )
+    .unwrap();
+    let unheld = mint::endorse(&op5, &mut c, mesh, &n1_cert, 3, hlc(T0 + DAY - 3 * HOUR)).unwrap();
+    let second = mint::suspension_vote(
+        &op5,
+        &mut c,
+        mesh,
+        suspend(op1, revoke::OPERATOR),
+        hlc(T0 + DAY - 2 * HOUR),
+    )
+    .unwrap();
+    let end = mint::revoke_chained(
+        &op5,
+        &mut c,
+        mesh,
+        op_revocation(op5.kid(), second.oid(), revoke::RETIRED, T0 + 2 * DAY),
+        hlc(T0 + 2 * DAY),
+    )
+    .unwrap();
+    let against_op1 = vote_as(&mut m, "op3", op1, revoke::OPERATOR, hlc(T0 + DAY - HOUR));
+    let v1 = vote_as(&mut m, "op1", n4, revoke::NODE, hlc(T0 + DAY));
+    let v2 = vote_as(&mut m, "op2", n4, revoke::NODE, hlc(T0 + DAY) + 1);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [&cert5, &first, &second, &end, &against_op1, &v1, &v2] {
+        insert(&mut t, o);
+    }
+    let tau = T0 + 5 * DAY;
+    assert_eq!(t.missing_links(tau), vec![unheld.oid()]);
+    for clock in every_clock() {
+        assert_eq!(
+            t.judge(tau, clock).node(&n4),
+            NodeStatus::Suspended,
+            "{clock:?}"
+        );
+    }
+    insert(&mut t, &unheld);
+    assert_eq!(t.judge(tau, SYNCED).node(&n4), NodeStatus::Suspended);
+}
+
+/// On the hold-back twin an undecided vote against a voter counts. op1
+/// and op3 suspend op2, so op2's endorsement of X (op4's NodeCert of v)
+/// does not count, X has no quorum and op4's Revocation of v strikes X
+/// alone: v stays allied by its other NodeCert. op6 and a thief of
+/// retired op5's key voted against op3 before op3 voted. In the allied
+/// rule the thief's undecided vote counts toward no suspension of the
+/// voter op3, so op2 stays suspended and v allied; on the hold-back twin
+/// it counts, so op3 was suspended when it voted, op2 was not, X had its
+/// quorum and v is held back. The root's Revocation of op5's key ends it.
+#[test]
+fn an_undecided_vote_against_a_voter_counts_on_the_hold_back_twin() {
+    let mut m = Mesh::new(33_042);
+    let mesh = m.mesh;
+    let op2 = m.ops["op2"].key.kid();
+    let op3 = m.ops["op3"].key.kid();
+    let vkey = SigningKey::generate(&mut m.rng);
+    let v = vkey.kid();
+    let r5 = retired(&mut m, "op5");
+    let y = cert_of(
+        &mut m,
+        "op1",
+        &vkey,
+        "v",
+        (T0 - DAY, T0 + 300 * DAY),
+        None,
+        hlc(T0),
+    );
+    let signer = m.root.signer(&[1, 3, 5]).unwrap();
+    let y_root = mint::endorse(&signer, &mut m.root_chain, mesh, &y, 0, hlc(T0) + 1).unwrap();
+    let (op6, cert6) = new_operator(&mut m, "op6", hlc(T0 - DAY));
+    let against_op3 = mint::suspension_vote(
+        &op6,
+        &mut Chain::new(),
+        mesh,
+        suspend(op3, revoke::OPERATOR),
+        hlc(T0 + DAY - 2 * HOUR),
+    )
+    .unwrap();
+    let s1 = vote_as(&mut m, "op1", op2, revoke::OPERATOR, hlc(T0 + DAY));
+    let s3 = vote_as(&mut m, "op3", op2, revoke::OPERATOR, hlc(T0 + DAY) + 1);
+    let x = cert_of(
+        &mut m,
+        "op4",
+        &vkey,
+        "v",
+        (T0 + 2 * DAY, T0 + 300 * DAY),
+        None,
+        hlc(T0 + 2 * DAY),
+    );
+    let x1 = m.endorse("op1", &x, hlc(T0 + 2 * DAY) + 1);
+    let x2 = m.endorse("op2", &x, hlc(T0 + 2 * DAY) + 2);
+    let o4 = m.ops.get_mut("op4").unwrap();
+    let rev = mint::revoke_chained(
+        &o4.key,
+        &mut o4.chain,
+        mesh,
+        node_revocation(v, T0 + 3 * DAY),
+        hlc(T0 + 3 * DAY),
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in r5.objs.iter().chain([
+        &y,
+        &y_root,
+        &cert6,
+        &against_op3,
+        &s1,
+        &s3,
+        &x,
+        &x1,
+        &x2,
+        &rev,
+    ]) {
+        insert(&mut t, o);
+    }
+    let tau = T0 + 20 * DAY;
+    assert!(t.judge(tau, SYNCED).node(&v).is_allied());
+    for o in thiefs_vote(&m, &r5, op3, revoke::OPERATOR, hlc(T0 + DAY - HOUR)) {
+        insert(&mut t, &o);
+    }
+    for clock in every_clock() {
+        let st = t.judge(tau, clock).node(&v);
+        assert!(held_back(&st), "{clock:?}: {st:?}");
+    }
+    let lg = r5.objs[1].oid();
+    let root = root_revokes(&mut m, r5.key.kid(), lg, T0 + 6 * DAY);
+    insert(&mut t, &root);
+    assert!(t.judge(tau, SYNCED).node(&v).is_allied());
+}
+
+// ---------------------------------------------------------------------------
 // (b) The as-of test reads the whole held Charter chain.
 // ---------------------------------------------------------------------------
 
@@ -648,6 +967,102 @@ fn a_loose_judges_twins_use_its_root_view() {
     );
     assert!(held_back(&t.judge(tau, SYNCED).node(&n3)));
     assert!(t.judge(tau + DAY, SYNCED).node(&n3).is_allied());
+}
+
+/// Node v runs under op4 (its own NodeCert endorsed by op2 and op3). op3
+/// also signed X, a NodeCert of v that op1 and op2 endorsed (quorum 2),
+/// then revoked v (T0+1d): rule K, v is revoked. At T0+10d a Charter
+/// changes the root key, and the new root revokes op1 with a `last_good`
+/// no node holds: op1's statements are undecided, so X's quorum rests on
+/// an undecided endorsement. From the Architect's look at pull request
+/// #25.
+fn root_key_change_story(seed: u64) -> (TrustSet, Kid) {
+    let mut m = Mesh::new(seed);
+    let mesh = m.mesh;
+    let vkey = SigningKey::generate(&mut m.rng);
+    let v = vkey.kid();
+    let own = cert_of(
+        &mut m,
+        "op4",
+        &vkey,
+        "v",
+        (T0 - DAY, T0 + 300 * DAY),
+        None,
+        hlc(T0 - DAY / 2),
+    );
+    let e2 = m.endorse("op2", &own, hlc(T0 - DAY / 2) + 1);
+    let e3 = m.endorse("op3", &own, hlc(T0 - DAY / 2) + 2);
+    let x = cert_of(
+        &mut m,
+        "op3",
+        &vkey,
+        "v",
+        (T0 - DAY, T0 + 300 * DAY),
+        None,
+        hlc(T0),
+    );
+    let x1 = m.endorse("op1", &x, hlc(T0) + 1);
+    let x2 = m.endorse("op2", &x, hlc(T0) + 2);
+    let o3 = m.ops.get_mut("op3").unwrap();
+    let rev = mint::revoke_chained(
+        &o3.key,
+        &mut o3.chain,
+        mesh,
+        node_revocation(v, T0 + DAY),
+        hlc(T0 + DAY),
+    )
+    .unwrap();
+    // op1's later statement, never sent: the new root's `last_good`.
+    let n1 = m.nodes["n1"].cert.clone();
+    let unheld = m.endorse("op1", &n1, hlc(T0 + 2 * DAY));
+    let op1 = m.ops["op1"].key.kid();
+    let new_root = ThresholdRoot::dkg(5, 3, &mut SeededRng::new(seed ^ 0x5a5a)).unwrap();
+    let old = m.root.signer(&[1, 2, 3]).unwrap();
+    let c2 = mint::next_charter(
+        &old,
+        &mut m.root_chain,
+        mesh,
+        (m.genesis.oid(), &m.charter),
+        Some(new_root.public_key().to_bytes()),
+        None,
+        hlc(T0 + 10 * DAY),
+    )
+    .unwrap();
+    let root_rev = mint::revoke_chained(
+        &new_root.signer(&[1, 2, 3]).unwrap(),
+        &mut Chain::new(),
+        mesh,
+        op_revocation(op1, unheld.oid(), revoke::COMPROMISE, T0 + 10 * DAY),
+        hlc(T0 + 10 * DAY) + 1,
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [&own, &e2, &e3, &x, &x1, &x2, &rev] {
+        insert(&mut t, o);
+    }
+    assert_eq!(t.judge(T0 + 2 * DAY, SYNCED).node(&v), NodeStatus::Revoked);
+    insert(&mut t, &c2);
+    insert(&mut t, &root_rev);
+    (t, v)
+}
+
+/// Probe "lagging gate": after the root key changes, a synced node holds v
+/// back, and so does a node whose clock lags at T0+2d, before that
+/// Charter, in every clock state. Its §6.8 test reads the new root's
+/// Revocation of op1 from the whole held Charter chain (row 33 (b)), so it
+/// opens the hold-back twin on that root view too, rather than admitting
+/// v. Also the only test that reads the root keys, not just the Charter,
+/// from the whole chain: with the τ root's keys the lagging node would not
+/// see the new root's Revocation and would call v revoked.
+#[test]
+fn probe_a_lagging_node_holds_back_after_a_root_key_change() {
+    let (t, v) = root_key_change_story(33_043);
+    let st = t.judge(T0 + 20 * DAY, SYNCED).node(&v);
+    assert!(held_back(&st), "{st:?}");
+    for clock in every_clock() {
+        let st = t.judge(T0 + 2 * DAY, clock).node(&v);
+        assert!(held_back(&st), "{clock:?}: {st:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1401,61 @@ fn a_run_link_keeps_its_resolver_when_its_subjects_group_is_left_out() {
     assert!(joined.missing_links(tau).is_empty());
 }
 
+/// `n` self-Revocations of node `name`, each near the object limit: the
+/// node's group in key 7 passes the bound alone.
+fn self_revocations(m: &Mesh, name: &str, n: u64) -> Vec<SignedObject> {
+    let node = &m.nodes[name];
+    let kid = node.key.kid();
+    (0..n)
+        .map(|i| {
+            let mut r = node_revocation(kid, T0);
+            r.reason = revoke::COMPROMISE;
+            r.evidence = (0..340u32)
+                .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
+                .collect();
+            mint::revoke_self(&node.key, m.mesh, r, hlc(T0 + 1000) + i).unwrap()
+        })
+        .collect()
+}
+
+/// Probe "chain export", from the Architect's look at pull request #25: a
+/// kit made before the maker's first trust sync ends passes the maker's
+/// own hold on in key 9. n2 revoked itself 60 times; kit A for n3 leaves
+/// n2's group out and names n2. Node A joins from it and, before its
+/// first trust sync, makes kit B for n1: key 9 of B names n2 too, so B
+/// holds revoked n2 back when n2 presents its NodeCert, as A does. Once
+/// A's first sync ends, a kit it makes names what it leaves out alone.
+#[test]
+fn probe_a_kit_made_before_the_first_sync_passes_its_hold_on() {
+    let m = Mesh::new(33_044);
+    let n2 = m.nodes["n2"].key.kid();
+    let mut full = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in self_revocations(&m, "n2", 60) {
+        insert(&mut full, &o);
+    }
+    let tau = T0 + 5 * DAY;
+    assert_eq!(full.judge(tau, SYNCED).node(&n2), NodeStatus::Revoked);
+    let mut kit_a = m.kit_for("n3", &["n1"]);
+    kit_a.fill_revocations(&full).unwrap();
+    assert_eq!(kit_a.withheld, vec![n2]);
+    let mut a = kit_a.trust_set().unwrap();
+    assert_eq!(a.withheld(), vec![n2]);
+    let mut kit_b = m.kit_for("n1", &[]);
+    kit_b.fill_revocations(&a).unwrap();
+    assert_eq!(kit_b.withheld, vec![n2]);
+    let mut b = kit_b.trust_set().unwrap();
+    let n2n = &m.nodes["n2"];
+    for o in std::iter::once(&n2n.cert).chain(&n2n.endorsements) {
+        let _ = b.insert(o.clone());
+    }
+    let st = b.judge(tau, SYNCED).node(&n2);
+    assert!(held_back(&st), "{st:?}");
+    a.end_withheld();
+    let mut kit_c = m.kit_for("n1", &[]);
+    kit_c.fill_revocations(&a).unwrap();
+    assert!(kit_c.withheld.is_empty(), "{:?}", kit_c.withheld);
+}
+
 // ---------------------------------------------------------------------------
 // (d) Every undecided revoked key that no fetch settles raises an alert.
 // ---------------------------------------------------------------------------
@@ -1078,6 +1548,77 @@ fn a_walk_ends_at_a_link_signed_by_another_key_below_its_head() {
         .find(|a| a.evidence == vec![end.oid(), link.oid()])
         .unwrap_or_else(|| panic!("{alerts:?}"));
     assert!(a.undecided.contains(&n3_cert));
+}
+
+/// Row 33 (d): the alert for a link signed by another key fires while the
+/// key's statement that names that link is kept, also when that statement
+/// is the lowest one the run rule keeps from (the Architect's look at pull
+/// request #25 read the gate as `from` ≤ that position). op5 certified w
+/// and revoked it long ago (`cseq` 1 and 2); w revoked itself, so nothing
+/// pins op5's Revocation, and past the keep window it keeps no run, though
+/// it lives by its own row. op5's recent statement at `cseq` 4 names op1's
+/// endorsement of n4 as its link; op5's retirement names that statement as
+/// `last_good`. The walk ends at the foreign link, op5's Revocation below
+/// it is undecided, no fetch would settle it, and operators are alerted.
+#[test]
+fn a_foreign_link_alerts_while_the_lowest_kept_statement_names_it() {
+    let mut m = Mesh::new(33_047);
+    let mesh = m.mesh;
+    let wkey = SigningKey::generate(&mut m.rng);
+    let w = wkey.kid();
+    let self_rev = mint::revoke_self(&wkey, mesh, node_revocation(w, T0), hlc(T0)).unwrap();
+    let link = m.nodes["n4"].endorsements[0].clone();
+    let (op5, cert5) = new_operator(&mut m, "op5", hlc(T0 - DAY));
+    let mut c = Chain::new();
+    let req = mint::join_request(&wkey, &mesh, &op5.kid(), "w", &mut m.rng);
+    let w_cert = mint::node_cert(
+        &op5,
+        &mut c,
+        mesh,
+        &req,
+        "op5",
+        3,
+        (T0 - DAY, T0 + 30 * DAY),
+        None,
+        hlc(T0 - DAY / 2),
+    )
+    .unwrap();
+    let old = mint::revoke_chained(&op5, &mut c, mesh, node_revocation(w, T0), hlc(T0)).unwrap();
+    let mut misled = Chain {
+        next: 4,
+        head: Some(link.oid()),
+        ..c.clone()
+    };
+    let named = mint::revoke_chained(
+        &op5,
+        &mut misled,
+        mesh,
+        node_revocation(w, T0 + 100 * DAY),
+        hlc(T0 + 100 * DAY),
+    )
+    .unwrap();
+    let end = mint::revoke_chained(
+        &op5,
+        &mut misled,
+        mesh,
+        op_revocation(op5.kid(), named.oid(), revoke::RETIRED, T0 + 101 * DAY),
+        hlc(T0 + 101 * DAY),
+    )
+    .unwrap();
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in [&cert5, &w_cert, &self_rev, &old, &named, &end] {
+        insert(&mut t, o);
+    }
+    let tau = T0 + 750 * DAY;
+    assert!(t.kept_as_link(&old.oid(), tau));
+    assert!(t.kept_as_link(&named.oid(), tau));
+    assert!(t.missing_links(tau).is_empty());
+    let alerts = t.chain_alerts(tau);
+    let a = alerts
+        .iter()
+        .find(|a| a.evidence == vec![end.oid(), link.oid()])
+        .unwrap_or_else(|| panic!("{alerts:?}"));
+    assert_eq!(a.undecided, vec![old.oid()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,6 +1980,39 @@ fn minting_refuses_an_oversized_statement_without_taking_a_position() {
     no_last_good.last_good = None;
     assert!(mint::revoke_chained(&o3.key, &mut o3.chain, m.mesh, no_last_good, hlc(T0)).is_err());
     assert_eq!(o3.chain, before);
+}
+
+/// Probe "mint size", from the Architect's look at pull request #25:
+/// minting measures the whole encoded object, as a peer's decode does, not
+/// only its body. A node Revocation whose body is within
+/// `max_object_bytes` but whose whole object is not is refused, and the
+/// chain stays as it was.
+#[test]
+fn probe_minting_measures_the_whole_object() {
+    let mut m = Mesh::new(33_045);
+    let mesh = m.mesh;
+    let n2 = m.nodes["n2"].key.kid();
+    let o2 = m.ops.get_mut("op2").unwrap();
+    let wide = Chain {
+        max_object_bytes: 16 * 1024,
+        ..o2.chain.clone()
+    };
+    let found = (300..400u32).find_map(|n| {
+        let mut r = node_revocation(n2, T0);
+        r.evidence = (0..n).map(|k| Oid([(k % 251) as u8; 32])).collect();
+        let obj = mint::revoke_chained(&o2.key, &mut wide.clone(), mesh, r.clone(), hlc(T0 + DAY))
+            .unwrap();
+        let whole = obj.encode().len();
+        (obj.body().len() <= MAX_OBJECT_BYTES && whole > MAX_OBJECT_BYTES).then_some((r, whole))
+    });
+    let (r, whole) = found.expect("a size between the body and the whole object");
+    let before = o2.chain.clone();
+    let refused = mint::revoke_chained(&o2.key, &mut o2.chain, mesh, r, hlc(T0 + DAY));
+    assert!(
+        matches!(refused, Err(Error::TooLarge { len, limit }) if len == whole && limit == MAX_OBJECT_BYTES),
+        "{refused:?}"
+    );
+    assert_eq!(o2.chain, before);
 }
 
 // ---------------------------------------------------------------------------
