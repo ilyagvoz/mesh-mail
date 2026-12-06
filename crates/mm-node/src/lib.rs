@@ -9,6 +9,10 @@
 //! - [`router`]: next-hop choice.
 //! - [`params`]: every timer and limit, with the design's defaults.
 
+// A lock guard in a match or if-let head lives through the arms, which may
+// lock again: a self-deadlock (it hung a run once). Bind the value first.
+#![deny(clippy::significant_drop_in_scrutinee)]
+
 pub mod chunks;
 pub mod item;
 pub mod node;

@@ -32,7 +32,7 @@ use mm_net::{
 };
 use tokio::sync::Notify;
 
-use crate::chunks::{self, Root};
+use crate::chunks::{self, ChunkRef, MAX_CHUNK_SIZE, Root};
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
@@ -168,6 +168,11 @@ pub struct NodeStats {
     pub expired: u64,
     pub manifest_pages: u64,
     pub chunk_pieces_received: u64,
+    /// Items whose chunks were completed from a holder other than the
+    /// neighbour that sent the item.
+    pub chunk_fallbacks: u64,
+    /// TTL Bounces filed for local senders (design §10.5).
+    pub bounced: u64,
     pub chunk_bytes_received: u64,
     pub chunks_served_bytes: u64,
 }
@@ -190,6 +195,8 @@ struct Stats {
     expired: AtomicU64,
     manifest_pages: AtomicU64,
     chunk_pieces_received: AtomicU64,
+    chunk_fallbacks: AtomicU64,
+    bounced: AtomicU64,
     chunk_bytes_received: AtomicU64,
     chunks_served_bytes: AtomicU64,
 }
@@ -218,6 +225,8 @@ impl Stats {
             expired: g(&self.expired),
             manifest_pages: g(&self.manifest_pages),
             chunk_pieces_received: g(&self.chunk_pieces_received),
+            chunk_fallbacks: g(&self.chunk_fallbacks),
+            bounced: g(&self.bounced),
             chunk_bytes_received: g(&self.chunk_bytes_received),
             chunks_served_bytes: g(&self.chunks_served_bytes),
         }
@@ -229,7 +238,14 @@ struct Peer {
     addr: Option<SocketAddr>,
     link_rate_kbps: Option<u64>,
     sessions: Vec<Session>,
+    /// Sessions this node dialled, or was dialled on, while another with a
+    /// different dialler was held, when the peer has the lower id: they
+    /// wait for the peer's decision (see [`Inner::judge`]).
+    deferred: Vec<Session>,
     backoff: Backoff,
+    /// Failures counted before the current session came up: restored, plus
+    /// one, if it does not last (see [`Peer::session_ended`]).
+    failures_at_up: u32,
     credit: u64,
     dial_wake: Arc<Notify>,
     pull_wake: Arc<Notify>,
@@ -245,7 +261,9 @@ impl Peer {
             addr: None,
             link_rate_kbps: None,
             sessions: Vec::new(),
+            deferred: Vec::new(),
             backoff: Backoff::new(params.backoff_base, params.backoff_cap),
+            failures_at_up: 0,
             credit: params.max_queue_bytes,
             dial_wake: Arc::new(Notify::new()),
             pull_wake: Arc::new(Notify::new()),
@@ -256,6 +274,35 @@ impl Peer {
 
     fn live(&self) -> Option<&Session> {
         self.sessions.iter().rev().find(|s| !s.is_closed())
+    }
+
+    /// A session came up: successful contact starts the backoff over
+    /// (design §8.7), provisionally.
+    fn session_up(&mut self) {
+        if self.live().is_none() {
+            self.failures_at_up = self.backoff.failures();
+        }
+        self.backoff.reset();
+    }
+
+    /// A session that lived `lived` closed. A contact that did not last
+    /// `stable` with no other session left is no successful contact: the
+    /// failures counted before it come back, plus one, so a peer that
+    /// authenticates and then drops each time is not redialled at once.
+    /// True if the backoff changed.
+    fn session_ended(&mut self, lived: Duration, stable: Duration) -> bool {
+        if lived >= stable || self.live().is_some() {
+            return false;
+        }
+        self.backoff
+            .set_failures(self.failures_at_up.saturating_add(1));
+        self.failures_at_up = self.backoff.failures();
+        true
+    }
+
+    /// A session is up, or one waits for the peer's decision: no dial.
+    fn busy(&self) -> bool {
+        self.live().is_some() || self.deferred.iter().any(|s| !s.is_closed())
     }
 
     /// Half the shortest contact window of the last 7 days (design §8.7).
@@ -401,14 +448,14 @@ impl NodeHandle {
         self.get()?.submit_local(bytes)
     }
 
-    /// Stores a chunked object (an attachment) locally and returns its
-    /// root, for an item to reference.
-    pub fn put_blob(&self, data: &[u8]) -> Result<Root, NodeError> {
+    /// Stores a chunked object (an attachment) locally and returns the
+    /// reference an item carries for it.
+    pub fn put_blob(&self, data: &[u8]) -> Result<ChunkRef, NodeError> {
         let inner = self.get()?;
         let size = inner.params.chunk_size;
-        let (chunks, ids, root) = chunks::split(data, size);
-        lock(&inner.store).put_blob(&root, size as u64, &ids, &chunks)?;
-        Ok(root)
+        let (chunks, ids, object) = chunks::split_ref(data, size);
+        lock(&inner.store).put_blob(&object.root, size as u64, &ids, &chunks)?;
+        Ok(object)
     }
 
     /// The object, if every chunk of it is held here.
@@ -582,20 +629,34 @@ impl Inner {
     /// What to do with `new` while `old`, a live session with the same
     /// peer, is held (design §7.4).
     ///
-    /// The decision rests only on facts both ends share, so both make the
-    /// same one however late each sees either session: of two sessions
-    /// dialled by different nodes, the one dialled by the lower node id
-    /// survives. Between two dialled by the same node the newer wins: that
-    /// node redialled because it lost the old one (or restarted).
+    /// Between two sessions dialled by the same node the newer wins at
+    /// both ends: that node redialled because it lost the old one (or
+    /// restarted).
     ///
-    /// A restarted peer with the higher id dials in the losing direction
-    /// while our old session to it is dead but not yet timed out. So a new
-    /// session is refused only once the old one has answered a probe.
+    /// Between two dialled by different nodes the lower dialler's session
+    /// wins, but where it is the held one it is first probed (a restarted
+    /// higher-id peer dials in the losing direction while our old session
+    /// to it is dead but not yet timed out). A probe's result is local, so
+    /// only the end with the lower node id probes, and the other follows
+    /// what it closes. Each end probing alone was not enough: on a slow or
+    /// lossy link one end's probe could time out while the other's passed,
+    /// and each end then closed the session the other kept.
+    ///
+    /// - A new session dialled by the lower id replaces the higher id's at
+    ///   both ends, at once: the lower end does the same, so the two agree
+    ///   without waiting, and a restarted lower-id peer, whose old session
+    ///   is dead, gets through as fast as any redial.
+    /// - A new session dialled by the higher id, while the lower id's is
+    ///   held: the lower end probes its held session; the higher end
+    ///   waits, not serving the new one, until the lower end closes one of
+    ///   the two, and keeps the other. If neither closes in time it keeps
+    ///   the lower dialler's session, as a passed probe would.
     fn judge(&self, new: &Session, old: &Session) -> Verdict {
         let (n, o) = (self.initiator(new), self.initiator(old));
-        // Same dialler: the newer wins. Different: the lower dialler wins.
         if n <= o {
             Verdict::Replace
+        } else if self.id > new.peer() {
+            Verdict::Defer
         } else {
             Verdict::Probe
         }
@@ -604,6 +665,9 @@ impl Inner {
     /// How long a held session gets to answer a probe before it is taken
     /// for dead.
     fn probe_timeout(&self, s: &Session) -> Duration {
+        if let Some(t) = self.params.probe_timeout {
+            return t;
+        }
         let cap = self.params.request_timeout.max(self.params.dup_window);
         (self.params.dup_window + s.rtt() * 4).min(cap)
     }
@@ -629,24 +693,29 @@ impl Inner {
                 .entry(peer)
                 .or_insert_with(|| Peer::new(peer.to_string(), &self.params));
             p.sessions.retain(|e| !e.is_closed());
-            let held = p
-                .sessions
-                .iter()
-                .find(|e| self.judge(&s, e) == Verdict::Probe)
-                .cloned();
-            if let Some(old) = held {
-                drop(peers);
+            let held = p.sessions.iter().find_map(|e| match self.judge(&s, e) {
+                Verdict::Replace => None,
+                v => Some((v, e.clone())),
+            });
+            if let Some((verdict, old)) = held {
                 if probed {
+                    drop(peers);
                     tracing::debug!(node = %self.name, %peer, "duplicate session refused");
                     s.close(close::DUPLICATE_SESSION, b"");
+                } else if verdict == Verdict::Defer {
+                    p.deferred.retain(|e| !e.is_closed());
+                    p.deferred.push(s.clone());
+                    drop(peers);
+                    self.go(defer_to_peer(self.clone(), s, old));
                 } else {
+                    drop(peers);
                     self.go(probe_then_register(self.clone(), s, old));
                 }
                 return;
             }
+            p.session_up();
             let losers = std::mem::take(&mut p.sessions);
             p.sessions.push(s.clone());
-            p.backoff.reset();
             p.credit = self.params.max_queue_bytes;
             (losers, p.dial_wake.clone())
         };
@@ -665,11 +734,35 @@ impl Inner {
         self.queue_changed.notify_waiters();
     }
 
+    /// Design §11.6: chunk sizes are powers of two from `min_chunk_size`
+    /// to 1 MiB, and an object holds at most `max_message_bytes`. These
+    /// bound what a fetch may store for an item before its root is checked.
+    fn chunks_ok(&self, meta: &ItemMeta) -> bool {
+        meta.chunks.iter().all(|c| {
+            c.chunk_size.is_power_of_two()
+                && (self.params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&c.chunk_size)
+                && c.count >= 1
+                && c.count <= self.params.max_message_bytes / c.chunk_size + 1
+        })
+    }
+
+    /// The chunked objects a held item references.
+    fn chunk_refs(&self, eid: &ItemId) -> Vec<ChunkRef> {
+        let bytes = self.store().item(eid).ok().flatten().map(|c| c.0);
+        bytes
+            .and_then(|b| self.codec.parse(&b).ok())
+            .map(|m| m.chunks)
+            .unwrap_or_default()
+    }
+
     fn submit_local(&self, bytes: &[u8]) -> Result<ItemId, NodeError> {
         if bytes.len() > self.params.max_envelope_bytes {
             return Err(ItemError::TooLarge.into());
         }
         let meta = self.codec.parse(bytes)?;
+        if !self.chunks_ok(&meta) {
+            return Err(ItemError::Malformed("chunked object out of bounds".into()).into());
+        }
         let eid = self.codec.id(bytes);
         let now = self.now();
         if meta.dest == self.id {
@@ -828,7 +921,7 @@ impl Inner {
         {
             Ok(r) => r,
             Err(e) => {
-                let _ = self.store().release(&all, 0);
+                let _ = self.store().release(&all, peer, 0);
                 return Err(e);
             }
         };
@@ -836,7 +929,7 @@ impl Inner {
             let retry = resp
                 .retry_after_ms
                 .unwrap_or(self.params.tick.as_millis() as u64 * 10);
-            let _ = self.store().release(&all, self.now() + retry);
+            let _ = self.store().release(&all, peer, self.now() + retry);
             return Ok(false);
         }
         let b = &resp.body;
@@ -868,8 +961,8 @@ impl Inner {
             .filter(|e| !answered.contains(e))
             .copied()
             .collect();
-        let _ = self.store().release(&unanswered, 0);
-        self.release_refused(&refused);
+        let _ = self.store().release(&unanswered, peer, 0);
+        self.release_refused(peer, &refused);
         // "have": it holds them already; its custody follows, and the
         // items stay handed until it does.
         let want: Vec<ItemId> = want.into_iter().filter(|e| claimed.contains(e)).collect();
@@ -877,7 +970,7 @@ impl Inner {
         Ok(true)
     }
 
-    fn release_refused(&self, refused: &[(ItemId, u64)]) {
+    fn release_refused(&self, peer: NodeId, refused: &[(ItemId, u64)]) {
         let now = self.now();
         for (eid, st) in refused {
             let later = match *st {
@@ -885,7 +978,7 @@ impl Inner {
                 status::POLICY_REFUSED => self.params.custody_wait.as_millis() as u64,
                 _ => self.params.tick.as_millis() as u64 * 20,
             };
-            let _ = self.store().release(&[*eid], now + later);
+            let _ = self.store().release(&[*eid], peer, now + later);
         }
     }
 
@@ -955,18 +1048,20 @@ impl Inner {
             Err(e) => {
                 let mut back = ids.clone();
                 back.extend(rest.iter().copied());
-                let _ = self.store().release(&back, 0);
+                let _ = self.store().release(&back, s.peer(), 0);
                 return Err(e);
             }
         };
         if !resp.is_ok() {
-            let _ = self
-                .store()
-                .release(&ids, self.now() + self.params.tick.as_millis() as u64 * 20);
+            let _ = self.store().release(
+                &ids,
+                s.peer(),
+                self.now() + self.params.tick.as_millis() as u64 * 20,
+            );
             return Ok(());
         }
         let refused = refusals(&resp.body);
-        self.release_refused(&refused);
+        self.release_refused(s.peer(), &refused);
         add(
             &self.stats.items_transferred,
             ids.len().saturating_sub(refused.len()) as u64,
@@ -976,16 +1071,26 @@ impl Inner {
 
     // ----- pulling chunks -----
 
-    /// Fetches whatever is missing of `root` from the session's peer,
-    /// resuming at the byte where an earlier attempt stopped. `Ok(true)`
-    /// once the whole object is held.
-    async fn fetch_root(&self, s: &Session, root: Root) -> Result<bool, FetchError> {
+    /// Fetches whatever is missing of `object` from the session's peer,
+    /// resuming at the byte where an earlier attempt stopped. Its count
+    /// and chunk size come from the item; a manifest served with others is
+    /// refused. `Ok(true)` once the whole object is held; `Ok(false)`: no
+    /// progress for now (try later, or from another holder).
+    async fn fetch_root(&self, s: &Session, object: &ChunkRef) -> Result<bool, FetchError> {
+        let root = object.root;
         loop {
             let info = self.store().manifest(&root)?;
             if info.is_some_and(|m| m.complete) {
+                // Verified for an earlier item, perhaps with a smaller
+                // chunk size than this one's: the root does not fix it.
+                self.store().widen_chunk_size(object)?;
                 break;
             }
-            let start = info.map_or(0, |m| m.have);
+            // A partial manifest begun for another count or size is
+            // started over by the first page stored.
+            let start = info
+                .filter(|m| (m.chunk_size, m.total) == (object.chunk_size, object.count))
+                .map_or(0, |m| m.have);
             let req = Request::new(
                 op::MANIFEST_GET,
                 Value::map([(0, Value::bytes(root)), (1, Value::Uint(start))]),
@@ -1004,15 +1109,29 @@ impl Inner {
                 .iter()
                 .filter_map(|v| v.as_bytes().and_then(|x| <[u8; 32]>::try_from(x).ok()))
                 .collect();
-            let chunk_size = b.req_u64(1).map_err(bad)?;
+            // The served chunk size is the holder's own cap (another item
+            // may have widened it, or understated it): only the count is
+            // the object's, fixed by the root. Ours comes from our item.
             let total = b.req_u64(2).map_err(bad)?;
+            if total != object.count {
+                return Err(FetchError::Bad(format!(
+                    "manifest of {total} chunks; the item says {}",
+                    object.count
+                )));
+            }
             if ids.is_empty() && total > start {
                 return Ok(false);
             }
             add(&self.stats.manifest_pages, 1);
-            self.store()
-                .put_manifest_page(&root, chunk_size, total, start, &ids)
+            let after = self
+                .store()
+                .put_manifest_page(object, start, &ids)
                 .map_err(|e| FetchError::Bad(e.to_string()))?;
+            // A page that added nothing (out of order, or past the end):
+            // asking again at once would get the same.
+            if !after.complete && after.have <= start {
+                return Ok(false);
+            }
         }
         loop {
             let missing = self.store().missing_chunks(&root)?;
@@ -1057,6 +1176,63 @@ impl Inner {
                 return Ok(false);
             }
         }
+    }
+
+    /// Fetches every chunked object of a waiting item over `s`. With
+    /// `lacks`, `s` is not the item's chunk source: each object is first
+    /// asked about with ChunkHave, and one the peer does not hold is
+    /// remembered there and skipped for a while. Ok(true): all held now;
+    /// Err: the session is lost.
+    async fn fetch_item_chunks(
+        &self,
+        s: &Session,
+        eid: ItemId,
+        mut lacks: Option<&mut HashMap<Root, Instant>>,
+    ) -> Result<bool, ()> {
+        let peer = s.peer();
+        let mut complete = true;
+        for object in self.chunk_refs(&eid) {
+            if self.store().blob_complete(&object.root).unwrap_or(false) {
+                continue;
+            }
+            if let Some(lacks) = lacks.as_deref_mut() {
+                let again = self.params.tick * 50;
+                lacks.retain(|_, at| at.elapsed() < again);
+                if lacks.contains_key(&object.root) {
+                    complete = false;
+                    continue;
+                }
+                let req =
+                    Request::new(op::CHUNK_HAVE, Value::map([(0, Value::bytes(object.root))]));
+                let held = match s
+                    .call(&req, prio::CHUNKS, self.params.request_timeout)
+                    .await
+                {
+                    Ok(r) if r.is_ok() => r.body.get(0).and_then(Value::as_u64).unwrap_or(0),
+                    Ok(_) => 0,
+                    Err(e) if e.is_connection_lost() => return Err(()),
+                    Err(_) => 0,
+                };
+                if held == 0 {
+                    lacks.insert(object.root, Instant::now());
+                    complete = false;
+                    continue;
+                }
+            }
+            match self.fetch_root(s, &object).await {
+                Ok(done) => complete &= done,
+                Err(FetchError::Call(e)) if e.is_connection_lost() => return Err(()),
+                Err(e) => {
+                    tracing::debug!(node = %self.name, %peer, "chunk fetch failed: {e}");
+                    complete = false;
+                    // Not the source: do not ask it again at once.
+                    if let Some(lacks) = lacks.as_deref_mut() {
+                        lacks.insert(object.root, Instant::now());
+                    }
+                }
+            }
+        }
+        Ok(complete)
     }
 
     /// All chunks of a waiting item are here: file it or queue it, and owe
@@ -1162,14 +1338,16 @@ impl Inner {
                             // "have" with no acceptance on its way.
                             if m.dest != self.id {
                                 let r_id = self.codec.id(&acc);
-                                match self.store().requeue_acceptance(
+                                // Bound first, as above: no guard in the head.
+                                let requeue = self.store().requeue_acceptance(
                                     &r_id,
                                     &acc,
                                     &m,
                                     self.params.spray_budget,
                                     now,
                                     self.params.room_limit(Some(ItemKind::Receipt)),
-                                )? {
+                                )?;
+                                match requeue {
                                     Some(new) => requeued |= new,
                                     None => {
                                         refuse.push((eid, status::QUOTA_EXCEEDED));
@@ -1271,12 +1449,16 @@ impl Inner {
                 refused.push((eid, status::EXPIRED));
                 continue;
             }
+            if !self.chunks_ok(&meta) {
+                refused.push((eid, status::INVALID_OBJECT));
+                continue;
+            }
             let missing: Vec<Root> = {
                 let store = self.store();
-                meta.chunk_roots
+                meta.chunks
                     .iter()
+                    .map(|c| c.root)
                     .filter(|r| !store.blob_complete(r).unwrap_or(false))
-                    .copied()
                     .collect()
             };
             if meta.kind == ItemKind::Receipt && meta.dest != self.id {
@@ -1435,7 +1617,8 @@ impl Inner {
                 return Err(ServeError::Bad);
             };
             let eid = ItemId(eid);
-            let state = match self.store().lookup(&eid)? {
+            let held = self.store().lookup(&eid)?;
+            let state = match held {
                 Held::Unknown => 0,
                 Held::Item {
                     state: store::state::HANDED,
@@ -1605,7 +1788,19 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
         let mut changed = false;
         {
             let mut store = inner.store();
-            if let Ok(expired) = store.expire(now, 3_600_000) {
+            let codec = inner.codec.clone();
+            let stats = &inner.stats;
+            let bounce = move |eid: &ItemId, bytes: &[u8]| {
+                let b = codec
+                    .parse(bytes)
+                    .ok()
+                    .and_then(|m| codec.ttl_bounce(*eid, bytes, &m));
+                if b.is_some() {
+                    add(&stats.bounced, 1);
+                }
+                b
+            };
+            if let Ok(expired) = store.expire(now, 3_600_000, &bounce) {
                 add(&inner.stats.expired, expired.len() as u64);
                 changed |= !expired.is_empty();
             }
@@ -1645,7 +1840,7 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
             (
                 p.addr,
                 p.dial_wake.clone(),
-                p.live().is_some(),
+                p.busy(),
                 p.backoff.clone(),
                 p.cap_hint(),
             )
@@ -1667,10 +1862,7 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => {}
             }
-            if lock(&inner.peers)
-                .get(&peer)
-                .is_some_and(|p| p.live().is_some())
-            {
+            if lock(&inner.peers).get(&peer).is_some_and(Peer::busy) {
                 continue;
             }
         }
@@ -1704,6 +1896,8 @@ enum Verdict {
     Replace,
     /// The held one wins if it is alive: probe it first.
     Probe,
+    /// The peer has the lower id and decides: wait for it.
+    Defer,
 }
 
 /// `new` lost to `old` by the tie-break; keep `old` only if it answers. A
@@ -1726,23 +1920,69 @@ async fn probe_then_register(inner: Arc<Inner>, new: Session, old: Session) {
     }
 }
 
+/// `new`, our own dial, arrived while `old`, dialled by the peer, is held.
+/// The peer has the lower id and decides between them by probing `old`
+/// (see [`Inner::judge`]): it closes the one it does not keep. `old` stays
+/// in use meanwhile; `new` is not served.
+async fn defer_to_peer(inner: Arc<Inner>, new: Session, old: Session) {
+    // The peer decides after one probe: allow two.
+    let wait = inner.probe_timeout(&old) * 2;
+    let promote = tokio::select! {
+        _ = old.closed() => true,
+        _ = new.closed() => false,
+        _ = tokio::time::sleep(wait) => {
+            // No word from the peer: keep its session, the lower dialler's,
+            // as a passed probe would.
+            tracing::debug!(node = %inner.name, peer = %new.peer(), "no decision from the peer");
+            false
+        }
+    };
+    if promote {
+        inner.register_session_after(new.clone(), true);
+    } else {
+        new.close(close::DUPLICATE_SESSION, b"");
+    }
+    // Only now: until `new` is registered or closed, no redial.
+    let wake = {
+        let mut peers = lock(&inner.peers);
+        peers.get_mut(&new.peer()).map(|p| {
+            p.deferred.retain(|e| e.id() != new.id());
+            p.dial_wake.clone()
+        })
+    };
+    if let Some(w) = wake {
+        w.notify_one();
+    }
+}
+
 async fn watch_close(inner: Arc<Inner>, s: Session) {
     let reason = s.closed().await;
     add(&inner.stats.sessions_closed, 1);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
-    let wake = {
+    let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
             return;
         };
         p.sessions.retain(|e| e.id() != s.id());
-        p.contacts
-            .push_back((Instant::now(), s.established().elapsed()));
+        let lived = s.established().elapsed();
+        p.contacts.push_back((Instant::now(), lived));
         while p.contacts.len() > 64 {
             p.contacts.pop_front();
         }
-        p.dial_wake.clone()
+        let failures = p
+            .session_ended(lived, inner.params.stable_session)
+            .then(|| p.backoff.failures());
+        (p.dial_wake.clone(), failures)
     };
+    if let Some(backoff) = failures {
+        // No RTT: the one remembered stays.
+        let row = store::PeerRow {
+            srtt_ms: None,
+            backoff,
+        };
+        let _ = inner.store().save_peer(s.peer(), row);
+    }
     wake.notify_one();
     inner.queue_changed.notify_waiters();
 }
@@ -1764,6 +2004,9 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                     // duplicate-session probe: answer ahead of bulk sends,
                     // or a busy live session could be taken for dead.
                     req.set_priority(prio::AUTH);
+                    if !me.params.status_answer_delay.is_zero() {
+                        tokio::time::sleep(me.params.status_answer_delay).await;
+                    }
                 }
                 let resp = me.dispatch(peer, &session, &req.request);
                 let _ = req.respond(&resp).await;
@@ -1814,6 +2057,9 @@ async fn pull_loop(inner: Arc<Inner>, s: Session) {
     let Some(wake) = lock(&inner.peers).get(&peer).map(|p| p.pull_wake.clone()) else {
         return;
     };
+    // Objects this peer said it does not hold, and when: not asked again
+    // for a while.
+    let mut lacks: HashMap<Root, Instant> = HashMap::new();
     loop {
         if s.is_closed() || !inner.is_current(&s) {
             return;
@@ -1821,22 +2067,41 @@ async fn pull_loop(inner: Arc<Inner>, s: Session) {
         let notified = wake.notified();
         let work = inner.store().need_chunks_from(peer).unwrap_or_default();
         let mut stalled = work.is_empty();
-        for (eid, roots) in work {
-            let mut complete = true;
-            for root in roots {
-                match inner.fetch_root(&s, root).await {
-                    Ok(done) => complete &= done,
-                    Err(FetchError::Call(e)) if e.is_connection_lost() => return,
-                    Err(e) => {
-                        tracing::debug!(node = %inner.name, %peer, "chunk fetch failed: {e}");
-                        complete = false;
-                    }
-                }
+        for (eid, _) in work {
+            match inner.fetch_item_chunks(&s, eid, None).await {
+                Ok(true) => inner.chunks_complete(eid),
+                Ok(false) => stalled = true,
+                Err(()) => return,
             }
-            if complete {
-                inner.chunks_complete(eid);
-            } else {
-                stalled = true;
+        }
+        if stalled {
+            // Items whose chunk source has no session now: this peer may
+            // hold the same objects (design §8.5 ChunkHave). Chunks are
+            // checked against the manifest and the manifest against the
+            // root, so any holder will do.
+            let absent: Vec<ItemId> = {
+                let waiting = inner
+                    .store()
+                    .need_chunks_elsewhere(peer)
+                    .unwrap_or_default();
+                let peers = lock(&inner.peers);
+                waiting
+                    .into_iter()
+                    .filter(|(_, src)| {
+                        src.is_none_or(|src| peers.get(&src).is_none_or(|p| p.live().is_none()))
+                    })
+                    .map(|(eid, _)| eid)
+                    .collect()
+            };
+            for eid in absent {
+                match inner.fetch_item_chunks(&s, eid, Some(&mut lacks)).await {
+                    Ok(true) => {
+                        add(&inner.stats.chunk_fallbacks, 1);
+                        inner.chunks_complete(eid);
+                    }
+                    Ok(false) => {}
+                    Err(()) => return,
+                }
             }
         }
         if stalled {
@@ -1846,5 +2111,37 @@ async fn pull_loop(inner: Arc<Inner>, s: Session) {
                 _ = s.closed() => return,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review F5: a peer that authenticates and then drops at once used to
+    /// start its backoff over each time, so it was redialled in a tight
+    /// loop. A session that does not last counts as a failure now.
+    #[test]
+    fn a_session_that_does_not_last_is_no_successful_contact() {
+        let params = NodeParams::for_tests();
+        let stable = Duration::from_secs(30);
+        let mut p = Peer::new("p".into(), &params);
+        for _ in 0..3 {
+            p.backoff.record_failure();
+        }
+        // Up, then dropped after a second, three times over.
+        for n in 4..=6 {
+            p.session_up();
+            assert_eq!(p.backoff.failures(), 0, "contact resets at once");
+            assert!(p.session_ended(Duration::from_secs(1), stable));
+            assert_eq!(p.backoff.failures(), n);
+        }
+        // A session that lasts starts the count over for good.
+        p.session_up();
+        assert!(!p.session_ended(Duration::from_secs(31), stable));
+        assert_eq!(p.backoff.failures(), 0);
+        p.session_up();
+        assert!(p.session_ended(Duration::from_secs(1), stable));
+        assert_eq!(p.backoff.failures(), 1);
     }
 }

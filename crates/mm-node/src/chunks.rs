@@ -13,6 +13,32 @@ use sha2::{Digest, Sha256};
 pub type ChunkId = [u8; 32];
 pub type Root = [u8; 32];
 
+/// The AEAD tag each encrypted chunk carries beyond its plaintext.
+pub const CHUNK_TAG: u64 = 16;
+
+/// The largest `chunk_size` a Charter may choose (design §11.6).
+pub const MAX_CHUNK_SIZE: u64 = 1 << 20;
+
+/// A chunked object as an item references it (Envelope key 26): its root,
+/// how many chunks it has and their size. The root commits to the chunk
+/// ids, so to their count; `chunk_size` is what the item's signer says.
+/// A node takes both from the item, never from whoever serves the
+/// manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChunkRef {
+    pub root: Root,
+    pub count: u64,
+    pub chunk_size: u64,
+}
+
+impl ChunkRef {
+    /// The longest a chunk of this object may be: every chunk but the last
+    /// is `chunk_size` plaintext bytes plus the tag; the last is shorter.
+    pub fn max_chunk_len(&self) -> u64 {
+        self.chunk_size + CHUNK_TAG
+    }
+}
+
 pub fn chunk_id(data: &[u8]) -> ChunkId {
     let mut h = Sha256::new();
     h.update(b"MM1-CHK\0");
@@ -47,6 +73,12 @@ pub fn merkle_root(ids: &[ChunkId]) -> Root {
 /// Splits `data` into chunks of `chunk_size` (the last may be shorter):
 /// the chunks, their ids, and the root.
 pub fn split(data: &[u8], chunk_size: usize) -> (Vec<Vec<u8>>, Vec<ChunkId>, Root) {
+    let (chunks, ids, r) = split_ref(data, chunk_size);
+    (chunks, ids, r.root)
+}
+
+/// As [`split`], with the reference an item carries.
+pub fn split_ref(data: &[u8], chunk_size: usize) -> (Vec<Vec<u8>>, Vec<ChunkId>, ChunkRef) {
     assert!(chunk_size > 0, "chunk size must be positive");
     let chunks: Vec<Vec<u8>> = if data.is_empty() {
         vec![Vec::new()]
@@ -54,8 +86,12 @@ pub fn split(data: &[u8], chunk_size: usize) -> (Vec<Vec<u8>>, Vec<ChunkId>, Roo
         data.chunks(chunk_size).map(<[u8]>::to_vec).collect()
     };
     let ids: Vec<ChunkId> = chunks.iter().map(|c| chunk_id(c)).collect();
-    let root = merkle_root(&ids);
-    (chunks, ids, root)
+    let r = ChunkRef {
+        root: merkle_root(&ids),
+        count: ids.len() as u64,
+        chunk_size: chunk_size as u64,
+    };
+    (chunks, ids, r)
 }
 
 #[cfg(test)]
