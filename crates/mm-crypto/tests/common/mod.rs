@@ -694,19 +694,32 @@ impl World {
         let user = &self.users[u];
         let dev = &user.devices[d];
         let n = &self.nodes[user.home];
+        let cert = self.verified_cert(u, &dev.cert);
         let r = node::release_grant(
             key,
             which,
             delivered.delivery.body(),
             &dev.keys.kid(),
-            &dev.keys.kem_public(),
+            &cert,
             &self.mesh,
         )
         .unwrap();
         self.grant_from(u, d, delivered, which, r.grant, predecessor, &n.signing)
     }
 
-    /// A Grant around any sealed grant, with a ReleaseReceipt for its hash.
+    /// A DeviceCert of user `u`, verified under its UIK.
+    pub fn verified_cert(&self, u: usize, cert: &SignedObject) -> Verified<DeviceCert> {
+        sig::verify::<DeviceCert>(
+            cert,
+            &self.users[u].uik.public_key(),
+            &self.mesh,
+            &self.limits,
+        )
+        .unwrap()
+    }
+
+    /// A Grant around any sealed grant, with a ReleaseReceipt for its hash
+    /// that carries the device's current certificate.
     #[allow(clippy::too_many_arguments)]
     pub fn grant_from(
         &self,
@@ -718,10 +731,29 @@ impl World {
         predecessor: Oid,
         signer: &SigningKey,
     ) -> Grant {
+        let cert = self.users[u].devices[d].cert.clone();
+        self.grant_from_cert(u, d, delivered, which, sealed, predecessor, signer, cert)
+    }
+
+    /// A Grant around any sealed grant, with a ReleaseReceipt for its hash
+    /// that carries `cert` (key 23).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_from_cert(
+        &self,
+        u: usize,
+        d: usize,
+        delivered: &Delivered,
+        which: Which,
+        sealed: Sealed,
+        predecessor: Oid,
+        signer: &SigningKey,
+        cert: SignedObject,
+    ) -> Grant {
         let dev = &self.users[u].devices[d];
         let release = node::Release {
             grant_hash: mm_crypto::grant::grant_hash(&sealed),
             grant: sealed,
+            cert,
         };
         let rr: ReleaseReceipt = node::release_receipt(
             predecessor,
@@ -752,15 +784,22 @@ impl World {
         g: &Grant,
     ) -> Result<Zeroizing<[u8; 32]>, RejectCode> {
         let ctx = self.device_ctx(u, d);
+        let dev = &self.users[u].devices[d];
+        let cert = dev.cert.oid();
         open::check_grant(
             &ctx,
-            std::slice::from_ref(&self.users[u].devices[d].keys.kem),
+            &[open::OwnKem {
+                cert,
+                secret: dev.keys.kem.clone(),
+            }],
             &filed.entry,
             &delivered.delivery,
             predecessor,
             which,
             g,
+            Some(&cert),
         )
+        .map(|g| g.key)
     }
 
     pub fn open_mail(

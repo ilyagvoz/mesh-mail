@@ -820,6 +820,7 @@ fn sizes_at_the_limits_fit() {
             wrap_hash: [8; 32],
             grant_hash: [9; 32],
             which: Which::K2,
+            cert: w.users[B].devices[0].cert.clone(),
         },
     );
     for (n, fits) in [(4, true), (5, false)] {

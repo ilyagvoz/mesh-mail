@@ -10,8 +10,9 @@ use mm_core::object::{ObjectType, Seq, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::mail::recipient_list_from;
 use mm_core::types::{
-    AcceptReceipt, AttachmentInfo, Bounce, DeliveryReceipt, Envelope, ReceiptItem, ReceiptItemKind,
-    RecipientEntry, ReleaseReceipt, Sealed, Submission, SubmissionDest, Submit, Which,
+    AcceptReceipt, AttachmentInfo, Bounce, DeliveryReceipt, DeviceCert, Envelope, ReceiptItem,
+    ReceiptItemKind, RecipientEntry, ReleaseReceipt, Sealed, Submission, SubmissionDest, Submit,
+    Which,
 };
 use zeroize::Zeroizing;
 
@@ -22,6 +23,7 @@ use crate::info;
 use crate::kem::{KemPublicKey, KemSecretKey};
 use crate::pad;
 use crate::sig::{self, PublicKey, Verified};
+use crate::suite::Suite;
 use crate::wrap;
 
 /// Origin check 3: `msg_id` recomputes from the body.
@@ -370,43 +372,60 @@ pub fn check_wraps(
     Ok(filings)
 }
 
-/// A release grant and its hash.
+/// A release grant, its hash, and the DeviceCert it is sealed to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub grant: Sealed,
     pub grant_hash: [u8; 32],
+    /// The certificate whose KEM key the grant is sealed to: the
+    /// ReleaseReceipt carries it (key 23, design v1.4 row 31).
+    pub cert: SignedObject,
 }
 
 /// Seals the grant of an escrowed key to a device (§11.4 Release; §11.5
-/// OpenRelease with `which` = 3 and the DeliveryReceipt's nonce).
-/// `device_kem` is the KEM key of a DeviceCert of the device valid when K2
-/// was first released against this DeliveryReceipt, for the K2 and the K3
-/// grant alike (design v1.4 row 11).
+/// OpenRelease with `which` = 3 and the DeliveryReceipt's nonce), to the
+/// KEM key of `cert`: the DeviceCert the node chose at the first release
+/// against this DeliveryReceipt ("Which certificate a release uses",
+/// design v1.4 rows 30 and 31), for the K2 and the K3 grant alike (row 11).
+/// The choice is the node's; this checks only that the certificate is the
+/// device's for the delivery's mailbox and of a suite this build seals to,
+/// and takes the key from it, so that the grant and the receipt's key 23
+/// cannot disagree.
 pub fn release_grant(
     escrowed: &[u8; 32],
     which: Which,
     delivery: &DeliveryReceipt,
     device: &Kid,
-    device_kem: &KemPublicKey,
+    cert: &Verified<DeviceCert>,
     mesh: &MeshId,
 ) -> Result<Release, CryptoError> {
+    let c = cert.body();
+    if PublicKey::from_bytes(&c.device_pk)?.kid() != *device || c.mailbox != delivery.mailbox {
+        return Err(CryptoError::Mismatch(
+            "the DeviceCert is not this device's for the delivery's mailbox",
+        ));
+    }
+    Suite::from_code(c.suite)?.require_usable()?;
+    let device_kem = KemPublicKey::from_slice(&c.kem_pk)?;
     let grant = grant::seal_grant(
         escrowed,
         &delivery.nonce,
         which,
         device,
-        device_kem,
+        &device_kem,
         mesh,
         &delivery.msg_id,
     )?;
     Ok(Release {
         grant_hash: grant::grant_hash(&grant),
         grant,
+        cert: cert.object().clone(),
     })
 }
 
-/// The ReleaseReceipt body for a grant. `predecessor` is the DeliveryReceipt
-/// for `which` = 2 and the status-2 ReadReceipt for `which` = 3.
+/// The ReleaseReceipt body for a grant, carrying its certificate (key 23).
+/// `predecessor` is the DeliveryReceipt for `which` = 2 and the status-2
+/// ReadReceipt for `which` = 3.
 pub fn release_receipt(
     predecessor: Oid,
     delivery: &DeliveryReceipt,
@@ -422,6 +441,7 @@ pub fn release_receipt(
         wrap_hash: delivery.wrap_hash,
         grant_hash: release.grant_hash,
         which,
+        cert: release.cert.clone(),
     }
 }
 
