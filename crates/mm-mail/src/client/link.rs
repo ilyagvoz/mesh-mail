@@ -21,7 +21,7 @@ use mm_core::MessageId;
 use mm_core::ids::NodeId;
 use mm_core::types::AcceptReceipt;
 use mm_net::cbor::Value;
-use mm_net::link::LinkClass;
+use mm_net::link::LinkSettings;
 use mm_net::{PeerId, Request, Session, Transport};
 
 use super::directory::ClientDirectory;
@@ -37,6 +37,8 @@ pub struct LinkConfig {
     pub call_timeout: Duration,
     /// How often a pull re-reads the trust feed and the directory.
     pub refresh: Duration,
+    /// QUIC settings for the session (pick the class of the device's link).
+    pub link: LinkSettings,
 }
 
 impl std::fmt::Debug for LinkConfig {
@@ -99,6 +101,21 @@ impl QuicHomeNode {
         self.session.as_ref().is_some_and(|s| !s.is_closed())
     }
 
+    /// Runs `fut` on the runtime and waits for it. Spawned rather than
+    /// blocked on, so a runtime shutting down ends the wait as unreachable
+    /// instead of panicking this thread.
+    fn run<T: Send + 'static>(
+        &self,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Result<T, NodeError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(self.rt.spawn(async move {
+            let _ = tx.send(fut.await);
+        }));
+        rx.recv()
+            .map_err(|_| unreachable("the runtime is shutting down"))
+    }
+
     fn session(&mut self) -> Result<Session, NodeError> {
         if let Some(s) = &self.session
             && !s.is_closed()
@@ -110,14 +127,11 @@ impl QuicHomeNode {
             (self.cfg.address)().ok_or_else(|| unreachable("no address for the home node"))?;
         let transport = self.transport.clone();
         let expected = PeerId(self.cfg.home.0);
-        let dial = async move {
-            transport
-                .dial(addr, expected, LinkClass::Wan.settings())
-                .await
-        };
+        let link = self.cfg.link;
+        let dial = async move { transport.dial(addr, expected, link).await };
+        let dial_timeout = self.cfg.dial_timeout;
         let s = self
-            .rt
-            .block_on(async { tokio::time::timeout(self.cfg.dial_timeout, dial).await })
+            .run(async move { tokio::time::timeout(dial_timeout, dial).await })?
             .map_err(|_| unreachable("dial timed out"))?
             .map_err(unreachable)?;
         self.session = Some(s.clone());
@@ -129,9 +143,9 @@ impl QuicHomeNode {
         let s = self.session()?;
         let req = Request::new(op, body);
         let timeout = self.cfg.call_timeout;
-        let resp = self
-            .rt
-            .block_on(async { s.call(&req, mm_net::rpc::prio::MAIL, timeout).await });
+        let session = s.clone();
+        let resp =
+            self.run(async move { session.call(&req, mm_net::rpc::prio::MAIL, timeout).await })?;
         let r = match resp {
             Ok(r) => r,
             Err(e) => {
@@ -382,5 +396,61 @@ impl HomeNode for QuicHomeNode {
             Value::map([(0, Value::bytes(device_ack.to_vec()))]),
         )?;
         Ok(())
+    }
+}
+
+/// A [`HomeNode`] for a second connection to the same mailbox, such as an
+/// app window's, that never reaches the node itself: lookups come from the
+/// shared directory, everything else is left to the connection that syncs.
+#[derive(Debug)]
+pub struct CachedNode {
+    dir: ClientDirectory,
+}
+
+impl CachedNode {
+    pub fn new(dir: ClientDirectory) -> Self {
+        Self { dir }
+    }
+}
+
+fn not_here() -> NodeError {
+    NodeError::Unreachable("this connection does not sync".into())
+}
+
+impl HomeNode for CachedNode {
+    fn pull(&mut self, _: &PullRequest) -> Result<PullPage, NodeError> {
+        Err(not_here())
+    }
+
+    fn put_blob(&mut self, _: &[u8; 32], _: &[u8]) -> Result<(), NodeError> {
+        Err(not_here())
+    }
+
+    fn submit(&mut self, _: &[u8]) -> Result<Vec<u8>, NodeError> {
+        Err(not_here())
+    }
+
+    fn release(&mut self, _: &[Vec<u8>]) -> Result<Vec<ReleaseOutcome>, NodeError> {
+        Err(not_here())
+    }
+
+    fn send_receipt(&mut self, _: &OutgoingReceipt) -> Result<Vec<u8>, NodeError> {
+        Err(not_here())
+    }
+
+    fn lookup(&mut self, addresses: &[String]) -> Result<Vec<DirectoryRecord>, NodeError> {
+        Ok(addresses
+            .iter()
+            .filter_map(|a| self.dir.record(a))
+            .map(|r| DirectoryRecord {
+                address: r.address,
+                mailbox: mm_client::MailboxId(r.mailbox.0),
+                material: r.material,
+            })
+            .collect())
+    }
+
+    fn ack(&mut self, _: &[u8]) -> Result<(), NodeError> {
+        Err(not_here())
     }
 }

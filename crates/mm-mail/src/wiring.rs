@@ -11,7 +11,9 @@ use mm_net::auth::Authenticator;
 use mm_net::{EndpointSettings, PeerId, Transport};
 use mm_node::{Clock, Node, NodeConfig, NodeHandle, NodeParams, Spawner};
 
-use crate::client::{ClientDirectory, CoreCrypto, DeviceSecrets, LinkConfig, QuicHomeNode};
+use crate::client::{
+    CachedNode, ClientDirectory, CoreCrypto, DeviceSecrets, LinkConfig, QuicHomeNode,
+};
 use crate::devauth::{DeviceAuth, DualAuth};
 use crate::node::{Account, MailCodec, MailCore, MeshTrust, NodeIdentity};
 
@@ -144,4 +146,38 @@ pub fn open_client(
     )
     .map_err(|e| e.to_string())?;
     Ok((client, parts.directory))
+}
+
+/// Opens a second connection to a device's mailbox, for an app window: it
+/// reads, composes, seals and shows, and leaves the node to the connection
+/// that syncs (which must share `directory`). Blocking: call off the
+/// runtime.
+pub fn open_window(
+    path: &Path,
+    vault: &dyn KeyVault,
+    mesh: MeshId,
+    secrets: Arc<DeviceSecrets>,
+    issued_ms: u64,
+    directory: ClientDirectory,
+) -> Result<Client, String> {
+    let (cert, _) = secrets.enrolment(&mesh, issued_ms);
+    let address = secrets.address.clone();
+    Client::open(
+        path,
+        &address,
+        vault,
+        ClientParts {
+            node: Box::new(CachedNode::new(directory.clone())),
+            crypto: Box::new(CoreCrypto::new(
+                secrets,
+                cert,
+                directory,
+                Box::new(mm_client::SystemClock),
+            )),
+            clock: Box::new(mm_client::SystemClock),
+            rng: Box::new(mm_client::OsRng),
+            params: Params::default(),
+        },
+    )
+    .map_err(|e| e.to_string())
 }

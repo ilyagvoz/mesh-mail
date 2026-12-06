@@ -8,4 +8,4 @@ mod link;
 
 pub use crypto::{CoreCrypto, DeviceSecrets, device_name, normalize_text};
 pub use directory::{ClientDirectory, Record};
-pub use link::{LinkConfig, QuicHomeNode};
+pub use link::{CachedNode, LinkConfig, QuicHomeNode};

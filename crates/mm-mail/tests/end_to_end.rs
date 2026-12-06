@@ -165,6 +165,7 @@ fn device(
                 dial_timeout: Duration::from_secs(5),
                 call_timeout: Duration::from_secs(10),
                 refresh: Duration::from_millis(500),
+                link: mm_net::link::LinkClass::Lan.settings(),
             },
             7,
         )

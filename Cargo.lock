@@ -2229,9 +2229,17 @@ name = "mm-acceptance"
 version = "0.1.0"
 dependencies = [
  "mm-admission",
+ "mm-client",
+ "mm-core",
+ "mm-crypto",
+ "mm-mail",
+ "mm-net",
+ "mm-node",
  "mm-testkit",
  "ruzstd",
+ "sha2 0.11.3",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
