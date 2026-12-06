@@ -45,7 +45,7 @@ use mm_core::types::{
 use crate::body::{self, BodyError};
 use crate::error::CryptoError;
 use crate::grant;
-use crate::kem::KemPublicKey;
+use crate::kem::{AnyKemPublicKey, KemPublicKey};
 use crate::receipt;
 use crate::sig::{self, PublicKey, Verified};
 use crate::suite::Suite;
@@ -621,8 +621,7 @@ impl Checker<'_> {
                 "the named KeyBundle is not signed by an identity key that the accepting node certified for this mailbox and that was current at the envelope's time",
             ));
         }
-        let mek_revoked = KemPublicKey::from_slice(&kb.body().mek_pk)
-            .is_ok_and(|k| self.dir.revoked_before(&k.kid(), hlc));
+        let mek_revoked = mek_kid(kb.body()).is_some_and(|k| self.dir.revoked_before(&k, hlc));
         if self.dir.revoked_before(uik, hlc) || mek_revoked {
             return Err(Check::Failed(
                 "the named KeyBundle or its identity key was revoked before the envelope's time",
@@ -874,6 +873,18 @@ fn file_msg_id(st: &Statements) -> Result<MessageId, CryptoError> {
     }
 }
 
+/// The key id of a KeyBundle's MEK, as a Revocation names it: with the alg
+/// of the bundle's suite (§3.4: X25519 in suite 1, X-Wing in suite 2,
+/// known whether or not this build has the suite). A key of a suite the
+/// format does not know is read as an X25519 key if it has that length,
+/// as before.
+fn mek_kid(kb: &KeyBundle) -> Option<Kid> {
+    match ids::KeyAlg::of_kem_suite(kb.suite) {
+        Some(alg) if alg.public_key_len() == kb.mek_pk.len() => Some(ids::kid(alg, &kb.mek_pk)),
+        _ => KemPublicKey::from_slice(&kb.mek_pk).ok().map(|k| k.kid()),
+    }
+}
+
 /// Why a re-seal check was not made when the build cannot make it: the
 /// Envelope and the KeyBundle it names are of a suite this build does not
 /// seal to. The sender supplied what the check needs, so a rejection it
@@ -915,10 +926,14 @@ fn reseal(
             None,
         );
     }
-    if Suite::from_code(kb.suite).is_err() || kb.mek_pk.len() != Suite::One.kem_pk_len() {
-        return (Check::NotChecked(RESEAL_NOT_IN_BUILD), None);
+    // A suite this build seals to is re-sealed in that suite: the disclosed
+    // `rs` already binds what the suite binds (in suite 2 the home node,
+    // §11.3 step 5's open item), so the check is the same in every suite.
+    match Suite::from_code(kb.suite) {
+        Ok(suite) if suite.require_usable().is_ok() && kb.mek_pk.len() == suite.kem_pk_len() => {}
+        _ => return (Check::NotChecked(RESEAL_NOT_IN_BUILD), None),
     }
-    let Ok(mek) = KemPublicKey::from_slice(&kb.mek_pk) else {
+    let Ok(mek) = AnyKemPublicKey::from_suite_bytes(kb.suite, &kb.mek_pk) else {
         return (Check::Failed("the KeyBundle's key is malformed"), None);
     };
     let candidates: &[bool] = match certified_hint {

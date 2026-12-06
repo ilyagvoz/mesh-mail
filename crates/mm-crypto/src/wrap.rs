@@ -2,14 +2,19 @@
 //! §11.4), the wrap hash that binds the MEK label and the escrowed halves,
 //! and the commitments over sealed lists (§11.3 steps 6 and 9).
 //!
-//! For recipient mailbox `m` of message `msg_id`:
+//! For recipient mailbox `m` of home node `n` and message `msg_id`:
 //!
-//! - `rs = HKDF(salt = msg_id, ikm = wrap_seed, info = "MM1-RS" ‖ m)`
+//! - `rs = HKDF(salt = msg_id, ikm = wrap_seed, info = "MM1-RS" ‖ m)` in
+//!   suite 1, and `info = "MM1-RS" ‖ n ‖ m` in suite 2 (§11.3 step 5's open
+//!   item, fixed for suite 2 only so that suite-1 bytes do not move:
+//!   mailbox ids are unique only per node, and two namesake recipients
+//!   must not share `rs`, and so `eseed`, across two keys)
 //! - `K1, K2, K3, ikmE = HKDF-Expand(rs, "MM1-RS-K1" / "-K2" / "-K3" / "-EPH")`
 //! - `kwk = HKDF(salt = msg_id, ikm = K1 ‖ K2 [‖ K3], info = "MM1-KW" ‖ m)`
 //! - `kw = ChaCha20-Poly1305(kwk, 0^12, aad = "MM1-KW" ‖ msg_id ‖ m, CEK)`
 //! - `(enc1, ct1) = HPKE-Seal(MEK, "MM1-WRAP1" ‖ mesh ‖ m ‖ msg_id, "", K1)`
-//!   with the ephemeral key `DeriveKeyPair(ikmE)`
+//!   with the ephemeral key `DeriveKeyPair(ikmE)` in suite 1, and the
+//!   encapsulation randomness `eseed` of `ikmE` in suite 2 (row 24)
 //! - `h2 = SHA-256("MM1-K2" ‖ K2)`, `h3 = SHA-256("MM1-K3" ‖ K3)`
 //! - `wrap_hash = SHA-256(mek ‖ enc1 ‖ ct1 ‖ kw ‖ h2 [‖ h3])`, `mek` the key
 //!   id of the MEK public key K1 was sealed to
@@ -31,11 +36,11 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
-use crate::hpke::{self, N_ENC, N_TAG, aead_open, aead_seal};
+use crate::hpke::{N_ENC, N_TAG, aead_open, aead_seal};
 use crate::info;
 use crate::kdf;
-use crate::kem::{KemPublicKey, KemSecretKey};
-use crate::suite;
+use crate::kem::{KemPublic, KemSecret};
+use crate::suite::{self, Suite};
 
 /// Length of `kw`: a 32-byte CEK and the tag.
 pub const KW_LEN: usize = 48;
@@ -45,9 +50,30 @@ pub const CT1_LEN: usize = 32 + N_TAG;
 /// A 32-byte secret that is wiped on drop.
 pub type Secret32 = Zeroizing<[u8; 32]>;
 
-/// `rs` for one recipient mailbox.
+/// `rs` for one recipient mailbox, in suite 1.
 pub fn recipient_seed(wrap_seed: &[u8; 32], msg_id: &MessageId, mailbox: &MailboxId) -> Secret32 {
     kdf::hkdf::<32>(&msg_id.0, &[wrap_seed], &[b"MM1-RS", &mailbox.0])
+}
+
+/// `rs` for one recipient, of mailbox `mailbox` on home node `home`, in the
+/// suite of the MEK its wrap is sealed to: in suite 1 exactly
+/// [`recipient_seed`], which binds only the mailbox; in suite 2 the info
+/// also binds the home node, `"MM1-RS" ‖ home ‖ mailbox` (§11.3 step
+/// 5's open item), so that two namesake recipients on different nodes get different
+/// `rs`, K1, K2, K3 and `eseed`.
+#[cfg_attr(not(feature = "suite2"), allow(unused_variables))]
+pub fn recipient_seed_in(
+    suite: Suite,
+    wrap_seed: &[u8; 32],
+    msg_id: &MessageId,
+    home: &NodeId,
+    mailbox: &MailboxId,
+) -> Secret32 {
+    match suite {
+        Suite::One => recipient_seed(wrap_seed, msg_id, mailbox),
+        #[cfg(feature = "suite2")]
+        Suite::Two => kdf::hkdf::<32>(&msg_id.0, &[wrap_seed], &[b"MM1-RS", &home.0, &mailbox.0]),
+    }
 }
 
 /// The keys one recipient's `rs` yields.
@@ -130,9 +156,10 @@ pub fn h3(k3: &[u8; 32]) -> [u8; 32] {
 }
 
 /// `wrap_hash = SHA-256(mek ‖ enc1 ‖ ct1 ‖ kw ‖ h2 [‖ h3])` (design v1.3
-/// §11.4 step 3). Every part has a fixed length in suite 1, so the
-/// concatenation is unambiguous; callers check the lengths of `enc1` and
-/// `ct1` first (see [`check_wrap_lengths`]).
+/// §11.4 step 3). Every part has a fixed length in each suite, and `enc1`
+/// alone differs between suites (32 bytes in suite 1, 1120 in suite 2), so
+/// the concatenation is unambiguous; callers check the lengths of `enc1`
+/// and `ct1` first (see [`check_wrap_lengths_any`]).
 pub fn wrap_hash(
     mek: &Kid,
     enc1: &[u8],
@@ -218,6 +245,27 @@ pub fn check_wrap_lengths(enc1: &[u8], ct1: &[u8]) -> Result<(), CryptoError> {
     Ok(())
 }
 
+/// `suite`'s lengths of `enc1` and `ct1`: `ct1` is K1 and the tag in every
+/// suite, `enc1` the suite's `Nenc`.
+pub fn check_wrap_lengths_in(suite: Suite, enc1: &[u8], ct1: &[u8]) -> Result<(), CryptoError> {
+    if enc1.len() != suite.enc_len() || ct1.len() != CT1_LEN {
+        return Err(CryptoError::Invalid("wrap length"));
+    }
+    Ok(())
+}
+
+/// The lengths of `enc1` and `ct1` of some suite this build can seal to,
+/// and that suite: in a build without suite 2, exactly
+/// [`check_wrap_lengths`]. A wrap's suite is not on the wire, but each
+/// suite's `enc1` has its own length, so the lengths tell it.
+pub fn check_wrap_lengths_any(enc1: &[u8], ct1: &[u8]) -> Result<Suite, CryptoError> {
+    #[cfg(feature = "suite2")]
+    if check_wrap_lengths_in(Suite::Two, enc1, ct1).is_ok() {
+        return Ok(Suite::Two);
+    }
+    check_wrap_lengths(enc1, ct1).map(|()| Suite::One)
+}
+
 /// One recipient's wrap, as the sender seals it or a verifier recomputes it.
 pub struct Wrap {
     /// The key id of the MEK public key K1 was sealed to.
@@ -263,7 +311,10 @@ impl Wrap {
     }
 }
 
-/// Seals one recipient's wrap from its `rs` (§11.3 step 5).
+/// Seals one recipient's wrap from its `rs` (§11.3 step 5), to a MEK of
+/// any suite this build has: the K1 Seal is the suite's derived Seal of
+/// `ikmE` (`DeriveKeyPair(ikmE)` in suite 1, `eseed` in suite 2), so the
+/// wrap is the same bytes whoever recomputes it.
 pub fn seal_wrap(
     rs: &[u8; 32],
     certified: bool,
@@ -271,13 +322,12 @@ pub fn seal_wrap(
     mesh: &MeshId,
     mailbox: &MailboxId,
     msg_id: &MessageId,
-    mek: &KemPublicKey,
+    mek: &impl KemPublic,
 ) -> Result<Wrap, CryptoError> {
     let keys = RecipientKeys::derive(rs, certified);
     let kwk = kw_key(msg_id, mailbox, &keys.k1, &keys.k2, keys.k3.as_deref());
     let kw = seal_kw(&kwk, msg_id, mailbox, cek)?;
-    let sealed = hpke::seal_derived(
-        mek,
+    let sealed = mek.seal_derived(
         &info::wrap1(mesh, mailbox, msg_id),
         b"",
         keys.k1.as_ref(),
@@ -293,9 +343,12 @@ pub fn seal_wrap(
     })
 }
 
-/// `K1 = HPKE-Open(MEK, enc1, ct1)` (§11.4 device check 1).
+/// `K1 = HPKE-Open(MEK, enc1, ct1)` (§11.4 device check 1), with a MEK of
+/// any suite this build has. Every failure, the suite-2
+/// [`CryptoError::NonContributory`] of a crafted `enc1` included, is a K1
+/// that does not open: the device's code 2.
 pub fn open_k1(
-    mek: &KemSecretKey,
+    mek: &impl KemSecret,
     mesh: &MeshId,
     mailbox: &MailboxId,
     msg_id: &MessageId,
@@ -306,7 +359,7 @@ pub fn open_k1(
         enc: enc1.to_vec(),
         ct: ct1.to_vec(),
     };
-    let pt = hpke::open(mek, &sealed, &info::wrap1(mesh, mailbox, msg_id), b"")?;
+    let pt = mek.open(&sealed, &info::wrap1(mesh, mailbox, msg_id), b"")?;
     let mut k1 = Zeroizing::new([0u8; 32]);
     if pt.len() != 32 {
         return Err(CryptoError::DecryptFailed);
@@ -323,6 +376,7 @@ pub fn eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kem::KemSecretKey;
     use crate::rng::{SecureRng, SeededRng};
 
     #[test]

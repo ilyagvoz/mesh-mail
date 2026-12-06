@@ -9,10 +9,11 @@
 //! lists carry their suite, so a mesh can move to suite 2 without a flag day.
 //!
 //! `suite2` holds the suite-2 HPKE (keys, Seal and Open, the
-//! derived-ephemeral Seal). The mail pipeline ([`crate::seal`],
-//! [`crate::node`], [`crate::open`], grants, capsules and evidence) still
-//! seals to suite-1 keys only, so [`Suite::require_usable`] still refuses
-//! suite 2.
+//! derived-ephemeral Seal). With the feature, the mail pipeline
+//! ([`crate::seal`], [`crate::node`], [`crate::open`], grants, key shares,
+//! capsules and evidence) seals to and opens with suite-2 keys through
+//! [`crate::kem::KemPublic`] and [`crate::kem::KemSecret`], and
+//! [`Suite::require_usable`] accepts suite 2.
 
 use crate::error::CryptoError;
 
@@ -70,14 +71,14 @@ impl Suite {
         }
     }
 
-    /// Fails unless the mail pipeline can seal and open with the suite.
-    /// Suite 2's HPKE exists (`suite2`), but the pipeline does not use it
-    /// yet, so suite 2 is refused here.
+    /// Fails unless the mail pipeline can seal and open with the suite:
+    /// every suite this build has, suite 2 only with the `suite2` feature
+    /// (without it, [`Suite::from_code`] already refuses code 2).
     pub fn require_usable(self) -> Result<(), CryptoError> {
         match self {
             Self::One => Ok(()),
             #[cfg(feature = "suite2")]
-            Self::Two => Err(CryptoError::SuiteUnsupported(2)),
+            Self::Two => Ok(()),
         }
     }
 }
@@ -112,7 +113,7 @@ mod tests {
         {
             let two = Suite::from_code(2).unwrap();
             assert_eq!(two.code(), 2);
-            assert_eq!(two.require_usable(), Err(CryptoError::SuiteUnsupported(2)));
+            assert_eq!(two.require_usable(), Ok(()));
             assert_eq!(two.kem_pk_len(), 1216);
             assert_eq!(two.enc_len(), 1120);
             assert_eq!(two.kem_id(), 0x647a);

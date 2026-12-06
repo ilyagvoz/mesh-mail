@@ -18,9 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 use crate::grant;
-use crate::hpke;
 use crate::info;
-use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::kem::{AnyKemPublicKey, KemPublic, KemSecret};
 use crate::pad;
 use crate::sig::{self, PublicKey, Verified};
 use crate::suite::Suite;
@@ -276,12 +275,12 @@ pub fn envelope_bodies(
         .collect()
 }
 
-/// Opens a sealed recipient list with the release key of its epoch and
-/// strips it strictly (§11.3 step 6, §11.4 step 2). Any failure is Bounce
-/// reason 8. The decoded CBOR tree, which held the escrowed key halves, is
-/// wiped before return.
+/// Opens a sealed recipient list with the release key of its epoch, of the
+/// Envelope's suite, and strips it strictly (§11.3 step 6, §11.4 step 2).
+/// Any failure is Bounce reason 8. The decoded CBOR tree, which held the
+/// escrowed key halves, is wiped before return.
 pub fn open_recipient_list(
-    release_sk: &KemSecretKey,
+    release_sk: &impl KemSecret,
     mesh: &MeshId,
     dest: &NodeId,
     msg_id: &MessageId,
@@ -292,8 +291,7 @@ pub fn open_recipient_list(
     if sealed.len() > limits.max_rcpts_sealed {
         return Err(CryptoError::TooLarge("sealed recipient list"));
     }
-    let padded = hpke::open(
-        release_sk,
+    let padded = release_sk.open(
         sealed,
         &info::rcpts(mesh, dest, msg_id, release_epoch)?,
         b"",
@@ -315,9 +313,10 @@ pub struct Filing {
 }
 
 /// `h2`, `h3` and `wrap_hash = SHA-256(mek ‖ enc1 ‖ ct1 ‖ kw ‖ h2 [‖ h3])`
-/// for an entry (§11.4 step 3).
+/// for an entry (§11.4 step 3). `enc1` and `ct1` must have the lengths of
+/// a suite this build has (in a build without suite 2, suite 1's alone).
 pub fn file_entry(entry: &RecipientEntry) -> Result<Filing, CryptoError> {
-    wrap::check_wrap_lengths(&entry.enc1, &entry.ct1)?;
+    wrap::check_wrap_lengths_any(&entry.enc1, &entry.ct1)?;
     let h2 = wrap::h2(&entry.k2);
     let h3 = entry.k3.as_ref().map(wrap::h3);
     Ok(Filing {
@@ -406,7 +405,7 @@ pub fn release_grant(
         ));
     }
     Suite::from_code(c.suite)?.require_usable()?;
-    let device_kem = KemPublicKey::from_slice(&c.kem_pk)?;
+    let device_kem = AnyKemPublicKey::from_suite_bytes(c.suite, &c.kem_pk)?;
     let grant = grant::seal_grant(
         escrowed,
         &delivery.nonce,
@@ -460,7 +459,7 @@ pub fn seal_receipt_items(
     mesh: &MeshId,
     dest: &NodeId,
     release_epoch: u64,
-    release_pk: &KemPublicKey,
+    release_pk: &impl KemPublic,
     items: &[ReceiptItem],
     limits: &Limits,
 ) -> Result<Sealed, CryptoError> {
@@ -471,9 +470,8 @@ pub fn seal_receipt_items(
     }
     let list = Zeroizing::new(cbor::encode(&ReceiptItem::list_value(items)));
     let padded = Zeroizing::new(pad::pad_padme(&list, limits.min_padded_receipts));
-    let sealed = hpke::seal(
+    let sealed = release_pk.seal(
         rng,
-        release_pk,
         &info::rcptenv(mesh, dest, release_epoch)?,
         b"",
         &padded,
@@ -489,7 +487,7 @@ pub fn seal_receipt_items(
 /// (§11.7). The caller then drops each item whose statement does not
 /// verify.
 pub fn open_receipt_items(
-    release_sk: &KemSecretKey,
+    release_sk: &impl KemSecret,
     mesh: &MeshId,
     dest: &NodeId,
     release_epoch: u64,
@@ -499,12 +497,7 @@ pub fn open_receipt_items(
     if sealed.len() > limits.max_envelope_bytes {
         return Err(CryptoError::TooLarge("receipt envelope items"));
     }
-    let padded = hpke::open(
-        release_sk,
-        sealed,
-        &info::rcptenv(mesh, dest, release_epoch)?,
-        b"",
-    )?;
+    let padded = release_sk.open(sealed, &info::rcptenv(mesh, dest, release_epoch)?, b"")?;
     let list = pad::unpad(&padded)?;
     let value =
         cbor::decode(list, limits.max_envelope_bytes).map_err(|e| CryptoError::Format(e.into()))?;

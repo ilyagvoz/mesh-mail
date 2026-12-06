@@ -11,9 +11,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::error::CryptoError;
 use crate::hpke::{self, N_ENC, aead_open};
 use crate::info;
-use crate::kem::{KemPublicKey, KemSecretKey};
+use crate::kem::{KemPublic, KemSecret};
 use crate::pad;
 use crate::rng::SecureRng;
+use crate::suite;
 
 /// A status-3 rejection (§11.5). Codes 1–3 come before any DeliveryReceipt:
 /// no `delivery` and no `releases`. Codes 4–10 name the device's
@@ -112,11 +113,11 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
     sha256(&[bytes])
 }
 
-/// Seals a status-1 receipt to the sender's current MEK. The capsule bytes
-/// are `enc ‖ ct`.
+/// Seals a status-1 receipt to the sender's current MEK, of either suite.
+/// The capsule bytes are `enc ‖ ct`, `enc` of the MEK suite's `Nenc`.
 pub fn seal_capsule(
     rng: &mut impl SecureRng,
-    sender_mek: &KemPublicKey,
+    sender_mek: &impl KemPublic,
     mesh: &MeshId,
     sender_mailbox: &MailboxId,
     msg_id: &MessageId,
@@ -126,25 +127,42 @@ pub fn seal_capsule(
         return Err(CryptoError::Invalid("a capsule holds a ReadReceipt"));
     }
     let padded = pad::pad512(&receipt.to_bytes());
-    let sealed = hpke::seal(
-        rng,
-        sender_mek,
-        &info::rcpt(mesh, sender_mailbox, msg_id),
-        b"",
-        &padded,
-    )?;
+    let sealed = sender_mek.seal(rng, &info::rcpt(mesh, sender_mailbox, msg_id), b"", &padded)?;
     Ok([sealed.enc, sealed.ct].concat())
 }
 
-fn split(capsule: &[u8]) -> Result<Sealed, CryptoError> {
-    if capsule.len() < N_ENC + hpke::N_TAG + pad::CAPSULE_BLOCK {
+/// Splits a capsule at `n_enc`, the `Nenc` of its MEK's suite.
+fn split_at(capsule: &[u8], n_enc: usize) -> Result<Sealed, CryptoError> {
+    if capsule.len() < n_enc + hpke::N_TAG + pad::CAPSULE_BLOCK {
         return Err(CryptoError::DecryptFailed);
     }
-    let (enc, ct) = capsule.split_at(N_ENC);
+    let (enc, ct) = capsule.split_at(n_enc);
     Ok(Sealed {
         enc: enc.to_vec(),
         ct: ct.to_vec(),
     })
+}
+
+/// Whether a capsule has the shape of one sealed with an `enc` of `n_enc`
+/// bytes: `enc`, then a whole number of 512-byte blocks and the tag.
+fn has_shape(capsule: &[u8], n_enc: usize) -> bool {
+    capsule
+        .len()
+        .checked_sub(n_enc + hpke::N_TAG + pad::CAPSULE_BLOCK)
+        .is_some_and(|rest| rest % pad::CAPSULE_BLOCK == 0)
+}
+
+/// The `Nenc` of a capsule whose MEK suite the reader does not know (a
+/// verifier with a disclosed key and nonce, §11.7): suite 2's when the
+/// capsule has suite 2's shape, else suite 1's, as before. The two shapes
+/// never meet: `Nenc` differs by 1088 bytes, which is not a multiple of
+/// 512. Opening needs no KEM, so a build without suite 2 reads a suite-2
+/// capsule too.
+fn n_enc_of(capsule: &[u8]) -> usize {
+    match suite::enc_len_of(2) {
+        Some(n) if has_shape(capsule, n) => n,
+        _ => N_ENC,
+    }
 }
 
 fn decode_inner(padded: &[u8], limits: &Limits) -> Result<SignedObject, CryptoError> {
@@ -156,19 +174,19 @@ fn decode_inner(padded: &[u8], limits: &Limits) -> Result<SignedObject, CryptoEr
     Ok(obj)
 }
 
-/// Opens a capsule with the sender's MEK, returning the receipt and the key
-/// and nonce to keep for evidence.
+/// Opens a capsule with the sender's MEK, of either suite, returning the
+/// receipt and the key and nonce to keep for evidence. The capsule is split
+/// at the `Nenc` of the MEK's suite (§11.5).
 pub fn open_capsule(
-    mek: &KemSecretKey,
+    mek: &impl KemSecret,
     mesh: &MeshId,
     sender_mailbox: &MailboxId,
     msg_id: &MessageId,
     capsule: &[u8],
     limits: &Limits,
 ) -> Result<(SignedObject, CapsuleKey), CryptoError> {
-    let sealed = split(capsule)?;
-    let mut ctx =
-        hpke::setup_receiver(mek, &sealed.enc, &info::rcpt(mesh, sender_mailbox, msg_id))?;
+    let sealed = split_at(capsule, mek.suite().enc_len())?;
+    let mut ctx = mek.setup_receiver(&sealed.enc, &info::rcpt(mesh, sender_mailbox, msg_id))?;
     let key = CapsuleKey {
         key: *ctx.key(),
         nonce: *ctx.base_nonce(),
@@ -177,13 +195,14 @@ pub fn open_capsule(
     Ok((decode_inner(&padded, limits)?, key))
 }
 
-/// Opens a capsule with a disclosed key and nonce (the verifier, §11.7).
+/// Opens a capsule with a disclosed key and nonce (the verifier, §11.7),
+/// of either suite: the capsule's length tells its `Nenc`.
 pub fn open_capsule_with_key(
     key: &CapsuleKey,
     capsule: &[u8],
     limits: &Limits,
 ) -> Result<SignedObject, CryptoError> {
-    let sealed = split(capsule)?;
+    let sealed = split_at(capsule, n_enc_of(capsule))?;
     let padded = aead_open(&key.key, &key.nonce, b"", &sealed.ct)?;
     decode_inner(&padded, limits)
 }
@@ -191,6 +210,7 @@ pub fn open_capsule_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kem::KemSecretKey;
     use crate::rng::SeededRng;
 
     #[test]
