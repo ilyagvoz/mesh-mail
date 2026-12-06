@@ -32,6 +32,10 @@ required-features = ["slow-tests"]
 name = "store_forward"
 required-features = ["slow-tests"]
 
+[[test]]
+name = "sessions"
+required-features = ["slow-tests"]
+
 [dev-dependencies]
 mm-testkit.workspace = true
 tempfile = "3.27.0"

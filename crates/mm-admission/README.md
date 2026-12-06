@@ -45,7 +45,22 @@ are applied in the overlay before a mode-4 bundle is judged. When the
 bundle resolves one, the revocation and the certificates that resolved it
 are kept even though the session is refused (design v1.4 row 14). A join
 kit's key 7 carries each such revocation with its resolving certificates
-(`TrustSet::revocation_set`), so a new node holds none waiting.
+(`TrustSet::revocation_set`), so a new node holds none waiting. Waiting
+entries are indexed by what they wait for (the subject and signer), so a
+new certificate, or a mode-4 bundle, is checked only against the entries it
+can resolve, and a peer's full bound of junk costs a store nothing. Gossip
+goes in through `insert_from` or `insert_bytes` with the peer's `Source`;
+`insert` is for the node's own objects, and `absorb` stores only what
+verifies, never holding anything.
+
+An operator's revocation of a node counts against all the node's
+NodeCerts when that operator signed one of them that is valid at τ, and
+the revocation still counts in its chain (design v1.4 row 17, finding K).
+A renewal's kind-2 endorsement is outside the quota only when the same
+operator holds a counting endorsement of the renewed NodeCert earlier in
+its chain (row 17, finding L); a mode-4 responder keeps the predecessor and
+those endorsements from the bundle. `mint::sign_chained` refuses an `hlc`
+below the chain head's, which would fork the signer's own chain.
 
 ## Tests
 
@@ -74,6 +89,15 @@ kit's key 7 carries each such revocation with its resolving certificates
   that renew nothing counted under the quota (C), a falling hlc as a fork
   (D), revoked or forked operator keys unable to revoke nodes (E), kit
   key 7, and the session rogue variants (H).
+- `tests/review_second_look.rs`: the Architect's second look (K to O): a
+  node's current operator revokes it despite a former operator's valid
+  certificate, also when the revocation waited or came in a kit (K); a
+  throwaway predecessor buys no quota, an honest renewal stays outside it,
+  and mode 4 keeps what keeps it there (L); waiting revocations found by
+  what they wait for (M; the timing test runs with `slow-tests`); gossip
+  bytes bounded per peer and `absorb` never holding (N); the signer
+  refusing a falling `hlc`, and a refused bundle keeping only the
+  resolvers (O).
 - `tests/review_followups.rs`: the review's follow-ups: 0x10, not 0x11,
   for a fresh key under a revoked operator (F); embedded objects as byte
   strings (H); a failed signature never advancing a chain, a root fork by
@@ -130,9 +154,10 @@ changes. `TrustSet` can then implement #4's `Directory` trait
 
 ## Design
 
-Built to `protocol.md` v1.4, including change-log rows 13 to 15 (mode-1
+Built to `protocol.md` v1.4, including change-log rows 13 to 17 (mode-1
 refusal and the dialer's mode rule; waiting revocations and kit key 7; the
-renewal, fork and operator-revocation rules), and to the first point the
+renewal, fork and operator-revocation rules, as amended by row 17), and to
+the first point the
 design leaves open for its next revision: `0x11` goes only to an initiator
 whose own key is the subject of a counting Revocation. A NodeCert that its
 operator's revocation excludes gets `0x10`. Otherwise allied nodes that are

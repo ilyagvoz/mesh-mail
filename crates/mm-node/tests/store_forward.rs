@@ -381,3 +381,186 @@ async fn a_node_restarted_from_disk_keeps_its_queue() {
     wait_filed(&m, "s2", &ids, secs(90)).await;
     wait_empty(&m, "s1", secs(90)).await;
 }
+
+/// A relay full of mail still takes the receipt that will drain it: mail
+/// stops a sixteenth short of the room, receipts may use all of it
+/// (review of the node links change, F4). The room is sized so that eight
+/// mails would leave less than a receipt's size free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_full_of_mail_still_takes_receipts() {
+    use mm_node::{ItemCodec, TestCodec};
+    let _t = TIMING.lock().await;
+    let codec = TestCodec;
+    // The acceptance s1 will send back for `m` (same bytes as the node's).
+    let m = mail("s3", "s1", 1, 0, 300);
+    let m_id = item_id(&m);
+    let r = codec
+        .accept_receipt(m_id, &codec.parse(&m).unwrap(), id("s1"))
+        .unwrap();
+    let r_id = item_id(&r);
+    let fill: Vec<Vec<u8>> = (0..12).map(|n| mail("s4", "s3", 1, n, 1200)).collect();
+    let t = fill[0].len() as u64;
+    assert!(fill.iter().all(|f| f.len() as u64 == t));
+    assert!(
+        t > 2 * r.len() as u64,
+        "a mail is much larger than a receipt"
+    );
+    let room = 8 * t + r.len() as u64 - 1;
+
+    let m_net = TestMesh::new(23, LinkProfile::satellite());
+    for (a, b) in [
+        ("s1", "s3"),
+        ("s4", "s3"),
+        ("s4", "s1"),
+        ("s5", "s2"),
+        ("s5", "s4"),
+    ] {
+        m_net.mesh.net().cut(a, b);
+    }
+    let mut relay = params();
+    relay.max_queue_bytes = room;
+    // Receipts from s1 to s3 go through s2; mail from s3 to s1 through s5,
+    // so its delivery frees nothing at s2.
+    m_net.add_node("s1", params(), &[("s3", &["s2"])]);
+    m_net.add_node("s2", relay, &[]);
+    m_net.add_node("s3", params(), &[("s1", &["s5"]), ("s4", &["s2"])]);
+    m_net.add_node("s4", params(), &[("s3", &["s2"])]);
+    m_net.add_node("s5", params(), &[]);
+    for n in ["s1", "s2", "s3", "s4", "s5"] {
+        m_net.wait_started(n).await;
+    }
+    // s1 is away while s3 sends it `m`, which waits at s5.
+    m_net.mesh.set_offline("s1", true);
+    assert_eq!(m_net.node("s3").submit(&m).unwrap(), m_id);
+    m_net
+        .wait(secs(60), "s5 to hold the mail for s1", || {
+            m_net
+                .node("s5")
+                .lookup(&m_id)
+                .is_ok_and(|h| matches!(h, Held::Item { .. }))
+        })
+        .await;
+    // s3 goes away; s4 fills s2 with mail for it.
+    m_net.mesh.set_offline("s3", true);
+    let ids: Vec<_> = fill
+        .iter()
+        .map(|f| m_net.node("s4").submit(f).unwrap())
+        .collect();
+    m_net
+        .wait(secs(90), "the relay to fill with mail", || {
+            m_net.node("s2").queue_size().is_ok_and(|(n, _)| n >= 7)
+        })
+        .await;
+    tokio::time::sleep(secs(5)).await;
+    let (held, bytes) = m_net.node("s2").queue_size().unwrap();
+    assert!(
+        bytes <= room - room / 16,
+        "mail stops short of the room: {bytes} bytes in {held} items, room {room}"
+    );
+    assert!(
+        m_net.node("s4").queue_size().unwrap().0 > 0,
+        "the relay is full"
+    );
+
+    // s1 comes back: it files `m` and sends its acceptance through the full relay.
+    m_net.mesh.set_offline("s1", false);
+    m_net
+        .wait(secs(90), "the full relay to take the receipt", || {
+            m_net
+                .node("s2")
+                .lookup(&r_id)
+                .is_ok_and(|h| matches!(h, Held::Item { .. }))
+        })
+        .await;
+    assert!(m_net.node("s2").queue_size().unwrap().1 <= room);
+
+    // s3 comes back: the receipt ends its origin copy; all mail arrives.
+    m_net.mesh.set_offline("s3", false);
+    wait_filed(&m_net, "s3", &ids, secs(180)).await;
+    m_net
+        .wait(secs(90), "s3's origin copy to end", || {
+            m_net
+                .node("s3")
+                .lookup(&m_id)
+                .is_ok_and(|h| h == Held::Delivered)
+        })
+        .await;
+    for n in ["s1", "s2", "s3", "s4", "s5"] {
+        wait_empty(&m_net, n, secs(120)).await;
+    }
+}
+
+/// Design v1.4 §10.7 (change-log row 2): an acceptance lost beyond a
+/// relay that forwarded it comes back from that relay when the origin
+/// re-sends, instead of the re-send being swallowed by its "have".
+/// s1 → s4 → s2 → s3; the acceptance returns s3 → s2 → s4 and is lost
+/// when s4 loses its disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acceptance_lost_beyond_a_relay_comes_back_from_it() {
+    use mm_node::{ItemCodec, TestCodec};
+    let _t = TIMING.lock().await;
+    let m = mail("s1", "s3", 1, 0, 500);
+    let m_id = item_id(&m);
+    let r = TestCodec
+        .accept_receipt(m_id, &TestCodec.parse(&m).unwrap(), id("s3"))
+        .unwrap();
+    let r_id = item_id(&r);
+
+    let net = TestMesh::new(29, LinkProfile::satellite());
+    for (a, b) in [("s1", "s2"), ("s1", "s3"), ("s4", "s3")] {
+        net.mesh.net().cut(a, b);
+    }
+    let mut p = params();
+    p.e2e_timeout = secs(4);
+    net.add_node("s1", p.clone(), &[("s3", &["s4"])]);
+    net.add_node("s2", p.clone(), &[("s1", &["s4"])]);
+    net.add_node("s3", p.clone(), &[("s1", &["s2"])]);
+    net.add_node("s4", p.clone(), &[("s3", &["s2"]), ("s1", &[])]);
+    for n in ["s1", "s2", "s3", "s4"] {
+        net.wait_started(n).await;
+    }
+    net.mesh.set_offline("s3", true);
+    net.node("s1").submit(&m).unwrap();
+    net.wait(secs(60), "s2 to hold the mail", || {
+        net.node("s2")
+            .lookup(&m_id)
+            .is_ok_and(|h| matches!(h, Held::Item { .. }))
+    })
+    .await;
+    // s1 leaves; s3 comes back, files the mail and sends its acceptance,
+    // which gets as far as s4.
+    net.mesh.set_offline("s1", true);
+    net.mesh.set_offline("s3", false);
+    net.wait(secs(60), "s4 to hold the acceptance", || {
+        net.node("s4")
+            .lookup(&r_id)
+            .is_ok_and(|h| matches!(h, Held::Item { .. }))
+    })
+    .await;
+    // s4 has taken custody of it: s2 keeps no copy of the acceptance.
+    net.wait(secs(60), "s2 to hand over the acceptance", || {
+        net.node("s2")
+            .lookup(&r_id)
+            .is_ok_and(|h| h == Held::Unknown)
+    })
+    .await;
+    assert_eq!(net.node("s2").lookup(&m_id).unwrap(), Held::Delivered);
+    // s4 loses its disk: the acceptance is gone.
+    std::fs::remove_dir_all(net.data_dir("s4")).unwrap();
+    net.restart("s4").await;
+    assert_eq!(net.node("s4").lookup(&r_id).unwrap(), Held::Unknown);
+
+    // s1 returns and re-sends; s2 answers "have" and sends the acceptance
+    // again, which ends s1's copy.
+    net.mesh.set_offline("s1", false);
+    net.wait(secs(120), "s1's origin copy to end", || {
+        net.node("s1")
+            .lookup(&m_id)
+            .is_ok_and(|h| h == Held::Delivered)
+    })
+    .await;
+    assert_eq!(net.node("s3").filed_count(&m_id).unwrap(), 1);
+    for n in ["s1", "s2", "s3", "s4"] {
+        wait_empty(&net, n, secs(90)).await;
+    }
+}

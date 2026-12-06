@@ -61,7 +61,7 @@ pub const EXPORTER_INITIATOR: &[u8] = b"EXPORTER-MM1-initiator";
 pub const EXPORTER_RESPONDER: &[u8] = b"EXPORTER-MM1-responder";
 
 /// Most objects a joiner's bundle may carry.
-const MAX_BUNDLE: usize = 33;
+pub(crate) const MAX_BUNDLE: usize = 33;
 
 /// Authentication modes handled by this layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,37 +599,54 @@ impl Responder<'_> {
                 // Judged with every waiting revocation the bundle resolves
                 // applied first (§8.3 step 2, §6.6).
                 let overlay = self.trust.overlay(&objs);
-                let status = overlay.judge(self.tau_ms, self.clock).node(&peer);
-                // Once admitted, store what made the joiner allied (its
-                // NodeCert, the counting endorsements and their endorsers'
-                // OperatorCerts), its own earlier NodeCerts (a renewal's
-                // predecessor keeps its endorsements outside the quota once
-                // stored, §6.6 rule 3) and the waiting revocations it
-                // resolved, and nothing else the bundle carried.
+                let judge = overlay.judge(self.tau_ms, self.clock);
+                let status = judge.node(&peer);
+                // Once admitted, store the NodeCert the bundle starts with,
+                // whichever NodeCert made the joiner allied, so that a mode-4
+                // AuthAccept means that NodeCert is held and the joiner's
+                // next dial in mode 1 names one we hold (§8.3, rows 13 and
+                // 25 (f)). With it, for that NodeCert when it is allied
+                // here and for the one that made the joiner allied, what
+                // made it allied (the counting endorsements, their
+                // endorsers' OperatorCerts, a root endorsement) and what
+                // keeps a renewal's endorsements outside the quota once
+                // stored (below); and the waiting revocations the bundle
+                // resolved. Nothing else the bundle carried is kept.
+                let mut provenances: Vec<Provenance> = Vec::new();
                 let mut keep: Vec<Oid> = Vec::new();
                 if let NodeStatus::Allied(p) = &status {
+                    let first = objs[0].oid();
+                    keep.push(first);
+                    if p.node_cert != first
+                        && let NodeStatus::Allied(f) = judge.cert(&peer, &first)
+                    {
+                        provenances.push(*f);
+                    }
+                    provenances.push((**p).clone());
+                }
+                for p in &provenances {
                     keep.push(p.node_cert);
                     keep.extend(p.root_endorsement);
                     for v in &p.endorsements {
                         keep.push(v.endorsement);
                         keep.push(v.operator_cert);
                     }
+                    // A renewal's endorsements stay outside the quota only
+                    // while the same operators' endorsements of the NodeCert
+                    // it renews are held (§6.6 rule 3): keep, back along
+                    // `renews`, its earlier NodeCerts, their endorsements by
+                    // the operators whose kind-2 endorsements of the
+                    // renewal are held, and those operators' OperatorCerts
+                    // (§8.3). An earlier NodeCert this node already holds is
+                    // walked too, so the bundle's endorsements of it are
+                    // kept.
+                    keep.extend(overlay.renewal_part(&p.node_cert));
                 }
-                let own_cert = |o: &SignedObject| {
-                    matches!(
-                        Statement::parse(o.clone(), Some(&mesh)).map(|s| s.body),
-                        Ok(Body::NodeCert(n)) if n.node_pk == peer_pk.to_bytes()
-                    )
-                };
                 let resolved = overlay.resolved_objects();
                 let to_store = overlay
                     .verified_objects()
                     .into_iter()
-                    .filter(|o| {
-                        keep.contains(&o.oid())
-                            || resolved.contains(o)
-                            || (!keep.is_empty() && own_cert(o))
-                    })
+                    .filter(|o| keep.contains(&o.oid()) || resolved.contains(o))
                     .collect();
                 (status, to_store, resolved)
             }
