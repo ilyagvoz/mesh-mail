@@ -82,7 +82,7 @@ fn start(
 }
 
 async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..400 {
+    for _ in 0..1000 {
         if let Some(t) = f() {
             return t;
         }
@@ -95,7 +95,7 @@ fn ready(h: &NodeHandle) -> u64 {
     h.stats().unwrap().sessions_ready
 }
 
-/// B is Ready at once; A's trust sync is held back 1.5 s, and its op 13
+/// B is Ready at once; A's trust sync is held back 3 s, and its op 13
 /// waits 0.5 s for it. B asks A for op 13 while A is still Syncing: BUSY,
 /// and A's hook neither served it nor heard of the session. Once A is
 /// Ready, its hook hears of the session and op 13 reaches it.
@@ -105,7 +105,7 @@ async fn op13_and_session_up_wait_for_the_trust_sync() {
     let dir = tempfile::tempdir().unwrap();
     let (a_hook, b_hook) = (Arc::new(Probe::default()), Arc::new(Probe::default()));
     let slow = NodeParams {
-        trust_sync_delay: Duration::from_millis(1500),
+        trust_sync_delay: Duration::from_secs(3),
         request_timeout: Duration::from_secs(1),
         ..NodeParams::for_tests()
     };

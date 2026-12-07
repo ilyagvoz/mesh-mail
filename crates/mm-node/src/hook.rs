@@ -28,6 +28,7 @@ pub trait SessionHook: Send + Sync + fmt::Debug + 'static {
     /// A neighbour's authenticated session was registered and is served
     /// from now on: with a trust store, once the session is Ready, so
     /// nothing a hook sends goes out before the trust sync. Called once
-    /// per session, and never for a session that does not become Ready.
+    /// per session, before [`Self::serve`] answers on it, and never for a
+    /// session that does not become Ready.
     fn session_up(&self, session: &Session);
 }

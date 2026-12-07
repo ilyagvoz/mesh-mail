@@ -912,9 +912,10 @@ enum Answer {
 
 /// Calls until one is answered, `moot` says the call no longer matters,
 /// or `b.sends` calls got no answer. A BUSY answer counts against no
-/// bound: the peer is there and still syncing, so the key is offered
-/// again, with the same backoff, until it is Ready or `moot`. Returns the
-/// calls made.
+/// bound and does not grow the backoff: the peer is there and still
+/// syncing (it held the call for half its request timeout first), so the
+/// key is offered again every `b.first` until it is Ready or `moot`.
+/// Returns the calls made.
 async fn send_until_answered<C, F>(mut call: C, moot: impl Fn() -> bool, b: Backoff) -> usize
 where
     C: FnMut() -> F,
@@ -924,18 +925,20 @@ where
     let (mut made, mut unanswered) = (0usize, 0usize);
     loop {
         made += 1;
-        match call().await {
+        let pause = match call().await {
             Answer::Answered => return made,
-            Answer::Busy => {}
+            Answer::Busy => b.first,
             Answer::None => {
                 unanswered += 1;
                 if unanswered >= b.sends {
                     return made;
                 }
+                let pause = wait;
+                wait = (wait * 2).min(b.max);
+                pause
             }
-        }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(b.max);
+        };
+        tokio::time::sleep(pause).await;
         if moot() {
             return made;
         }
@@ -1065,6 +1068,32 @@ mod tests {
     async fn busy_answers_do_not_use_up_the_bound_on_unanswered_calls() {
         // 5 BUSY, then 2 with no answer: the bound of 2 ends it at 7.
         assert_eq!(run_busy(0, 5, None, 2).await, (7, 7));
+    }
+
+    /// BUSY answers wait `first` each, without doubling: a peer that
+    /// becomes Ready gets the key within one short wait.
+    #[tokio::test]
+    async fn busy_answers_do_not_grow_the_backoff() {
+        let b = Backoff {
+            first: Duration::from_millis(10),
+            max: Duration::from_secs(1),
+            sends: 3,
+        };
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n <= 5 {
+                    Answer::Busy
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, b).await, 6);
+        // Doubling would wait 10 + 20 + 40 + 80 + 160 ms.
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 
     #[tokio::test]
