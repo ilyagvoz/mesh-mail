@@ -268,9 +268,11 @@ pub struct ProbeStep {
 /// stuck, where R is at least 32 kbit/s (§8.7 (b)): 2 × (h + W × 8 / R),
 /// with `h` the handshake time expected and `w` the bytes of a whole
 /// sign-in both ways. `None` below 32 kbit/s: such a sign-in is never
-/// joined.
+/// joined. `None` at [`FAST`] too: "fast" changes nothing in §8.7, and a
+/// sign-in that still hears the peer is joined only where R is known to
+/// be under it.
 pub fn stuck_after(r_kbps: f64, h: Duration, w: u64) -> Option<Duration> {
-    if r_kbps < 32.0 {
+    if !(32.0..FAST).contains(&r_kbps) {
         return None;
     }
     let air = Duration::from_secs_f64(w as f64 * 8.0 / (r_kbps * 1000.0));
@@ -497,6 +499,10 @@ mod tests {
     fn a_heard_sign_in_is_stuck_only_at_32_kbit_and_above() {
         let h = Duration::from_millis(3500);
         assert_eq!(stuck_after(31.9, h, SIGN_IN_BYTES), None);
+        // "Fast" (512, the highest R) changes nothing (§14.6): no limit.
+        assert_eq!(stuck_after(FAST, h, SIGN_IN_BYTES), None);
+        assert_eq!(stuck_after(2000.0, h, SIGN_IN_BYTES), None);
+        assert!(stuck_after(511.0, h, SIGN_IN_BYTES).is_some());
         // #35's flapping link: 32 KiB/s, a 3.5 s handshake: about 7.5 s.
         let b = stuck_after(262.0, h, SIGN_IN_BYTES).unwrap();
         assert!(

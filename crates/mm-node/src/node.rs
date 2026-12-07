@@ -1312,7 +1312,12 @@ impl Inner {
                 (p.handshake, p.airtime.map_or(Duration::ZERO, |(_, a)| a))
             });
         let rate = self.link_rate(peer);
-        let r = rate.kbps();
+        // An estimate of "fast" changes nothing in §8.7 (§14.6): the dial
+        // rules then stay as before row 44.
+        let r = match rate {
+            LinkRate::Estimated(r) if r >= rate::FAST => None,
+            _ => rate.kbps(),
+        };
         let srtt = row.srtt_ms.map(Duration::from_millis);
         let link = link_settings(srtt, None, rate).adjusted(&self.params.link, srtt);
         let expected = handshake.map(|h| h.max(link.initial_rtt));
@@ -4593,9 +4598,18 @@ mod rate_tests {
 
     /// A node `b` on loopback, with no trust store, and its inner state.
     fn node_b(dir: &std::path::Path, auth: Arc<dyn Authenticator>) -> (NodeHandle, Arc<Inner>) {
+        node_b_with(dir, auth, NodeParams::for_tests())
+    }
+
+    /// [`node_b`] with its own parameters.
+    fn node_b_with(
+        dir: &std::path::Path,
+        auth: Arc<dyn Authenticator>,
+        params: NodeParams,
+    ) -> (NodeHandle, Arc<Inner>) {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut config = NodeConfig::new("b", PeerId::for_test_name("b"), dir);
-        config.params = NodeParams::for_tests();
+        config.params = params;
         let node = Node::start(
             config,
             socket,
@@ -4692,6 +4706,50 @@ mod rate_tests {
             r.on_samples(u64::MAX, &[kbps, kbps], now, &t);
             ((), true)
         });
+    }
+
+    /// §14.6: "512 means 'fast': its uses in §8.7 then change nothing".
+    /// An estimate of 512 gives the dial plan of no estimate: no limit on
+    /// a sign-in that still hears the peer (b), and no wait from the
+    /// rate (a), here with the least wait between attempts at zero so
+    /// that (a) would show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fast_estimate_changes_no_dial_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = NodeParams::for_tests();
+        params.redial_min_wait = Duration::ZERO;
+        let (node, inner) = node_b_with(dir.path(), Arc::new(trust("b")), params);
+        let a = PeerId::for_test_name("a");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(1000),
+            backoff: 0,
+        };
+        inner.store().save_peer(a, row).unwrap();
+        for handshake in [None, Some(ms(30)), Some(ms(6000))] {
+            lock(&inner.peers).get_mut(&a).unwrap().handshake = handshake;
+            // Any estimate from the round before goes stale.
+            if let Some(r) = lock(&inner.rates).get_mut(&a) {
+                r.est_at = 0;
+            }
+            let (_, none) = inner.dial_plan(a);
+            assert_eq!(none.stuck_after, None);
+            estimate(&inner, a, rate::FAST);
+            assert_eq!(inner.link_rate(a), LinkRate::Estimated(rate::FAST));
+            let (_, fast) = inner.dial_plan(a);
+            assert_eq!(
+                (fast.min_wait, fast.stuck_after, fast.handshake),
+                (none.min_wait, none.stuck_after, none.handshake),
+                "handshake {handshake:?}"
+            );
+            // Just under "fast", both rules apply.
+            estimate(&inner, a, 400.0);
+            let (_, slower) = inner.dial_plan(a);
+            assert!(slower.stuck_after.is_some(), "handshake {handshake:?}");
+            assert!(slower.min_wait > none.min_wait);
+        }
+        node.shutdown();
     }
 
     /// §8.7 (c): an estimated R sets only what sizes traffic, and the

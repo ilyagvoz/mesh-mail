@@ -100,10 +100,19 @@ impl Flight {
 ///
 /// Design §14.6: t0 is the look at which the datagram carrying the
 /// answer's first byte arrived, t1 and t2 those of the next two carrying
-/// its bytes, and B0..B2 the connection's byte counts then. Each must be
-/// a look where the datagram count rose by exactly one. The rates
-/// (B1 − B0)/(t1 − t0) and (B2 − B1)/(t2 − t1) must agree within 1.5, and
-/// the sample is (B2 − B0) × 8 / (t2 − t0).
+/// its bytes. Each must be a look where the datagram count rose by
+/// exactly one, so the bytes that look added are that datagram's own: b1
+/// and b2 for the datagrams at t1 and t2. The rates b1/(t1 − t0) and
+/// b2/(t2 − t1) must agree within 1.5, and the sample is
+/// (b1 + b2) × 8 / (t2 − t0).
+///
+/// Only the answer's own datagrams count. The connection's receive counts
+/// also count datagrams that carry none of it (a keep-alive, an ACK), and
+/// any datagram with the connection's ID, from any address, before it is
+/// decrypted: so junk from a third party that saw the ID would count too.
+/// Counting the bytes between the marks would let that junk raise a
+/// sample. A datagram of no answer bytes so adds nothing; a full-size one
+/// voids the flight ([`Void::Interleaved`]).
 pub fn judge(looks: &[Look], ended: bool, min_rtt: Duration, mtu: u16) -> Flight {
     let Some(first) = looks.iter().position(|l| l.answer > 0) else {
         return if ended {
@@ -117,7 +126,8 @@ pub fn judge(looks: &[Look], ended: bool, min_rtt: Duration, mtu: u16) -> Flight
         // bounded from below.
         return Flight::Void(Void::Bunched);
     }
-    let mut marks: Vec<Look> = Vec::with_capacity(3);
+    // Each mark: the look, and the bytes of the one datagram it saw.
+    let mut marks: Vec<(Look, u64)> = Vec::with_capacity(3);
     for w in looks[first - 1..].windows(2) {
         let (p, l) = (w[0], w[1]);
         let dd = l.datagrams.saturating_sub(p.datagrams);
@@ -157,7 +167,7 @@ pub fn judge(looks: &[Look], ended: bool, min_rtt: Duration, mtu: u16) -> Flight
         if db < least {
             return Flight::Void(Void::Small);
         }
-        marks.push(l);
+        marks.push((l, db));
         if marks.len() == 3 {
             break;
         }
@@ -169,18 +179,19 @@ pub fn judge(looks: &[Look], ended: bool, min_rtt: Duration, mtu: u16) -> Flight
             Flight::Pending
         };
     }
-    let (m0, m1, m2) = (marks[0], marks[1], marks[2]);
-    let (dt1, dt2) = (m1.at.saturating_sub(m0.at), m2.at.saturating_sub(m1.at));
+    let (t0, (t1, b1), (t2, b2)) = (marks[0].0.at, marks[1], marks[2]);
+    let (t1, t2) = (t1.at, t2.at);
+    let (dt1, dt2) = (t1.saturating_sub(t0), t2.saturating_sub(t1));
     if dt1.is_zero() || dt2.is_zero() {
         return Flight::Void(Void::Bunched);
     }
-    let r1 = m1.bytes.saturating_sub(m0.bytes) as f64 / dt1.as_secs_f64();
-    let r2 = m2.bytes.saturating_sub(m1.bytes) as f64 / dt2.as_secs_f64();
+    let r1 = b1 as f64 / dt1.as_secs_f64();
+    let r2 = b2 as f64 / dt2.as_secs_f64();
     if r1.max(r2) > AGREEMENT * r1.min(r2) {
         return Flight::Void(Void::Disagree);
     }
-    let secs = m2.at.saturating_sub(m0.at).as_secs_f64();
-    Flight::Sample(m2.bytes.saturating_sub(m0.bytes) as f64 * 8.0 / secs / 1000.0)
+    let secs = t2.saturating_sub(t0).as_secs_f64();
+    Flight::Sample((b1 + b2) as f64 * 8.0 / secs / 1000.0)
 }
 
 /// A session's value: the median of its samples, the lower of the middle
@@ -364,9 +375,9 @@ mod tests {
     }
 
     #[test]
-    fn small_datagrams_between_are_counted_and_harmless() {
-        // A keep-alive between t0 and t1: its bytes count toward the rate,
-        // and the flight still gives a sample.
+    fn small_datagrams_between_are_not_counted() {
+        // A keep-alive between t0 and t1: the flight still gives a sample,
+        // and its bytes do not count toward the rate.
         let mut looks = flight(3, 1200, ms(2500), ms(1000));
         looks.insert(
             2,
@@ -382,7 +393,50 @@ mod tests {
             l.bytes += 50;
         }
         let k = kbps(judge(&looks, false, RTT, 1200));
-        assert!(k > 9.6 && k < 10.0, "{k}");
+        assert!((k - 9.6).abs() < 1e-9, "{k}");
+    }
+
+    /// Junk sent with the connection's ID from a third address counts in
+    /// the connection's receive counts before it is decrypted (quinn
+    /// 0.11). Between the datagrams of a 9.6 kbit/s answer, 300 datagrams
+    /// of 999 bytes each, 3 ms apart and each at a look of its own, read
+    /// 2407 kbit/s when the bytes between the marks counted. Only the
+    /// answer's own datagrams count: the sample stays 9.6.
+    #[test]
+    fn junk_between_the_answers_datagrams_cannot_raise_a_sample() {
+        let base = flight(3, 1200, ms(2500), ms(1000));
+        let mut looks = vec![base[0], base[1]];
+        let (mut d, mut b) = (base[1].datagrams, base[1].bytes);
+        for k in 0..2u64 {
+            for j in 1..=300u64 {
+                d += 1;
+                b += 999;
+                looks.push(Look {
+                    at: ms(2500 + 1000 * k + 3 * j),
+                    datagrams: d,
+                    bytes: b,
+                    answer: base[1 + k as usize].answer,
+                });
+            }
+            d += 1;
+            b += 1200;
+            looks.push(Look {
+                at: ms(2500 + 1000 * (k + 1)),
+                datagrams: d,
+                bytes: b,
+                answer: base[2 + k as usize].answer,
+            });
+        }
+        let k = kbps(judge(&looks, false, RTT, 1200));
+        assert!((k - 9.6).abs() < 1e-9, "{k}");
+        // Junk of full size between them voids the flight.
+        for l in &mut looks[2..] {
+            l.bytes += 1;
+        }
+        assert_eq!(
+            judge(&looks, false, RTT, 1200),
+            Flight::Void(Void::Interleaved)
+        );
     }
 
     #[test]
