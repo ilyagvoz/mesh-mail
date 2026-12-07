@@ -666,7 +666,14 @@ fn m_a_certificate_resolves_only_what_waits_for_it() {
         }
     }
     assert_eq!(t.pending_len(), waiting);
+    // Row 35 (a): op4's key gets standing from n4's NodeCert only once an
+    // Endorsement anchors it, and that Endorsement resolves the Revocation.
+    // One endorsement: still no quorum vouches for the NodeCert here.
     match t.insert(m.nodes["n4"].cert.clone()).unwrap() {
+        Inserted::Stored { also, .. } => assert!(also.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    match t.insert(m.nodes["n4"].endorsements[0].clone()).unwrap() {
         Inserted::Stored { also, .. } => assert_eq!(also, vec![rev.oid()]),
         other => panic!("{other:?}"),
     }

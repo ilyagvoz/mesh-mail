@@ -23,17 +23,24 @@ use crate::object::{
     Body, Charter, NodeCert, NodeKeys, ObjectType, OperatorCert, PeerRecord, SignedObject,
     Statement, endorse_kind, revoke, rights,
 };
-use crate::params::{MAX_QUOTA_WINDOW, Params, SUSPEND_QUOTA_WINDOW};
+use crate::params::{MAX_CHAIN_RUN_BYTES, MAX_QUOTA_WINDOW, Params, SUSPEND_QUOTA_WINDOW};
 use crate::sig::PublicKey;
 
-/// Most objects held as pending (signer not known yet), revocations and
-/// suspension votes apart. Older ones are dropped first; they are fetched
-/// again by id when needed (§9.1).
+/// Most objects held as pending (signer not known yet) that came from a
+/// kit or the node itself, revocations and suspension votes apart. Older
+/// ones are dropped first; they are fetched again by id when needed (§9.1).
+/// What peers send is bounded per peer instead
+/// ([`MAX_PENDING_PER_PEER`]).
 pub const MAX_PENDING: usize = 1024;
 
-/// Most pending objects from one signer key, so one key cannot crowd out
-/// the others.
-pub const MAX_PENDING_PER_SIGNER: usize = 16;
+/// Most pending objects, revocations and suspension votes apart, that one
+/// peer may have sent (`peer_pending_max`, §9.1 "Intake", design v1.4 row
+/// 35 (f)); past it, or past [`MAX_PENDING_BYTES_PER_PEER`], that peer's
+/// own oldest is dropped first, so one peer never crowds out another.
+pub const MAX_PENDING_PER_PEER: usize = 256;
+
+/// Most bytes of pending objects one peer may have sent (row 35 (f)).
+pub const MAX_PENDING_BYTES_PER_PEER: usize = 512 * 1024;
 
 /// Most revocations and suspension votes waiting for their signer that one
 /// peer may have sent (§6.6 "Revocations waiting for their signer"). They
@@ -41,6 +48,10 @@ pub const MAX_PENDING_PER_SIGNER: usize = 16;
 /// has its new ones refused, and nothing can flush one already waiting.
 /// Those from a kit or the node itself are not bounded.
 pub const MAX_PENDING_REVOCATIONS_PER_PEER: usize = 4096;
+
+/// Most bytes of waiting revocations and votes one peer may have sent
+/// (§6.6, design v1.4 row 35 (f)).
+pub const MAX_PENDING_REVOCATION_BYTES_PER_PEER: usize = 1024 * 1024;
 
 /// What a waiting revocation or vote needs before it can be verified: the
 /// certificate that names its signer (§6.6 "indexed by `subject` and
@@ -71,6 +82,9 @@ enum WaitKey {
     Voter(Kid),
     /// A Charter that makes this key a root key.
     Root(Kid),
+    /// This statement, the `last_good` of a key's Revocation of itself,
+    /// which waits until it is held (§6.6, design v1.4 row 35 (d)).
+    Link(Oid),
 }
 
 impl WaitKey {
@@ -107,6 +121,9 @@ enum Resolves {
 
 impl Resolves {
     fn of(s: &Statement) -> Self {
+        // Every statement resolves a key's Revocation of itself that waits
+        // for it as its `last_good` (row 35 (d)).
+        let link = WaitKey::Link(s.oid());
         match &s.body {
             Body::Charter(_) => Self::All,
             Body::NodeCert(n) => {
@@ -117,21 +134,31 @@ impl Resolves {
                         WaitKey::Node(node),
                         WaitKey::NodeBy(node, op),
                         WaitKey::Operator(op),
+                        link,
                     ],
-                    // NodeKeys and PeerRecords signed by the node.
-                    signers: vec![node],
+                    // NodeKeys and PeerRecords signed by the node, and what
+                    // the operator key it names signs (row 35 (a): a key
+                    // gets standing once an Endorsement anchors it).
+                    signers: vec![node, op],
                 }
             }
             Body::OperatorCert(o) => {
                 let op = crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk);
                 Self::Some {
-                    keys: vec![WaitKey::Operator(op), WaitKey::Voter(op)],
-                    // Endorsements and votes signed by the operator.
+                    keys: vec![WaitKey::Operator(op), WaitKey::Voter(op), link],
+                    // Endorsements, votes and PendingAdmissions signed by
+                    // the operator.
                     signers: vec![op],
                 }
             }
+            // The NodeCert it names, waiting for an anchor (row 35 (a)):
+            // pending under its own oid as its "signer".
+            Body::Endorsement(e) => Self::Some {
+                keys: vec![link],
+                signers: vec![Kid(e.subject.0)],
+            },
             _ => Self::Some {
-                keys: Vec::new(),
+                keys: vec![link],
                 signers: Vec::new(),
             },
         }
@@ -145,15 +172,37 @@ impl Resolves {
     }
 }
 
-/// Where an object came from, for the bound on waiting revocations.
+/// Where an object came from, for the intake rules and the per-peer
+/// bounds (design v1.4 row 35).
+///
+/// The intake rules that read the clock or what the node holds (the
+/// anchor, the NodeKeys and Revocation bounds, liveness) apply to what a
+/// peer sends of its own accord; what the node asked for by `oid` is
+/// stored as a link (row 35 (a)); what the node itself or a kit brings is
+/// exempt from both, so a node that reloads its own log keeps what it
+/// stored. Bounds on content apply to every source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     /// The node itself (its operator's tools, its own state).
     Local,
     /// A join kit.
     Kit,
-    /// An allied peer, by node id.
+    /// An allied peer, by node id, sending of its own accord (sync, push).
     Peer(NodeId),
+    /// An allied peer, by node id, answering a GetObjects this node sent for
+    /// that `oid`: a chain link (row 23), or the subject of a stored
+    /// Endorsement (row 35 (a)).
+    Asked(NodeId),
+}
+
+impl Source {
+    /// The peer that sent it, for the per-peer bounds.
+    pub fn peer(&self) -> Option<NodeId> {
+        match self {
+            Self::Peer(p) | Self::Asked(p) => Some(*p),
+            Self::Local | Self::Kit => None,
+        }
+    }
 }
 
 /// A revocation or suspension vote waiting for its signer.
@@ -162,6 +211,8 @@ struct Waiting {
     obj: SignedObject,
     key: WaitKey,
     senders: Vec<Source>,
+    /// Its encoded length, for the per-peer bound in bytes.
+    bytes: usize,
 }
 
 /// What [`TrustSet::admit`] did with one object.
@@ -170,6 +221,24 @@ enum Admit {
     /// Its signer is not known yet: the signer's key id, and what it waits
     /// for.
     Unresolved(Kid, WaitKey),
+}
+
+/// A pending object (not a revocation or vote) with the key it waits for
+/// and who sent it.
+#[derive(Clone, Debug)]
+struct Held {
+    signer: Kid,
+    obj: SignedObject,
+    from: Source,
+    bytes: usize,
+}
+
+/// The mesh time and clock state that intake tests read (design v1.4 row
+/// 35): set by the node with [`TrustSet::set_now`].
+#[derive(Clone, Copy, Debug)]
+struct Now {
+    tau: u64,
+    clock: ClockState,
 }
 
 /// The evaluating node's clock state (design §13.3).
@@ -442,11 +511,24 @@ impl<'a> View<'a> {
         })
     }
 
-    /// An operator key known from an OperatorCert or a NodeCert it signed.
+    /// Whether a stored Endorsement names NodeCert `cert` (design v1.4 row
+    /// 35 (a)). Only root keys and keys with an OperatorCert have their
+    /// Endorsements stored, so an anchored NodeCert is one that a key with
+    /// standing vouched for, whether or not it counts.
+    fn anchored(&self, cert: &Oid) -> bool {
+        self.layers()
+            .any(|l| l.endorsements.get(cert).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// An operator key known from an OperatorCert or an anchored NodeCert it
+    /// signed (row 35 (a): a NodeCert under a fresh key gives that key no
+    /// standing).
     fn any_operator_key(&self, kid: &Kid) -> Option<PublicKey> {
         self.certified_operator_key(kid).or_else(|| {
             self.chain(kid).into_iter().find_map(|s| match &s.body {
-                Body::NodeCert(n) => PublicKey::from_bytes(&n.op_pk).ok(),
+                Body::NodeCert(n) if self.anchored(&s.oid()) => {
+                    PublicKey::from_bytes(&n.op_pk).ok()
+                }
                 _ => None,
             })
         })
@@ -459,13 +541,28 @@ impl<'a> View<'a> {
             .filter(|k| k.kid() == *kid)
     }
 
+    /// A node's key, from an anchored NodeCert of it (row 35 (a)).
     fn node_key(&self, node: &NodeId) -> Option<PublicKey> {
         self.node_certs(node)
             .into_iter()
             .find_map(|s| match &s.body {
-                Body::NodeCert(n) => PublicKey::from_bytes(&n.node_pk).ok(),
+                Body::NodeCert(n) if self.anchored(&s.oid()) => {
+                    PublicKey::from_bytes(&n.node_pk).ok()
+                }
                 _ => None,
             })
+    }
+
+    /// Whether this set knows key `kid` from anything but a pending
+    /// NodeCert it signed: a root key, an OperatorCert, an anchored NodeCert
+    /// it signed or that names it, or a held Revocation that names it
+    /// (row 35 (f): an honest peer forwards chain links signed by a
+    /// revoked key, which the node knows from its Revocation).
+    fn knows_key(&self, kid: &Kid) -> bool {
+        self.root_key(kid).is_some()
+            || self.any_operator_key(kid).is_some()
+            || self.node_key(kid).is_some()
+            || !self.revocations(kid).is_empty()
     }
 
     /// Resolves and checks the signer of a parsed statement: the key that
@@ -581,16 +678,22 @@ impl<'a> View<'a> {
 pub struct TrustSet {
     mesh: MeshId,
     index: Index,
-    /// Pending objects, each with its signer's key id.
-    pending: VecDeque<(Kid, SignedObject)>,
+    /// Pending objects, each with its signer's key id and its sender.
+    pending: VecDeque<Held>,
     /// Revocations and suspension votes waiting for their signer: never
     /// evicted.
     pending_revocations: BTreeMap<Oid, Waiting>,
     /// The same, by what each waits for, so a new certificate is checked
     /// only against the entries it can resolve.
     waiting_by_key: HashMap<WaitKey, BTreeSet<Oid>>,
-    /// How many waiting entries each peer sent.
-    waiting_per_peer: HashMap<NodeId, usize>,
+    /// How many waiting entries each peer sent, and their bytes.
+    waiting_per_peer: HashMap<NodeId, (usize, usize)>,
+    /// The mesh time intake tests read; `None` until the node sets it, and
+    /// then no test reads τ (as an unsynced node).
+    now: Option<Now>,
+    /// Bytes each peer sent that count against its `peer_junk_budget`
+    /// and that this set found (row 35 (f)), until the node takes them.
+    junk: Vec<(NodeId, u64)>,
 }
 
 /// Whether `e` is an Endorsement that can vouch for a NodeCert of `node`:
@@ -627,6 +730,8 @@ impl TrustSet {
             pending_revocations: BTreeMap::new(),
             waiting_by_key: HashMap::new(),
             waiting_per_peer: HashMap::new(),
+            now: None,
+            junk: Vec::new(),
         };
         let key = View {
             layers: [Some(&t.index), None],
@@ -661,6 +766,14 @@ impl TrustSet {
         self.pending.len() + self.pending_revocations.len()
     }
 
+    /// Whether `oid` is held as pending (waiting for its signer, its
+    /// `last_good` or an anchor), so a store that keeps the waiting objects
+    /// on disk drops what the per-peer bounds dropped here (row 35 (f)).
+    pub fn is_pending(&self, oid: &Oid) -> bool {
+        self.pending_revocations.contains_key(oid)
+            || self.pending.iter().any(|h| h.obj.oid() == *oid)
+    }
+
     pub fn contains(&self, oid: &Oid) -> bool {
         self.index.stmts.contains_key(oid)
     }
@@ -687,7 +800,7 @@ impl TrustSet {
 
     /// As [`Self::insert`], recording where the object came from.
     pub fn insert_from(&mut self, obj: SignedObject, from: Source) -> Result<Inserted> {
-        match self.admit(obj.clone())? {
+        match self.admit(obj.clone(), from)? {
             Admit::Done(Inserted::Stored { oid, t, .. }) => {
                 let also = self.retry_after(oid);
                 Ok(Inserted::Stored { oid, t, also })
@@ -700,11 +813,33 @@ impl TrustSet {
         }
     }
 
-    fn admit(&mut self, obj: SignedObject) -> Result<Admit> {
+    /// Sets the mesh time and clock state that the intake tests of design
+    /// v1.4 row 35 read (§8.2 NodeKeys, §9.1 "A node stores only what is
+    /// live at τ"). Until it is set no test reads τ; every test that does
+    /// uses the clock state's tolerance, and an unsynced node refuses
+    /// nothing as expired (§13.3).
+    pub fn set_now(&mut self, tau_ms: u64, clock: ClockState) {
+        self.now = Some(Now { tau: tau_ms, clock });
+    }
+
+    /// Takes the junk this set found since the last call: for each entry,
+    /// a peer and the bytes it sent that count against its
+    /// `peer_junk_budget` (§9.4 "Junk budget", design v1.4 row 35 (f)).
+    /// Here that is the NodeCerts its own pending overflow dropped
+    /// unanchored, whose signer this set knows from nothing else and of
+    /// which no Endorsement was held or waiting. The node adds the
+    /// refusals that [`Error::counts_as_junk`] marks and its own count of
+    /// the peer's PeerRecords beyond `peer_record_pace`.
+    pub fn take_junk(&mut self) -> Vec<(NodeId, u64)> {
+        std::mem::take(&mut self.junk)
+    }
+
+    fn admit(&mut self, obj: SignedObject, from: Source) -> Result<Admit> {
         if self.index.stmts.contains_key(&obj.oid()) {
             return Ok(Admit::Done(Inserted::Duplicate));
         }
-        let limit = self.params_now().max_object_bytes as usize;
+        let params = self.params_now();
+        let limit = params.max_object_bytes as usize;
         if obj.body().len() > limit {
             return Err(Error::TooLarge {
                 len: obj.body().len(),
@@ -712,6 +847,7 @@ impl TrustSet {
             });
         }
         let s = Statement::parse(obj, Some(&self.mesh))?;
+        check_content(&s, &params)?;
         if let Body::PeerRecord(p) = &s.body
             && let Some(old) = self.index.peer_records.get(&s.header.signer)
             && let Some(Body::PeerRecord(o)) = self.get(old).map(|s| &s.body)
@@ -723,6 +859,9 @@ impl TrustSet {
             None => Ok(Admit::Unresolved(s.header.signer, WaitKey::of(&s))),
             Some(key) => {
                 s.obj.verify(&key)?;
+                if let Some((signer, wait)) = self.intake(&s, from, &params)? {
+                    return Ok(Admit::Unresolved(signer, wait));
+                }
                 let t = s.obj.object_type();
                 let oid = self.index.add(s);
                 Ok(Admit::Done(Inserted::Stored {
@@ -734,23 +873,244 @@ impl TrustSet {
         }
     }
 
+    /// The tolerance of the clock state `clock` (§13.3).
+    fn tol(clock: ClockState, p: &Params) -> u64 {
+        match clock {
+            ClockState::Synced | ClockState::Unsynced => p.cert_skew_tolerance,
+            ClockState::Loose { half_width_ms } => {
+                p.cert_skew_tolerance.saturating_add(half_width_ms)
+            }
+        }
+    }
+
+    /// The intake rules of design v1.4 row 35 that read the clock or what
+    /// this set holds, for a statement whose signature verified. `Ok(None)`
+    /// stores it; `Ok(Some(..))` holds it, waiting for that key; an error
+    /// refuses it. Such a refusal never counts as junk
+    /// ([`Error::counts_as_junk`]): another node, or this one later, may
+    /// judge it otherwise.
+    ///
+    /// What a peer sends of its own accord meets every rule. What this
+    /// node asked for by `oid` is stored as a link: no anchor, no keep rule
+    /// for Revocations, no standing asked of a PendingAdmission's signer.
+    /// What the node itself or a kit brings meets none of them.
+    fn intake(&self, s: &Statement, from: Source, p: &Params) -> Result<Option<(Kid, WaitKey)>> {
+        let sent = matches!(from, Source::Peer(_));
+        if from.peer().is_none() {
+            return Ok(None);
+        }
+        let view = self.view();
+        let signer = s.header.signer;
+        // τ and the tolerance, when a test may refuse as expired.
+        let expiry = self
+            .now
+            .filter(|n| n.clock != ClockState::Unsynced)
+            .map(|n| (n.tau, Self::tol(n.clock, p)));
+        const D: u64 = 86_400_000;
+        match &s.body {
+            // (a) The anchor: a NodeCert waits until a stored Endorsement
+            // names it, keyed by its own oid, which storing such an
+            // Endorsement retries. It is stored, and lives, only while
+            // anchored, so a fresh key gets no standing from it.
+            Body::NodeCert(n) if sent => {
+                let oid = s.oid();
+                if let Some((tau, tol)) = expiry {
+                    let end = n
+                        .not_after
+                        .min(n.not_before.saturating_add(p.node_cert_max_life))
+                        .saturating_add(365 * D);
+                    if tau > end.saturating_add(tol) {
+                        return Err(Error::Invalid("NodeCert not live (§9.1)"));
+                    }
+                }
+                if !view.anchored(&oid) {
+                    let a = Kid(oid.0);
+                    return Ok(Some((a, WaitKey::Root(a))));
+                }
+            }
+            // A PendingAdmission has standing only from a key with right 4;
+            // until such an OperatorCert is held it waits for one.
+            Body::PendingAdmission(pa) if sent => {
+                if let Some((tau, tol)) = expiry {
+                    let end = pa.expires.min(
+                        s.header
+                            .hlc_ms()
+                            .saturating_add(crate::object::PENDING_ADMISSION_MAX_LIFE),
+                    );
+                    if tau > end.saturating_add(tol) {
+                        return Err(Error::Invalid("PendingAdmission not live (§9.1)"));
+                    }
+                }
+                let sponsor = view.op_certs(&signer).into_iter().any(
+                    |c| matches!(&c.body, Body::OperatorCert(o) if o.rights & rights::SPONSOR != 0),
+                );
+                if !sponsor {
+                    return Ok(Some((signer, WaitKey::Root(signer))));
+                }
+            }
+            // (b) NodeKeys (§8.2).
+            Body::NodeKeys(k) => self.node_keys_intake(&signer, k, p)?,
+            // (d) Revocations by a key other than a root key.
+            Body::Revocation(r) if view.root_key(&signer).is_none() => {
+                if let Some(lg) = r.last_good {
+                    match view.get(&lg) {
+                        // So the highest cannot climb on the key's own
+                        // Revocations of itself.
+                        Some(g)
+                            if g.header.signer == signer
+                                && matches!(&g.body, Body::Revocation(gr) if gr.subject == signer) =>
+                        {
+                            return Err(Error::Invalid(
+                                "last_good names a Revocation of the key by itself (row 35 (d))",
+                            ));
+                        }
+                        // A key's Revocation of itself waits for its
+                        // `last_good`, which the node fetches as a link.
+                        None if r.subject == signer => {
+                            return Ok(Some((signer, WaitKey::Link(lg))));
+                        }
+                        _ => {}
+                    }
+                }
+                if sent && !revocation_decides(&view, s) {
+                    return Err(Error::Invalid(
+                        "a Revocation that decides nothing the kept ones do not (row 35 (d))",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        // (e) Nothing above the highest `last_good` of its key's counting
+        // root Revocations: it plays no part (row 33 (g)).
+        if sent && self.above_root_last_good(s) {
+            return Err(Error::Invalid(
+                "statement above its key's last_good in a root Revocation (row 35 (e))",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Row 35 (b), the rules that read τ or what is held (§8.2): `not_after`
+    /// ≥ τ − `tol` (skipped unsynced), `not_before` ≤ τ +
+    /// `node_kem_rotation` + `tol`, a life of at most 2 ×
+    /// `node_kem_rotation`, and no held NodeKeys of the node with its epoch,
+    /// a `not_before` within `node_kem_rotation`/8 of its own, or an epoch
+    /// order unlike the `not_before` order; with `node_keys_max` live ones
+    /// held, one whose epoch is below all of them is refused.
+    fn node_keys_intake(&self, node: &NodeId, k: &NodeKeys, p: &Params) -> Result<()> {
+        let rot = p.node_kem_rotation;
+        if let Some(now) = self.now {
+            let tol = Self::tol(now.clock, p);
+            if now.clock != ClockState::Unsynced && k.not_after < now.tau.saturating_sub(tol) {
+                return Err(Error::Invalid("NodeKeys expired (§8.2)"));
+            }
+            if k.not_before > now.tau.saturating_add(rot).saturating_add(tol) {
+                return Err(Error::Invalid("NodeKeys more than a rotation ahead (§8.2)"));
+            }
+        }
+        if k.not_after < k.not_before || k.not_after - k.not_before > rot.saturating_mul(2) {
+            return Err(Error::Invalid(
+                "NodeKeys life over 2 × node_kem_rotation (§8.2)",
+            ));
+        }
+        let held: Vec<NodeKeys> = self
+            .view()
+            .list(|l| l.node_keys.get(node))
+            .into_iter()
+            .filter_map(|s| match &s.body {
+                Body::NodeKeys(h) => Some(h.clone()),
+                _ => None,
+            })
+            .collect();
+        for h in &held {
+            if h.epoch == k.epoch {
+                return Err(Error::Invalid("a second NodeKeys of one epoch (§8.2)"));
+            }
+            if h.not_before.abs_diff(k.not_before) < rot / 8 {
+                return Err(Error::Invalid(
+                    "NodeKeys within node_kem_rotation/8 of another (§8.2)",
+                ));
+            }
+            if (h.epoch < k.epoch) != (h.not_before < k.not_before) {
+                return Err(Error::Invalid(
+                    "NodeKeys epochs out of not_before order (§8.2)",
+                ));
+            }
+        }
+        let live: Vec<&NodeKeys> = held
+            .iter()
+            .filter(|h| {
+                self.now
+                    .is_none_or(|n| n.tau <= h.not_after.saturating_add(p.node_kem_overlap))
+            })
+            .collect();
+        if live.len() as u64 >= p.node_keys_max && live.iter().all(|h| h.epoch > k.epoch) {
+            return Err(Error::Invalid(
+                "NodeKeys below node_keys_max live ones (§8.2)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Row 35 (e): whether chain statement `s` of an operator key sits above
+    /// the highest `last_good` of that key's counting root Revocations.
+    /// False while one of them has a `last_good` not held here (its place
+    /// is not known).
+    fn above_root_last_good(&self, s: &Statement) -> bool {
+        let Some(pos) = s.header.chain else {
+            return false;
+        };
+        let view = self.view();
+        let key = s.header.signer;
+        if view.root_key(&key).is_some()
+            || !view
+                .revocations(&key)
+                .iter()
+                .any(|r| view.root_key(&r.header.signer).is_some())
+        {
+            return false;
+        }
+        // Which root Revocations count reads no τ (row 33).
+        let j = Judge::new(view, self.mesh, u64::MAX, ClockState::Synced);
+        let (revs, by_root) = j.deciding(&key);
+        if !by_root {
+            return false;
+        }
+        let mut high = 0;
+        for r in revs {
+            let Body::Revocation(rv) = &r.body else {
+                return false;
+            };
+            match rv.last_good.and_then(|lg| view.get(&lg)) {
+                Some(g) if g.header.signer == key => match g.header.chain {
+                    Some(c) => high = high.max(c.cseq),
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        pos.cseq > high
+    }
+
     /// Holds an object whose signer is not known yet.
     fn hold(&mut self, obj: SignedObject, signer: Kid, key: WaitKey, from: Source) -> Result<()> {
         let oid = obj.oid();
+        let bytes = obj.encode().len();
         if removes_trust(obj.object_type()) {
             // Already waiting: nothing more to hold or to check later.
             if self.pending_revocations.contains_key(&oid) {
                 return Ok(());
             }
-            if let Source::Peer(peer) = from {
-                if self.waiting_per_peer.get(&peer).copied().unwrap_or(0)
-                    >= MAX_PENDING_REVOCATIONS_PER_PEER
+            if let Some(peer) = from.peer() {
+                let (n, b) = self.waiting_per_peer.get(&peer).copied().unwrap_or((0, 0));
+                if n >= MAX_PENDING_REVOCATIONS_PER_PEER
+                    || b.saturating_add(bytes) > MAX_PENDING_REVOCATION_BYTES_PER_PEER
                 {
                     return Err(Error::Invalid(
                         "peer is past its bound of waiting revocations",
                     ));
                 }
-                *self.waiting_per_peer.entry(peer).or_default() += 1;
+                self.waiting_per_peer.insert(peer, (n + 1, b + bytes));
             }
             self.waiting_by_key.entry(key).or_default().insert(oid);
             self.pending_revocations.insert(
@@ -759,27 +1119,79 @@ impl TrustSet {
                     obj,
                     key,
                     senders: vec![from],
+                    bytes,
                 },
             );
             return Ok(());
         }
-        if self.pending.iter().any(|(_, p)| p.oid() == oid) {
+        if self.pending.iter().any(|h| h.obj.oid() == oid) {
             return Ok(());
         }
-        let mine: Vec<usize> = self
-            .pending
-            .iter()
-            .enumerate()
-            .filter(|(_, (k, _))| *k == signer)
-            .map(|(i, _)| i)
-            .collect();
-        if mine.len() >= MAX_PENDING_PER_SIGNER {
-            self.pending.remove(mine[0]);
-        } else if self.pending.len() >= MAX_PENDING {
-            self.pending.pop_front();
+        self.pending.push_back(Held {
+            signer,
+            obj,
+            from,
+            bytes,
+        });
+        match from.peer() {
+            // Row 35 (f): per sending peer, its own oldest first.
+            Some(peer) => loop {
+                let mine: Vec<usize> = self
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| h.from.peer() == Some(peer))
+                    .map(|(i, _)| i)
+                    .collect();
+                let total: usize = mine.iter().map(|i| self.pending[*i].bytes).sum();
+                if mine.len() <= MAX_PENDING_PER_PEER && total <= MAX_PENDING_BYTES_PER_PEER {
+                    break;
+                }
+                self.drop_pending(mine[0]);
+            },
+            None => loop {
+                let mine: Vec<usize> = self
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, h)| h.from.peer().is_none())
+                    .map(|(i, _)| i)
+                    .collect();
+                if mine.len() <= MAX_PENDING {
+                    break;
+                }
+                self.drop_pending(mine[0]);
+            },
         }
-        self.pending.push_back((signer, obj));
         Ok(())
+    }
+
+    /// Drops the pending entry at `i`, counting it against its sender when
+    /// it is a NodeCert that no Endorsement held or waiting names, signed by
+    /// a key this set knows from nothing else (row 35 (f)): an honest peer
+    /// sends an Endorsement before the NodeCert it anchors, and forwards
+    /// only chain links signed by keys the node knows.
+    fn drop_pending(&mut self, i: usize) {
+        let Some(h) = self.pending.remove(i) else {
+            return;
+        };
+        let Some(peer) = h.from.peer() else { return };
+        let Ok(s) = Statement::parse(h.obj, Some(&self.mesh)) else {
+            return;
+        };
+        if !matches!(s.body, Body::NodeCert(_)) {
+            return;
+        }
+        let oid = s.oid();
+        let view = self.view();
+        let endorsed_waiting = self.pending.iter().any(|p| {
+            p.obj.object_type() == ObjectType::Endorsement
+                && Statement::parse(p.obj.clone(), Some(&self.mesh))
+                    .is_ok_and(|e| matches!(e.body, Body::Endorsement(en) if en.subject == oid))
+        });
+        if !view.anchored(&oid) && !endorsed_waiting && !view.knows_key(&s.header.signer) {
+            self.junk.push((peer, h.bytes as u64));
+        }
     }
 
     /// Takes a waiting revocation or vote out of the waiting store, with its
@@ -793,12 +1205,13 @@ impl TrustSet {
             }
         }
         for s in &w.senders {
-            if let Source::Peer(peer) = s
-                && let Some(n) = self.waiting_per_peer.get_mut(peer)
+            if let Some(peer) = s.peer()
+                && let Some((n, b)) = self.waiting_per_peer.get_mut(&peer)
             {
                 *n = n.saturating_sub(1);
+                *b = b.saturating_sub(w.bytes);
                 if *n == 0 {
-                    self.waiting_per_peer.remove(peer);
+                    self.waiting_per_peer.remove(&peer);
                 }
             }
         }
@@ -810,8 +1223,10 @@ impl TrustSet {
     fn put_back(&mut self, w: Waiting) {
         let oid = w.obj.oid();
         for s in &w.senders {
-            if let Source::Peer(peer) = s {
-                *self.waiting_per_peer.entry(*peer).or_default() += 1;
+            if let Some(peer) = s.peer() {
+                let e = self.waiting_per_peer.entry(peer).or_default();
+                e.0 += 1;
+                e.1 += w.bytes;
             }
         }
         self.waiting_by_key.entry(w.key).or_default().insert(oid);
@@ -834,24 +1249,40 @@ impl TrustSet {
     /// After `first` is stored, checks again only the waiting and pending
     /// objects that it, or what it unlocks in turn, can resolve (§6.6): the
     /// work is bounded by what the new object names, not by how much waits.
+    /// An Endorsement that anchors a held NodeCert (row 35 (a)) also checks
+    /// again what waits for that NodeCert's node and operator key.
     fn retry_after(&mut self, first: Oid) -> Vec<Oid> {
         let mut unlocked = Vec::new();
         let mut queue = VecDeque::from([first]);
+        let mut anchored: HashSet<Oid> = HashSet::new();
         while let Some(oid) = queue.pop_front() {
             let Some(s) = self.index.stmts.get(&oid).cloned() else {
                 continue;
             };
+            if let Body::Endorsement(e) = &s.body
+                && self.index.stmts.contains_key(&e.subject)
+                && anchored.insert(e.subject)
+            {
+                queue.push_back(e.subject);
+            }
             let r = Resolves::of(&s);
             for w_oid in self.waiting_for(&r) {
                 let Some(w) = self.take_waiting(&w_oid) else {
                     continue;
                 };
-                match self.admit(w.obj.clone()) {
+                let from = w.senders.first().copied().unwrap_or(Source::Local);
+                match self.admit(w.obj.clone(), from) {
                     Ok(Admit::Done(Inserted::Stored { oid, .. })) => {
                         unlocked.push(oid);
                         queue.push_back(oid);
                     }
-                    Ok(Admit::Unresolved(..)) => self.put_back(w),
+                    Ok(Admit::Unresolved(_, key)) => {
+                        // It may wait for something else now (a key's own
+                        // Revocation, for its `last_good`).
+                        let mut w = w;
+                        w.key = key;
+                        self.put_back(w);
+                    }
                     // Duplicates and objects that turned out invalid go.
                     Ok(Admit::Done(_)) | Err(_) => {}
                 }
@@ -860,20 +1291,22 @@ impl TrustSet {
                 Resolves::All => true,
                 Resolves::Some { signers, .. } => signers.contains(k),
             };
-            if !self.pending.iter().any(|(k, _)| names_signer(k)) {
+            if !self.pending.iter().any(|h| names_signer(&h.signer)) {
                 continue;
             }
             let (try_now, keep): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.pending)
                 .into_iter()
-                .partition(|(k, _)| names_signer(k));
+                .partition(|h| names_signer(&h.signer));
             self.pending = keep;
-            for (signer, obj) in try_now {
-                match self.admit(obj.clone()) {
+            for h in try_now {
+                match self.admit(h.obj.clone(), h.from) {
                     Ok(Admit::Done(Inserted::Stored { oid, .. })) => {
                         unlocked.push(oid);
                         queue.push_back(oid);
                     }
-                    Ok(Admit::Unresolved(..)) => self.pending.push_back((signer, obj)),
+                    Ok(Admit::Unresolved(signer, _)) => {
+                        self.pending.push_back(Held { signer, ..h });
+                    }
                     Ok(Admit::Done(_)) | Err(_) => {}
                 }
             }
@@ -904,6 +1337,12 @@ impl TrustSet {
             .collect();
         out.sort_by_key(|(r, _)| *r);
         out.into_iter().map(|(_, o)| o).collect()
+    }
+
+    /// The parameters of the newest Charter held (row 35's intake bounds
+    /// and paces read them).
+    pub fn params(&self) -> Params {
+        self.params_now()
     }
 
     /// The parameters of the newest Charter held, for size limits before a
@@ -942,6 +1381,11 @@ impl TrustSet {
             .collect();
         keys.sort_by_key(|k| std::cmp::Reverse(k.epoch));
         keys
+    }
+
+    /// The `oid` of the newest PeerRecord of `node`.
+    pub fn peer_record_oid(&self, node: &NodeId) -> Option<Oid> {
+        self.index.peer_records.get(node).copied()
     }
 
     /// The newest PeerRecord of `node`.
@@ -1360,8 +1804,15 @@ impl TrustSet {
                 if !seen.insert((key, lg)) {
                     continue;
                 }
-                let (oid, below) = match j.walk(&key, &lg).end {
-                    WalkEnd::Missing(m, oid) if plan.keeps_position(&key, m) => (oid, m),
+                let w = j.walk(&key, &lg);
+                let (oid, below) = match w.end {
+                    // Row 35 (e): past `max_chain_run`, the next link is
+                    // taken as one no peer holds (alerted on instead).
+                    WalkEnd::Missing(m, oid)
+                        if plan.keeps_position(&key, m) && !run_too_long(&view, &w, &j.params) =>
+                    {
+                        (oid, m)
+                    }
                     WalkEnd::NoHead(oid) if plan.fetches_head(&key, r) => (oid, u64::MAX),
                     _ => continue,
                 };
@@ -1376,7 +1827,49 @@ impl TrustSet {
                 }
             }
         }
+        // Row 35 (d): a key's Revocation of itself waits for its
+        // `last_good`, which the node fetches as a link.
+        for w in self.pending_revocations.values() {
+            let WaitKey::Link(lg) = w.key else { continue };
+            let Ok(st) = Statement::parse(w.obj.clone(), Some(&self.mesh)) else {
+                continue;
+            };
+            let signer = st.header.signer;
+            if seen.insert((signer, lg)) {
+                out.push(MissingLink {
+                    oid: lg,
+                    key: signer,
+                    last_good: lg,
+                    undecided: held_at_or_below(&view, &signer, u64::MAX),
+                });
+            }
+        }
         out.sort_by_key(|m| (m.oid, m.key, m.last_good));
+        out
+    }
+
+    /// The NodeCerts to fetch by `oid` at `tau_ms` (GetObjects, op 4,
+    /// unsalted; design v1.4 row 35 (a)): the subject of each stored
+    /// Endorsement of a node that is not held, while that Endorsement
+    /// lives (7 days from its `hlc`, §9.1). The node stores what comes back
+    /// as asked for ([`Source::Asked`]). Sorted, without repeats.
+    pub fn missing_subjects(&self, tau_ms: u64) -> Vec<Oid> {
+        const D: u64 = 86_400_000;
+        let mut out: Vec<Oid> = self
+            .index
+            .endorsements
+            .iter()
+            .filter(|(subject, _)| !self.contains(subject))
+            .filter(|(_, es)| {
+                es.iter().filter_map(|e| self.get(e)).any(|e| {
+                    matches!(&e.body, Body::Endorsement(en)
+                        if en.kind != endorse_kind::SUCCESSION
+                            && tau_ms <= e.header.hlc_ms().saturating_add(7 * D))
+                })
+            })
+            .map(|(subject, _)| *subject)
+            .collect();
+        out.sort();
         out
     }
 
@@ -1411,6 +1904,11 @@ impl TrustSet {
                         let w = j.walk(&key, &lg);
                         let (at, unknown) = match w.end {
                             WalkEnd::Complete => (lg, Unknown::Fetch),
+                            // Row 35 (e): past `max_chain_run` no fetch
+                            // is due.
+                            WalkEnd::Missing(_, oid) if run_too_long(&view, &w, &j.params) => {
+                                (oid, Unknown::Alert)
+                            }
                             WalkEnd::Missing(m, oid) if plan.keeps_position(&key, m) => {
                                 (oid, Unknown::Fetch)
                             }
@@ -1528,6 +2026,52 @@ impl TrustSet {
     pub fn kept_links(&self, tau_ms: u64) -> Vec<Oid> {
         let mut out: Vec<Oid> = self.keep_plan(tau_ms).live.into_iter().collect();
         out.sort();
+        out
+    }
+
+    /// Every held object the §9.1 pruner keeps at `tau_ms`, of every class,
+    /// sorted (design v1.4 row 35): the trust statements
+    /// [`Self::kept_links`] names; each node's NodeKeys live at τ (to
+    /// `not_after` plus `node_kem_overlap`), the `node_keys_max` of them
+    /// with the highest epochs; and the PeerRecord of each node with a NodeCert kept here.
+    /// The node's pruner deletes what this leaves out, once per pass.
+    pub fn kept_objects(&self, tau_ms: u64) -> Vec<Oid> {
+        let plan = self.keep_plan(tau_ms);
+        let p = self.params_now();
+        let mut out: Vec<Oid> = plan.live.iter().copied().collect();
+        let mut live_nodes: HashSet<NodeId> = HashSet::new();
+        for o in &plan.live {
+            if let Some(Body::NodeCert(n)) = self.get(o).map(|s| &s.body) {
+                live_nodes.insert(n.node_id());
+            }
+        }
+        for oids in self.index.node_keys.values() {
+            let mut keys: Vec<(u64, Oid)> = oids
+                .iter()
+                .filter_map(|o| self.get(o))
+                .filter_map(|s| match &s.body {
+                    Body::NodeKeys(k)
+                        if tau_ms <= k.not_after.saturating_add(p.node_kem_overlap) =>
+                    {
+                        Some((k.epoch, s.oid()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            keys.sort_by_key(|(e, o)| (std::cmp::Reverse(*e), *o));
+            out.extend(
+                keys.into_iter()
+                    .take(p.node_keys_max as usize)
+                    .map(|(_, o)| o),
+            );
+        }
+        for (node, oid) in &self.index.peer_records {
+            if live_nodes.contains(node) {
+                out.push(*oid);
+            }
+        }
+        out.sort();
+        out.dedup();
         out
     }
 
@@ -1674,6 +2218,30 @@ impl TrustSet {
             }
         }
         let window = p.node_cert_max_life.saturating_add(365 * D);
+        // Row 35 (d): of one key's Revocations of one subject (a key other
+        // than a root key), those that decide.
+        let mut groups: BTreeMap<(Kid, Kid, u64), Vec<&Statement>> = BTreeMap::new();
+        for r in view.all_revocations() {
+            if let Body::Revocation(rv) = &r.body
+                && !is_root(&r.header.signer)
+            {
+                groups
+                    .entry((r.header.signer, rv.subject, rv.subject_kind))
+                    .or_default()
+                    .push(r);
+            }
+        }
+        let deciding: HashSet<Oid> = groups
+            .values()
+            .flat_map(|g| deciding_of_group(&view, g))
+            .collect();
+        // Row 35 (a): a PendingAdmission lives in its own right only when
+        // its signer holds an OperatorCert with right 4.
+        let sponsor = |k: &Kid| {
+            view.op_certs(k).into_iter().any(
+                |c| matches!(&c.body, Body::OperatorCert(o) if o.rights & rights::SPONSOR != 0),
+            )
+        };
         let mut live: HashSet<Oid> = HashSet::new();
         let mut queue: VecDeque<Oid> = VecDeque::new();
         let add = |o: Oid, live: &mut HashSet<Oid>, queue: &mut VecDeque<Oid>| {
@@ -1687,9 +2255,21 @@ impl TrustSet {
             let own = match &s.body {
                 _ if s.header.chain.is_some() && is_root(&s.header.signer) => true,
                 // Row 33 (g): except one the root's walks exclude, once a
-                // root Revocation of its signer counts.
-                Body::Revocation(_) => !j.released_by_root(s),
-                Body::NodeCert(n) => tau_ms <= n.not_after.saturating_add(365 * D),
+                // root Revocation of its signer counts; row 35 (d): of a key
+                // other than a root key, only one that decides.
+                Body::Revocation(_) => {
+                    !j.released_by_root(s)
+                        && (is_root(&s.header.signer) || deciding.contains(&s.oid()))
+                }
+                // Row 35 (a): only while anchored, and to the end of the
+                // life it may claim.
+                Body::NodeCert(n) => {
+                    view.anchored(&s.oid())
+                        && tau_ms
+                            <= n.not_after
+                                .min(n.not_before.saturating_add(p.node_cert_max_life))
+                                .saturating_add(365 * D)
+                }
                 Body::Endorsement(e) => match view.get(&e.subject).map(|c| &c.body) {
                     // Live with its NodeCert, below.
                     Some(Body::NodeCert(_)) => false,
@@ -1704,10 +2284,11 @@ impl TrustSet {
                     tau_ms <= h.saturating_add(p.suspension_period).saturating_add(30 * D)
                 }
                 Body::PendingAdmission(pa) => {
-                    tau_ms
-                        <= pa
-                            .expires
-                            .min(h.saturating_add(crate::object::PENDING_ADMISSION_MAX_LIFE))
+                    sponsor(&s.header.signer)
+                        && tau_ms
+                            <= pa
+                                .expires
+                                .min(h.saturating_add(crate::object::PENDING_ADMISSION_MAX_LIFE))
                 }
                 _ => false,
             };
@@ -1773,6 +2354,17 @@ impl TrustSet {
                                     add(*o, &mut live, &mut queue);
                                 }
                             }
+                        }
+                    }
+                    // Row 35 (d): a live Revocation of an operator key keeps
+                    // its `last_good`, so what decides stays decided when
+                    // the keep rule drops a Revocation that `last_good`
+                    // names among those that decide nothing.
+                    Body::Revocation(rv) if rv.subject_kind == revoke::OPERATOR => {
+                        if let Some(lg) = rv.last_good
+                            && view.get(&lg).is_some()
+                        {
+                            add(lg, &mut live, &mut queue);
                         }
                     }
                     // Row 27 (f): earlier votes of its signer that its quota
@@ -2021,14 +2613,45 @@ impl TrustSet {
         n
     }
 
-    /// Stores the objects an [`Overlay`] verified: those that made a joiner
-    /// allied, or the revocations it resolved with their resolvers. Each is
-    /// stored only if it verifies now; nothing is held as pending from here,
-    /// so a joiner's bundle never adds to the waiting store.
+    /// Stores the objects an [`Overlay`] verified for a joiner it judged
+    /// allied: the bundle whole (design v1.4 row 35 (a)), with any
+    /// revocations it resolved and their resolvers. Each is stored only if
+    /// it verifies now; nothing is held as pending from here, so a joiner's
+    /// bundle never adds to the waiting store. For a refused joiner, see
+    /// [`Self::absorb_resolved`].
     pub fn absorb(&mut self, overlay_objects: Vec<SignedObject>) -> Vec<Oid> {
+        self.absorb_with(overlay_objects, false)
+    }
+
+    /// Stores what a refused joiner's bundle resolved: the revocations it
+    /// resolved and their resolvers, a NodeCert only with an Endorsement
+    /// that names it, among these objects or held (design v1.4 row 35 (a):
+    /// a resolver only with its Endorsements). As [`Self::absorb`]
+    /// otherwise.
+    pub fn absorb_resolved(&mut self, overlay_objects: Vec<SignedObject>) -> Vec<Oid> {
+        self.absorb_with(overlay_objects, true)
+    }
+
+    fn absorb_with(&mut self, overlay_objects: Vec<SignedObject>, anchored_only: bool) -> Vec<Oid> {
+        let named: HashSet<Oid> = overlay_objects
+            .iter()
+            .filter(|o| o.object_type() == ObjectType::Endorsement)
+            .filter_map(|o| Statement::parse(o.clone(), Some(&self.mesh)).ok())
+            .filter_map(|s| match s.body {
+                Body::Endorsement(e) => Some(e.subject),
+                _ => None,
+            })
+            .collect();
         let mut stored = Vec::new();
         for o in overlay_objects {
-            if let Ok(Admit::Done(Inserted::Stored { oid, .. })) = self.admit(o) {
+            if anchored_only
+                && o.object_type() == ObjectType::NodeCert
+                && !named.contains(&o.oid())
+                && !self.view().anchored(&o.oid())
+            {
+                continue;
+            }
+            if let Ok(Admit::Done(Inserted::Stored { oid, .. })) = self.admit(o, Source::Local) {
                 stored.push(oid);
                 stored.extend(self.retry_after(oid));
             }
@@ -2050,6 +2673,175 @@ pub struct RevocationSet {
     pub objects: Vec<SignedObject>,
     /// Key 9: the subjects whose groups key 7 left out, sorted.
     pub withheld: Vec<Kid>,
+}
+
+/// Row 35 (b) and (c): the bounds an object's own content breaks, so every
+/// node refuses it alike and a peer that sends it is charged for it
+/// ([`Error::counts_as_junk`]). For every source: origination keeps within
+/// them.
+fn check_content(s: &Statement, p: &Params) -> Result<()> {
+    use crate::object::{PEER_RECORD_MAX_ADDRS, PEER_RECORD_MAX_LINKS, PEER_RECORD_MAX_SW};
+    match &s.body {
+        Body::PeerRecord(r) => {
+            if r.addrs.len() > PEER_RECORD_MAX_ADDRS
+                || r.links.len() > PEER_RECORD_MAX_LINKS
+                || r.sw.len() > PEER_RECORD_MAX_SW
+            {
+                return Err(Error::OverBound(
+                    "PeerRecord over 16 addresses, 32 links or a 64-byte sw (§7.1)",
+                ));
+            }
+            if s.obj.encode().len() as u64 > p.peer_record_max_bytes {
+                return Err(Error::OverBound(
+                    "PeerRecord over peer_record_max_bytes (§7.1)",
+                ));
+            }
+        }
+        Body::NodeKeys(k) => {
+            let len = match k.suite {
+                1 => 32,
+                2 => 1216,
+                _ => return Err(Error::Unsupported("a NodeKeys suite other than 1 and 2")),
+            };
+            if [&k.handshake_pk, &k.release_pk, &k.bundle_pk]
+                .iter()
+                .any(|pk| pk.len() != len)
+            {
+                return Err(Error::OverBound(
+                    "NodeKeys key of the wrong length for its suite (§8.2)",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Row 35 (d): whether Revocation `s`, signed by a key other than a root
+/// key, is among those a node keeps of its signer's Revocations of its
+/// subject, with the ones held here.
+fn revocation_decides(view: &View<'_>, s: &Statement) -> bool {
+    let Body::Revocation(r) = &s.body else {
+        return true;
+    };
+    let signer = s.header.signer;
+    let mut group: Vec<&Statement> = view
+        .revocations(&r.subject)
+        .into_iter()
+        .filter(|x| {
+            x.header.signer == signer
+                && x.oid() != s.oid()
+                && matches!(&x.body, Body::Revocation(xr) if xr.subject_kind == r.subject_kind)
+        })
+        .collect();
+    group.push(s);
+    deciding_of_group(view, &group).contains(&s.oid())
+}
+
+/// Row 35 (d): of one key's Revocations of one subject (`group`, that key
+/// not a root key), those a node keeps, chosen by content, never by
+/// arrival, so whoever sends first crowds out nothing:
+/// - of an operator key's Revocations of itself, the one whose `last_good`
+///   is lowest in its chain and, for each `last_good` that no other one's
+///   walk passes through (the highest on each branch), one with it (lowest
+///   `oid`). With them every statement of the key counts, is undecided or
+///   is excluded as with all of them. One whose `last_good` is not held
+///   here, or not the key's own statement, is kept: its place is unknown;
+/// - of any other, the one lowest in the signer's chain, if it has one, and
+///   the one with the earliest day of `effective`, a day before the
+///   subject's first held certificate counting as that day (ties: lowest
+///   `oid`).
+fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
+    const D: u64 = 86_400_000;
+    let mut keep = HashSet::new();
+    let Some(first) = group.first() else {
+        return keep;
+    };
+    let Body::Revocation(r0) = &first.body else {
+        return keep;
+    };
+    let signer = first.header.signer;
+    if r0.subject_kind == revoke::OPERATOR && r0.subject == signer {
+        // (cseq of `last_good`, `last_good`, the Revocation).
+        let mut placed: Vec<(u64, Oid, Oid)> = Vec::new();
+        for s in group {
+            let Body::Revocation(r) = &s.body else {
+                continue;
+            };
+            let at = r
+                .last_good
+                .and_then(|lg| view.get(&lg))
+                .filter(|g| g.header.signer == signer)
+                .and_then(|g| g.header.chain.map(|c| (c.cseq, g.oid())));
+            match at {
+                Some((c, lg)) => placed.push((c, lg, s.oid())),
+                None => {
+                    keep.insert(s.oid());
+                }
+            }
+        }
+        if let Some(low) = placed.iter().min() {
+            keep.insert(low.2);
+        }
+        let lgs: BTreeSet<Oid> = placed.iter().map(|x| x.1).collect();
+        let runs: HashMap<Oid, HashSet<Oid>> = lgs
+            .iter()
+            .map(|lg| (*lg, walk(view, &signer, lg).run))
+            .collect();
+        for lg in &lgs {
+            let below_another = lgs.iter().any(|m| m != lg && runs[m].contains(lg));
+            if !below_another
+                && let Some(x) = placed.iter().filter(|x| x.1 == *lg).min_by_key(|x| x.2)
+            {
+                keep.insert(x.2);
+            }
+        }
+    } else {
+        if let Some((_, low)) = group
+            .iter()
+            .filter_map(|s| s.header.chain.map(|c| (c.cseq, s.oid())))
+            .min()
+        {
+            keep.insert(low);
+        }
+        let first_nb = view
+            .node_certs(&r0.subject)
+            .into_iter()
+            .filter_map(|c| match &c.body {
+                Body::NodeCert(n) => Some(n.not_before),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(0);
+        if let Some((_, early)) = group
+            .iter()
+            .filter_map(|s| match &s.body {
+                Body::Revocation(r) => Some((r.effective.max(first_nb) / D, s.oid())),
+                _ => None,
+            })
+            .min()
+        {
+            keep.insert(early);
+        }
+    }
+    keep
+}
+
+/// Row 35 (e): whether a walk down from a `last_good` already holds
+/// `max_chain_run` statements of its key, or [`MAX_CHAIN_RUN_BYTES`]: the
+/// node fetches no more of it, and treats the next link as one no peer
+/// holds.
+fn run_too_long(view: &View<'_>, w: &Walk, p: &Params) -> bool {
+    if w.run.len() as u64 >= p.max_chain_run {
+        return true;
+    }
+    let bytes: u64 = w
+        .run
+        .iter()
+        .filter_map(|o| view.get(o))
+        .map(|s| s.obj.body().len() as u64)
+        .sum();
+    bytes >= MAX_CHAIN_RUN_BYTES
 }
 
 /// Every operator key some held Revocation names, sorted.
@@ -2223,17 +3015,16 @@ impl Overlay<'_> {
             })
             .map(|s| s.oid())
             .collect();
-        // The endorsements of a resolving NodeCert, for an operator's
-        // revocation of its node.
+        // The endorsements of a resolving NodeCert: for an operator's
+        // revocation of its node, which §6.8's test needs, and for any
+        // other, the anchor without which the NodeCert gives its node and
+        // operator key no standing (design v1.4 row 35 (a): a resolver is
+        // stored only with its Endorsements).
         let vouching: HashSet<Oid> = stmts()
             .filter(|e| match &e.body {
                 Body::Endorsement(en) => self.extra.stmts.get(&en.subject).is_some_and(|c| {
                     certs.contains(&en.subject)
-                        && matches!(&c.body, Body::NodeCert(n)
-                        if is_node_endorsement(e, &n.node_id())
-                            && self.resolved.iter().any(|(_, k)| {
-                                *k == WaitKey::NodeBy(n.node_id(), c.header.signer)
-                            }))
+                        && matches!(&c.body, Body::NodeCert(n) if is_node_endorsement(e, &n.node_id()))
                 }),
                 _ => false,
             })
