@@ -456,3 +456,24 @@ async fn a_mail_server_keeps_its_discovery_key_across_a_restart() {
     assert_eq!(n2.discovery.epoch(), 1);
     n2.shutdown();
 }
+
+/// Design §7.3: a mail server's discovery waits for an op-13 answer longer
+/// than a peer holds the op 13 for its trust sync (half the node's request
+/// timeout), so a BUSY is not taken for no answer. Here discovery asks for
+/// 10 s against the node's 60 s, whose hold is 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_servers_op13_calls_outwait_a_peers_hold() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let boot = NodeBootstrap::decode(&founding.nodes["N1"]).unwrap();
+    let params = NodeParams {
+        request_timeout: Duration::from_secs(60),
+        ..NodeParams::for_tests()
+    };
+    assert_eq!(fast().request_timeout, Duration::from_secs(10));
+    let n1 = start_with(&boot, None, None, dir.path(), false, params.clone());
+    let t = n1.discovery.params().request_timeout;
+    n1.shutdown();
+    assert!(t > params.sync_hold(), "{t:?} vs {:?}", params.sync_hold());
+    assert_eq!(t, params.request_timeout);
+}

@@ -398,7 +398,7 @@ const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The per-host refusal bound every node gets (design v1.4 §19.3 step 6):
 /// far above what five rogues and the honest nodes' retries can reach in a
 /// minute, since every peer comes through the loopback relays.
-const REFUSAL_HOST_LIMIT: u32 = 10_000;
+pub(crate) const REFUSAL_HOST_LIMIT: u32 = 10_000;
 /// N3's clock is a day ahead (§19.3 step 7).
 const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
 /// How far a node's time may be from the truth and still count as right:

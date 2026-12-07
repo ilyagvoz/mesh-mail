@@ -559,6 +559,11 @@ impl Discovery {
         }
     }
 
+    /// The timers and limits this discovery runs with.
+    pub fn params(&self) -> &DiscoveryParams {
+        &self.config.params
+    }
+
     /// The newest discovery-key epoch held (0: none).
     pub fn epoch(&self) -> u32 {
         self.held_epoch().unwrap_or(0)
