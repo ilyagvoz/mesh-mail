@@ -269,6 +269,61 @@ fn a_message_that_opens_behind_the_compose_form_is_read_only_when_shown() {
 }
 
 #[test]
+fn a_message_clicked_while_writing_is_read_only_once_shown() {
+    let rig = Rig::new();
+    rig.node.add_user("cat@east");
+    let sender_vault = MemoryVault::default();
+    let mut cat = Client::open(
+        &rig.dir.join("cat.db"),
+        "cat@east",
+        &sender_vault,
+        ClientParts {
+            node: Box::new(rig.node.link("cat@east")),
+            crypto: Box::new(TestCrypto::new(
+                "cat@east",
+                Box::new(rig.clock.clone()),
+                Box::new(SeededRng::new(6)),
+            )),
+            clock: Box::new(rig.clock.clone()),
+            rng: Box::new(SeededRng::new(7)),
+            params: Params::default(),
+        },
+    )
+    .unwrap();
+    cat.send(&Draft {
+        to: ME.into(),
+        subject: "Lunch?".into(),
+        body: "At one.".into(),
+        read_receipt: true,
+        ..Draft::default()
+    })
+    .unwrap();
+    for _ in 0..5 {
+        let _ = cat.sync_now();
+    }
+
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    // Writing a message: the compose form stands where the reader was.
+    let _ = app.update(Message::NewMessage);
+    // A click on the list selects the message; it is not on screen.
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::SyncNow);
+    assert!(app.compose().is_some());
+    let d = app.detail().unwrap();
+    assert!(!d.read_receipt_sent, "not read while the form hides it");
+    assert_eq!(app.counts().0, 1);
+    // The form closes: the message is shown, and read then.
+    let _ = app.update(Message::CloseCompose);
+    let d = app.detail().unwrap();
+    assert_eq!(d.body, "At one.");
+    assert!(d.read_receipt_sent);
+    assert_eq!(app.counts().0, 0);
+}
+
+#[test]
 fn reply_drafts_and_validation() {
     let rig = Rig::new();
     rig.node

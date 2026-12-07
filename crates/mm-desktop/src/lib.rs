@@ -479,11 +479,15 @@ impl App {
             Message::Select(id) => {
                 self.selected = Some(id);
                 // Showing a message marks it seen and, if asked, queues a
-                // read receipt; both work offline.
-                let shown = self.client().open_message(id);
-                match shown {
-                    Ok(_) => task = self.start_sync(false),
-                    Err(e) => self.status = format!("Could not open the message: {e}"),
+                // read receipt; both work offline. While a message being
+                // written hides the reader, it is only selected: it opens
+                // when the reader shows it again (see `refresh`).
+                if self.compose.is_none() {
+                    let shown = self.client().open_message(id);
+                    match shown {
+                        Ok(_) => task = self.start_sync(false),
+                        Err(e) => self.status = format!("Could not open the message: {e}"),
+                    }
                 }
             }
             Message::SearchChanged(query) => self.search = query,

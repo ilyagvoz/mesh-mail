@@ -109,6 +109,16 @@ pub struct ManifestInfo {
     pub complete: bool,
 }
 
+/// What an owner has sent of an object it uploads (see
+/// [`Store::owned_chunks`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedChunks {
+    /// Indexes of chunks whose bytes the owner sent.
+    pub held: Vec<u64>,
+    /// The others, with the bytes held of each.
+    pub partial: Vec<(u64, u64)>,
+}
+
 /// A chunk still to fetch: its index, id and the bytes already held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingChunk {
@@ -222,6 +232,23 @@ CREATE TABLE IF NOT EXISTS blob_pins (
     root BLOB NOT NULL,
     owner BLOB NOT NULL,
     PRIMARY KEY (root, owner)
+);
+-- A device upload whose chunk list is whole and checked, for the mailbox
+-- uploading it, until that mailbox has sent the bytes of every chunk:
+-- then the root is pinned for it and the row goes.
+CREATE TABLE IF NOT EXISTS blob_uploads (
+    root BLOB NOT NULL,
+    owner BLOB NOT NULL,
+    PRIMARY KEY (root, owner)
+);
+-- Chunks whose bytes an owner (a mailbox) sent itself in an upload. The
+-- `chunks` table is shared by id across objects, so knowing an id proves
+-- nothing: an upload counts a chunk as the mailbox's only once its bytes
+-- came from it.
+CREATE TABLE IF NOT EXISTS chunk_owners (
+    owner BLOB NOT NULL,
+    chunk_id BLOB NOT NULL,
+    PRIMARY KEY (owner, chunk_id)
 );
 CREATE TABLE IF NOT EXISTS chunk_parts (
     root BLOB NOT NULL,
@@ -908,7 +935,8 @@ impl Store {
     fn gc_root(tx: &Transaction<'_>, root: &[u8]) -> Result<()> {
         let used: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM item_chunks WHERE root = ?1)
-                 OR EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1)",
+                 OR EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1)
+                 OR EXISTS(SELECT 1 FROM blob_uploads WHERE root = ?1)",
             [root],
             |r| r.get(0),
         )?;
@@ -925,11 +953,14 @@ impl Store {
         tx.execute("DELETE FROM manifests WHERE root = ?1", [root])?;
         tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [root])?;
         for id in ids {
-            tx.execute(
+            let gone = tx.execute(
                 "DELETE FROM chunks WHERE chunk_id = ?1
                  AND NOT EXISTS (SELECT 1 FROM manifest_chunks WHERE chunk_id = ?1)",
                 [&id],
             )?;
+            if gone > 0 {
+                tx.execute("DELETE FROM chunk_owners WHERE chunk_id = ?1", [&id])?;
+            }
         }
         Ok(())
     }
@@ -1271,6 +1302,77 @@ impl Store {
         )?)
     }
 
+    /// Records that `owner` is uploading `root`, whose chunk list is whole
+    /// and checked (see the `blob_uploads` table).
+    pub fn begin_upload(&mut self, root: &Root, owner: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO blob_uploads (root, owner) VALUES (?1, ?2)",
+            params![&root[..], owner],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `owner` is uploading `root` and has not finished.
+    pub fn uploading(&self, root: &Root, owner: &[u8]) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_uploads WHERE root = ?1 AND owner = ?2)",
+            params![&root[..], owner],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Indexes of `root`'s chunks whose bytes `owner` sent itself, and
+    /// the chunks still to come from it with the bytes held of each.
+    pub fn owned_chunks(&self, root: &Root, owner: &[u8]) -> Result<OwnedChunks> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.idx, EXISTS(SELECT 1 FROM chunks c JOIN chunk_owners o
+                     ON o.chunk_id = c.chunk_id AND o.owner = ?2
+                     WHERE c.chunk_id = m.chunk_id),
+                 COALESCE(length(p.data), 0)
+             FROM manifest_chunks m
+             LEFT JOIN chunk_parts p ON p.root = m.root AND p.idx = m.idx
+             WHERE m.root = ?1 ORDER BY m.idx",
+        )?;
+        let rows: Vec<(u64, bool, u64)> = stmt
+            .query_map(params![&root[..], owner], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let held = rows.iter().filter(|r| r.1).map(|r| r.0).collect();
+        let partial = rows.iter().filter(|r| !r.1).map(|r| (r.0, r.2)).collect();
+        Ok(OwnedChunks { held, partial })
+    }
+
+    /// Ends `owner`'s upload of `root` once its chunk list is whole and
+    /// the owner sent every chunk's bytes: the root is pinned for it.
+    /// Returns whether the root is now pinned for `owner`.
+    pub fn finish_upload(&mut self, root: &Root, owner: &[u8]) -> Result<bool> {
+        if self.blob_pinned(root, owner)? {
+            return Ok(true);
+        }
+        if !self.uploading(root, owner)? {
+            return Ok(false);
+        }
+        match self.manifest(root)? {
+            Some(m) if m.complete => {}
+            _ => return Ok(false),
+        }
+        if !self.owned_chunks(root, owner)?.partial.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.tx()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO blob_pins (root, owner) VALUES (?1, ?2)",
+            params![&root[..], owner],
+        )?;
+        tx.execute(
+            "DELETE FROM blob_uploads WHERE root = ?1 AND owner = ?2",
+            params![&root[..], owner],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The bytes of chunk `index` of `root`, if held.
     pub fn chunk_at(&self, root: &Root, index: u64) -> Result<Option<Vec<u8>>> {
         Ok(self
@@ -1331,15 +1433,55 @@ impl Store {
         data: &[u8],
         last: bool,
     ) -> Result<Option<u64>> {
+        self.put_piece_for(root, index, offset, data, last, None)
+    }
+
+    /// As [`Self::put_piece`], for a mailbox's upload: a chunk is taken
+    /// until `owner` has sent its bytes itself, even when the node holds
+    /// it already for another object, and once they check it is counted
+    /// as the owner's (see the `chunk_owners` table).
+    pub fn put_owned_piece(
+        &mut self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: &[u8],
+    ) -> Result<Option<u64>> {
+        self.put_piece_for(root, index, offset, data, last, Some(owner))
+    }
+
+    fn put_piece_for(
+        &mut self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: Option<&[u8]>,
+    ) -> Result<Option<u64>> {
         let tx = self.tx()?;
-        let expected: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT m.chunk_id FROM manifest_chunks m WHERE m.root = ?1 AND m.idx = ?2
-                 AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = m.chunk_id)",
-                params![&root[..], index],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let expected: Option<Vec<u8>> = match owner {
+            None => tx
+                .query_row(
+                    "SELECT m.chunk_id FROM manifest_chunks m WHERE m.root = ?1 AND m.idx = ?2
+                     AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = m.chunk_id)",
+                    params![&root[..], index],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            Some(owner) => tx
+                .query_row(
+                    "SELECT m.chunk_id FROM manifest_chunks m WHERE m.root = ?1 AND m.idx = ?2
+                     AND NOT EXISTS (SELECT 1 FROM chunks c JOIN chunk_owners o
+                         ON o.chunk_id = c.chunk_id AND o.owner = ?3
+                         WHERE c.chunk_id = m.chunk_id)",
+                    params![&root[..], index, owner],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
         let Some(expected) = expected.map(id32) else {
             return Ok(None);
         };
@@ -1389,6 +1531,12 @@ impl Store {
                     "INSERT OR IGNORE INTO chunks (chunk_id, data) VALUES (?1, ?2)",
                     params![&expected[..], whole],
                 )?;
+                if let Some(owner) = owner {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO chunk_owners (owner, chunk_id) VALUES (?1, ?2)",
+                        params![owner, &expected[..]],
+                    )?;
+                }
             } else {
                 now_held = 0;
             }

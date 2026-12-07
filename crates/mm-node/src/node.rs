@@ -691,6 +691,64 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).blob_pinned(root, owner)?)
     }
 
+    /// Records that the mailbox `owner` is uploading `root`, whose chunk
+    /// list is whole and checked. The root is pinned for it only once it
+    /// has sent the bytes of every chunk ([`Self::finish_upload`]).
+    pub fn begin_upload(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).begin_upload(root, owner)?)
+    }
+
+    /// Whether `owner` is uploading `root` and has not finished.
+    pub fn blob_uploading(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).uploading(root, owner)?)
+    }
+
+    /// As [`Self::put_piece`], for `owner`'s upload: a chunk counts as
+    /// held for it only once its bytes came from it, even when the node
+    /// holds the chunk already for another object.
+    pub fn put_owned_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: &[u8],
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_owned_piece(root, index, offset, data, last, owner)?)
+    }
+
+    /// What `owner` has sent of `root` in its upload: as
+    /// [`Self::blob_state`], but a chunk is held only if its bytes came
+    /// from `owner`.
+    pub fn owned_blob_state(
+        &self,
+        root: &Root,
+        owner: &[u8],
+    ) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let crate::store::OwnedChunks { held, partial } = store.owned_chunks(root, owner)?;
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Pins `root` for `owner` once its upload is whole: the chunk list
+    /// checked and every chunk's bytes sent by `owner`. Returns whether
+    /// `root` is pinned for `owner` now.
+    pub fn finish_upload(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).finish_upload(root, owner)?)
+    }
+
     pub fn mailbox(&self, mailbox: &MailboxId) -> Result<Vec<FiledEntry>, NodeError> {
         Ok(lock(&self.get()?.store).mailbox(mailbox)?)
     }

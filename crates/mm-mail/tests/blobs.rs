@@ -504,6 +504,124 @@ fn a_chunk_list_naming_anothers_chunks_gives_no_way_in() {
     n1.handle.shutdown();
 }
 
+/// Sends the bytes of chunk `index` of an upload in pieces of 8 KiB, as a
+/// device would; returns the last answer's bitmap and whether the object
+/// is whole.
+fn raw_chunk(
+    node: &mut mm_mail::client::QuicHomeNode,
+    root: [u8; 32],
+    index: u64,
+    data: &[u8],
+    count: u64,
+) -> (Vec<u8>, bool) {
+    let mut answer = None;
+    let pieces: Vec<&[u8]> = data.chunks(8 * 1024).collect();
+    for (n, piece) in pieces.iter().enumerate() {
+        let r = node
+            .raw_call(
+                22,
+                Value::map([
+                    (0, Value::bytes(root)),
+                    (
+                        2,
+                        Value::Array(vec![Value::map([
+                            (0, Value::Uint(index)),
+                            (1, Value::Uint((n * 8 * 1024) as u64)),
+                            (2, Value::bytes(piece.to_vec())),
+                            (3, Value::Bool(n + 1 == pieces.len())),
+                        ])]),
+                    ),
+                    (3, Value::Uint(count)),
+                    (4, Value::Uint(16 * 1024)),
+                ]),
+            )
+            .unwrap();
+        answer = Some(r);
+    }
+    let r = answer.unwrap();
+    (
+        r.get(0).and_then(Value::as_bytes).unwrap().to_vec(),
+        r.get(3).and_then(Value::as_bool).unwrap(),
+    )
+}
+
+/// A device that knows the chunk ids of another mailbox's file builds an
+/// honest root over them (with one chunk of its own, or over some of them
+/// alone), so the whole list checks. The node holds those chunks already,
+/// but they count for the upload only once this mailbox sends their bytes
+/// itself: until then it is shown nothing held and reads nothing.
+#[test]
+fn an_honest_root_over_anothers_chunk_ids_gives_no_way_in() {
+    let rt = runtime();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh blobs"));
+    let n1 = start(&rt, mesh, tmp.path());
+    let mut a = device(&rt, mesh, &n1, "a1");
+    let mut z = device(&rt, mesh, &n1, "z1");
+    z.node.refresh().unwrap();
+    a.node.refresh().unwrap();
+
+    let data = noise(40_000, 5);
+    let chunks: Vec<Vec<u8>> = data.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
+    let ids: Vec<[u8; 32]> = chunks.iter().map(|c| chunk_id(c)).collect();
+    let blob = SealedBlob {
+        root: merkle_root(&ids),
+        chunk_size: 16 * 1024,
+        chunks: chunks.clone(),
+    };
+    a.node.put_blob(&blob).unwrap();
+
+    let shut = |z: &mut DeviceParts, root: &[u8; 32]| {
+        let have = z.node.raw_call(8, Value::map([(0, Value::bytes(*root))]));
+        assert_eq!(status(have), 5, "ChunkHave");
+        assert_eq!(status(z.node.manifest_page(root, 0)), 5, "ManifestGet");
+        assert_eq!(status(fetch(&mut z.node, root, 3)), 5, "ChunkGet");
+    };
+
+    // A's three ids and one chunk of Z's own: the list makes its root.
+    let own = noise(1_000, 9);
+    let mut list = ids.clone();
+    list.push(chunk_id(&own));
+    let root = merkle_root(&list);
+    let (bitmap, have, whole) = raw_put(&mut z.node, root, 0, &list, 4).unwrap();
+    assert_eq!(
+        (bitmap, have, whole),
+        (vec![0], 4, false),
+        "none held for Z"
+    );
+    shut(&mut z, &root);
+    // Z's own chunk counts once its bytes are in; A's still do not.
+    let (bitmap, whole) = raw_chunk(&mut z.node, root, 3, &own, 4);
+    assert_eq!((bitmap, whole), (vec![0x10], false));
+    shut(&mut z, &root);
+
+    // Some of A's ids alone, an honest root over them.
+    let sub = merkle_root(&ids[..2]);
+    let (bitmap, have, whole) = raw_put(&mut z.node, sub, 0, &ids[..2], 2).unwrap();
+    assert_eq!(
+        (bitmap, have, whole),
+        (vec![0], 2, false),
+        "none held for Z"
+    );
+    shut(&mut z, &sub);
+    // Bytes that are not the chunk's prove nothing.
+    let (bitmap, whole) = raw_chunk(&mut z.node, sub, 0, &noise(16 * 1024, 77), 2);
+    assert_eq!((bitmap, whole), (vec![0], false));
+    shut(&mut z, &sub);
+    // A mailbox that does hold the bytes, and sends them, has the object.
+    let (bitmap, whole) = raw_chunk(&mut z.node, sub, 0, &chunks[0], 2);
+    assert_eq!((bitmap, whole), (vec![0x80], false));
+    shut(&mut z, &sub);
+    let (bitmap, whole) = raw_chunk(&mut z.node, sub, 1, &chunks[1], 2);
+    assert_eq!((bitmap, whole), (vec![0xC0], true));
+    assert_eq!(fetch(&mut z.node, &sub, 2).unwrap(), data[..32 * 1024]);
+
+    // A's file is untouched, and still A's alone.
+    assert_eq!(fetch(&mut a.node, &blob.root, 3).unwrap(), data);
+    shut(&mut z, &blob.root);
+    n1.handle.shutdown();
+}
+
 /// A Submission that names a file only another mailbox uploaded, with a
 /// Submit its own device signed, is refused for good (status 8).
 #[test]

@@ -954,7 +954,15 @@ impl MailCore {
         for a in attachments {
             let held = node.blob_state(&a.root).map_err(internal)?;
             let mine = node.blob_pinned(&a.root, &mailbox.0).map_err(internal)?;
+            let uploading = node.blob_uploading(&a.root, &mailbox.0).map_err(internal)?;
             match held {
+                // This mailbox's upload, not finished yet.
+                Some(_) if uploading && !mine => {
+                    return Err(Refuse(
+                        status::CHUNKS_MISSING,
+                        "an attachment is not wholly uploaded yet".into(),
+                    ));
+                }
                 // Held, but not uploaded from this mailbox: uploading again
                 // would not help, so this is final.
                 Some(_) if !mine => {
@@ -982,12 +990,16 @@ impl MailCore {
     /// manifest and pieces of its chunks at a time, resuming at byte
     /// offsets (design §11.6 items 4 and 5). The manifest is gathered
     /// apart until whole and checked against the root; only then does it
-    /// reach the node's store and is the object pinned for the device's
-    /// mailbox. Every answer says what is held, so a device that lost its
-    /// link asks again with an empty request and goes on from there. An
-    /// object held here that the mailbox did not pin is answered as an
-    /// unknown root: knowing a root, or its chunk ids, gives no way in to
-    /// someone else's file.
+    /// reach the node's store. A chunk counts as held for the upload only
+    /// once the mailbox sent its bytes itself, even when the node holds it
+    /// already for another object (chunks are shared by id), and the
+    /// object is pinned for the mailbox, so its devices may read it, only
+    /// once every chunk came from it. Every answer says what is held, so a
+    /// device that lost its link asks again with an empty request and
+    /// goes on from there. An object held here that the mailbox neither
+    /// pinned nor is uploading is answered as an unknown root: knowing a
+    /// root, or chunk ids, gives no way in to someone else's file, nor
+    /// tells what the node holds.
     ///
     /// Request `{0: root, 1: manifest page {0: start, 1: [chunk id]}
     /// (until the manifest is whole), 2: [{0: index, 1: offset, 2: data,
@@ -1035,7 +1047,11 @@ impl MailCore {
             // (another's upload, or one fetched for another mailbox) is
             // neither shown nor changed: the answer is the one for an
             // unknown root, so a probe learns nothing.
-            if !node.blob_pinned(&root, &dev.mailbox.0).map_err(refused)? {
+            if !node.blob_pinned(&root, &dev.mailbox.0).map_err(refused)?
+                && !node
+                    .blob_uploading(&root, &dev.mailbox.0)
+                    .map_err(refused)?
+            {
                 return Ok(put_answer(&mm_node::BlobState::default()));
             }
         } else {
@@ -1058,20 +1074,33 @@ impl MailCore {
                 return Err(invalid("the upload's chunk list does not match its root"));
             }
             node.put_manifest_page(&object, 0, &ids).map_err(refused)?;
-            // Kept for this mailbox once its whole list has passed.
-            node.pin_blob(&root, &dev.mailbox.0).map_err(refused)?;
+            // This mailbox's upload: pinned for it once it has sent every
+            // chunk's bytes.
+            node.begin_upload(&root, &dev.mailbox.0).map_err(refused)?;
         }
+        let mailbox = &dev.mailbox.0;
+        let pinned = node.blob_pinned(&root, mailbox).map_err(refused)?;
         if let Some(pieces) = body.get(2).and_then(Value::as_array) {
             for p in pieces {
                 let index = proto::u64_at(p, 0, "piece index")?;
                 let offset = proto::u64_at(p, 1, "piece offset")?;
                 let data = proto::bytes_at(p, 2, "piece data")?;
                 let last = p.get(3).and_then(Value::as_bool).unwrap_or(false);
-                node.put_piece(&root, index, offset, &data, last)
-                    .map_err(refused)?;
+                if pinned {
+                    node.put_piece(&root, index, offset, &data, last)
+                } else {
+                    node.put_owned_piece(&root, index, offset, &data, last, mailbox)
+                }
+                .map_err(refused)?;
             }
         }
-        let st = node.blob_state(&root).map_err(refused)?.unwrap_or_default();
+        let st = if pinned || node.finish_upload(&root, mailbox).map_err(refused)? {
+            node.blob_state(&root)
+        } else {
+            node.owned_blob_state(&root, mailbox)
+        }
+        .map_err(refused)?
+        .unwrap_or_default();
         Ok(put_answer(&st))
     }
 
