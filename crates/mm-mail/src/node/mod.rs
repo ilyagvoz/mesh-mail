@@ -661,7 +661,8 @@ impl MailCore {
         // addressed here takes the store again.
         let stored = self.store().submission(&submit_oid)?;
         if let Some((receipt, envelopes)) = stored {
-            self.requeue_unknown(envelopes)?;
+            self.requeue_unknown(envelopes.clone())?;
+            self.check_filed_here(&envelopes)?;
             return Ok(Value::map([(0, Value::bytes(receipt))]));
         }
         let dev = self
@@ -742,7 +743,8 @@ impl MailCore {
             if let Some((receipt, envelopes)) = store::submission(&tx, &submit_oid)? {
                 drop(tx);
                 drop(st);
-                self.requeue_unknown(envelopes)?;
+                self.requeue_unknown(envelopes.clone())?;
+                self.check_filed_here(&envelopes)?;
                 return Ok(Value::map([(0, Value::bytes(receipt))]));
             }
             store::put_submission(
@@ -784,7 +786,37 @@ impl MailCore {
         // A failure here fails the call, so the device submits again and
         // the repeat queues what is missing.
         self.queue(&env_bytes)?;
+        self.check_filed_here(&env_bytes)?;
         Ok(Value::map([(0, Value::bytes(receipt_bytes))]))
+    }
+
+    /// Fails the call when an Envelope among `envelopes` that is addressed
+    /// here and still live has no filing. The node commits its own filing
+    /// before it hands the Envelope to this service, and a failure there is
+    /// only logged (see [`Self::file_envelope`]): without this check the
+    /// device would be told its mail was sent while it waits, unfiled, for
+    /// the next restart. INTERNAL is retried by the device, and the repeat
+    /// files it through [`Self::requeue_unknown`].
+    fn check_filed_here(&self, envelopes: &[Vec<u8>]) -> Result<(), Refuse> {
+        let now = self.clock.now_ms();
+        for env in envelopes {
+            let Ok(obj) = SignedObject::decode(env, &self.limits) else {
+                continue;
+            };
+            let Ok(parsed) = obj.parse::<Envelope>(&self.limits) else {
+                continue;
+            };
+            if parsed.body.dest == self.me.id()
+                && parsed.body.ttl > now
+                && self.store().filed_envelope(&obj.oid())?.is_none()
+            {
+                return Err(Refuse(
+                    status::INTERNAL,
+                    "mail for this node is not filed yet".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Stores a Submission's destination list as a chunked blob, for the
