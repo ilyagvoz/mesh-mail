@@ -79,6 +79,20 @@ impl fmt::Debug for AttachmentRef {
 }
 
 impl AttachmentRef {
+    /// The reference on its own, as CBOR: how a device keeps it between
+    /// opening a message and fetching the attachment's chunks.
+    pub fn encode(&self) -> Vec<u8> {
+        crate::cbor::encode(&self.to_value())
+    }
+
+    /// Reads a reference written by [`encode`](Self::encode), with the
+    /// checks the Message applies to it.
+    pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Self, FormatError> {
+        let v = crate::cbor::decode(bytes, limits.max_object_bytes)?;
+        let m = Fields::nested(&v, None, &[0, 1, 2, 3, 4, 5, 6, 7, 8], limits)?;
+        Self::from_value(&v, 26, &m)
+    }
+
     fn to_value(&self) -> Value {
         let mut b = MapBuilder::new();
         b.put(0, self.name.as_str())

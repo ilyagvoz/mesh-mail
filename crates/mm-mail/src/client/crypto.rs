@@ -6,25 +6,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mm_client::{
-    Composed, CountedStatements, CryptoError, DeviceCounter, DirectoryRecord, GrantCert,
-    IncomingError, MailCrypto, NotCounted, OpenedMessage, OutgoingReceipt, OwnCert, Rejection,
-    SealedVariant, SignatureState, StatementInfo, StatementKind,
+    BlobRef, Composed, CountedStatements, CryptoError, DeviceCounter, DirectoryRecord, GrantCert,
+    IncomingError, MailCrypto, NotCounted, OpenedAttachment, OpenedMessage, OutgoingReceipt,
+    OwnCert, Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo, StatementKind,
 };
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
 use mm_core::object::{Body, ObjectType, Seq, SignedObject, Statement};
-use mm_core::types::mail::MIME_TEXT_PLAIN;
+use mm_core::types::mail::{MIME_LONG_BODY, MIME_TEXT_PLAIN};
 use mm_core::types::{
-    AcceptReceipt, Bounce, DeliveryReceipt, DeviceCert, Grant, IncomingMail, KeyBundle, Message,
-    Part, ReadReceipt, ReadStatus, ReceiptRequest, RejectCode, ReleaseReceipt, SentCopy, Stamp,
-    SubmissionReceipt, Submit, UserRef, Which,
+    AcceptReceipt, AttachmentInfo, AttachmentRef, Bounce, DeliveryReceipt, DeviceCert, Grant,
+    IncomingMail, KeyBundle, Message, Part, ReadReceipt, ReadStatus, ReceiptRequest, RejectCode,
+    ReleaseReceipt, SentCopy, Stamp, SubmissionReceipt, Submit, UserRef, Which,
 };
 use mm_crypto::keys::MailboxKey;
 use mm_crypto::open::{self, DeviceContext};
 use mm_crypto::seal::{self, Destination, OwnMailbox, Recipient, SealOptions};
 use mm_crypto::sig::{self, PublicKey, Signer as _, SigningKey};
 use mm_crypto::trust::{self, Directory, hlc_ms};
-use mm_crypto::{KemSecretKey, OsRng, SecureRng, StaticDirectory, body, receipt};
+use mm_crypto::{KemSecretKey, OsRng, SecureRng, StaticDirectory, attach, body, receipt};
 use unicode_normalization::UnicodeNormalization;
 
 use super::directory::{ClientDirectory, NoDevice, Record};
@@ -40,6 +40,50 @@ const MSG_TTL_MS: u64 = 30 * DAY_MS;
 
 fn err(e: impl std::fmt::Display) -> CryptoError {
     CryptoError(e.to_string())
+}
+
+/// One file encrypted for a message (§11.6): its reference for the
+/// Message, what nodes see of it, and the chunks to upload.
+struct SealedFile {
+    reference: AttachmentRef,
+    info: AttachmentInfo,
+    blob: SealedBlob,
+}
+
+/// Encrypts a file in chunks of the default size. Text is compressed
+/// first (§11.6 step 1); other types usually are compressed already.
+fn seal_file(name: &str, mime: &str, data: &[u8]) -> Result<SealedFile, CryptoError> {
+    let compress = mime.starts_with("text/") || mime == MIME_LONG_BODY;
+    let e = attach::encrypt(
+        &mut OsRng,
+        name,
+        mime,
+        data,
+        attach::DEFAULT_CHUNK_SIZE,
+        compress,
+    )
+    .map_err(err)?;
+    let info = AttachmentInfo {
+        root: e.reference.root,
+        count: e.reference.count,
+        chunk_size: e.reference.chunk_size,
+        total: e.chunks.iter().map(|c| c.len() as u64).sum(),
+    };
+    Ok(SealedFile {
+        info,
+        blob: SealedBlob {
+            root: e.reference.root,
+            chunk_size: e.reference.chunk_size,
+            chunks: e.chunks,
+        },
+        reference: e.reference,
+    })
+}
+
+/// The refusal that means the body does not fit an Envelope inline, so
+/// it goes as `message/x-mm1-body` instead (§11.3 step 6, §11.6 item 7).
+fn body_too_long(e: &mm_crypto::CryptoError) -> bool {
+    matches!(e, mm_crypto::CryptoError::TooLarge(why) if why.contains("max_envelope_bytes") || why.contains("inline body"))
 }
 
 /// Text as the protocol signs it (design v1.4 row 10): the stream-safe
@@ -357,6 +401,22 @@ impl CoreCrypto {
             read_receipt_requested: m.receipts.read || m.receipts.certified_read,
             signature,
             sender_cert: Some(mm_client::Oid(m.device_cert.oid().0)),
+            attachments: m
+                .attachments
+                .iter()
+                .map(|a| OpenedAttachment {
+                    name: a.name.clone(),
+                    mime: a.mime.clone(),
+                    size: a.size,
+                    long_body: a.mime == MIME_LONG_BODY,
+                    blob: BlobRef {
+                        root: a.root,
+                        count: a.count,
+                        chunk_size: a.chunk_size,
+                    },
+                    reference: a.encode(),
+                })
+                .collect(),
         }
     }
 
@@ -532,6 +592,36 @@ impl CoreCrypto {
     }
 }
 
+impl CoreCrypto {
+    /// This device's own DeliveryReceipt for `mail`, verified, and its
+    /// `oid`.
+    fn own_delivery(
+        &self,
+        mail: &mm_client::IncomingMail,
+        delivery_receipt: &[u8],
+    ) -> Result<(sig::Verified<DeliveryReceipt>, Oid), CryptoError> {
+        let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+        let delivery = sig::verify::<DeliveryReceipt>(
+            &dobj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        if delivery.body().msg_id != mail.msg_id {
+            return Err(err("the DeliveryReceipt is for another message"));
+        }
+        Ok((delivery, dobj.oid()))
+    }
+
+    /// A grant as the node sent it, if it decodes.
+    fn grant(&self, bytes: &[u8]) -> Option<Grant> {
+        mm_core::cbor::decode(bytes, self.limits().max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, self.limits()).ok())
+    }
+}
+
 fn reject_detail(code: RejectCode) -> &'static str {
     match code {
         RejectCode::EntryInvalid => "the server's acceptance does not verify",
@@ -558,8 +648,8 @@ fn user_ref(r: &Record) -> UserRef {
 
 impl CoreCrypto {
     /// Seals as [`MailCrypto::seal`] does, asking for certified read
-    /// (design §11.5): each recipient entry escrows K3 too. The client
-    /// cannot open certified mail yet, so only tests send it.
+    /// (design §11.5) whatever the message says: each recipient entry
+    /// escrows K3 too.
     #[cfg(test)]
     pub(crate) fn seal_certified(
         &self,
@@ -629,32 +719,19 @@ impl CoreCrypto {
             mailbox: self.s.mailbox,
             mek: mek.public(),
         };
+        #[cfg(feature = "fault-hooks")]
+        let cheats = crate::cheats::seal_cheats(&self.s.device.kid()).unwrap_or_default();
         let mut out = Vec::new();
         for (addrs, bcc) in plans {
-            let msg = Message {
-                uid,
-                from: user_ref(&own),
-                to: to.clone(),
-                cc: cc.clone(),
-                bcc,
-                subject: subject.clone(),
-                date: message.created_ms,
-                in_reply_to: message.in_reply_to.map(|o| Oid(o.0)),
-                refs: vec![],
-                parts: vec![Part {
-                    mime: MIME_TEXT_PLAIN.to_owned(),
-                    content: text.as_bytes().to_vec(),
-                }],
-                attachments: vec![],
-                receipts: ReceiptRequest {
-                    read: message.read_receipt,
-                    certified_read: certified,
-                },
-                device_cert: device_cert.clone(),
-                user_cert: own.user_cert.clone(),
-                resend_of: None,
-                expires: None,
-            };
+            // Each variant encrypts its files afresh (§11.6), so a Bcc
+            // copy shares no chunk or root with the others: no server or
+            // recipient can tie them together by their files.
+            let files: Vec<SealedFile> = message
+                .attachments
+                .iter()
+                .map(|a| seal_file(&normalize_text(&a.name), &a.mime, &a.data))
+                .collect::<Result<_, _>>()?;
+            let mut long_body: Option<SealedFile> = None;
             let mut recipients = Vec::new();
             let mut dests: Vec<Destination> = Vec::new();
             for a in &addrs {
@@ -673,27 +750,112 @@ impl CoreCrypto {
                     });
                 }
             }
-            let sm = self.sign_device(msg, counter)?;
-            let sealed = seal::seal_message(
-                &mut OsRng,
-                &self.mesh(),
-                &sm,
-                &recipients,
-                &dests,
-                &own_mb,
-                SealOptions {
-                    certified,
-                    ..SealOptions::default()
-                },
-                self.limits(),
-            )
-            .map_err(err)?;
-            let submit = seal::submit_for(&sealed, &[], 1, ttl, self.limits()).map_err(err)?;
-            let submit = self.sign_device(submit, counter)?;
-            let submission =
-                seal::submission(submit, &sealed, vec![], 1, ttl, self.limits()).map_err(err)?;
+            // The body inline first; if it does not fit an Envelope, the
+            // text goes as a `message/x-mm1-body` file and the Message
+            // keeps an empty text part (§11.6 item 7).
+            let mut inline = true;
+            let (submission, used_long, msg_id) = loop {
+                let mut attachments: Vec<AttachmentRef> =
+                    files.iter().map(|f| f.reference.clone()).collect();
+                let mut infos: Vec<AttachmentInfo> = files.iter().map(|f| f.info).collect();
+                if !inline {
+                    if long_body.is_none() {
+                        long_body = Some(seal_file("", MIME_LONG_BODY, text.as_bytes())?);
+                    }
+                    let lb = long_body.as_ref().expect("sealed just above");
+                    attachments.push(lb.reference.clone());
+                    infos.push(lb.info);
+                }
+                let msg = Message {
+                    uid,
+                    from: user_ref(&own),
+                    to: to.clone(),
+                    cc: cc.clone(),
+                    bcc: bcc.clone(),
+                    subject: subject.clone(),
+                    date: message.created_ms,
+                    in_reply_to: message.in_reply_to.map(|o| Oid(o.0)),
+                    refs: vec![],
+                    parts: vec![Part {
+                        mime: MIME_TEXT_PLAIN.to_owned(),
+                        content: if inline {
+                            text.as_bytes().to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                    }],
+                    attachments,
+                    receipts: ReceiptRequest {
+                        read: message.read_receipt,
+                        certified_read: certified,
+                    },
+                    device_cert: device_cert.clone(),
+                    user_cert: own.user_cert.clone(),
+                    resend_of: None,
+                    expires: None,
+                };
+                let sm = self.sign_device(msg, counter)?;
+                #[cfg_attr(not(feature = "fault-hooks"), allow(unused_mut))]
+                let mut sealed = seal::seal_message(
+                    &mut OsRng,
+                    &self.mesh(),
+                    &sm,
+                    &recipients,
+                    &dests,
+                    &own_mb,
+                    // The sender compresses before padding and encryption
+                    // (design §11.3 step 2, §14.3): inside this one message
+                    // only, so no other message's text shapes its size. The
+                    // inline-or-file choice below is made on the compressed
+                    // size (§11.3 step 4, §11.6 item 7).
+                    SealOptions {
+                        certified,
+                        compress: true,
+                    },
+                    self.limits(),
+                )
+                .map_err(err)?;
+                if inline && !sealed.body.is_inline(self.limits()) {
+                    inline = false;
+                    continue;
+                }
+                #[cfg(feature = "fault-hooks")]
+                {
+                    let tamper: Vec<_> = cheats
+                        .entries
+                        .iter()
+                        .filter(|(a, _)| addrs.contains(a))
+                        .map(|(a, c)| rec(a).map(|r| (r.mailbox, r.home, *c)))
+                        .collect::<Result<_, _>>()?;
+                    crate::cheats::tamper_lists(
+                        &mut sealed,
+                        &tamper,
+                        &recipients,
+                        &dests,
+                        &self.mesh(),
+                        self.limits(),
+                    )
+                    .map_err(err)?;
+                }
+                let submit = match seal::submit_for(&sealed, &infos, 1, ttl, self.limits()) {
+                    Ok(s) => s,
+                    Err(e) if inline && body_too_long(&e) => {
+                        inline = false;
+                        continue;
+                    }
+                    Err(e) => return Err(err(e)),
+                };
+                let submit = self.sign_device(submit, counter)?;
+                let submission =
+                    seal::submission(submit, &sealed, infos, 1, ttl, self.limits()).map_err(err)?;
+                break (submission, !inline, sealed.msg_id());
+            };
+            let mut blobs: Vec<SealedBlob> = files.into_iter().map(|f| f.blob).collect();
+            if used_long && let Some(lb) = long_body {
+                blobs.push(lb.blob);
+            }
             out.push(SealedVariant {
-                msg_id: sealed.msg_id(),
+                msg_id,
                 recipients: addrs
                     .iter()
                     .map(|a| Ok((a.clone(), mm_client::MailboxId(rec(a)?.mailbox.0))))
@@ -703,7 +865,7 @@ impl CoreCrypto {
                     .map(|a| Ok((a.clone(), rec(a)?.home.0)))
                     .collect::<Result<_, CryptoError>>()?,
                 submission: submission.to_bytes(),
-                blobs: vec![],
+                blobs,
             });
         }
         Ok(out)
@@ -908,7 +1070,7 @@ impl MailCrypto for CoreCrypto {
         keys: &[DirectoryRecord],
         counter: &mut dyn DeviceCounter,
     ) -> Result<Vec<SealedVariant>, CryptoError> {
-        self.seal_with(message, keys, counter, false)
+        self.seal_with(message, keys, counter, message.certified_read)
     }
 
     fn check_incoming(
@@ -976,6 +1138,165 @@ impl MailCrypto for CoreCrypto {
         let dir = self.sender_directory();
         let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
+        #[cfg(feature = "fault-hooks")]
+        crate::cheats::note_release(&self.s.device.kid(), &mail.msg_id, &g.release);
+        // A read receipt is sealed to the sender's mailbox key, from its
+        // directory record. A device that syncs the directory lazily
+        // (§12.9) may not hold it: ask for it now, so that it is here by
+        // the time the message is shown.
+        let m = opened.sender.message.body();
+        if (m.receipts.read || m.receipts.certified_read) && self.dir.record(&m.from.addr).is_none()
+        {
+            self.dir.want(&m.from.addr);
+        }
+        Ok(self.opened(
+            opened.sender.message.body(),
+            opened.message_oid(),
+            SignatureState::Verified,
+        ))
+    }
+
+    fn check_certified(
+        &self,
+        mail: &mm_client::IncomingMail,
+        grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<(), IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let (delivery, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        let Some(g) = self.grant(grant) else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                RejectCode::GrantMismatch,
+                vec![],
+                counter,
+            ));
+        };
+        open::check_grant(
+            &ctx,
+            &self.own_kems(),
+            &entry,
+            &delivery,
+            d_oid,
+            Which::K2,
+            &g,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|c| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                vec![g.release.clone()],
+                counter,
+            )
+        })
+    }
+
+    fn certified_open(
+        &self,
+        mail: &mm_client::IncomingMail,
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let (_, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        let rr = receipt::certified_open(mail.msg_id, d_oid);
+        Ok(self.sign_device(rr, counter)?.to_bytes())
+    }
+
+    fn open_certified(
+        &self,
+        mail: &mm_client::IncomingMail,
+        k2_grant: &[u8],
+        read_receipt: &[u8],
+        k3_grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let accepted = open::check_entry(&ctx, &entry, &self.s.meks)
+            .map_err(|c| err(format!("the entry no longer checks (code {})", c as u8)))?;
+        let (delivery, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        // The stored status-2 receipt: this device's, for this message and
+        // this delivery. The K3 grant's ReleaseReceipt names it.
+        let robj = SignedObject::decode(read_receipt, self.limits()).map_err(err)?;
+        let read = sig::verify::<ReadReceipt>(
+            &robj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        let r = read.body();
+        if r.status != ReadStatus::CertifiedOpen
+            || r.msg_id != mail.msg_id
+            || r.delivery != Some(d_oid)
+        {
+            return Err(err("the stored open receipt is not this delivery's").into());
+        }
+        // The K2 grant passed its check when it came: one that no longer
+        // reads is this device's fault.
+        let g2 = self
+            .grant(k2_grant)
+            .ok_or_else(|| err("the stored K2 grant no longer reads"))?;
+        let Some(g3) = self.grant(k3_grant) else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                RejectCode::GrantMismatch,
+                vec![g2.release],
+                counter,
+            ));
+        };
+        // A K3 release that answers another status-2 receipt of this
+        // device's (one signed before its store was restored, say) is not
+        // the node's fault, and a rejection could not show it: the
+        // receipt it names is not this device's to embed.
+        if g3
+            .release
+            .parse::<ReleaseReceipt>(self.limits())
+            .is_ok_and(|r| r.body.predecessor != robj.oid())
+        {
+            return Err(err("the key answers another open receipt of this device").into());
+        }
+        let releases = vec![g2.release.clone(), g3.release.clone()];
+        let own = self.own_kems();
+        let refuse = |c: RejectCode, counter: &mut dyn DeviceCounter| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                releases.clone(),
+                counter,
+            )
+        };
+        let k2 = open::check_grant(&ctx, &own, &entry, &delivery, d_oid, Which::K2, &g2, None)
+            .map_err(|c| refuse(c, counter))?;
+        // K3 is sealed to the certificate the K2 release chose (design
+        // §11.4 "Fixed once"), which this device keeps while K3 is pending.
+        let k3 = open::check_grant(
+            &ctx,
+            &own,
+            &entry,
+            &delivery,
+            robj.oid(),
+            Which::K3,
+            &g3,
+            Some(&k2.cert),
+        )
+        .map_err(|c| refuse(c, counter))?;
+        let dir = self.sender_directory();
+        let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, Some(&k3.key), &dir)
+            .map_err(|c| refuse(c, counter))?;
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),
@@ -1029,6 +1350,26 @@ impl MailCrypto for CoreCrypto {
         delivery_receipt: &[u8],
         counter: &mut dyn DeviceCounter,
     ) -> Result<OutgoingReceipt, CryptoError> {
+        #[cfg(feature = "fault-hooks")]
+        if let Some((code, release)) = crate::cheats::take_lie(&self.s.device.kid(), &mail.msg_id) {
+            // A lying device: a status-3 rejection of a message it opened.
+            let entry = self.entry(mail)?;
+            let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+            let r = receipt::rejection(
+                mail.msg_id,
+                entry.accept.oid(),
+                Some(dobj.oid()),
+                None,
+                code,
+                vec![release],
+            )
+            .map_err(err)?;
+            return Ok(OutgoingReceipt {
+                msg_id: mail.msg_id,
+                capsule: None,
+                clear: Some(self.sign_device(r, counter)?.to_bytes()),
+            });
+        }
         let Some(sender) = self.dir.record(&opened.from) else {
             self.dir.want(&opened.from);
             return Err(err("the sender's keys are not known yet"));
@@ -1113,6 +1454,15 @@ impl MailCrypto for CoreCrypto {
         self.dir.generation()
     }
 
+    fn open_attachment(
+        &self,
+        reference: &[u8],
+        chunks: &[Vec<u8>],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let r = AttachmentRef::decode(reference, self.limits()).map_err(err)?;
+        attach::decrypt(&r, chunks, self.limits()).map_err(err)
+    }
+
     fn device_ack(
         &self,
         upto_seq: u64,
@@ -1166,6 +1516,12 @@ impl MailCrypto for CoreCrypto {
         })
     }
 
+    fn keep_records(&self, records: &[DirectoryRecord]) {
+        for r in records {
+            self.dir.keep(&r.address, r.material.clone());
+        }
+    }
+
     fn add_own_certs(&self, certs: &[OwnCert]) {
         let mut own = self.own.write().unwrap_or_else(|e| e.into_inner());
         for c in certs {
@@ -1214,7 +1570,8 @@ impl MailCrypto for CoreCrypto {
 /// What a ReadReceipt claims to be, by its status.
 fn read_kind(b: &ReadReceipt) -> StatementKind {
     match b.status {
-        ReadStatus::Displayed | ReadStatus::CertifiedOpen => StatementKind::Read,
+        ReadStatus::Displayed => StatementKind::Read,
+        ReadStatus::CertifiedOpen => StatementKind::CertifiedOpen,
         ReadStatus::Rejected => StatementKind::Rejected {
             code: b.reason.and_then(|r| u8::try_from(r).ok()).unwrap_or(0),
         },

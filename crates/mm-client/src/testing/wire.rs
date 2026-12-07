@@ -54,9 +54,27 @@ pub(crate) struct Msg {
     pub date_ms: u64,
     pub in_reply_to: Option<[u8; 32]>,
     pub read_receipt: bool,
+    /// Certified read (design §11.5): the entry needs K3.
+    #[serde(default)]
+    pub certified: bool,
     pub salt: [u8; 16],
     /// The same in every Bcc variant of one message.
     pub uid: [u8; 16],
+    #[serde(default)]
+    pub attachments: Vec<TestAttachment>,
+}
+
+/// A file the fake message carries by reference: its chunks travel as a
+/// blob, in clear (this is the insecure stand-in).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TestAttachment {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub root: [u8; 32],
+    pub count: u64,
+    pub chunk_size: u64,
+    pub long_body: bool,
 }
 
 /// A "sealed" message: the plaintext and the sender's fake signature.
@@ -168,6 +186,13 @@ pub(crate) struct Grant {
     pub msg_id: [u8; 32],
     /// False makes the granted key not match its hash (code 4).
     pub key_ok: bool,
+    /// Which key: 2 (Release) or 3 (OpenRelease, certified read).
+    #[serde(default = "k2")]
+    pub which: u8,
+}
+
+fn k2() -> u8 {
+    2
 }
 
 /// A sent copy (kind 6).

@@ -257,3 +257,18 @@ pub fn expired_junk(m: &mut Mesh) -> SignedObject {
     )
     .unwrap()
 }
+
+/// A temporary folder for a test's stores: in `/dev/shm` (memory) where
+/// it exists, else the system's. The stores sync every write to disk
+/// (`synchronous = FULL`), and on a CI disk those syncs took most of the
+/// time of the tests that write thousands of rows; no test here checks
+/// that a write survives a power cut, so memory serves them alike.
+pub fn tempdir() -> tempfile::TempDir {
+    let shm = std::path::Path::new("/dev/shm");
+    if shm.is_dir()
+        && let Ok(dir) = tempfile::tempdir_in(shm)
+    {
+        return dir;
+    }
+    tempfile::tempdir().unwrap()
+}

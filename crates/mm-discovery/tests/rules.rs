@@ -4,16 +4,19 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use common::{Net, fast_params, now_ms};
 use mm_admission::NodeId;
+use mm_admission::TrustSet;
 use mm_admission::beacon::{self, DiscKey, FLAG_JOINERS};
 use mm_admission::ids::Kid;
 use mm_admission::net::system_clock;
 use mm_admission::object::{Revocation, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::Signer;
+use mm_admission::trust::ClockState;
 use mm_discovery::lan::BoxFuture;
 use mm_discovery::{Dialer, Discovery, DiscoveryConfig, DiscoveryParams, wire};
 use mm_net::rpc::status;
@@ -260,18 +263,26 @@ async fn a_joiner_with_a_stale_key_tries_each_contact_once_at_an_unverified_beac
         contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
         "a beacon at our epoch that we cannot verify is tried like a newer one"
     );
-    // An older epoch is no news of a newer key: nothing.
+    // An older epoch counts too (row 42): the LAN node may not have caught
+    // up with the rotation our kit was made after, and a stated epoch
+    // costs a sender nothing. The same per-contact bound holds.
     let s3 = setup(true, None, p);
     let older = DiscKey {
         epoch: 0,
         key: [9; 32],
     };
-    s3.disc.on_datagram(
-        from("10.0.0.2:51000"),
-        &beacon::build(&older, 0, at, &s3.n2, &mut rng),
+    for _ in 0..20 {
+        s3.disc.on_datagram(
+            from("10.0.0.2:51000"),
+            &beacon::build(&older, 0, at, &s3.n2, &mut rng),
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *s3.dialer.probes.lock().unwrap(),
+        contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
+        "a beacon at an older epoch that we cannot verify is tried too"
     );
-    tokio::task::yield_now().await;
-    assert!(s3.dialer.probes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -540,4 +551,458 @@ async fn beacons_over_udp_multicast_lead_to_the_senders_quic_port() {
         r1.beacon_dials().first(),
         Some(&(net.id("N2"), from("127.0.0.1:47802")))
     );
+}
+
+#[tokio::test]
+async fn op_13_refuses_an_epoch_above_the_cap_and_paces_raises() {
+    // §7.3 (row 36). The insider's plant at the top epoch: refused, and
+    // nothing changes.
+    let s = setup(false, None, DiscoveryParams::default());
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&top));
+    assert_eq!(r.status, status::POLICY_REFUSED);
+    assert_eq!(s.disc.epoch(), 1);
+    assert_eq!(s.disc.stats().keys_refused, 1);
+    // Within the cap: adopted.
+    let cap = mm_discovery::keys::epoch_cap(now_ms(), &DiscoveryParams::default());
+    let high = DiscKey {
+        epoch: cap - 10,
+        key: [9; 32],
+    };
+    assert!(
+        s.disc
+            .serve(PeerId(s.n2.0), &wire::key_request(&high))
+            .is_ok()
+    );
+    assert_eq!(s.disc.epoch(), cap - 10);
+    // A second raise within the gap: later, with the wait.
+    let next = DiscKey {
+        epoch: cap - 9,
+        key: [9; 32],
+    };
+    let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&next));
+    assert_eq!(r.status, status::RATE_LIMITED);
+    let wait = r.retry_after_ms.expect("a wait");
+    assert!(wait > 50_000 && wait <= 60_000, "{wait}");
+    assert_eq!(s.disc.epoch(), cap - 10);
+    assert_eq!(s.disc.stats().keys_deferred, 1);
+    // Just above the cap: later, until the cap reaches it. Three above,
+    // so a minute that turns during the test still leaves two.
+    let above = DiscKey {
+        epoch: cap + 3,
+        key: [9; 32],
+    };
+    let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&above));
+    assert_eq!(r.status, status::RATE_LIMITED);
+    assert!(r.retry_after_ms.unwrap() > 60_000);
+}
+
+#[tokio::test]
+async fn a_node_without_a_key_takes_its_first_within_the_cap() {
+    // §7.3 (row 36): a node that starts with no key takes the first one
+    // offered within the cap, and that adoption starts the gap.
+    let net = Net::new(43, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let dc = DiscoveryConfig::new(boot.identity().kid());
+    let trust = Arc::new(std::sync::RwLock::new(boot.kit.trust_set().unwrap()));
+    let disc = Discovery::new(dc, None, trust, system_clock());
+    let n2 = net.id("N2");
+    assert_eq!(disc.epoch(), 0);
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let r = disc.serve(PeerId(n2.0), &wire::key_request(&top));
+    assert_eq!(r.status, status::POLICY_REFUSED);
+    assert_eq!(disc.current_key(), None);
+    let cap = mm_discovery::keys::epoch_cap(now_ms(), &DiscoveryParams::default());
+    let first = DiscKey {
+        epoch: cap - 10,
+        key: [3; 32],
+    };
+    assert!(disc.serve(PeerId(n2.0), &wire::key_request(&first)).is_ok());
+    assert_eq!(disc.current_key(), Some(first));
+    let next = DiscKey {
+        epoch: cap - 9,
+        key: [3; 32],
+    };
+    let r = disc.serve(PeerId(n2.0), &wire::key_request(&next));
+    assert_eq!(r.status, status::RATE_LIMITED);
+}
+
+/// Row 36: a node that starts on a key above its epoch cap (a kit made
+/// before the cap) states no epoch in its Hello, and its own rotation
+/// makes a fresh key just under its cap, not the top epoch again.
+#[tokio::test]
+async fn a_node_on_a_key_above_its_cap_rotates_to_a_fresh_key_under_it() {
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let s = setup(false, Some(top.clone()), fast_params());
+    let p = DiscoveryParams::default();
+    assert_eq!(
+        wire::hello_epoch(&s.disc.hello()),
+        None,
+        "no epoch stated while held over"
+    );
+    let t0 = std::time::Instant::now();
+    while s.disc.stats().rotations == 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let k = s.disc.current_key().unwrap();
+    assert_eq!(s.disc.stats().rotations, 1);
+    assert_ne!(k, top);
+    let cap = mm_discovery::keys::epoch_cap(now_ms(), &p);
+    assert!(
+        k.epoch < cap && k.epoch + 3 >= cap,
+        "epoch {} cap {cap}",
+        k.epoch
+    );
+    assert_eq!(wire::hello_epoch(&s.disc.hello()), Some(u64::from(k.epoch)));
+}
+
+// ----- what a node keeps across a restart (§18.1, row 36) -----
+
+/// A clock the test moves.
+fn moved_clock(at: &Arc<AtomicU64>) -> mm_admission::net::Clock {
+    let at = at.clone();
+    Arc::new(move || (at.load(Ordering::SeqCst), ClockState::Synced))
+}
+
+/// N1 as a node starts it: its discovery kept in `dir`, on its kit's key
+/// unless `key` is given. No loops run: the test calls `tick`.
+fn start_n1(
+    net: &Net,
+    dir: &std::path::Path,
+    trust: &Arc<RwLock<TrustSet>>,
+    key: Option<DiscKey>,
+    t: &Arc<AtomicU64>,
+) -> Arc<Discovery> {
+    let boot = net.boot("N1");
+    let key = key.or(boot.kit.disc_key.clone());
+    let dc = DiscoveryConfig::new(boot.identity().kid());
+    Discovery::open(dc, key, trust.clone(), moved_clock(t), dir).unwrap()
+}
+
+/// `who` revokes itself, as trust sync would bring it.
+fn revoke(net: &Net, who: &str, trust: &RwLock<TrustSet>) {
+    trust.write().unwrap().insert(revocation(net, who)).unwrap();
+}
+
+/// `who`'s revocation of itself, made now.
+fn revocation(net: &Net, who: &str) -> mm_admission::object::SignedObject {
+    let boot = net.boot(who);
+    let id = boot.identity();
+    let now = now_ms();
+    mm_admission::mint::revoke_self(
+        &id,
+        boot.kit.trust_set().unwrap().mesh_id(),
+        Revocation {
+            subject: id.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: now - 60_000,
+            last_good: None,
+            evidence: Vec::new(),
+        },
+        mm_admission::mint::hlc(now - 60_000),
+    )
+    .unwrap()
+}
+
+const MIN: u64 = 60_000;
+
+/// The node learns of a revocation, plans its rotation (the design's
+/// wait of up to 10 minutes), and stops before rotating. Started again
+/// after the wait, it rotates: the plan was kept, and the revocation,
+/// already in its trust store, is not taken for old news. Started once
+/// more, it keeps the new key and plans nothing.
+#[test]
+fn a_restart_between_learning_a_revocation_and_rotating_still_rotates() {
+    let net = Net::new(44, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let kit = boot.kit.disc_key.clone().unwrap();
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None, "nothing without news");
+    revoke(&net, "N3", &trust);
+    d.tick();
+    let (at, baseline) = d.planned_rotation().expect("a rotation is planned");
+    assert_eq!(baseline, kit.epoch);
+    assert_eq!(d.current_key(), Some(kit.clone()), "not rotated yet");
+    drop(d);
+
+    // The node is down until after the planned time.
+    t.store(at + MIN, Ordering::SeqCst);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(
+        d.planned_rotation(),
+        Some((at, baseline)),
+        "the plan was kept"
+    );
+    d.tick();
+    assert_eq!(d.epoch(), kit.epoch + 1, "rotated past the key it held");
+    assert_eq!(d.stats().rotations, 1);
+    let rotated = d.current_key().unwrap();
+    assert_ne!(rotated, kit);
+    drop(d);
+
+    // Once more, later: the rotated key stays, and nothing is planned.
+    t.fetch_add(30 * MIN, Ordering::SeqCst);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(d.current_key(), Some(rotated));
+    d.tick();
+    assert_eq!(d.planned_rotation(), None);
+    assert_eq!(d.stats().rotations, 0);
+}
+
+/// A revocation that reached the trust store while discovery had not yet
+/// acted on it (learned just before a crash, or while down) plans a
+/// rotation as soon as the node starts.
+#[test]
+fn a_revocation_not_yet_acted_on_plans_a_rotation_at_start() {
+    let net = Net::new(45, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    drop(d);
+    revoke(&net, "N3", &trust);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert!(d.planned_rotation().is_some(), "planned at start");
+}
+
+/// A key held above the epoch cap stays held over across a restart, its
+/// rotation still planned, even though the node is started on its kit's
+/// key: what was stored wins. Its rotation then makes a key under the cap.
+#[test]
+fn a_held_over_key_stays_held_over_across_a_restart() {
+    let net = Net::new(46, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let d = start_n1(&net, dir.path(), &trust, Some(top.clone()), &t);
+    d.tick();
+    let plan = d
+        .planned_rotation()
+        .expect("a held-over key plans a rotation");
+    assert_eq!(wire::hello_epoch(&d.hello()), None);
+    drop(d);
+
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(d.current_key(), Some(top.clone()), "still the stored key");
+    assert_eq!(wire::hello_epoch(&d.hello()), None, "still held over");
+    assert_eq!(d.planned_rotation(), Some(plan));
+    t.store(plan.0, Ordering::SeqCst);
+    d.tick();
+    let k = d.current_key().unwrap();
+    let cap = mm_discovery::keys::epoch_cap(plan.0, &DiscoveryParams::default());
+    assert!(k.epoch < cap, "epoch {} cap {cap}", k.epoch);
+    assert_eq!(wire::hello_epoch(&d.hello()), Some(u64::from(k.epoch)));
+}
+
+/// A key adopted from a peer, and the adoption gap it started, survive a
+/// restart: a second raise within the gap is still answered "later".
+#[test]
+fn an_adopted_key_and_its_adoption_gap_survive_a_restart() {
+    let net = Net::new(47, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let n2 = PeerId(net.id("N2").0);
+    let cap = mm_discovery::keys::epoch_cap(t.load(Ordering::SeqCst), &DiscoveryParams::default());
+    let high = DiscKey {
+        epoch: cap - 10,
+        key: [9; 32],
+    };
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert!(d.serve(n2, &wire::key_request(&high)).is_ok());
+    assert_eq!(d.current_key(), Some(high.clone()));
+    drop(d);
+
+    t.fetch_add(1_000, Ordering::SeqCst);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(d.current_key(), Some(high.clone()));
+    let next = DiscKey {
+        epoch: cap - 9,
+        key: [9; 32],
+    };
+    let r = d.serve(n2, &wire::key_request(&next));
+    assert_eq!(r.status, status::RATE_LIMITED, "the gap ran on");
+    assert_eq!(d.current_key(), Some(high));
+}
+
+/// What was acted on is kept by object, not counted: a revocation that
+/// arrives while one acted on is gone from the trust set (pruned, or a
+/// store rebuilt from the kit) is still news at the next start.
+#[test]
+fn a_new_revocation_is_news_even_when_an_old_one_is_gone() {
+    let net = Net::new(48, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let n3 = revocation(&net, "N3");
+    trust.write().unwrap().insert(n3.clone()).unwrap();
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(
+        d.planned_rotation(),
+        None,
+        "held at the first start: no news"
+    );
+    drop(d);
+    // Started again on a trust set without N3's revocation and with N2's:
+    // as many as before, and one of them new.
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    revoke(&net, "N2", &trust);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    let (at, _) = d.planned_rotation().expect("N2's revocation is news");
+    t.store(at, Ordering::SeqCst);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None, "rotated");
+    drop(d);
+    // N3's revocation coming back is not news: it was acted on.
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    trust.write().unwrap().insert(n3).unwrap();
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(
+        d.planned_rotation(),
+        None,
+        "gone and back: acted on already"
+    );
+}
+
+/// The key a node is started on is used when nothing was stored, or when
+/// it is greater than the stored key and within the cap; never a lesser
+/// one, so a key held over stays held over (above).
+#[test]
+fn the_start_key_is_used_only_when_none_is_stored_or_it_is_greater() {
+    let net = Net::new(49, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let kit = boot.kit.disc_key.clone().unwrap();
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    // Started without a key: none stored.
+    let dc = DiscoveryConfig::new(boot.identity().kid());
+    let d = Discovery::open(dc, None, trust.clone(), moved_clock(&t), dir.path()).unwrap();
+    assert_eq!(d.current_key(), None);
+    drop(d);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(
+        d.current_key(),
+        Some(kit.clone()),
+        "the kit's key, none stored"
+    );
+    drop(d);
+    let newer = DiscKey {
+        epoch: kit.epoch + 5,
+        key: [5; 32],
+    };
+    let d = start_n1(&net, dir.path(), &trust, Some(newer.clone()), &t);
+    assert_eq!(d.current_key(), Some(newer.clone()), "a greater start key");
+    drop(d);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(
+        d.current_key(),
+        Some(newer.clone()),
+        "not the lesser kit key"
+    );
+    drop(d);
+    let cap = mm_discovery::keys::epoch_cap(t.load(Ordering::SeqCst), &DiscoveryParams::default());
+    let above = DiscKey {
+        epoch: cap + 1,
+        key: [6; 32],
+    };
+    let d = start_n1(&net, dir.path(), &trust, Some(above), &t);
+    assert_eq!(d.current_key(), Some(newer), "not one above the cap");
+}
+
+/// A start time stored while the clock ran ahead counts from now once the
+/// clock is put right, so the 30-day rotation is not put off by the step.
+#[test]
+fn a_start_time_from_a_clock_that_ran_ahead_counts_from_now() {
+    let net = Net::new(52, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let kit = boot.kit.disc_key.clone().unwrap();
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let real = now_ms();
+    let t = Arc::new(AtomicU64::new(real + 365 * 24 * 60 * MIN));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    drop(d);
+    t.store(real, Ordering::SeqCst);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    t.store(real + 31 * 24 * 60 * MIN, Ordering::SeqCst);
+    d.tick();
+    assert!(
+        d.planned_rotation().is_some() || d.epoch() > kit.epoch,
+        "the 30-day rotation is planned"
+    );
+}
+
+/// While running too, what was acted on is kept by object: a trust set
+/// that lost a revocation acted on and gained a new one (as many as
+/// before) still plans a rotation.
+#[test]
+fn a_running_node_notices_a_new_revocation_among_as_many() {
+    let net = Net::new(53, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    revoke(&net, "N3", &trust);
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None);
+    // The store rebuilt: N3's revocation gone and N2's new, so the set
+    // holds as many objects as before.
+    let mut fresh = boot.kit.trust_set().unwrap();
+    fresh.insert(revocation(&net, "N2")).unwrap();
+    let before = trust.read().unwrap().len();
+    *trust.write().unwrap() = fresh;
+    assert_eq!(trust.read().unwrap().len(), before);
+    d.tick();
+    assert!(d.planned_rotation().is_some(), "N2's revocation is news");
+}
+
+/// A revocation learned and acted on while running is stored as acted
+/// on: the next start does not take it for news and rotate again.
+#[test]
+fn a_revocation_acted_on_while_running_is_not_news_at_the_next_start() {
+    let net = Net::new(54, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let kit = boot.kit.disc_key.clone().unwrap();
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    revoke(&net, "N3", &trust);
+    d.tick();
+    let (at, _) = d.planned_rotation().expect("planned");
+    t.store(at, Ordering::SeqCst);
+    d.tick();
+    assert_eq!(d.epoch(), kit.epoch + 1);
+    drop(d);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(d.planned_rotation(), None, "acted on already");
 }

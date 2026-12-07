@@ -4,6 +4,7 @@
 
 mod crypto;
 mod directory;
+pub mod evidence;
 mod link;
 pub mod linking;
 

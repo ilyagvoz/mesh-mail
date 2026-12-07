@@ -1041,8 +1041,13 @@ fn the_real_app_counts_a_waiting_receipt_once_its_directory_changes() {
                 .to_owned()
         ]
     );
-    // The link reads the directory again (as it does every `refresh`).
-    dir.want(&f.bob.secrets.address);
+    // The app's directory takes Bob's new record, as the link's next
+    // timed refresh would. (Wanting an address held already asks for
+    // nothing since the slow-link work: only a timed refresh reads it
+    // again.)
+    for m in f.core().lookup(&[]) {
+        dir.add(&m).unwrap();
+    }
     alice.sync_now().unwrap();
     let bob = alice.message(id).unwrap().recipients.remove(0);
     assert_eq!(bob.state, mm_client::DeliveryState::Delivered(1), "{bob:?}");

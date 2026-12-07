@@ -22,7 +22,7 @@ use mm_core::object::SignedObject;
 use mm_core::params::Limits;
 use mm_core::types::DeviceCert;
 use mm_crypto::sig::{PublicKey, Signer, SigningKey};
-use mm_net::auth::{AuthError, Authenticated, Authenticator, BoxFuture, MAX_AUTH_FRAME};
+use mm_net::auth::{AuthError, Authenticated, Authenticator, BoxFuture, MAX_AUTH_FRAME, Responded};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, frame};
 use quinn::Connection;
@@ -119,6 +119,7 @@ impl Authenticator for DeviceAuth {
                 .await
                 .map_err(conn_err)?
                 .ok_or_else(|| refused("no AuthNode"))?;
+            mm_net::read_to_fin(recv);
             let node_pk: [u8; 32] =
                 fixed_at(&answer, 1, "node key").map_err(|_| refused("malformed AuthNode"))?;
             let sig: [u8; 64] =
@@ -129,14 +130,11 @@ impl Authenticator for DeviceAuth {
             }
             pk.verify(&concat(&[NODE_LABEL, &e, &me.0]), &sig)
                 .map_err(|_| refused("node proof does not verify"))?;
-            Ok(Authenticated { peer: expected })
+            Ok(Authenticated::new(expected))
         })
     }
 
-    fn respond<'a>(
-        &'a self,
-        _conn: &'a Connection,
-    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+    fn respond<'a>(&'a self, _conn: &'a Connection) -> BoxFuture<'a, Result<Responded, AuthError>> {
         Box::pin(async { Err(refused("devices accept no sessions")) })
     }
 }
@@ -218,7 +216,7 @@ impl DualAuth {
         }
     }
 
-    async fn respond_device(&self, conn: &Connection) -> Result<Authenticated, AuthError> {
+    async fn respond_device(&self, conn: &Connection) -> Result<Responded, AuthError> {
         let e = exporter(conn, &self.mesh)?;
         let (mut send, mut recv) = conn.accept_bi().await.map_err(conn_err)?;
         let hello = frame::read(&mut recv, MAX_AUTH_FRAME)
@@ -255,8 +253,10 @@ impl DualAuth {
         let _ = send.set_priority(mm_net::rpc::prio::AUTH);
         frame::write(&mut send, &answer).await.map_err(conn_err)?;
         let _ = send.finish();
-        Ok(Authenticated {
+        Ok(Responded {
             peer: PeerId(device_id.0),
+            last: Some(send),
+            stated_kbps: None,
         })
     }
 }
@@ -274,10 +274,7 @@ impl Authenticator for DualAuth {
         self.nodes.initiate(conn, expected)
     }
 
-    fn respond<'a>(
-        &'a self,
-        conn: &'a Connection,
-    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+    fn respond<'a>(&'a self, conn: &'a Connection) -> BoxFuture<'a, Result<Responded, AuthError>> {
         if mm_net::tls::negotiated_alpn(conn).as_deref() == Some(mm_net::DEVICE_ALPN) {
             Box::pin(self.respond_device(conn))
         } else {

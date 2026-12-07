@@ -15,6 +15,8 @@
 //!   store and discovery.
 
 pub mod allied;
+#[cfg(feature = "fault-hooks")]
+pub mod cheats;
 pub mod client;
 pub mod devauth;
 pub mod node;

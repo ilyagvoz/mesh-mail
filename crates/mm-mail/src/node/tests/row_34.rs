@@ -473,7 +473,9 @@ fn the_real_crypto_records_each_recipients_home() {
         body: "one message".into(),
         in_reply_to: None,
         read_receipt: true,
+        certified_read: false,
         created_ms: now_ms(),
+        attachments: Vec::new(),
     };
     let keys = [DirectoryRecord {
         address: bob.address.clone(),

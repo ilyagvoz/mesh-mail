@@ -26,7 +26,7 @@ use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{
-    HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, TrustSet,
+    HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender, TrustSet,
 };
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
@@ -663,6 +663,11 @@ fn missing(oid: u8, key: u8, kind: LinkKind) -> MissingLink {
         last_good: Oid([oid; 32]),
         undecided: vec![],
         kind,
+        senders: if kind == LinkKind::LastGood {
+            vec![Sender::Other(Kid([key; 32]))]
+        } else {
+            vec![]
+        },
     }
 }
 
@@ -694,4 +699,42 @@ fn links_are_asked_for_one_key_in_turn_walk_links_first() {
         .map(|o| o.0[0])
         .collect();
     assert_eq!(order, vec![200, 201, 1, 90, 202, 2, 203, 3]);
+}
+
+/// Within one key, its `last_good`s go in turns by who sent the
+/// Revocations that wait for them (design v1.4 row 35 (e)): the node's own
+/// first, then other peers, then the key itself and the nodes it
+/// certified, each in id order. So a thief of key 1 who sends many
+/// Revocations of it, each naming a made-up `last_good` that sorts low,
+/// from the key's own node (peer 1) and from a node the key certified
+/// (peer 2), holds back the honest `last_good` (250), sent by peer 9, by
+/// nothing; and the `last_good` peer 7 sent, by one place.
+#[test]
+fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
+    let p = |b: u8| Kid([b; 32]);
+    let lg = |oid: u8, senders: Vec<Sender>| MissingLink {
+        oid: Oid([oid; 32]),
+        key: p(1),
+        last_good: Oid([oid; 32]),
+        undecided: vec![],
+        kind: LinkKind::LastGood,
+        senders,
+    };
+    let mut links: Vec<MissingLink> = (1..=20)
+        .map(|i| lg(i, vec![Sender::Under(p(1))]))
+        .chain((21..=40).map(|i| lg(i, vec![Sender::Under(p(2))])))
+        .collect();
+    // The honest one, sent by the thief's node first and an honest peer
+    // after; one more sent by peer 7, and one the node itself holds back.
+    links.push(lg(250, vec![Sender::Other(p(9)), Sender::Under(p(1))]));
+    links.push(lg(240, vec![Sender::Other(p(7))]));
+    links.push(lg(230, vec![Sender::Own]));
+    // Another key's walk link still goes first.
+    links.push(missing(200, 8, LinkKind::Walk));
+    let order: Vec<u8> = MissingLink::fetch_order(&links)
+        .iter()
+        .map(|o| o.0[0])
+        .collect();
+    assert_eq!(&order[..6], &[200, 230, 240, 250, 1, 21]);
+    assert_eq!(order.len(), 44);
 }
