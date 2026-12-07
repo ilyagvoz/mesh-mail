@@ -119,9 +119,10 @@ async fn run(
         .iter()
         .map(|n| (id(n), key(n).public_key().to_bytes()))
         .collect();
-    time.set_keys(Arc::new(move |p| {
-        keys.get(p).copied().into_iter().collect()
-    }));
+    time.set_keys(
+        MESH_ID,
+        Arc::new(move |p| keys.get(p).copied().into_iter().collect()),
+    );
     times.lock().unwrap().insert(name.clone(), time.clone());
     let mut config = NodeConfig::new(name.clone(), me, dir);
     config.mesh_id = MESH_ID;

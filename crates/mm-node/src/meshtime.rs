@@ -247,7 +247,8 @@ pub fn marzullo(sources: &[Interval]) -> Option<Agreement> {
     for (i, &(x, kind)) in edges.iter().enumerate() {
         if kind < 0 {
             count += 1;
-            let end = edges[i + 1].0;
+            // A start is never the last edge of well-formed intervals.
+            let end = edges.get(i + 1).map_or(x, |e| e.0);
             if count > best {
                 best = count;
                 regions.clear();
@@ -371,7 +372,8 @@ pub fn decide(sources: &[Interval], own: Interval) -> Decision {
         // node where it is, never move it: §13.2 never moves a node toward
         // an offset only one source supports (row 39).
         Some(b)
-            if !b.tie
+            if n >= 1
+                && !b.tie
                 && 2 * b.count > n + 1
                 && (b.members.iter().filter(|&&i| i < n).count() >= 2
                     || b.best.contains(own.centre())) =>
@@ -612,7 +614,7 @@ pub struct MeshTime {
     base: Arc<dyn Clock>,
     name: OnceLock<String>,
     signer: OnceLock<(SigningKey, [u8; 32])>,
-    keys: OnceLock<KeyLookup>,
+    keys: OnceLock<([u8; 32], KeyLookup)>,
     state: Mutex<State>,
 }
 
@@ -642,10 +644,11 @@ impl MeshTime {
         let _ = self.signer.set((key, mesh_id));
     }
 
-    /// Checks answers against the keys `keys` finds for each neighbour:
-    /// with it set, an answer that no key verifies is not used. Set once.
-    pub fn set_keys(&self, keys: KeyLookup) {
-        let _ = self.keys.set(keys);
+    /// Checks answers, signed for mesh `mesh_id`, against the keys `keys`
+    /// finds for each neighbour: with it set, an answer that no key
+    /// verifies is not used. Set once.
+    pub fn set_keys(&self, mesh_id: [u8; 32], keys: KeyLookup) {
+        let _ = self.keys.set((mesh_id, keys));
     }
 
     /// The name logs show. Set once.
@@ -782,11 +785,10 @@ impl MeshTime {
         if &r.nonce != nonce {
             return Err(SampleError::Nonce);
         }
-        let Some(keys) = self.keys.get() else {
+        let Some((mesh, keys)) = self.keys.get() else {
             return Ok(());
         };
-        let mesh = self.signer.get().map_or([0; 32], |(_, m)| *m);
-        if keys(node).iter().any(|k| r.verifies(&mesh, k)) {
+        if keys(node).iter().any(|k| r.verifies(mesh, k)) {
             Ok(())
         } else {
             Err(SampleError::Signature)
@@ -1082,9 +1084,9 @@ mod tests {
         assert!(!r.verifies(&[8; 32], &pk), "another mesh");
         assert!(!r.verifies(&mesh, &other));
         assert_eq!(TimeResponse::from_value(&r.to_value()), Some(r.clone()));
+        // A node that checks answers needs no signer of its own.
         let me = MeshTime::new(clock(T0));
-        me.set_signer(SigningKey::from_seed(&[1; 32]), mesh);
-        me.set_keys(Arc::new(move |_| vec![pk]));
+        me.set_keys(mesh, Arc::new(move |_| vec![pk]));
         let rtt = Duration::from_millis(5);
         assert_eq!(
             me.add_sample(node(1), &[4; NONCE_LEN], r.clone(), T0, rtt),
@@ -1175,6 +1177,8 @@ mod tests {
         // Overlap [50 min, 60 min]: 0 is outside it.
         let d = decide(&[unsynced_at(110 * 60_000)], own);
         assert_eq!(d.adopt, None, "{d:?}");
+        // No source at all: nothing to adopt.
+        assert_eq!(decide(&[], own).adopt, None);
         // Two sources agreeing with the own clock may move it.
         let d = decide(&[unsynced_at(110 * 60_000), unsynced_at(100 * 60_000)], own);
         assert!(d.adopt.is_some());
