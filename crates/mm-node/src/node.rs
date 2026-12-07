@@ -414,6 +414,19 @@ impl Peer {
         self.live().is_some() || self.pending.iter().any(|s| !s.is_closed())
     }
 
+    /// A session the peer has confirmed is up, or waits for a decision: a
+    /// running dial starts no fresh attempt (see [`Inner::dial_plan`]).
+    /// One the peer dialled counts only once the peer has acknowledged
+    /// this node's last sign-in frame (see [`Session::peer_confirmed`]):
+    /// on a flapping link the peer may never have finished signing in on
+    /// it, and gives it up only after its own sign-in times out.
+    fn held(&self) -> bool {
+        self.sessions
+            .iter()
+            .chain(&self.pending)
+            .any(|s| !s.is_closed() && s.peer_confirmed())
+    }
+
     /// Half the shortest contact window of the last 7 days (design §8.7).
     fn cap_hint(&self) -> Option<Duration> {
         let week = Duration::from_secs(7 * 24 * 3600);
@@ -962,6 +975,8 @@ impl Inner {
     /// or waits for a decision, as when the peer's own dial came through
     /// first: the two crossed sessions are settled by the tie-break, and
     /// on a slow link a spare attempt delays that until both time out.
+    /// Only a session the peer has confirmed counts (see [`Peer::held`]):
+    /// one whose sign-in the peer may still give up holds nothing back.
     fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
         let (rate, handshake, learned) =
@@ -992,7 +1007,7 @@ impl Inner {
                 move || {
                     inner
                         .upgrade()
-                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::held))
                 }
             })),
         };
@@ -3484,11 +3499,95 @@ mod tests {
         assert!(!hold.held());
         // `a` dialled; this is `b`'s end of it.
         let (_dialled, accepted) = session_pair().await;
+        confirmed(&accepted).await;
         inner.register_session(accepted.clone());
         assert!(hold.held());
         accepted.close(close::NORMAL, b"");
         assert!(!hold.held());
         node.shutdown();
+    }
+
+    /// Waits until the peer has confirmed `s` (see
+    /// [`Session::peer_confirmed`]).
+    async fn confirmed(s: &Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.peer_confirmed() {
+            assert!(Instant::now() < deadline, "never confirmed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// On a flapping link, a session the peer dialled can be up here
+    /// while the peer never got this node's AuthAccept: the peer's
+    /// sign-in then times out and closes it with 0x18, which reaches this
+    /// node only once the link is back. Holding fresh attempts for it
+    /// cost the flapping link its speed. A dial holds only for a session
+    /// the peer has confirmed: here the AuthAccept takes 0.6 s to reach
+    /// the peer, and the hold starts only once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_only_for_a_session_the_peer_has_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+
+        let (sa, auth_a) = loopback("a");
+        let (sb, auth_b) = loopback("b");
+        let ta = Transport::new(sa, EndpointSettings::new(mm_net::ALPN), auth_a, 1).unwrap();
+        let tb =
+            Arc::new(Transport::new(sb, EndpointSettings::new(mm_net::ALPN), auth_b, 2).unwrap());
+        let via = slow_back_relay(tb.local_addr().unwrap(), Duration::from_millis(600)).await;
+        let dial = tokio::spawn(async move {
+            let s = ta
+                .dial(via, PeerId::for_test_name("b"), LinkClass::Lan.settings())
+                .await;
+            (s, ta)
+        });
+        let accepted = tb.admit(tb.incoming().await.unwrap()).await.unwrap();
+        inner.register_session(accepted.clone());
+        assert!(!accepted.is_closed());
+        assert!(!hold.held(), "the peer has not got the AuthAccept yet");
+        let (dialled, _ta) = dial.await.unwrap();
+        let _dialled = dialled.unwrap();
+        confirmed(&accepted).await;
+        assert!(hold.held());
+        node.shutdown();
+    }
+
+    /// A UDP relay to `peer` that passes the dialler's datagrams on at
+    /// once and the peer's after `back`.
+    async fn slow_back_relay(peer: SocketAddr, back: Duration) -> SocketAddr {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut dialler = None;
+            let mut buf = vec![0u8; 65_536];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let data = buf[..n].to_vec();
+                if from != peer {
+                    dialler = Some(from);
+                    let _ = socket.send_to(&data, peer).await;
+                } else if let Some(d) = dialler {
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(back).await;
+                        let _ = socket.send_to(&data, d).await;
+                    });
+                }
+            }
+        });
+        addr
     }
 
     /// A session the peer dialled measures the handshake too, and the

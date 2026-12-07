@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mm_net::auth::{AuthError, Authenticated, Authenticator, BoxFuture};
+use mm_net::auth::{AuthError, Authenticated, Authenticator, BoxFuture, Responded};
 use mm_net::{PeerId, varint};
 use quinn::{Connection, RecvStream, SendStream};
 
@@ -476,10 +476,7 @@ impl Authenticator for AlliedAuthenticator {
         })
     }
 
-    fn respond<'a>(
-        &'a self,
-        conn: &'a Connection,
-    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+    fn respond<'a>(&'a self, conn: &'a Connection) -> BoxFuture<'a, Result<Responded, AuthError>> {
         Box::pin(async move {
             let mesh = self.mesh();
             let e_i = exporter(conn, EXPORTER_INITIATOR, &mesh)?;
@@ -513,7 +510,10 @@ impl Authenticator for AlliedAuthenticator {
             let _ = send.finish();
             let peer = PeerId(admitted.peer.0);
             self.note_hello(peer, admitted.peer_hello);
-            Ok(Authenticated { peer })
+            Ok(Responded {
+                peer,
+                last: Some(send),
+            })
         })
     }
 }

@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
-use quinn::Connection;
+use quinn::{Connection, SendStream};
 use sha2::Sha256;
 
 use crate::PeerId;
@@ -65,6 +65,31 @@ pub struct Authenticated {
     pub peer: PeerId,
 }
 
+/// What [`Authenticator::respond`] gives back: who the initiator proved
+/// to be, and the stream of the responder's last authentication frame
+/// (its AuthAccept), already finished.
+///
+/// The transport keeps `last` until the initiator has acknowledged all of
+/// it: only then does the initiator hold the responder's proof and has
+/// finished signing in on its end (see
+/// [`crate::Session::peer_confirmed`]). On a link that drops, the
+/// responder's session can be up while the initiator's sign-in on it
+/// never ends. `None` counts as acknowledged at once.
+#[derive(Debug)]
+pub struct Responded {
+    pub peer: PeerId,
+    pub last: Option<SendStream>,
+}
+
+impl From<Authenticated> for Responded {
+    fn from(a: Authenticated) -> Self {
+        Self {
+            peer: a.peer,
+            last: None,
+        }
+    }
+}
+
 /// Proves this node's identity and checks the peer's, over an established
 /// QUIC connection, before any request flows.
 pub trait Authenticator: Send + Sync + fmt::Debug + 'static {
@@ -82,10 +107,9 @@ pub trait Authenticator: Send + Sync + fmt::Debug + 'static {
     /// As the side that accepted: check the initiator and prove ourselves.
     /// On failure the caller closes the connection with a generic refusal;
     /// nothing must have been sent to the peer before its proof checked.
-    fn respond<'a>(
-        &'a self,
-        conn: &'a Connection,
-    ) -> BoxFuture<'a, Result<Authenticated, AuthError>>;
+    /// On success, hand back the finished stream of the last frame sent
+    /// (see [`Responded`]).
+    fn respond<'a>(&'a self, conn: &'a Connection) -> BoxFuture<'a, Result<Responded, AuthError>>;
 }
 
 /// TEST ONLY: every node holding the same 32-byte secret trusts every
@@ -219,10 +243,7 @@ impl Authenticator for SharedSecretTrust {
         })
     }
 
-    fn respond<'a>(
-        &'a self,
-        conn: &'a Connection,
-    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+    fn respond<'a>(&'a self, conn: &'a Connection) -> BoxFuture<'a, Result<Responded, AuthError>> {
         Box::pin(async move {
             let e_i = self.exporter(conn, EXPORTER_INITIATOR)?;
             let e_r = self.exporter(conn, EXPORTER_RESPONDER)?;
@@ -268,8 +289,9 @@ impl Authenticator for SharedSecretTrust {
             let _ = send.set_priority(crate::rpc::prio::AUTH);
             frame::write(&mut send, &accept).await.map_err(conn_err)?;
             let _ = send.finish();
-            Ok(Authenticated {
+            Ok(Responded {
                 peer: PeerId(initiator),
+                last: Some(send),
             })
         })
     }
