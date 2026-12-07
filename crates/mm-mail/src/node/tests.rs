@@ -149,6 +149,8 @@ impl Fixture {
                     )),
                     params: NodeParams::default(),
                     seed: 1,
+                    hooks: Vec::new(),
+                    trust_store: None,
                 },
                 tmp.path(),
                 UdpSocket::bind("127.0.0.1:0").unwrap(),

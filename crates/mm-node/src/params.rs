@@ -19,6 +19,11 @@ pub struct NodeParams {
     pub server_idle_timeout: Duration,
     /// Lower bound of `auth_timeout` (§8.3).
     pub auth_timeout_min: Duration,
+    /// Refusals a minute from one host, whatever its ports, before the
+    /// whole host is ignored for a while (§8.3 `refusal_limit` by host).
+    /// Peers behind one NAT or relay share a host: set it above what they
+    /// and the attackers among them can reach together.
+    pub refusals_per_minute_per_host: usize,
     /// `backoff_base` / `backoff_cap` (§8.7).
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
@@ -106,6 +111,7 @@ impl Default for NodeParams {
             server_initial_rtt: Duration::from_secs(1),
             server_idle_timeout: Duration::from_secs(600),
             auth_timeout_min: Duration::from_secs(10),
+            refusals_per_minute_per_host: 20,
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(15 * 60),
             stable_session: Duration::from_secs(30),
