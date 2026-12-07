@@ -397,6 +397,44 @@ fn an_own_revocation_is_kept_aside_and_sent_again_once_it_decides_again() {
     }
 }
 
+/// Row 40 (e): the thief's lower Revocation may reach the node's trust set
+/// behind the store's back, as when the authenticator absorbs a joiner's
+/// bundle (§6.7 step 5). The sweep that writes it to disk, or a prune
+/// that writes it first, then looks at what was kept aside too, and the
+/// honest one goes again as when a peer sends the lower one.
+#[test]
+fn an_own_revocation_decides_again_after_the_authenticator_stores() {
+    for via_prune in [false, true] {
+        let m = Mesh::new(40_908);
+        let s = common::own_again(&m);
+        let from = m.nodes["n3"].key.kid();
+        let (_d, nt) = open(&m);
+        let _now = clock(&nt, T0);
+        for x in &s.stmts {
+            nt.insert(x.clone()).unwrap();
+        }
+        nt.insert_own(s.honest.clone()).unwrap();
+        for r in std::iter::once(&s.low).chain(&s.heads) {
+            nt.insert_from(r.clone(), Source::Peer(from)).unwrap();
+        }
+        assert!(!nt.contains(&s.honest.oid()), "deleted from the trust set");
+        let _ = nt.sweep().unwrap();
+        let absorbed = nt.set().write().unwrap().absorb(vec![s.lower.clone()]);
+        assert!(absorbed.contains(&s.lower.oid()), "{absorbed:?}");
+        assert!(!nt.contains(&s.honest.oid()));
+        if via_prune {
+            let _ = nt.prune(T0).unwrap();
+            assert!(nt.contains(&s.honest.oid()), "stored again by the prune");
+        }
+        let again = nt.sweep().unwrap();
+        assert!(nt.contains(&s.honest.oid()), "stored again");
+        assert!(
+            again.contains(&s.lower.oid()) && again.contains(&s.honest.oid()),
+            "handed on to go: {again:?}"
+        );
+    }
+}
+
 /// Row 40 (e): only the operator's own tool, through
 /// [`NodeTrust::insert_own`], keeps a Revocation aside, and only an
 /// operator key's Revocation of itself: what a peer sends, what the node

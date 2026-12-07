@@ -1241,11 +1241,16 @@ impl NodeTrust {
     /// authenticator absorbs a joiner's bundle before it accepts (§6.7 step
     /// 5). Returns their oids, with those that a sweep inside another step
     /// (the hold's end, the pruner) wrote since the last call, so the node
-    /// pushes and acts on each once.
+    /// pushes and acts on each once. What it writes may let a Revocation
+    /// kept aside for the node's own tools decide again (row 40 (e)), so it
+    /// looks at those then, as [`Self::insert`] does.
     pub fn sweep(&self) -> Result<Vec<Oid>, TrustError> {
-        let set = self.read();
+        let mut set = self.write();
         let mut db = self.db();
         let mut new = sweep_into(&mut db, &set)?;
+        if !new.is_empty() {
+            self.restore_own_with(&mut db, &mut set)?;
+        }
         let mut out = std::mem::take(&mut db.unannounced);
         out.append(&mut new);
         Ok(out)
@@ -1429,6 +1434,7 @@ impl NodeTrust {
         // Under the same lock: what the authenticator stored a moment ago
         // must be on disk before the set is rebuilt from the disk.
         let swept = sweep_into(&mut db, &set)?;
+        let swept_any = !swept.is_empty();
         db.unannounced.extend(swept);
         let kept: HashSet<Oid> = set.kept_objects(tau_ms).into_iter().collect();
         let genesis = self.shared.genesis.oid();
@@ -1439,6 +1445,10 @@ impl NodeTrust {
             .filter(|o| *o != genesis && !kept.contains(o))
             .collect();
         if drop.is_empty() {
+            // Row 40 (e): what it swept in may let one kept aside decide.
+            if swept_any {
+                self.restore_own_with(&mut db, &mut set)?;
+            }
             return Ok(0);
         }
         {
