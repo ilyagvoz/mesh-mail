@@ -220,7 +220,7 @@ async fn revocation_then_op13(n1_params: NodeParams) {
 #[tokio::test(flavor = "multi_thread")]
 async fn op13_on_a_ready_session_waits_for_a_lost_revocation() {
     revocation_then_op13(NodeParams {
-        trust_push_lost: true,
+        trust_push_drops: u32::MAX,
         ..NodeParams::for_tests()
     })
     .await;
@@ -243,11 +243,14 @@ enum Later {
     Never,
     /// With a page that says there is more without moving on (§9.4).
     Stalled,
+    /// Truly, but a page with objects in it only after 3 s, as a slow
+    /// link would carry it; an empty page at once.
+    Slow,
 }
 
 /// A bare transport posing as n3, Ready with n2 at `n2_addr`, that
-/// answers n2's later StateDeltas as `later` says. Returns its session and
-/// the count of StateDeltas it was asked.
+/// answers n2's later StateDeltas as `later` says. Returns its session,
+/// its log, and the count of StateDeltas it was asked.
 async fn bare_n3(
     m: &Mesh,
     dir: &std::path::Path,
@@ -255,7 +258,7 @@ async fn bare_n3(
     n2_addr: std::net::SocketAddr,
     n2_id: PeerId,
     later: Later,
-) -> (Transport, Session, Arc<Mutex<u32>>) {
+) -> (Transport, Session, NodeTrust, Arc<Mutex<u32>>) {
     let n3_id = PeerId(kid_of(&m.nodes["n3"].key).0);
     let n3_log = NodeTrust::open(&dir.join("n3"), m.genesis_trust()).unwrap();
     n3_log.set_clock(system_clock());
@@ -276,7 +279,7 @@ async fn bare_n3(
     let s = tr.dial(n2_addr, n2_id, link).await.unwrap();
     let deltas = Arc::new(Mutex::new(0u32));
     {
-        let (s, deltas) = (s.clone(), deltas.clone());
+        let (s, deltas, n3_log) = (s.clone(), deltas.clone(), n3_log.clone());
         let n2_kid = Kid(n2_id.0);
         tokio::spawn(async move {
             while let Ok(stream) = s.accept_stream().await {
@@ -295,8 +298,15 @@ async fn bare_n3(
                     .serve(n2_kid, &req.request, 12 * 1024)
                     .unwrap()
                     .response;
-                if first {
+                let full =
+                    mm_node::trust::parse_delta(&resp).is_some_and(|d| !d.objects.is_empty());
+                if first || (later == Later::Slow && !full) {
                     let _ = req.respond(&resp).await;
+                } else if later == Later::Slow {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        let _ = req.respond(&resp).await;
+                    });
                 } else if later == Later::Stalled {
                     // n2 asks from its bookmark, the end of this log, so
                     // the page ends there too: "more" there is a stall.
@@ -322,7 +332,7 @@ async fn bare_n3(
         n2.trust_ready().unwrap().contains(&n3_id).then_some(())
     })
     .await;
-    (tr, s, deltas)
+    (tr, s, n3_log, deltas)
 }
 
 /// n1 and n2 Ready with each other, n2 with `n2_params`.
@@ -353,9 +363,10 @@ async fn n1_and_n2(
 
 /// A peer slow to answer the catch-up delays only its own op 13. A bare
 /// n3 answers n2's trust sync, so its session is Ready, and then never
-/// answers a StateDelta again: its op 13 gets BUSY after half n2's
+/// answers a StateDelta again: its op 13s get BUSY after half n2's
 /// request timeout, without reaching the hook, while n1's op 13, asked at
-/// the same moment, is served at once.
+/// the same moment, is served at once. Its three op 13s make n2 ask it
+/// for one catch-up, not three: one runs per session at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_stalls_the_catch_up_delays_only_its_own_op13() {
     let m = Mesh::new(34);
@@ -365,26 +376,24 @@ async fn a_peer_that_stalls_the_catch_up_delays_only_its_own_op13() {
         ..NodeParams::for_tests()
     };
     let (n2_hook, n2, n2_addr, n2_id, honest) = n1_and_n2(&m, dir.path(), n2_params).await;
-    let (tr, rogue, deltas) = bare_n3(&m, dir.path(), &n2, n2_addr, n2_id, Later::Never).await;
+    let (tr, rogue, _, deltas) = bare_n3(&m, dir.path(), &n2, n2_addr, n2_id, Later::Never).await;
     let served_before = *n2_hook.served.lock().unwrap();
 
     let t0 = Instant::now();
-    let (stalled, prompt) = tokio::join!(
-        async {
-            let r = rogue
-                .call(&op13(), 0, Duration::from_secs(10))
-                .await
-                .unwrap();
-            (r.status, t0.elapsed())
-        },
-        async {
-            let r = honest
-                .call(&op13(), 0, Duration::from_secs(10))
-                .await
-                .unwrap();
-            (r.status, t0.elapsed())
-        },
+    let op13_at = |s: Session| async move {
+        let r = s.call(&op13(), 0, Duration::from_secs(10)).await.unwrap();
+        (r.status, t0.elapsed())
+    };
+    let (a, b, c, prompt) = tokio::join!(
+        op13_at(rogue.clone()),
+        op13_at(rogue.clone()),
+        op13_at(rogue.clone()),
+        op13_at(honest.clone()),
     );
+    for stalled in [a, b] {
+        assert_eq!(stalled.0, status::BUSY, "the stalling peer's op 13");
+    }
+    let stalled = c;
     assert_eq!(prompt.0, status::OK, "n1's op 13");
     assert!(
         prompt.1 < Duration::from_secs(1),
@@ -397,9 +406,10 @@ async fn a_peer_that_stalls_the_catch_up_delays_only_its_own_op13() {
         "BUSY after half n2's request timeout, not {:?}",
         stalled.1
     );
-    assert!(
-        *deltas.lock().unwrap() >= 2,
-        "n2 asked the stalling peer to catch up"
+    assert_eq!(
+        *deltas.lock().unwrap(),
+        2,
+        "n2 asked the stalling peer for its sync and one catch-up"
     );
     assert_eq!(
         *n2_hook.served.lock().unwrap(),
@@ -418,7 +428,7 @@ async fn a_peer_whose_catch_up_stalls_is_closed() {
     let m = Mesh::new(35);
     let dir = tempfile::tempdir().unwrap();
     let (n2_hook, n2, n2_addr, n2_id, _) = n1_and_n2(&m, dir.path(), NodeParams::for_tests()).await;
-    let (tr, rogue, deltas) = bare_n3(&m, dir.path(), &n2, n2_addr, n2_id, Later::Stalled).await;
+    let (tr, rogue, _, deltas) = bare_n3(&m, dir.path(), &n2, n2_addr, n2_id, Later::Stalled).await;
     let served_before = *n2_hook.served.lock().unwrap();
 
     let r = rogue.call(&op13(), 0, Duration::from_secs(10)).await;
@@ -432,4 +442,151 @@ async fn a_peer_whose_catch_up_stalls_is_closed() {
     assert!(*deltas.lock().unwrap() >= 2, "n2 asked it to catch up");
     assert_eq!(*n2_hook.served.lock().unwrap(), served_before);
     tr.shutdown();
+}
+
+/// A catch-up page slower than the wait for it still lands: the pull runs
+/// on after its op 13 got BUSY, so the next op 13 finds n2 level and is
+/// served at once. Cut at the wait, as first built, it was asked for
+/// again from the same place every time and never landed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_slower_than_its_wait_still_lands_and_the_next_op13_is_served() {
+    let m = Mesh::new(36);
+    let dir = tempfile::tempdir().unwrap();
+    let n2_params = NodeParams {
+        request_timeout: Duration::from_secs(4),
+        ..NodeParams::for_tests()
+    };
+    let (n2_hook, n2, n2_addr, n2_id, _) = n1_and_n2(&m, dir.path(), n2_params).await;
+    let (tr, slow, n3_log, _) = bare_n3(&m, dir.path(), &n2, n2_addr, n2_id, Later::Slow).await;
+    // Something new in the bare n3's log, for n2 to catch up on.
+    let n4 = &m.nodes["n4"];
+    for o in std::iter::once(&n4.cert).chain(&n4.endorsements) {
+        n3_log.insert(o.clone()).unwrap();
+    }
+    let new = n4.cert.oid();
+    let n2_trust = n2.trust().unwrap();
+    assert!(!n2_trust.contains(&new));
+    let served_before = *n2_hook.served.lock().unwrap();
+
+    let t0 = Instant::now();
+    let first = slow
+        .call(&op13(), 0, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status,
+        status::BUSY,
+        "the page takes 3 s, the wait 2 s"
+    );
+    until("the page to land", || n2_trust.contains(&new).then_some(())).await;
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    let second = slow
+        .call(&op13(), 0, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        (second.status, second.body),
+        (status::OK, Value::Uint(HOOK_MARK)),
+        "the second op 13, with n2 level"
+    );
+    assert_eq!(*n2_hook.served.lock().unwrap(), served_before + 1);
+    slow.close(0, b"");
+    tr.shutdown();
+}
+
+/// What n1's trust set holds but its log does not yet (as when its
+/// authenticator stored a revocation that a refused peer's credentials
+/// resolved) is logged before n1 serves a StateDelta, so n2's catch-up
+/// before op 13 still brings it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_not_yet_logged_still_comes_before_op13() {
+    let mut m = Mesh::new(37);
+    let rev = revoke_n3(&mut m);
+    let oid = rev.oid();
+    let dir = tempfile::tempdir().unwrap();
+    let (n1_hook, n2_hook) = (Arc::new(Probe::default()), Arc::new(Probe::default()));
+    // n1's own loop would log it within its check interval: not here.
+    let n1_params = NodeParams {
+        trust_check_interval: Duration::from_secs(600),
+        ..NodeParams::for_tests()
+    };
+    let (n1, _, _) = start(&m, "n1", dir.path(), n1_hook.clone(), n1_params);
+    let (n2, n2_addr, n2_id) = start(
+        &m,
+        "n2",
+        dir.path(),
+        n2_hook.clone(),
+        NodeParams::for_tests(),
+    );
+    n1.add_peer(PeerAddr {
+        id: n2_id,
+        name: "n2".into(),
+        addr: n2_addr,
+        link_rate_kbps: None,
+    })
+    .unwrap();
+    let s = until("n1's session with n2 to be Ready", || n1_hook.first()).await;
+    until("n2 Ready too", || n2_hook.first()).await;
+    let n2_trust = n2.trust().unwrap();
+    *n2_hook.watch.lock().unwrap() = Some((n2_trust.clone(), oid));
+
+    // Into n1's set behind its store's back, as the authenticator does.
+    let n1_trust = n1.trust().unwrap();
+    assert!(
+        n1_trust
+            .set()
+            .write()
+            .unwrap()
+            .insert(rev)
+            .unwrap()
+            .is_stored()
+    );
+    assert_eq!(n1.stats().unwrap().trust_pushes, 0, "nothing pushed it");
+    let r = s.call(&op13(), 0, Duration::from_secs(10)).await.unwrap();
+    assert_eq!((r.status, r.body), (status::OK, Value::Uint(HOOK_MARK)));
+    assert_eq!(
+        *n2_hook.held_when_served.lock().unwrap(),
+        vec![true],
+        "n2's hook served op 13 before n2 held the revocation in n1's set"
+    );
+}
+
+/// A push of trust objects that gets no answer is sent again (§9.4, row
+/// 37): n1's first send of n3's revocation to n2 is lost, and n2 still
+/// gets it, with no op 13 or new session to pull it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trust_push_that_got_no_answer_is_sent_again() {
+    let mut m = Mesh::new(38);
+    let rev = revoke_n3(&mut m);
+    let oid = rev.oid();
+    let dir = tempfile::tempdir().unwrap();
+    let (n1_hook, n2_hook) = (Arc::new(Probe::default()), Arc::new(Probe::default()));
+    let n1_params = NodeParams {
+        trust_push_drops: 1,
+        ..NodeParams::for_tests()
+    };
+    let (n1, _, _) = start(&m, "n1", dir.path(), n1_hook.clone(), n1_params);
+    let (n2, n2_addr, n2_id) = start(
+        &m,
+        "n2",
+        dir.path(),
+        n2_hook.clone(),
+        NodeParams::for_tests(),
+    );
+    n1.add_peer(PeerAddr {
+        id: n2_id,
+        name: "n2".into(),
+        addr: n2_addr,
+        link_rate_kbps: None,
+    })
+    .unwrap();
+    until("n1's session with n2 to be Ready", || n1_hook.first()).await;
+    until("n2 Ready too", || n2_hook.first()).await;
+    let n2_trust = n2.trust().unwrap();
+    n1.insert_trust(rev).unwrap();
+    until("n2 to get the revocation", || {
+        n2_trust.contains(&oid).then_some(())
+    })
+    .await;
+    assert_eq!(*n2_hook.served.lock().unwrap(), 0, "no op 13 brought it");
 }

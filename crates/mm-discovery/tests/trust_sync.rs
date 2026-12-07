@@ -10,7 +10,7 @@
 
 mod common;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::{Net, Opts, Running, TURN, ms, now_ms, secs};
 use mm_admission::beacon::DiscKey;
@@ -254,12 +254,15 @@ fn revoke_n3(net: &Net) -> mm_admission::object::SignedObject {
 }
 
 /// N1, N2 and N3 all Ready with each other. N1 stores N3's revocation;
-/// its one eager push of it to N2 is lost or held back as `n1` says, and
+/// its eager push of it to N2 is lost or held back as `n1` says, and
 /// N1 rotates its discovery key and offers the new key to N2, still on
 /// the same Ready session. N2 must not take the key before it holds the
 /// revocation: until then N3 looks allied to N2, which would hand the key
 /// on to it. Before the fix N2 took the key first and N3 got it.
-async fn revocation_push_lost_or_late(seed: u64, n1: Opts) {
+///
+/// Once all are Ready, the N1-N2 link becomes `n1_n2`; N2 must take the
+/// key within `within` of N1's rotation.
+async fn revocation_push_lost_or_late(seed: u64, n1: Opts, n1_n2: LinkProfile, within: Duration) {
     let _turn = TURN.lock().await;
     let net = Net::new(seed, LinkProfile::perfect());
     let (n1, n2, n3) = genesis_with(&net, n1).await;
@@ -273,6 +276,7 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts) {
     }
     let old = n1.disc.current_key().unwrap();
     assert!(n3.disc.current_key().unwrap().epoch >= old.epoch);
+    net.net_profile("N1", "N2", n1_n2);
 
     let rev = revoke_n3(&net);
     let oid = rev.oid();
@@ -286,7 +290,7 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts) {
 
     let t0 = Instant::now();
     let (mut n2_key_at, mut n2_rev_at, mut n1_rotated_at) = (None, None, None);
-    while t0.elapsed() < secs(12) {
+    while t0.elapsed() < within + secs(8) {
         if n1_rotated_at.is_none() && n1.disc.epoch() > old.epoch {
             n1_rotated_at = Some(t0.elapsed());
         }
@@ -315,7 +319,7 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts) {
              the revocation at {n2_rev_at:?}",
             t0.elapsed()
         );
-        if n2_key_at.is_some() && t0.elapsed() > secs(8) {
+        if n2_key_at.is_some() && t0.elapsed() > within.max(secs(8)) {
             break;
         }
         tokio::time::sleep(ms(2)).await;
@@ -328,21 +332,21 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts) {
         n3.disc.current_key().unwrap().epoch < n1.disc.epoch(),
         "N3 stays behind"
     );
-    // N2 took the key while N1's push had not reached it: the test tested
-    // a Ready session's catch-up, not the push.
+    // A held-back push had not reached N2 yet either: the test tested a
+    // Ready session's catch-up, not the push.
     assert!(
-        took < rotated + secs(4),
+        took < rotated + within,
         "N2 took the key only at {took:?}, N1 rotated at {rotated:?}"
     );
     net.shutdown().await;
 }
 
-/// The push is lost: it goes once, and nothing sends it again.
+/// The push is lost: no send of it gets an answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_made_after_a_revocation_whose_push_was_lost_never_reaches_the_revoked_node() {
     let mut n1 = Opts::genesis().with_store();
-    n1.node.trust_push_lost = true;
-    revocation_push_lost_or_late(803, n1).await;
+    n1.node.trust_push_drops = u32::MAX;
+    revocation_push_lost_or_late(803, n1, LinkProfile::perfect(), secs(4)).await;
 }
 
 /// The push is held back 6 s, as on a slow or lossy link, so the key's
@@ -351,5 +355,22 @@ async fn a_key_made_after_a_revocation_whose_push_was_lost_never_reaches_the_rev
 async fn a_key_made_after_a_revocation_whose_push_was_delayed_never_reaches_the_revoked_node() {
     let mut n1 = Opts::genesis().with_store();
     n1.node.trust_push_delay = secs(6);
-    revocation_push_lost_or_late(804, n1).await;
+    revocation_push_lost_or_late(804, n1, LinkProfile::perfect(), secs(4)).await;
+}
+
+/// The push is lost on the slowest link of §19.2 (9.6 kbit/s, 600 ms
+/// round trip, 2% loss) between N1 and N2: N2 still catches up and takes
+/// the key, and N3 still never gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_revocation_push_on_a_slow_lossy_link_still_keeps_the_key_from_the_revoked_node() {
+    let mut n1 = Opts::genesis().with_store();
+    n1.node.trust_push_drops = u32::MAX;
+    let p1 = LinkProfile {
+        latency: ms(300),
+        jitter: ms(30),
+        bandwidth_bytes_per_sec: Some(1200),
+        loss: 0.02,
+        ..LinkProfile::perfect()
+    };
+    revocation_push_lost_or_late(805, n1, p1, secs(30)).await;
 }
