@@ -50,6 +50,12 @@ required-features = ["slow-tests"]
 name = "mesh_time"
 required-features = ["slow-tests"]
 
+# Two nodes time a slow emulated link until they estimate its rate (about
+# 7 s).
+[[test]]
+name = "link_rate"
+required-features = ["slow-tests"]
+
 [dev-dependencies]
 mm-testkit.workspace = true
 tempfile = "3.27.0"

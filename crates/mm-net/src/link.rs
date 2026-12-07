@@ -15,7 +15,8 @@ pub enum LinkClass {
     Constrained,
     /// Anything else that is not a LAN.
     Wan,
-    /// RTT < 10 ms and bandwidth > 50 Mbit/s.
+    /// RTT < 10 ms and bandwidth > 50 Mbit/s; with no bandwidth known,
+    /// RTT < 10 ms alone (row 44).
     Lan,
 }
 
@@ -31,7 +32,9 @@ pub struct LinkEstimate {
 
 impl LinkClass {
     /// The first rule that matches, as in design §14.1. With nothing known
-    /// the link counts as WAN.
+    /// the link counts as WAN. Where the bandwidth is not known (or reads
+    /// "fast", which callers pass as unknown) the bandwidth clauses do not
+    /// apply, and an RTT under 10 ms alone makes a link LAN (row 44).
     pub fn classify(e: &LinkEstimate) -> Self {
         let rtt = e.srtt.map(|d| d.as_millis() as u64);
         let bw = e.bw_kbps;
@@ -46,7 +49,7 @@ impl LinkClass {
             || loss.is_some_and(|l| l > 0.03)
         {
             Self::Constrained
-        } else if rtt.is_some_and(|r| r < 10) && bw.is_some_and(|b| b > 50_000) {
+        } else if rtt.is_some_and(|r| r < 10) && bw.is_none_or(|b| b > 50_000) {
             Self::Lan
         } else {
             Self::Wan
@@ -252,8 +255,13 @@ mod tests {
         );
         assert_eq!(
             LinkClass::classify(&est(Some(2), None, None)),
+            LinkClass::Lan,
+            "with no bandwidth known, a short RTT alone makes a LAN (row 44)"
+        );
+        assert_eq!(
+            LinkClass::classify(&est(Some(2), Some(20_000), None)),
             LinkClass::Wan,
-            "LAN needs a known high bandwidth"
+            "a known bandwidth below 50 Mbit/s is no LAN"
         );
     }
 

@@ -13,6 +13,10 @@ use mm_net::cbor::Value;
 pub mod op {
     /// Mesh-state delta between nodes (directory records, §9).
     pub const STATE_DELTA: u64 = 2;
+    /// Device reads of chunked objects, served by the node (`mm-node`).
+    pub const CHUNK_HAVE: u64 = 8;
+    pub const CHUNK_GET: u64 = 9;
+    pub const MANIFEST_GET: u64 = 14;
     /// The trust feed: the allied nodes' keys (§12.9).
     pub const GET_OBJECTS: u64 = 4;
     pub const PULL: u64 = 20;

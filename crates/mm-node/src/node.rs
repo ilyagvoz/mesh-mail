@@ -40,6 +40,7 @@ use crate::hook::SessionHook;
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
 use crate::meshtime::{self, MeshTime, NONCE_LEN, TimeResponse};
 use crate::params::NodeParams;
+use crate::rate::{self, PeerRate};
 use crate::router::StaticRouter;
 use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
 use crate::trust::{self, NodeTrust, TrustAlerts, TrustError};
@@ -85,6 +86,41 @@ pub trait Service: Send + Sync + 'static {
     /// A neighbour node's session came up (for mesh-state sync).
     fn node_session(&self, session: &Session) {
         let _ = session;
+    }
+
+    /// Whether the device `peer` may read the chunked object `root` with
+    /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
+    /// The node serves those reads itself; one this refuses is answered
+    /// "not found", as for an object the node does not hold. Asked only on
+    /// a session [`Self::is_device`] accepted as a device's.
+    fn may_read_blob(&self, peer: &PeerId, root: &Root) -> bool {
+        let _ = (peer, root);
+        false
+    }
+}
+
+/// What a node holds of a chunked object a device is uploading (ChunkPut,
+/// op 22): how much of the manifest, which chunks, and the bytes held of
+/// each chunk still incomplete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlobState {
+    /// Chunk ids held, from index 0.
+    pub manifest_have: u64,
+    /// The manifest is whole and checked against the root.
+    pub manifest_complete: bool,
+    /// The chunk count and chunk size the manifest was begun with.
+    pub count: u64,
+    pub chunk_size: u64,
+    /// Indexes of chunks held whole.
+    pub held: Vec<u64>,
+    /// Chunks still missing, with the bytes already held of each.
+    pub partial: Vec<(u64, u64)>,
+}
+
+impl BlobState {
+    /// Every chunk is held and checked.
+    pub fn complete(&self) -> bool {
+        self.manifest_complete && self.partial.is_empty()
     }
 }
 
@@ -427,6 +463,19 @@ impl Peer {
         self.live().is_some() || self.pending.iter().any(|s| !s.is_closed())
     }
 
+    /// A session the peer has confirmed is up, or waits for a decision: a
+    /// running dial starts no fresh attempt (see [`Inner::dial_plan`]).
+    /// One the peer dialled counts only once the peer has acknowledged
+    /// this node's last sign-in frame (see [`Session::peer_confirmed`]):
+    /// on a flapping link the peer may never have finished signing in on
+    /// it, and gives it up only after its own sign-in times out.
+    fn held(&self) -> bool {
+        self.sessions
+            .iter()
+            .chain(&self.pending)
+            .any(|s| !s.is_closed() && s.peer_confirmed())
+    }
+
     /// Half the shortest contact window of the last 7 days (design §8.7).
     fn cap_hint(&self) -> Option<Duration> {
         let week = Duration::from_secs(7 * 24 * 3600);
@@ -482,6 +531,61 @@ struct Inner {
     catch_up_ended: Notify,
     #[cfg(feature = "fault-hooks")]
     faults: Faults,
+    /// Each peer link's rate estimate (§14.6), loaded from the store on
+    /// first use and saved on each change. A leaf lock: nothing else is
+    /// locked while it is held, as the authenticator reads it while the
+    /// trust set is locked.
+    rates: Mutex<HashMap<NodeId, PeerRate>>,
+    /// When each session last had a LinkProbe answered (op 15), by id.
+    probe_answers: Mutex<HashMap<u64, Instant>>,
+}
+
+/// A peer link's rate as the dial rules see it (§8.7, §14.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinkRate {
+    /// The operator's `link_rate_kbps`: it sets the whole link class.
+    Configured(u64),
+    /// R, from this node's estimate: it sets only the traffic settings.
+    Estimated(f64),
+    Unknown,
+}
+
+impl LinkRate {
+    fn kbps(self) -> Option<f64> {
+        match self {
+            Self::Configured(k) => Some(k as f64),
+            Self::Estimated(r) => Some(r),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The settings for a link with smoothed RTT `srtt`, loss `loss` and rate
+/// `rate` (§14.1, §8.7 (c)). A configured rate sets the whole class. An
+/// estimated R below "fast" sets only what sizes traffic (windows, frames,
+/// batching); the initial RTT, keep-alive and idle timeout, and so the
+/// authentication and dial limits, come from the class by RTT and loss
+/// alone, so nothing that ends a dial or a session reads an estimate.
+fn link_settings(srtt: Option<Duration>, loss: Option<f64>, rate: LinkRate) -> LinkSettings {
+    let by = |bw: Option<u64>| {
+        LinkClass::classify(&mm_net::LinkEstimate {
+            srtt,
+            bw_kbps: bw,
+            loss,
+        })
+    };
+    match rate {
+        LinkRate::Configured(k) => by(Some(k)).settings(),
+        LinkRate::Estimated(r) if r < rate::FAST => {
+            let timers = by(None).settings();
+            let mut s = by(Some(r.floor() as u64)).settings();
+            s.initial_rtt = timers.initial_rtt;
+            s.keep_alive = timers.keep_alive;
+            s.idle_timeout = timers.idle_timeout;
+            s
+        }
+        _ => by(None).settings(),
+    }
 }
 
 /// The catch-up pulls of one session (design §7.3, row 37): one runs at a
@@ -516,11 +620,11 @@ struct Faults {
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
 /// full-size datagram each way (a QUIC Initial and the peer's answer),
 /// nothing if the rate is not known.
-fn attempt_airtime(rate_kbps: Option<u64>) -> Duration {
-    const BITS: u64 = 2 * 1200 * 8;
-    rate_kbps
-        .filter(|&r| r > 0)
-        .map_or(Duration::ZERO, |r| Duration::from_millis(BITS / r))
+fn attempt_airtime(rate_kbps: Option<f64>) -> Duration {
+    const BITS: f64 = 2.0 * 1200.0 * 8.0;
+    rate_kbps.filter(|&r| r > 0.0).map_or(Duration::ZERO, |r| {
+        Duration::from_secs_f64(BITS / r / 1000.0)
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -682,6 +786,8 @@ impl Node {
             catch_up_ended: Notify::new(),
             #[cfg(feature = "fault-hooks")]
             faults: Faults::default(),
+            rates: Mutex::new(HashMap::new()),
+            probe_answers: Mutex::new(HashMap::new()),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -754,6 +860,144 @@ impl NodeHandle {
         let partial: u64 = missing.iter().map(|c| c.have).sum();
         let whole = m.have.saturating_sub(missing.len() as u64);
         Ok(whole * m.chunk_size + partial)
+    }
+
+    /// Adds a page of the manifest of `object`, which a device is
+    /// uploading (ChunkPut, op 22). Its count and chunk size are the
+    /// uploader's word until an item that names the root is checked
+    /// against them. On a page that completes the manifest the ids are
+    /// checked against the root; a mismatch discards it and is an error.
+    /// Returns what is held of the manifest for `object`'s count: a page
+    /// that does not start where those ids end is ignored, so `complete`
+    /// says whether the ids were kept whole.
+    pub fn put_manifest_page(
+        &self,
+        object: &ChunkRef,
+        start: u64,
+        ids: &[[u8; 32]],
+    ) -> Result<store::ManifestInfo, NodeError> {
+        self.check_chunking(object)?;
+        Ok(lock(&self.get()?.store).put_manifest_page(object, start, ids)?)
+    }
+
+    /// Whether `object`'s chunking is one this node takes: a chunk size
+    /// that is a power of two within its bounds, and a count within
+    /// `max_message_bytes`.
+    pub fn check_chunking(&self, object: &ChunkRef) -> Result<(), NodeError> {
+        let params = &self.get()?.params;
+        if !object.chunk_size.is_power_of_two()
+            || !(params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&object.chunk_size)
+            || object.count == 0
+            || object.count > params.max_message_bytes / object.chunk_size + 1
+        {
+            return Err(ItemError::Malformed("chunked object out of bounds".into()).into());
+        }
+        Ok(())
+    }
+
+    /// Adds a piece of chunk `index` of `root` at byte `offset` (see
+    /// [`Store::put_piece`]). Returns the bytes now held of the chunk, or
+    /// `None` if the piece was ignored.
+    pub fn put_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_piece(root, index, offset, data, last)?)
+    }
+
+    /// What is held of `root`, or `None` if nothing of it is.
+    pub fn blob_state(&self, root: &Root) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let missing = store.missing_chunks(root)?;
+        let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
+        let held = (0..m.have)
+            .filter(|i| !missing.iter().any(|c| c.index == *i))
+            .collect();
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Keeps `root` for `owner` (a mailbox), whatever items reference it:
+    /// it is not garbage-collected, and the owner's devices may read it.
+    pub fn pin_blob(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).pin_blob(root, owner)?)
+    }
+
+    /// Whether `owner` pinned `root`.
+    pub fn blob_pinned(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).blob_pinned(root, owner)?)
+    }
+
+    /// Records that the mailbox `owner` is uploading `root`, whose chunk
+    /// list is whole and checked. The root is pinned for it only once it
+    /// has sent the bytes of every chunk ([`Self::finish_upload`]).
+    pub fn begin_upload(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).begin_upload(root, owner)?)
+    }
+
+    /// Whether `owner` is uploading `root` and has not finished.
+    pub fn blob_uploading(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).uploading(root, owner)?)
+    }
+
+    /// As [`Self::put_piece`], for `owner`'s upload: a chunk counts as
+    /// held for it only once its bytes came from it, even when the node
+    /// holds the chunk already for another object.
+    pub fn put_owned_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: &[u8],
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_owned_piece(root, index, offset, data, last, owner)?)
+    }
+
+    /// What `owner` has sent of `root` in its upload: as
+    /// [`Self::blob_state`], but a chunk is held only if its bytes came
+    /// from `owner`.
+    pub fn owned_blob_state(
+        &self,
+        root: &Root,
+        owner: &[u8],
+    ) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let crate::store::OwnedChunks { held, partial } = store.owned_chunks(root, owner)?;
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Pins `root` for `owner` once its upload is whole: the chunk list
+    /// checked and every chunk's bytes sent by `owner`. Returns whether
+    /// `root` is pinned for `owner` now.
+    pub fn finish_upload(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).finish_upload(root, owner)?)
     }
 
     pub fn mailbox(&self, mailbox: &MailboxId) -> Result<Vec<FiledEntry>, NodeError> {
@@ -958,6 +1202,20 @@ impl NodeHandle {
         Ok(v)
     }
 
+    /// The rate this node states in its Hello to `peer` (§8.4 key 2,
+    /// §14.6): its estimate of the rate at which it receives from the
+    /// peer, if it has a current one. Takes only a leaf lock: safe to ask
+    /// while the trust set is locked.
+    pub fn rate_to_state(&self, peer: &NodeId) -> Option<u64> {
+        self.get().ok()?.rate_to_state(peer)
+    }
+
+    /// The rate the dial rules use for `peer`, in kbit/s: the configured
+    /// `link_rate_kbps`, else R of the estimate (§14.6), if any.
+    pub fn link_rate(&self, peer: &NodeId) -> Result<Option<f64>, NodeError> {
+        Ok(self.get()?.link_rate(*peer).kbps())
+    }
+
     /// Closes every connection.
     pub fn shutdown(&self) {
         if let Ok(inner) = self.get() {
@@ -997,6 +1255,8 @@ impl Inner {
             p.dial_wake.notify_one();
             !std::mem::replace(&mut p.dialer, true)
         };
+        // Loaded now, so the first Hello to the peer states it.
+        self.with_rate(peer.id, |_| ((), false));
         if start_dialer {
             self.go(dial_loop(self.clone(), peer.id));
         }
@@ -1042,37 +1302,47 @@ impl Inner {
     /// or waits for a decision, as when the peer's own dial came through
     /// first: the two crossed sessions are settled by the tie-break, and
     /// on a slow link a spare attempt delays that until both time out.
+    /// Only a session the peer has confirmed counts (see [`Peer::held`]):
+    /// one whose sign-in the peer may still give up holds nothing back.
     fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
-        let (rate, handshake, learned) =
-            lock(&self.peers)
-                .get(&peer)
-                .map_or((None, None, Duration::ZERO), |p| {
-                    let learned = p.airtime.map_or(Duration::ZERO, |(_, a)| a);
-                    (p.link_rate_kbps, p.handshake, learned)
-                });
+        let (handshake, learned) = lock(&self.peers)
+            .get(&peer)
+            .map_or((None, Duration::ZERO), |p| {
+                (p.handshake, p.airtime.map_or(Duration::ZERO, |(_, a)| a))
+            });
+        let rate = self.link_rate(peer);
+        // An estimate of "fast" changes nothing in §8.7 (§14.6): the dial
+        // rules then stay as before row 44.
+        let r = match rate {
+            LinkRate::Estimated(r) if r >= rate::FAST => None,
+            _ => rate.kbps(),
+        };
         let srtt = row.srtt_ms.map(Duration::from_millis);
-        let class = LinkClass::classify(&mm_net::LinkEstimate {
-            srtt,
-            bw_kbps: rate,
-            loss: None,
-        });
-        let link = class.settings().adjusted(&self.params.link, srtt);
+        let link = link_settings(srtt, None, rate).adjusted(&self.params.link, srtt);
         let expected = handshake.map(|h| h.max(link.initial_rtt));
+        // §8.7 (b): the handshake expected is the last one measured with
+        // the peer, else three remembered round trips.
+        let h = handshake.or(srtt.map(|t| t * 3));
         let redial = Redial {
             handshake: expected,
+            // §8.7 (a): an eighth of the link at most, but never further
+            // apart than the longest wait between attempts.
             min_wait: self
                 .params
                 .redial_min_wait
-                .max(attempt_airtime(rate).max(learned) * 8),
+                .max((attempt_airtime(r).max(learned) * 8).min(self.params.redial_max_wait)),
             max_wait: self.params.redial_max_wait,
+            stuck_after: r
+                .zip(h)
+                .and_then(|(r, h)| rate::stuck_after(r, h, rate::SIGN_IN_BYTES)),
             give_up: self.dial_limit(&link),
             hold: Some(Hold::new({
                 let inner = Arc::downgrade(self);
                 move || {
                     inner
                         .upgrade()
-                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::held))
                 }
             })),
         };
@@ -1094,22 +1364,149 @@ impl Inner {
     }
 
     /// Re-classifies a session from live measurements (design §14.1) and
-    /// remembers the RTT for the next dial.
+    /// remembers the RTT for the next dial. A settled session (Ready, and
+    /// up two keep-alive intervals) also sets the path floor of the rate
+    /// estimate, and shows whether the path changed (§14.6).
     fn reclassify(&self, s: &Session) {
         self.learn_airtime(s);
-        let mut est = s.estimate();
-        let (rate, backoff) = lock(&self.peers)
+        let est = s.estimate();
+        let backoff = lock(&self.peers)
             .get(&s.peer())
-            .map_or((None, 0), |p| (p.link_rate_kbps, p.backoff.failures()));
-        // The congestion window says little about a capped link's rate;
-        // trust only what the operator configured.
-        est.bw_kbps = rate;
-        let class = LinkClass::classify(&est);
-        s.set_link(class.settings().adjusted(&self.params.link, None));
+            .map_or(0, |p| p.backoff.failures());
+        // The congestion window says little about a capped link's rate
+        // (§14.6): the class takes the configured rate, else R.
+        let link = link_settings(est.srtt, est.loss, self.link_rate(s.peer()))
+            .adjusted(&self.params.link, None);
+        s.set_link(link);
+        if self.is_ready(s) && s.established().elapsed() >= link.keep_alive * 2 {
+            let now = self.now();
+            let t = self.params.rate_timers();
+            let min_rtt = s.min_rtt();
+            if self.with_rate(s.peer(), |r| (r.on_settled(s.id(), min_rtt, now, &t), true)) {
+                tracing::debug!(node = %self.name, peer = %s.peer(), ?min_rtt, "path changed: rate estimate stale");
+            }
+        }
         let srtt_ms = est.srtt.map(|d| d.as_millis() as u64);
         let _ = self
             .store()
             .save_peer(s.peer(), store::PeerRow { srtt_ms, backoff });
+    }
+
+    /// Whether a session is Ready (§8.6): its trust sync done, or, with
+    /// no trust store, registered.
+    fn is_ready(&self, s: &Session) -> bool {
+        if self.trust.is_some() {
+            lock(&self.trust_ready).contains_key(&s.id())
+        } else {
+            self.is_current(s)
+        }
+    }
+
+    /// Runs `f` on the peer's rate record, loaded from the store on first
+    /// use; saves the record when `f` returns true with its result.
+    fn with_rate<T>(&self, peer: NodeId, f: impl FnOnce(&mut PeerRate) -> (T, bool)) -> T {
+        let loaded = (!lock(&self.rates).contains_key(&peer))
+            .then(|| self.store().peer_rate(peer).unwrap_or_default());
+        let (out, save) = {
+            let mut rates = lock(&self.rates);
+            let r = rates
+                .entry(peer)
+                .or_insert_with(|| loaded.unwrap_or_default());
+            let (out, save) = f(r);
+            (out, save.then(|| r.clone()))
+        };
+        if let Some(r) = save
+            && let Err(e) = self.store().save_peer_rate(peer, &r)
+        {
+            tracing::warn!(node = %self.name, %peer, "saving the rate estimate: {e}");
+        }
+        out
+    }
+
+    /// The peer link's rate for the dial rules: the operator's, else R.
+    fn link_rate(&self, peer: NodeId) -> LinkRate {
+        let configured = lock(&self.peers).get(&peer).and_then(|p| p.link_rate_kbps);
+        if let Some(k) = configured {
+            return LinkRate::Configured(k);
+        }
+        let now = self.now();
+        let t = self.params.rate_timers();
+        self.with_rate(peer, |r| (r.r(now, &t), false))
+            .map_or(LinkRate::Unknown, LinkRate::Estimated)
+    }
+
+    /// A session became the peer's current one: its answers are timed
+    /// from now on, the rate the peer stated is kept, and a session this
+    /// node dialled shows whether the peer's host changed (§14.6).
+    fn watch_rate(self: &Arc<Self>, s: &Session) {
+        let peer = s.peer();
+        let now = self.now();
+        let weak = Arc::downgrade(self);
+        s.time_answers(Arc::new(move |s: &Session| {
+            if let Some(inner) = weak.upgrade() {
+                inner.on_rate_samples(s);
+            }
+        }));
+        let stated = s.stated_kbps();
+        let host = s
+            .initiated_by_us()
+            .then(|| mm_net::session::host_of(s.remote_address().ip()).to_string());
+        let changed = self.with_rate(peer, |r| {
+            r.on_stated(stated, now);
+            (host.is_some_and(|h| r.on_dialled(h)), true)
+        });
+        if changed {
+            tracing::debug!(node = %self.name, %peer, "peer reached at another host: rate estimate stale");
+        }
+    }
+
+    fn on_rate_samples(&self, s: &Session) {
+        let samples = s.rate_samples();
+        let now = self.now();
+        let t = self.params.rate_timers();
+        let r = self.with_rate(s.peer(), |r| {
+            r.on_samples(s.id(), &samples, now, &t);
+            (r.r(now, &t), true)
+        });
+        tracing::debug!(node = %self.name, peer = %s.peer(), ?samples, ?r, "link rate");
+    }
+
+    /// The rate this node states in its Hello to `peer` (§8.4 key 2): its
+    /// own estimate of the rate at which it receives from the peer. Reads
+    /// only what is loaded, never the store.
+    fn rate_to_state(&self, peer: &NodeId) -> Option<u64> {
+        let now = self.now();
+        let t = self.params.rate_timers();
+        lock(&self.rates).get(peer)?.to_state(now, &t)
+    }
+
+    /// Serves a LinkProbe (op 15, §8.5): `size` zero bytes, at most one
+    /// per session per `probe_answer_gap`.
+    fn on_link_probe(&self, s: &Session, body: &Value) -> Result<Response, ServeError> {
+        let size = body.get(0).and_then(Value::as_u64).ok_or(ServeError::Bad)?;
+        if size > mm_net::rate::MAX_PROBE {
+            return Ok(Response::error(status::TOO_LARGE));
+        }
+        let now = Instant::now();
+        {
+            let mut answered = lock(&self.probe_answers);
+            if let Some(at) = answered.get(&s.id()) {
+                let since = now.duration_since(*at);
+                if since < self.params.probe_answer_gap {
+                    let wait = self.params.probe_answer_gap - since;
+                    return Ok(Response {
+                        status: status::RATE_LIMITED,
+                        body: Value::Null,
+                        retry_after_ms: Some(wait.as_millis() as u64),
+                    });
+                }
+            }
+            answered.insert(s.id(), now);
+        }
+        Ok(Response::ok(Value::map([(
+            0,
+            Value::bytes(vec![0u8; size as usize]),
+        )])))
     }
 
     /// Who dialled a session.
@@ -1256,6 +1653,7 @@ impl Inner {
             rtt = ?s.rtt(),
             "session up"
         );
+        self.watch_rate(&s);
         self.reclassify(&s);
         let _ = self.store().requeue_handed_to(peer);
         if self.trust.is_none() {
@@ -1301,6 +1699,7 @@ impl Inner {
     /// the service's mesh-state push. With a trust store, only once the
     /// session is Ready.
     fn start_flow(self: &Arc<Self>, s: Session) {
+        self.go(link_probe(self.clone(), s.clone()));
         self.go(send_loop(self.clone(), s.clone()));
         if let Some(service) = &self.service {
             service.node_session(&s);
@@ -1927,6 +2326,7 @@ impl Inner {
             op::MANIFEST_GET => self.on_manifest_get(s, &req.body),
             op::CHUNK_HAVE => self.on_chunk_have(&req.body),
             op::STATUS => self.on_status(&req.body),
+            op::LINK_PROBE => self.on_link_probe(s, &req.body),
             _ => return self.serve_hook(peer, req),
         };
         result.unwrap_or_else(|e| match e {
@@ -2319,6 +2719,55 @@ impl Inner {
         Ok(Response::ok(Value::map([(0, Value::Array(entries))])))
     }
 
+    /// A device's ChunkHave, ManifestGet or ChunkGet: served as for a
+    /// neighbour if the service lets this device read the object, else
+    /// "not found", as for an object not held, so a device learns nothing
+    /// of objects that are not its own.
+    async fn serve_device_read(&self, s: &Session, service: &dyn Service, req: IncomingRequest) {
+        let root = req.request.body.req_array_n::<32>(0);
+        let allowed = match &root {
+            Ok(root) => service.may_read_blob(&s.peer(), root),
+            Err(_) => {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+        };
+        if !allowed {
+            let _ = req.respond(&Response::error(status::NOT_FOUND)).await;
+            return;
+        }
+        if req.request.op == op::CHUNK_GET {
+            // A device asks for a batch at a time: at most this many
+            // chunks, each once, so one request cannot hold the store.
+            let want = req.request.body.get(1).and_then(Value::as_array);
+            let bounded = want.is_some_and(|w| {
+                let mut seen = HashSet::new();
+                w.len() <= DEVICE_CHUNK_GET_MAX
+                    && w.iter()
+                        .all(|e| seen.insert(e.get(0).and_then(Value::as_u64)))
+            });
+            if !bounded {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+            self.serve_chunk_get(s, req).await;
+            return;
+        }
+        let result = if req.request.op == op::MANIFEST_GET {
+            self.on_manifest_get(s, &req.request.body)
+        } else {
+            self.on_chunk_have(&req.request.body)
+        };
+        let resp = result.unwrap_or_else(|e| match e {
+            ServeError::Bad => Response::error(status::BAD_REQUEST),
+            ServeError::Internal(why) => {
+                tracing::warn!(node = %self.name, "device read failed: {why}");
+                Response::error(status::INTERNAL)
+            }
+        });
+        let _ = req.respond(&resp).await;
+    }
+
     /// ChunkGet streams pieces of at most `max_frame` − 1 KiB, each its own
     /// frame, so a cut loses at most one piece (design §8.5, §14.4).
     async fn serve_chunk_get(&self, s: &Session, mut req: IncomingRequest) {
@@ -2328,7 +2777,10 @@ impl Inner {
             return;
         };
         req.set_priority(prio::CHUNKS);
-        let piece = s.link().piece_size().max(1024) as u64;
+        // Key 2, when given, asks for smaller pieces: a device on a slow
+        // or broken link loses less to a cut.
+        let wanted = body.get(2).and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let piece = (s.link().piece_size() as u64).min(wanted).max(1024);
         for w in want {
             let Ok(index) = w.req_u64(0) else {
                 continue;
@@ -3336,6 +3788,70 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
     }
 }
 
+/// Probes a Ready session's link (op 15, §14.6) while the peer has no
+/// current estimate: one LinkProbe whenever the probe wait has passed. Its
+/// answer is timed like any other. A session with traffic gives samples
+/// for nothing and needs none. The design sends one probe per session; a
+/// second, a probe wait later, lets a long session with no other traffic
+/// set the estimate itself, where a one-sample value would wait for the
+/// next session. A session that outlives its estimate measures afresh.
+async fn link_probe(inner: Arc<Inner>, s: Session) {
+    let peer = s.peer();
+    let t = inner.params.rate_timers();
+    // No probe until the session has settled, up two keep-alive
+    // intervals (§14.6: a link with no other traffic). Just after it
+    // comes up, a dial crossing it may still be signing in over the same
+    // slow link, and a probe's answer, seconds of airtime there, would
+    // hold that sign-in up past its timeout.
+    loop {
+        let settle = (s.link().keep_alive * 2).saturating_sub(s.established().elapsed());
+        if settle.is_zero() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(settle) => {}
+            _ = s.closed() => return,
+        }
+    }
+    loop {
+        if s.is_closed()
+            || !inner.is_current(&s)
+            || matches!(inner.link_rate(peer), LinkRate::Configured(_))
+        {
+            return;
+        }
+        // While an estimate stands this waits until it would go stale by
+        // age; then this session measures afresh, so a session that lasts
+        // longer than `link_est_life` keeps an estimate.
+        let samples = s.rate_samples().len();
+        let now = inner.now();
+        let step = inner.with_rate(peer, |r| {
+            let step = r.probe_step(samples, now, &t);
+            (step, step.wait.is_zero())
+        });
+        if step.clear {
+            s.clear_rate_samples();
+        }
+        if !step.wait.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(step.wait) => {}
+                _ = s.closed() => return,
+            }
+            continue;
+        }
+        let size = mm_net::rate::probe_size(s.path_mtu());
+        let req = Request::new(op::LINK_PROBE, Value::map([(0, Value::Uint(size))]));
+        let timeout = inner.timeout_for(size as usize);
+        match s.call_timed(&req, prio::STATE, timeout).await {
+            Ok(resp) => {
+                tracing::debug!(node = %inner.name, %peer, status = resp.status, "link probe answered");
+            }
+            Err(e) if e.is_connection_lost() => return,
+            Err(e) => tracing::debug!(node = %inner.name, %peer, "link probe failed: {e}"),
+        }
+    }
+}
+
 async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
     let mut first = true;
     loop {
@@ -3477,6 +3993,7 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
     inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
     lock(&inner.catch_ups).remove(&s.id());
+    lock(&inner.probe_answers).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -3549,6 +4066,11 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                     // asker's interval by the wait (§13.2, row 39).
                     req.set_priority(prio::AUTH);
                 }
+                if req.request.op == op::LINK_PROBE {
+                    // Its answer goes in one write below the trust sync
+                    // and waiting mail (§14.6).
+                    req.set_priority(prio::STATE);
+                }
                 if req.request.op == op::STATUS {
                     // Status calls are small and also serve as the
                     // duplicate-session probe: answer ahead of bulk sends,
@@ -3586,6 +4108,15 @@ impl Inner {
     }
 }
 
+/// Most chunks a device may ask for in one ChunkGet.
+const DEVICE_CHUNK_GET_MAX: usize = 64;
+
+/// The reads of chunked objects a device may make (ops 8, 9 and 14),
+/// served by the node itself once the service allows them.
+fn is_blob_read(code: u64) -> bool {
+    matches!(code, op::CHUNK_HAVE | op::CHUNK_GET | op::MANIFEST_GET)
+}
+
 /// The operations the node serves itself.
 fn is_node_op(code: u64) -> bool {
     matches!(
@@ -3598,19 +4129,29 @@ fn is_node_op(code: u64) -> bool {
             | op::CHUNK_HAVE
             | op::CHUNK_GET
             | op::STATUS
+            | op::LINK_PROBE
     )
 }
 
-/// Serves one device session: every request goes to the service.
+/// Serves one device session: every request goes to the service, bar
+/// the reads of chunked objects, which the node serves once the service
+/// allows them.
 async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
     let peer = s.peer();
     while let Ok(stream) = s.accept_stream().await {
         let service = service.clone();
         let timeout = inner.params.request_timeout;
+        let session = s.clone();
+        let node = inner.clone();
         inner.go(async move {
             let Ok(req) = stream.read(timeout).await else {
                 return;
             };
+            if is_blob_read(req.request.op) {
+                node.serve_device_read(&session, service.as_ref(), req)
+                    .await;
+                return;
+            }
             let resp = service.handle(peer, req.request.clone()).await;
             let _ = req.respond(&resp).await;
         });
@@ -3842,11 +4383,95 @@ mod tests {
         assert!(!hold.held());
         // `a` dialled; this is `b`'s end of it.
         let (_dialled, accepted) = session_pair().await;
+        confirmed(&accepted).await;
         inner.register_session(accepted.clone());
         assert!(hold.held());
         accepted.close(close::NORMAL, b"");
         assert!(!hold.held());
         node.shutdown();
+    }
+
+    /// Waits until the peer has confirmed `s` (see
+    /// [`Session::peer_confirmed`]).
+    async fn confirmed(s: &Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.peer_confirmed() {
+            assert!(Instant::now() < deadline, "never confirmed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// On a flapping link, a session the peer dialled can be up here
+    /// while the peer never got this node's AuthAccept: the peer's
+    /// sign-in then times out and closes it with 0x18, which reaches this
+    /// node only once the link is back. Holding fresh attempts for it
+    /// cost the flapping link its speed. A dial holds only for a session
+    /// the peer has confirmed: here the AuthAccept takes 0.6 s to reach
+    /// the peer, and the hold starts only once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_only_for_a_session_the_peer_has_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+
+        let (sa, auth_a) = loopback("a");
+        let (sb, auth_b) = loopback("b");
+        let ta = Transport::new(sa, EndpointSettings::new(mm_net::ALPN), auth_a, 1).unwrap();
+        let tb =
+            Arc::new(Transport::new(sb, EndpointSettings::new(mm_net::ALPN), auth_b, 2).unwrap());
+        let via = slow_back_relay(tb.local_addr().unwrap(), Duration::from_millis(600)).await;
+        let dial = tokio::spawn(async move {
+            let s = ta
+                .dial(via, PeerId::for_test_name("b"), LinkClass::Lan.settings())
+                .await;
+            (s, ta)
+        });
+        let accepted = tb.admit(tb.incoming().await.unwrap()).await.unwrap();
+        inner.register_session(accepted.clone());
+        assert!(!accepted.is_closed());
+        assert!(!hold.held(), "the peer has not got the AuthAccept yet");
+        let (dialled, _ta) = dial.await.unwrap();
+        let _dialled = dialled.unwrap();
+        confirmed(&accepted).await;
+        assert!(hold.held());
+        node.shutdown();
+    }
+
+    /// A UDP relay to `peer` that passes the dialler's datagrams on at
+    /// once and the peer's after `back`.
+    async fn slow_back_relay(peer: SocketAddr, back: Duration) -> SocketAddr {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut dialler = None;
+            let mut buf = vec![0u8; 65_536];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let data = buf[..n].to_vec();
+                if from != peer {
+                    dialler = Some(from);
+                    let _ = socket.send_to(&data, peer).await;
+                } else if let Some(d) = dialler {
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(back).await;
+                        let _ = socket.send_to(&data, d).await;
+                    });
+                }
+            }
+        });
+        addr
     }
 
     /// A session the peer dialled measures the handshake too, and the
@@ -3917,9 +4542,11 @@ mod tests {
         assert_eq!(r.min_wait, params.redial_min_wait);
 
         // 9 kbit/s: an attempt's two datagrams take 2.1 s.
+        let at9 = attempt_airtime(Some(9.0)) * 8;
+        assert_eq!(at9.as_millis(), 17_066);
         lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
         let (_, r) = inner.dial_plan(b);
-        assert_eq!(r.min_wait, Duration::from_millis(8 * 2133));
+        assert_eq!(r.min_wait, at9);
 
         // No rate: a session whose handshake took 2.6 s, and whose round
         // trip came down to 0.7 s as it settled, showed 1.9 s.
@@ -3937,7 +4564,7 @@ mod tests {
         // A rate known as well: the longer of the two.
         lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
         let (_, r) = inner.dial_plan(b);
-        assert_eq!(r.min_wait, ms(8 * 2133));
+        assert_eq!(r.min_wait, at9);
         // The next session's measure replaces it, smaller or not; the
         // older one, closing after it, does not come back.
         {
@@ -3957,6 +4584,417 @@ mod tests {
             .learn_airtime(9, ms(5000), ms(300), true);
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, params.redial_min_wait);
+        node.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A node `b` on loopback, with no trust store, and its inner state.
+    fn node_b(dir: &std::path::Path, auth: Arc<dyn Authenticator>) -> (NodeHandle, Arc<Inner>) {
+        node_b_with(dir, auth, NodeParams::for_tests())
+    }
+
+    /// [`node_b`] with its own parameters.
+    fn node_b_with(
+        dir: &std::path::Path,
+        auth: Arc<dyn Authenticator>,
+        params: NodeParams,
+    ) -> (NodeHandle, Arc<Inner>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut config = NodeConfig::new("b", PeerId::for_test_name("b"), dir);
+        config.params = params;
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        (node, inner)
+    }
+
+    /// The test authenticator, stating `stated` in place of a Hello.
+    #[derive(Debug)]
+    struct Stating(mm_net::SharedSecretTrust, Option<u64>);
+
+    impl Authenticator for Stating {
+        fn local_id(&self) -> PeerId {
+            self.0.local_id()
+        }
+        fn initiate<'a>(
+            &'a self,
+            conn: &'a quinn::Connection,
+            expected: PeerId,
+        ) -> mm_net::auth::BoxFuture<'a, Result<mm_net::Authenticated, AuthError>> {
+            Box::pin(async move {
+                let mut a = self.0.initiate(conn, expected).await?;
+                a.stated_kbps = self.1;
+                Ok(a)
+            })
+        }
+        fn respond<'a>(
+            &'a self,
+            conn: &'a quinn::Connection,
+        ) -> mm_net::auth::BoxFuture<'a, Result<mm_net::auth::Responded, AuthError>> {
+            Box::pin(async move {
+                let mut a = self.0.respond(conn).await?;
+                a.stated_kbps = self.1;
+                Ok(a)
+            })
+        }
+    }
+
+    fn trust(name: &str) -> mm_net::SharedSecretTrust {
+        mm_net::SharedSecretTrust::new(PeerId::for_test_name(name), [1; 32], [2; 32])
+    }
+
+    /// A session `a` dialled to `b` over loopback, with each end's
+    /// authenticator stating `stated`: `b`'s end first.
+    async fn pair(stated: Option<u64>) -> (Session, Session) {
+        let sa = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sb = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let ta = Arc::new(
+            Transport::new(
+                sa,
+                EndpointSettings::new(mm_net::ALPN),
+                Arc::new(Stating(trust("a"), stated)),
+                1,
+            )
+            .unwrap(),
+        );
+        let tb = Arc::new(
+            Transport::new(
+                sb,
+                EndpointSettings::new(mm_net::ALPN),
+                Arc::new(Stating(trust("b"), stated)),
+                2,
+            )
+            .unwrap(),
+        );
+        let accept = tokio::spawn({
+            let tb = tb.clone();
+            async move { tb.admit(tb.incoming().await.unwrap()).await.unwrap() }
+        });
+        let dialled = ta
+            .dial(
+                addr_b,
+                PeerId::for_test_name("b"),
+                LinkClass::Lan.settings(),
+            )
+            .await
+            .unwrap();
+        // Keep the transports alive with the sessions.
+        std::mem::forget((ta, tb));
+        (accept.await.unwrap(), dialled)
+    }
+
+    /// Sets the estimate of `peer`'s link to `kbps`, from two samples.
+    fn estimate(inner: &Inner, peer: NodeId, kbps: f64) {
+        let (now, t) = (inner.now(), inner.params.rate_timers());
+        inner.with_rate(peer, |r| {
+            r.on_samples(u64::MAX, &[kbps, kbps], now, &t);
+            ((), true)
+        });
+    }
+
+    /// §14.6: "512 means 'fast': its uses in §8.7 then change nothing".
+    /// An estimate of 512 gives the dial plan of no estimate: no limit on
+    /// a sign-in that still hears the peer (b), and no wait from the
+    /// rate (a), here with the least wait between attempts at zero so
+    /// that (a) would show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fast_estimate_changes_no_dial_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = NodeParams::for_tests();
+        params.redial_min_wait = Duration::ZERO;
+        let (node, inner) = node_b_with(dir.path(), Arc::new(trust("b")), params);
+        let a = PeerId::for_test_name("a");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(1000),
+            backoff: 0,
+        };
+        inner.store().save_peer(a, row).unwrap();
+        for handshake in [None, Some(ms(30)), Some(ms(6000))] {
+            lock(&inner.peers).get_mut(&a).unwrap().handshake = handshake;
+            // Any estimate from the round before goes stale.
+            if let Some(r) = lock(&inner.rates).get_mut(&a) {
+                r.est_at = 0;
+            }
+            let (_, none) = inner.dial_plan(a);
+            assert_eq!(none.stuck_after, None);
+            estimate(&inner, a, rate::FAST);
+            assert_eq!(inner.link_rate(a), LinkRate::Estimated(rate::FAST));
+            let (_, fast) = inner.dial_plan(a);
+            assert_eq!(
+                (fast.min_wait, fast.stuck_after, fast.handshake),
+                (none.min_wait, none.stuck_after, none.handshake),
+                "handshake {handshake:?}"
+            );
+            // Just under "fast", both rules apply.
+            estimate(&inner, a, 400.0);
+            let (_, slower) = inner.dial_plan(a);
+            assert!(slower.stuck_after.is_some(), "handshake {handshake:?}");
+            assert!(slower.min_wait > none.min_wait);
+        }
+        node.shutdown();
+    }
+
+    /// §8.7 (c): an estimated R sets only what sizes traffic, and the
+    /// timers that end dials and sessions come from RTT and loss alone; a
+    /// configured rate sets the whole class; "fast" changes nothing.
+    #[test]
+    fn an_estimate_sets_only_the_traffic_settings() {
+        let wan_rtt = Some(ms(300));
+        let wan = LinkClass::Wan.settings();
+        let severe = LinkClass::Severe.settings();
+        let s = link_settings(wan_rtt, None, LinkRate::Estimated(9.6));
+        assert_eq!(s.class, LinkClass::Severe);
+        assert_eq!(
+            (s.max_frame, s.batch_window, s.offer_batch, s.receive_window),
+            (
+                severe.max_frame,
+                severe.batch_window,
+                severe.offer_batch,
+                severe.receive_window
+            )
+        );
+        assert_eq!(
+            (s.initial_rtt, s.keep_alive, s.idle_timeout),
+            (wan.initial_rtt, wan.keep_alive, wan.idle_timeout)
+        );
+        assert_eq!(
+            link_settings(wan_rtt, None, LinkRate::Configured(9)),
+            severe
+        );
+        assert_eq!(
+            link_settings(wan_rtt, None, LinkRate::Estimated(512.0)),
+            wan
+        );
+        // 40 kbit/s is constrained, not severe.
+        let c = link_settings(wan_rtt, None, LinkRate::Estimated(40.0));
+        assert_eq!(c.class, LinkClass::Constrained);
+        assert_eq!(c.idle_timeout, wan.idle_timeout);
+        // With no rate, a short RTT alone makes a LAN (row 44).
+        assert_eq!(
+            link_settings(Some(ms(2)), None, LinkRate::Unknown).class,
+            LinkClass::Lan
+        );
+    }
+
+    /// §8.7 (a) and (b) where no rate is configured: fresh attempts keep
+    /// to an eighth of the estimated rate, never further apart than the
+    /// longest wait; a heard sign-in may be joined past its limit only at
+    /// 32 kbit/s and above, configured or estimated; a stale estimate is
+    /// no rate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_dial_rules_use_the_estimate_where_no_rate_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(1000),
+            backoff: 0,
+        };
+        inner.store().save_peer(a, row).unwrap();
+
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        assert_eq!(r.stuck_after, None);
+
+        // 9.6 kbit/s: two datagrams take 2 s, attempts 16 s apart; no (b).
+        estimate(&inner, a, 9.6);
+        let (link, r) = inner.dial_plan(a);
+        assert_eq!(r.min_wait, ms(16_000));
+        assert_eq!(r.stuck_after, None);
+        assert_eq!(link.class, LinkClass::Severe);
+        assert_eq!(link.idle_timeout, params.link.idle_timeout.unwrap());
+
+        // 2.4 kbit/s would be 64 s: capped at the longest wait.
+        estimate(&inner, a, 2.4);
+        assert_eq!(inner.dial_plan(a).1.min_wait, params.redial_max_wait);
+
+        // 262 kbit/s: (b) applies. No handshake measured yet: three
+        // remembered round trips, 3 s.
+        estimate(&inner, a, 262.0);
+        let (_, r) = inner.dial_plan(a);
+        let want = rate::stuck_after(262.0, ms(3000), rate::SIGN_IN_BYTES);
+        assert!(want.is_some());
+        assert_eq!(r.stuck_after, want);
+        // With a measured handshake, that one.
+        lock(&inner.peers).get_mut(&a).unwrap().handshake = Some(ms(3500));
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!(
+            r.stuck_after,
+            rate::stuck_after(262.0, ms(3500), rate::SIGN_IN_BYTES)
+        );
+
+        // A configured rate wins over the estimate, also for (b).
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = Some(64);
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!(
+            r.stuck_after,
+            rate::stuck_after(64.0, ms(3500), rate::SIGN_IN_BYTES)
+        );
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = Some(9);
+        assert_eq!(inner.dial_plan(a).1.stuck_after, None);
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = None;
+
+        // A stale estimate is none.
+        lock(&inner.rates).get_mut(&a).unwrap().est_at = 0;
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!((r.min_wait, r.stuck_after), (params.redial_min_wait, None));
+        node.shutdown();
+    }
+
+    /// §8.5 op 15: `size` zero bytes in one answer, at most one per
+    /// session per `probe_answer_gap` (status 4 with `retry_after_ms`
+    /// after), and status 3 above 4500.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_probe_is_answered_once_a_gap_and_never_above_4500() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let (accepted, dialled) = pair(None).await;
+        inner.register_session(accepted);
+        let probe = |size| Request::new(op::LINK_PROBE, Value::map([(0, Value::Uint(size))]));
+        let t = Duration::from_secs(5);
+        let big = dialled.call(&probe(4501), prio::STATE, t).await.unwrap();
+        assert_eq!(big.status, status::TOO_LARGE);
+        let ok = dialled.call(&probe(3480), prio::STATE, t).await.unwrap();
+        assert!(ok.is_ok());
+        assert_eq!(
+            ok.body.get(0).and_then(Value::as_bytes),
+            Some(&[0u8; 3480][..])
+        );
+        let again = dialled.call(&probe(3480), prio::STATE, t).await.unwrap();
+        assert_eq!(again.status, status::RATE_LIMITED);
+        let wait = again.retry_after_ms.unwrap();
+        assert!(wait > 0 && wait <= 5000, "{wait}");
+        node.shutdown();
+    }
+
+    /// §14.6: the rate a peer states counts from the next dial and only
+    /// lowers R; a session this node dialled that reached the peer at
+    /// another host makes the estimate stale, one the peer dialled never.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stated_rate_lowers_r_and_another_dialled_host_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(Stating(trust("b"), Some(5))));
+        let a = PeerId::for_test_name("a");
+        estimate(&inner, a, 50.0);
+        assert_eq!(inner.link_rate(a), LinkRate::Estimated(50.0));
+        // `a` dialled: `b` keeps what `a` stated.
+        let (accepted, _dialled) = pair(Some(5)).await;
+        inner.register_session(accepted.clone());
+        assert_eq!(inner.link_rate(a), LinkRate::Estimated(5.0));
+        // A higher one is ignored.
+        inner.with_rate(a, |r| {
+            r.on_stated(Some(80), 0);
+            ((), false)
+        });
+        assert_eq!(inner.link_rate(a), LinkRate::Estimated(50.0));
+        // A session `b` dialled sets the host; the next one at another
+        // host makes the estimate stale. A session `a` dialled from
+        // anywhere does not.
+        accepted.close(close::NORMAL, b"");
+        let (_, mine) = pair(None).await;
+        let me = PeerId::for_test_name("b");
+        assert!(mine.initiated_by_us() && mine.peer() == me);
+        inner.with_rate(a, |r| {
+            r.last_host = Some("127.0.0.1".into());
+            ((), false)
+        });
+        inner.watch_rate(&accepted);
+        assert!(matches!(inner.link_rate(a), LinkRate::Estimated(_)));
+        inner.with_rate(a, |r| {
+            r.last_host = Some("192.0.2.9".into());
+            ((), false)
+        });
+        inner.watch_rate(&accepted);
+        assert!(
+            matches!(inner.link_rate(a), LinkRate::Estimated(_)),
+            "a session the peer dialled never changes the host"
+        );
+        // A session this side dialled, at the host it reached last: the
+        // estimate stands. At another host it goes stale.
+        estimate(&inner, me, 50.0);
+        inner.with_rate(me, |r| {
+            r.last_host = Some("127.0.0.1".into());
+            ((), false)
+        });
+        inner.watch_rate(&mine);
+        assert_eq!(inner.link_rate(me), LinkRate::Estimated(50.0));
+        inner.with_rate(me, |r| {
+            r.last_host = Some("192.0.2.9".into());
+            ((), false)
+        });
+        inner.watch_rate(&mine);
+        assert_eq!(inner.link_rate(me), LinkRate::Unknown);
+        node.shutdown();
+    }
+
+    /// §14.6: probes go on a link with no other traffic, so none until
+    /// the session has settled (up two keep-alive intervals).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_probe_waits_until_the_session_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        let (accepted, _dialled) = pair(None).await;
+        inner.register_session(accepted.clone());
+        let probed = |inner: &Inner| lock(&inner.rates).get(&a).and_then(|r| r.last_probe);
+        tokio::spawn(link_probe(inner.clone(), accepted.clone()));
+        // Two keep-alive intervals are 1.4 s in tests.
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(probed(&inner), None, "no probe on a session just up");
+        tokio::time::sleep(ms(1200)).await;
+        assert!(probed(&inner).is_some(), "a settled session probes");
+        node.shutdown();
+    }
+
+    /// §14.6: a settled session (Ready, up two keep-alive intervals) sets
+    /// the path floor; a settled one whose minimum RTT is under half
+    /// another session's floor makes the estimate stale.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_session_sets_the_floor_and_shows_a_changed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        estimate(&inner, a, 9.6);
+        let (accepted, _dialled) = pair(None).await;
+        inner.register_session(accepted.clone());
+        // Not settled yet: no floor.
+        inner.reclassify(&accepted);
+        assert_eq!(lock(&inner.rates).get(&a).unwrap().floor_us, None);
+        // Two keep-alive intervals (1.4 s in tests) later it is.
+        tokio::time::sleep(ms(1500)).await;
+        inner.reclassify(&accepted);
+        let floor = lock(&inner.rates).get(&a).unwrap().floor_us;
+        assert!(floor.is_some_and(|f| f < 50_000), "{floor:?}");
+        assert!(matches!(inner.link_rate(a), LinkRate::Estimated(_)));
+        // Another session's floor far above this one's minimum RTT (under
+        // half of it): the path changed.
+        inner.with_rate(a, |r| {
+            r.floor_us = Some(10_000_000);
+            r.floor_session = None;
+            ((), false)
+        });
+        inner.reclassify(&accepted);
+        assert_eq!(inner.link_rate(a), LinkRate::Unknown);
         node.shutdown();
     }
 }

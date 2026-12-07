@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mm_client::{
-    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
-    PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
+    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SealedBlob, SentCopy,
+    SyncState,
 };
 use mm_core::MessageId;
 use mm_core::ids::NodeId;
@@ -100,6 +101,42 @@ impl std::fmt::Debug for QuicHomeNode {
             .field("connected", &self.connected())
             .finish_non_exhaustive()
     }
+}
+
+/// What the home node holds of a blob being uploaded (ChunkPut's answer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PutState {
+    bitmap: Vec<u8>,
+    manifest_have: u64,
+    partial: Vec<(u64, u64)>,
+    complete: bool,
+}
+
+impl PutState {
+    fn from_value(v: &Value) -> Result<Self, proto::WireError> {
+        let partial = proto::array_at(v, 2, "partial chunks")?
+            .iter()
+            .map(|p| Ok((proto::u64_at(p, 0, "index")?, proto::u64_at(p, 1, "held")?)))
+            .collect::<Result<_, proto::WireError>>()?;
+        Ok(Self {
+            bitmap: proto::bytes_at(v, 0, "bitmap")?,
+            manifest_have: proto::u64_at(v, 1, "manifest held")?,
+            partial,
+            complete: v.get(3).and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    fn held(&self, index: u64) -> bool {
+        self.bitmap
+            .get((index / 8) as usize)
+            .is_some_and(|b| b & (0x80 >> (index % 8)) != 0)
+    }
+}
+
+/// What a ChunkGet stream hands back to the client's thread.
+enum Fetched {
+    Frame(mm_net::Response),
+    Done(Result<(), mm_net::session::CallError>),
 }
 
 fn unreachable(e: impl std::fmt::Display) -> NodeError {
@@ -204,6 +241,37 @@ impl QuicHomeNode {
         let rt = rt.clone();
         self.refreshed = None;
         Ok((rt, s))
+    }
+
+    /// Bytes of chunk data in one ChunkPut or ChunkGet piece: the link's
+    /// piece size (`max_frame` less 1 KiB), at most 15 KiB, so a cut on a
+    /// slow link loses at most about 13 s of work at 9.6 kbit/s (§14.4).
+    fn piece_size(&self) -> usize {
+        self.cfg.link.piece_size().clamp(1024, 15 * 1024)
+    }
+
+    /// One ChunkPut (op 22) call, and what the node then holds.
+    fn chunk_put(
+        &mut self,
+        blob: &SealedBlob,
+        extra: Vec<(u64, Value)>,
+    ) -> Result<PutState, NodeError> {
+        let mut body = vec![
+            (0, Value::bytes(blob.root)),
+            (3, Value::Uint(blob.chunks.len() as u64)),
+            (4, Value::Uint(blob.chunk_size)),
+        ];
+        body.extend(extra);
+        let r = self.call(op::CHUNK_PUT, Value::map(body))?;
+        PutState::from_value(&r).map_err(malformed)
+    }
+
+    /// One request as it goes on the wire, and the node's answer body:
+    /// for tests and tools that speak to a node the way a misbehaving
+    /// device might.
+    #[doc(hidden)]
+    pub fn raw_call(&mut self, op: u64, body: Value) -> Result<Value, NodeError> {
+        self.call(op, body)
     }
 
     fn call(&mut self, op: u64, body: Value) -> Result<Value, NodeError> {
@@ -604,11 +672,209 @@ impl HomeNode for QuicHomeNode {
         })
     }
 
-    fn put_blob(&mut self, _root: &[u8; 32], _data: &[u8]) -> Result<(), NodeError> {
-        Err(NodeError::Status {
-            code: status::UNKNOWN_OP as u16,
-            detail: "chunked uploads are not supported yet".into(),
-        })
+    /// ChunkPut (op 22), resumable: the node's answer to each call says
+    /// what it holds, so after a cut the next call (an empty one first)
+    /// goes on from there, at the byte offset inside the chunk where the
+    /// node's copy ends.
+    fn put_blob(&mut self, blob: &SealedBlob) -> Result<(), NodeError> {
+        let ids = blob.manifest();
+        let count = ids.len() as u64;
+        let piece = self.piece_size();
+        // Each id costs 34 bytes of CBOR.
+        let ids_per_page = (piece / 35).max(1);
+        let mut st = self.chunk_put(blob, Vec::new())?;
+        let mut stalls = 0;
+        // A server that keeps throwing away what it was sent is not fed for
+        // ever: three times the calls a clean upload takes, at most.
+        let pieces: usize = blob
+            .chunks
+            .iter()
+            .map(|c| c.len().div_ceil(piece).max(1))
+            .sum();
+        let mut calls_left = 3 * (pieces + ids.len().div_ceil(ids_per_page)) + 8;
+        while !st.complete && calls_left > 0 {
+            calls_left -= 1;
+            let extra = if st.manifest_have < count {
+                let start = st.manifest_have as usize;
+                let page = &ids[start..(start + ids_per_page).min(ids.len())];
+                vec![(
+                    1,
+                    Value::map([
+                        (0, Value::Uint(st.manifest_have)),
+                        (
+                            1,
+                            Value::Array(page.iter().map(|i| Value::bytes(*i)).collect()),
+                        ),
+                    ]),
+                )]
+            } else {
+                let Some(index) = (0..count).find(|i| !st.held(*i)) else {
+                    // Every chunk held, yet not complete: ask once more.
+                    stalls += 1;
+                    if stalls > 2 {
+                        break;
+                    }
+                    st = self.chunk_put(blob, Vec::new())?;
+                    continue;
+                };
+                let chunk = &blob.chunks[index as usize];
+                let have = st
+                    .partial
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map_or(0, |(_, h)| *h as usize)
+                    .min(chunk.len());
+                let end = (have + piece).min(chunk.len());
+                vec![(
+                    2,
+                    Value::Array(vec![Value::map([
+                        (0, Value::Uint(index)),
+                        (1, Value::Uint(have as u64)),
+                        (2, Value::bytes(chunk[have..end].to_vec())),
+                        (3, Value::Bool(end == chunk.len())),
+                    ])]),
+                )]
+            };
+            let next = self.chunk_put(blob, extra)?;
+            if next == st {
+                stalls += 1;
+                if stalls > 2 {
+                    break;
+                }
+            } else {
+                stalls = 0;
+            }
+            st = next;
+        }
+        if st.complete {
+            Ok(())
+        } else {
+            Err(NodeError::Status {
+                code: status::INTERNAL as u16,
+                detail: "the server stopped taking the upload; trying again later".into(),
+            })
+        }
+    }
+
+    fn manifest_page(&mut self, root: &[u8; 32], start: u64) -> Result<ManifestPage, NodeError> {
+        let r = self.call(
+            op::MANIFEST_GET,
+            Value::map([(0, Value::bytes(*root)), (1, Value::Uint(start))]),
+        )?;
+        let ids = proto::array_at(&r, 0, "chunk ids")
+            .map_err(malformed)?
+            .iter()
+            .map(|v| {
+                v.as_bytes()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .ok_or_else(|| malformed("chunk id"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = proto::u64_at(&r, 2, "total").map_err(malformed)?;
+        Ok(ManifestPage { ids, total })
+    }
+
+    /// ChunkGet (op 9): the node streams one frame per piece; each is
+    /// handed on as it arrives, so a cut loses at most the piece in flight.
+    fn get_chunks(
+        &mut self,
+        root: &[u8; 32],
+        want: &[(u64, u64)],
+        on_piece: &mut dyn FnMut(ChunkPiece),
+    ) -> Result<(), NodeError> {
+        let req = Request::new(
+            op::CHUNK_GET,
+            Value::map([
+                (0, Value::bytes(*root)),
+                (
+                    1,
+                    Value::Array(
+                        want.iter()
+                            .map(|(i, off)| {
+                                Value::map([(0, Value::Uint(*i)), (1, Value::Uint(*off))])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (2, Value::Uint(self.piece_size() as u64)),
+            ]),
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<Fetched>();
+        let s = match &mut self.wire {
+            // In process the answer is one frame, then the end.
+            Wire::Direct(node) => {
+                let r = node(&req).ok_or_else(|| unreachable("the in-process link is down"))?;
+                let _ = tx.send(Fetched::Frame(r));
+                let _ = tx.send(Fetched::Done(Ok(())));
+                None
+            }
+            Wire::Quic { .. } => Some(self.session()?),
+        };
+        if let Some((rt, s)) = &s {
+            let timeout = self.cfg.call_timeout;
+            let session = s.clone();
+            let tx = tx.clone();
+            drop(rt.spawn(async move {
+                let frames = tx.clone();
+                let r = session
+                    .call_frames(
+                        &req,
+                        mm_net::rpc::prio::CHUNKS_WAITED,
+                        timeout,
+                        timeout,
+                        move |resp| {
+                            // The client's thread went away: stop the stream.
+                            Ok(frames.send(Fetched::Frame(resp)).is_ok())
+                        },
+                    )
+                    .await;
+                let _ = tx.send(Fetched::Done(r));
+            }));
+        }
+        drop(tx);
+        let mut refused: Option<u64> = None;
+        loop {
+            match rx.recv() {
+                Ok(Fetched::Frame(r)) if r.status == status::OK => {
+                    let b = &r.body;
+                    let (Ok(index), Ok(offset), Ok(data)) = (
+                        proto::u64_at(b, 0, "index"),
+                        proto::u64_at(b, 1, "offset"),
+                        proto::bytes_at(b, 2, "data"),
+                    ) else {
+                        continue;
+                    };
+                    let last = b.get(3).and_then(Value::as_bool).unwrap_or(false);
+                    on_piece(ChunkPiece {
+                        index,
+                        offset,
+                        data,
+                        last,
+                    });
+                }
+                Ok(Fetched::Frame(r)) => refused = Some(r.status),
+                Ok(Fetched::Done(Ok(()))) => break,
+                Ok(Fetched::Done(Err(e))) => {
+                    if let Some((_, s)) = &s {
+                        s.close(mm_net::rpc::close::NORMAL, b"");
+                    }
+                    if let Wire::Quic { session, .. } = &mut self.wire {
+                        *session = None;
+                    }
+                    return Err(unreachable(e));
+                }
+                Err(_) => return Err(unreachable("the runtime is shutting down")),
+            }
+        }
+        // A refusal is reported even after some pieces came: those are
+        // kept by the caller, and the refusal says why the rest did not.
+        match refused {
+            Some(code) => Err(NodeError::Status {
+                code: u16::try_from(code).unwrap_or(u16::MAX),
+                detail: "refused by the home node".into(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     fn submit(&mut self, submission: &[u8]) -> Result<Vec<u8>, NodeError> {
@@ -751,7 +1017,20 @@ impl HomeNode for CachedNode {
         Err(not_here())
     }
 
-    fn put_blob(&mut self, _: &[u8; 32], _: &[u8]) -> Result<(), NodeError> {
+    fn put_blob(&mut self, _: &SealedBlob) -> Result<(), NodeError> {
+        Err(not_here())
+    }
+
+    fn manifest_page(&mut self, _: &[u8; 32], _: u64) -> Result<ManifestPage, NodeError> {
+        Err(not_here())
+    }
+
+    fn get_chunks(
+        &mut self,
+        _: &[u8; 32],
+        _: &[(u64, u64)],
+        _: &mut dyn FnMut(ChunkPiece),
+    ) -> Result<(), NodeError> {
         Err(not_here())
     }
 

@@ -396,6 +396,7 @@ impl Fixture {
             read_receipt: true,
             certified_read: false,
             created_ms: now_ms(),
+            attachments: Vec::new(),
         };
         let keys = [DirectoryRecord {
             address: address.to_owned(),

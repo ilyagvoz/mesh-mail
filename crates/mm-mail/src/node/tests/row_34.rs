@@ -451,6 +451,7 @@ fn the_real_crypto_records_each_recipients_home() {
         read_receipt: true,
         certified_read: false,
         created_ms: now_ms(),
+        attachments: Vec::new(),
     };
     let keys = [DirectoryRecord {
         address: bob.address.clone(),

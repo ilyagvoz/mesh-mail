@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::chunks::{CHUNK_TAG, ChunkId, ChunkRef, Root, chunk_id, merkle_root};
 use crate::item::{Bounce, ItemId, ItemKind, ItemMeta, MailboxId};
+use crate::rate::PeerRate;
 
 /// Item states (design §10.9, condensed).
 pub mod state {
@@ -109,6 +110,16 @@ pub struct ManifestInfo {
     pub complete: bool,
 }
 
+/// What an owner has sent of an object it uploads (see
+/// [`Store::owned_chunks`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedChunks {
+    /// Indexes of chunks whose bytes the owner sent.
+    pub held: Vec<u64>,
+    /// The others, with the bytes held of each.
+    pub partial: Vec<(u64, u64)>,
+}
+
 /// A chunk still to fetch: its index, id and the bytes already held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingChunk {
@@ -146,7 +157,8 @@ pub struct CustodyOutcome {
 
 /// 2: `delivered.acceptance` (design v1.4 §10.7).
 /// 3: `custody_owed.ttl_ms` (custody owed is kept to the item's ttl + 30 d).
-const SCHEMA_VERSION: i64 = 3;
+/// 4: `peer_rates` (each peer link's rate estimate, design §14.6, row 44).
+const SCHEMA_VERSION: i64 = 4;
 
 /// Partial manifests kept aside per root for fetches whose items state
 /// other counts (see [`Store::put_manifest_page`]). With the one in
@@ -221,6 +233,32 @@ CREATE TABLE IF NOT EXISTS chunks (
     chunk_id BLOB PRIMARY KEY,
     data BLOB NOT NULL
 );
+-- Chunked objects kept for an owner (a mailbox that uploaded the object
+-- or had it filed), whatever items still reference them: garbage
+-- collection skips a pinned root, and a device may read only what its
+-- mailbox pinned.
+CREATE TABLE IF NOT EXISTS blob_pins (
+    root BLOB NOT NULL,
+    owner BLOB NOT NULL,
+    PRIMARY KEY (root, owner)
+);
+-- A device upload whose chunk list is whole and checked, for the mailbox
+-- uploading it, until that mailbox has sent the bytes of every chunk:
+-- then the root is pinned for it and the row goes.
+CREATE TABLE IF NOT EXISTS blob_uploads (
+    root BLOB NOT NULL,
+    owner BLOB NOT NULL,
+    PRIMARY KEY (root, owner)
+);
+-- Chunks whose bytes an owner (a mailbox) sent itself in an upload. The
+-- `chunks` table is shared by id across objects, so knowing an id proves
+-- nothing: an upload counts a chunk as the mailbox's only once its bytes
+-- came from it.
+CREATE TABLE IF NOT EXISTS chunk_owners (
+    owner BLOB NOT NULL,
+    chunk_id BLOB NOT NULL,
+    PRIMARY KEY (owner, chunk_id)
+);
 CREATE TABLE IF NOT EXISTS chunk_parts (
     root BLOB NOT NULL,
     idx INTEGER NOT NULL,
@@ -278,6 +316,23 @@ CREATE TABLE IF NOT EXISTS peers (
 CREATE TABLE IF NOT EXISTS unsent_acceptances (
     eid BLOB PRIMARY KEY,
     since_ms INTEGER NOT NULL
+);
+-- Each peer link's rate estimate (design §14.6, §18.1 peers row): the
+-- estimate with its times, a held one-sample value, the rate the peer last
+-- stated with its time, the path floor and the host last dialled, and the
+-- probe wait with the last probe. Times are node-clock milliseconds.
+CREATE TABLE IF NOT EXISTS peer_rates (
+    node_id BLOB PRIMARY KEY,
+    est REAL,
+    est_at INTEGER NOT NULL DEFAULT 0,
+    est_since INTEGER NOT NULL DEFAULT 0,
+    held REAL,
+    stated INTEGER,
+    stated_at INTEGER NOT NULL DEFAULT 0,
+    floor_us INTEGER,
+    last_host TEXT,
+    last_probe INTEGER,
+    probe_wait_ms INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -938,7 +993,9 @@ impl Store {
     /// Deletes a chunked object nothing references any more.
     fn gc_root(tx: &Transaction<'_>, root: &[u8]) -> Result<()> {
         let used: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM item_chunks WHERE root = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM item_chunks WHERE root = ?1)
+                 OR EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1)
+                 OR EXISTS(SELECT 1 FROM blob_uploads WHERE root = ?1)",
             [root],
             |r| r.get(0),
         )?;
@@ -956,11 +1013,14 @@ impl Store {
         tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [root])?;
         Self::drop_parked(tx, root)?;
         for id in ids {
-            tx.execute(
+            let gone = tx.execute(
                 "DELETE FROM chunks WHERE chunk_id = ?1
                  AND NOT EXISTS (SELECT 1 FROM manifest_chunks WHERE chunk_id = ?1)",
                 [&id],
             )?;
+            if gone > 0 {
+                tx.execute("DELETE FROM chunk_owners WHERE chunk_id = ?1", [&id])?;
+            }
         }
         Ok(())
     }
@@ -1504,6 +1564,95 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps `root` for `owner` (see the `blob_pins` table).
+    pub fn pin_blob(&mut self, root: &Root, owner: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO blob_pins (root, owner) VALUES (?1, ?2)",
+            params![&root[..], owner],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `owner` pinned `root`.
+    pub fn blob_pinned(&self, root: &Root, owner: &[u8]) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1 AND owner = ?2)",
+            params![&root[..], owner],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records that `owner` is uploading `root`, whose chunk list is whole
+    /// and checked (see the `blob_uploads` table).
+    pub fn begin_upload(&mut self, root: &Root, owner: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO blob_uploads (root, owner) VALUES (?1, ?2)",
+            params![&root[..], owner],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `owner` is uploading `root` and has not finished.
+    pub fn uploading(&self, root: &Root, owner: &[u8]) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_uploads WHERE root = ?1 AND owner = ?2)",
+            params![&root[..], owner],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Indexes of `root`'s chunks whose bytes `owner` sent itself, and
+    /// the chunks still to come from it with the bytes held of each.
+    pub fn owned_chunks(&self, root: &Root, owner: &[u8]) -> Result<OwnedChunks> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.idx, EXISTS(SELECT 1 FROM chunks c JOIN chunk_owners o
+                     ON o.chunk_id = c.chunk_id AND o.owner = ?2
+                     WHERE c.chunk_id = m.chunk_id),
+                 COALESCE(length(p.data), 0)
+             FROM manifest_chunks m
+             LEFT JOIN chunk_parts p ON p.root = m.root AND p.idx = m.idx
+             WHERE m.root = ?1 ORDER BY m.idx",
+        )?;
+        let rows: Vec<(u64, bool, u64)> = stmt
+            .query_map(params![&root[..], owner], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let held = rows.iter().filter(|r| r.1).map(|r| r.0).collect();
+        let partial = rows.iter().filter(|r| !r.1).map(|r| (r.0, r.2)).collect();
+        Ok(OwnedChunks { held, partial })
+    }
+
+    /// Ends `owner`'s upload of `root` once its chunk list is whole and
+    /// the owner sent every chunk's bytes: the root is pinned for it.
+    /// Returns whether the root is now pinned for `owner`.
+    pub fn finish_upload(&mut self, root: &Root, owner: &[u8]) -> Result<bool> {
+        if self.blob_pinned(root, owner)? {
+            return Ok(true);
+        }
+        if !self.uploading(root, owner)? {
+            return Ok(false);
+        }
+        match self.manifest(root)? {
+            Some(m) if m.complete => {}
+            _ => return Ok(false),
+        }
+        if !self.owned_chunks(root, owner)?.partial.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.tx()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO blob_pins (root, owner) VALUES (?1, ?2)",
+            params![&root[..], owner],
+        )?;
+        tx.execute(
+            "DELETE FROM blob_uploads WHERE root = ?1 AND owner = ?2",
+            params![&root[..], owner],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The bytes of chunk `index` of `root`, if held.
     pub fn chunk_at(&self, root: &Root, index: u64) -> Result<Option<Vec<u8>>> {
         Ok(self
@@ -1564,15 +1713,55 @@ impl Store {
         data: &[u8],
         last: bool,
     ) -> Result<Option<u64>> {
+        self.put_piece_for(root, index, offset, data, last, None)
+    }
+
+    /// As [`Self::put_piece`], for a mailbox's upload: a chunk is taken
+    /// until `owner` has sent its bytes itself, even when the node holds
+    /// it already for another object, and once they check it is counted
+    /// as the owner's (see the `chunk_owners` table).
+    pub fn put_owned_piece(
+        &mut self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: &[u8],
+    ) -> Result<Option<u64>> {
+        self.put_piece_for(root, index, offset, data, last, Some(owner))
+    }
+
+    fn put_piece_for(
+        &mut self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: Option<&[u8]>,
+    ) -> Result<Option<u64>> {
         let tx = self.tx()?;
-        let expected: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT m.chunk_id FROM manifest_chunks m WHERE m.root = ?1 AND m.idx = ?2
-                 AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = m.chunk_id)",
-                params![&root[..], index],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let expected: Option<Vec<u8>> = match owner {
+            None => tx
+                .query_row(
+                    "SELECT m.chunk_id FROM manifest_chunks m WHERE m.root = ?1 AND m.idx = ?2
+                     AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.chunk_id = m.chunk_id)",
+                    params![&root[..], index],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            Some(owner) => tx
+                .query_row(
+                    "SELECT m.chunk_id FROM manifest_chunks m WHERE m.root = ?1 AND m.idx = ?2
+                     AND NOT EXISTS (SELECT 1 FROM chunks c JOIN chunk_owners o
+                         ON o.chunk_id = c.chunk_id AND o.owner = ?3
+                         WHERE c.chunk_id = m.chunk_id)",
+                    params![&root[..], index, owner],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
         let Some(expected) = expected.map(id32) else {
             return Ok(None);
         };
@@ -1622,6 +1811,12 @@ impl Store {
                     "INSERT OR IGNORE INTO chunks (chunk_id, data) VALUES (?1, ?2)",
                     params![&expected[..], whole],
                 )?;
+                if let Some(owner) = owner {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO chunk_owners (owner, chunk_id) VALUES (?1, ?2)",
+                        params![owner, &expected[..]],
+                    )?;
+                }
             } else {
                 now_held = 0;
             }
@@ -1900,6 +2095,61 @@ impl Store {
             )
             .optional()?
             .unwrap_or_default())
+    }
+
+    /// What the store keeps of a peer link's rate (§14.6); the default
+    /// when nothing is kept. The ids of the sessions behind the held value
+    /// and the floor are not kept: after a restart every session is a
+    /// later one.
+    pub fn peer_rate(&self, id: NodeId) -> Result<PeerRate> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT est, est_at, est_since, held, stated, stated_at, floor_us, last_host,
+                        last_probe, probe_wait_ms
+                 FROM peer_rates WHERE node_id = ?1",
+                [&id.0[..]],
+                |r| {
+                    Ok(PeerRate {
+                        est: r.get(0)?,
+                        est_at: r.get(1)?,
+                        est_since: r.get(2)?,
+                        held: r.get(3)?,
+                        held_session: None,
+                        stated: r.get(4)?,
+                        stated_at: r.get(5)?,
+                        floor_us: r.get(6)?,
+                        floor_session: None,
+                        last_host: r.get(7)?,
+                        last_probe: r.get(8)?,
+                        probe_wait_ms: r.get(9)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn save_peer_rate(&mut self, id: NodeId, rate: &PeerRate) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO peer_rates (node_id, est, est_at, est_since, held, stated,
+                stated_at, floor_us, last_host, last_probe, probe_wait_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                &id.0[..],
+                rate.est,
+                rate.est_at,
+                rate.est_since,
+                rate.held,
+                rate.stated,
+                rate.stated_at,
+                rate.floor_us,
+                rate.last_host,
+                rate.last_probe,
+                rate.probe_wait_ms
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn save_peer(&mut self, id: NodeId, row: PeerRow) -> Result<()> {
@@ -2848,6 +3098,69 @@ mod tests {
         assert!(s.read_blob(&root).unwrap().is_none());
     }
 
+    /// A file a device uploaded and pinned stays when the item that
+    /// carried it is handed on, and stays readable for its owners only.
+    #[test]
+    fn pinned_chunks_outlive_their_item() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (chunks, ids, object) = split_ref(&[7u8; 5000], 4096);
+        let root = object.root;
+        s.put_blob(&root, 4096, &ids, &chunks).unwrap();
+        s.pin_blob(&root, &[1; 16]).unwrap();
+        s.pin_blob(&root, &[1; 16]).unwrap();
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
+            .with_chunks(vec![object]);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
+            .unwrap();
+        s.claim(&[eid], node("b"), 1).unwrap();
+        s.custody_received(&[eid], node("b"), 2, 100).unwrap();
+        assert!(s.blob_complete(&root).unwrap());
+        assert_eq!(s.read_blob(&root).unwrap().unwrap(), vec![7u8; 5000]);
+        assert!(s.blob_pinned(&root, &[1; 16]).unwrap());
+        assert!(!s.blob_pinned(&root, &[2; 16]).unwrap());
+    }
+
+    /// A device upload under way stays when an item naming its root goes,
+    /// and a chunk counts for its uploader only once the uploader sent
+    /// its bytes, even if another object holds that chunk already.
+    #[test]
+    fn an_upload_under_way_counts_only_its_own_bytes() {
+        let mut s = Store::open_in_memory().unwrap();
+        let owner = [1u8; 16];
+        let (chunks, ids, object) = split_ref(&[7u8; 5000], 4096);
+        let root = object.root;
+        // Another object holds the first chunk already.
+        s.put_blob(&merkle_root(&ids[..1]), 4096, &ids[..1], &chunks[..1])
+            .unwrap();
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        s.begin_upload(&root, &owner).unwrap();
+        assert!(s.uploading(&root, &owner).unwrap());
+        assert!(s.owned_chunks(&root, &owner).unwrap().held.is_empty());
+        assert!(!s.finish_upload(&root, &owner).unwrap());
+        // An item naming the root comes and is handed on: the upload stays.
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
+            .with_chunks(vec![object]);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
+            .unwrap();
+        s.claim(&[eid], node("b"), 1).unwrap();
+        s.custody_received(&[eid], node("b"), 2, 100).unwrap();
+        assert!(s.manifest(&root).unwrap().is_some());
+        // Its bytes, from the uploader: then the root is pinned for it.
+        for (i, c) in chunks.iter().enumerate() {
+            s.put_owned_piece(&root, i as u64, 0, c, true, &owner)
+                .unwrap();
+        }
+        assert_eq!(s.owned_chunks(&root, &owner).unwrap().held, vec![0, 1]);
+        assert!(s.finish_upload(&root, &owner).unwrap());
+        assert!(s.blob_pinned(&root, &owner).unwrap());
+        assert!(!s.uploading(&root, &owner).unwrap());
+        assert!(s.owned_chunks(&root, &[2; 16]).unwrap().held.is_empty());
+    }
+
     #[test]
     fn survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -2866,7 +3179,43 @@ mod tests {
             )
             .unwrap();
         }
+        {
+            let mut s = Store::open(&path).unwrap();
+            let rate = PeerRate {
+                est: Some(9.4),
+                est_at: 5,
+                est_since: 4,
+                held: Some(11.0),
+                held_session: Some(3),
+                stated: Some(8),
+                stated_at: 6,
+                floor_us: Some(2_000_000),
+                floor_session: Some(3),
+                last_host: Some("192.0.2.1".into()),
+                last_probe: Some(7),
+                probe_wait_ms: 600_000,
+            };
+            s.save_peer_rate(node("b"), &rate).unwrap();
+        }
         let s = Store::open(&path).unwrap();
+        assert_eq!(s.peer_rate(node("c")).unwrap(), PeerRate::default());
+        assert_eq!(
+            s.peer_rate(node("b")).unwrap(),
+            PeerRate {
+                est: Some(9.4),
+                est_at: 5,
+                est_since: 4,
+                held: Some(11.0),
+                held_session: None,
+                stated: Some(8),
+                stated_at: 6,
+                floor_us: Some(2_000_000),
+                floor_session: None,
+                last_host: Some("192.0.2.1".into()),
+                last_probe: Some(7),
+                probe_wait_ms: 600_000,
+            }
+        );
         assert_eq!(s.queued(1, u64::MAX).unwrap().len(), 1);
         assert_eq!(s.item(&eid).unwrap().unwrap().0, bytes);
         assert_eq!(

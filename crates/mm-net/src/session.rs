@@ -14,17 +14,17 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use quinn::{Connection, ConnectionError, RecvStream, SendStream, StoppedError, VarInt};
 use tokio::sync::mpsc;
 
 use crate::PeerId;
-use crate::auth::{AuthError, Authenticated, Authenticator, auth_timeout};
+use crate::auth::{AuthError, Authenticated, Authenticator, Responded, auth_timeout};
 use crate::cbor::{CborError, Value};
 use crate::frame::{self, ABSOLUTE_MAX_FRAME, FrameError};
 use crate::link::{LinkClass, LinkEstimate, LinkSettings};
@@ -232,7 +232,7 @@ enum Source {
 
 /// The host part of an address: an IPv4 address (also when mapped into
 /// IPv6), or the /64 prefix of an IPv6 address.
-fn host_of(ip: IpAddr) -> IpAddr {
+pub fn host_of(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -608,8 +608,11 @@ impl Transport {
     /// heard from the peer since the last fresh attempt was due: it is
     /// slow, not stuck, and on such a link a fresh attempt would only
     /// hold it up further. One that has heard nothing gets a fresh
-    /// attempt as before. While no authentication runs, the caller keeps
-    /// attempts apart by [`Redial::min_wait`].
+    /// attempt as before. Where the caller knows the link's rate to be at
+    /// least 32 kbit/s, an authentication heard but running past
+    /// [`Redial::stuck_after`] counts as stuck too (design §8.7 (b)).
+    /// While no authentication runs, the caller keeps attempts apart by
+    /// [`Redial::min_wait`].
     ///
     /// While [`Redial::hold`] says so, as when the caller already holds a
     /// session with the peer, the dial starts no fresh attempt. Nor does
@@ -666,6 +669,9 @@ impl Transport {
             Authing {
                 conn,
                 took,
+                began: Instant::now()
+                    .checked_sub(took)
+                    .unwrap_or_else(Instant::now),
                 fut: Box::pin(async move {
                     tokio::time::timeout(auth_limit, auth.initiate(&c, expected))
                         .await
@@ -718,7 +724,13 @@ impl Transport {
                 // stuck. Wait as long again.
                 Event::Restart
                     if let Some(heard) = dial.authing.as_ref().map(Authing::heard)
-                        && heard > authing_heard =>
+                        && heard > authing_heard
+                        && !dial.authing.as_ref().is_some_and(|a| {
+                            redial
+                                .as_ref()
+                                .and_then(|r| r.stuck_after)
+                                .is_some_and(|limit| a.began.elapsed() >= limit)
+                        }) =>
                 {
                     tracing::debug!(%addr, "dial: authentication still hears the peer");
                     authing_heard = heard;
@@ -784,10 +796,12 @@ impl Transport {
                 }
                 Event::Authed(Ok(a), conn, took) => {
                     dial.abandon_connecting();
+                    // The peer sent its last authentication frame before
+                    // this side's could check: it has finished its side.
                     return Ok(Session::new(
                         self.next_id.fetch_add(1, Ordering::Relaxed),
                         conn,
-                        a.peer,
+                        a.into(),
                         true,
                         link,
                         took,
@@ -938,10 +952,10 @@ impl Transport {
             .unwrap_or(Err(AuthError::Timeout));
         drop(admitting);
         match result {
-            Ok(a) => Ok(Session::new(
+            Ok(responded) => Ok(Session::new(
                 self.next_id.fetch_add(1, Ordering::Relaxed),
                 conn,
-                a.peer,
+                responded,
                 false,
                 link,
                 took,
@@ -993,6 +1007,13 @@ pub struct Redial {
     /// first. Two crossed sessions are for the owner to settle, and on a
     /// slow link every spare attempt delays that.
     pub hold: Option<Hold>,
+    /// Where the link's rate is known and at least 32 kbit/s (design
+    /// §8.7 (b), row 44): an authentication that still hears the peer is
+    /// slow, not stuck, only while its attempt has run less than this,
+    /// its handshake included. Past it, it is stuck, heard or not, and a
+    /// fresh attempt may join it under the other rules. `None`: one that
+    /// hears the peer is never joined.
+    pub stuck_after: Option<Duration>,
 }
 
 /// Whether a dial's fresh attempts are held (see [`Redial::hold`]): asked
@@ -1110,6 +1131,9 @@ impl Attempt {
 struct Authing {
     conn: Connection,
     took: Duration,
+    /// When its attempt started: its handshake began `took` before the
+    /// authentication.
+    began: Instant,
     fut: Pin<Box<dyn Future<Output = Result<Authenticated, AuthError>> + Send>>,
 }
 
@@ -1282,7 +1306,100 @@ struct SessionInner {
     handshake: Duration,
     handshake_lost: bool,
     link: Mutex<LinkSettings>,
+    confirmed: Confirmed,
+    /// The rate the peer stated in its Hello (key 2 `bw_kbps`, §8.4).
+    stated_kbps: Option<u64>,
+    timing: Timing,
 }
+
+/// The stopped future of a finished send stream (see
+/// [`SendStream::stopped`]).
+type Stopped = Pin<Box<dyn Future<Output = Result<Option<VarInt>, StoppedError>> + Send + Sync>>;
+
+/// Whether the peer is known to have finished signing in on a session,
+/// for [`Session::peer_confirmed`].
+struct Confirmed {
+    yes: AtomicBool,
+    /// While unknown: the stream of this side's last authentication frame,
+    /// and its stopped future. `None` once known, either way.
+    watch: Mutex<Option<(SendStream, Stopped)>>,
+}
+
+impl Confirmed {
+    fn new(last: Option<SendStream>) -> Self {
+        Self {
+            yes: AtomicBool::new(last.is_none()),
+            watch: Mutex::new(last.map(|s| {
+                let stopped: Stopped = Box::pin(s.stopped());
+                (s, stopped)
+            })),
+        }
+    }
+
+    fn get(&self) -> bool {
+        if self.yes.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut watch = lock(&self.watch);
+        let Some((_, stopped)) = watch.as_mut() else {
+            return false;
+        };
+        // Polled only when asked: nothing waits on it in between. A noop
+        // waker is enough, as each look polls it again.
+        match stopped
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Pending => false,
+            // Finished, and every byte acknowledged.
+            Poll::Ready(Ok(None)) => {
+                self.yes.store(true, Ordering::Release);
+                *watch = None;
+                true
+            }
+            // The peer stopped the stream before acknowledging all of it.
+            // An initiator of this build reads its stream to the end
+            // (`auth::read_to_fin`); an older one drops it after the frame,
+            // and its STOP_SENDING can overtake the acknowledgement. Not
+            // known yet, then: watch on with a fresh stopped future, which
+            // gives `Ok(None)` once the rest is acknowledged and the stream
+            // freed. This side never resets the stream while it watches.
+            Poll::Ready(Ok(Some(_))) => {
+                if let Some((send, stopped)) = watch.as_mut() {
+                    *stopped = Box::pin(send.stopped());
+                }
+                false
+            }
+            // The connection is gone: never confirmed.
+            Poll::Ready(Err(_)) => {
+                *watch = None;
+                false
+            }
+        }
+    }
+}
+
+/// Called after each sample a session's timed answers give (see
+/// [`Session::time_answers`]).
+pub type RateSink = Arc<dyn Fn(&Session) + Send + Sync>;
+
+/// The timing of a session's answers (design §14.6): off until its owner
+/// turns it on.
+struct Timing {
+    sink: Mutex<Option<RateSink>>,
+    /// One flight is timed at a time: two at once share the link, and
+    /// each would read the other's datagrams as its own.
+    slot: Arc<tokio::sync::Semaphore>,
+    samples: Mutex<Vec<f64>>,
+}
+
+/// Samples kept per session: enough for a steady median.
+const MAX_SAMPLES: usize = 16;
+
+/// How often a timed flight looks at the connection's counts between
+/// arrivals, so an acknowledgement or keep-alive that arrives between
+/// two of the answer's datagrams is seen at a look of its own.
+const LOOK_TICK: Duration = Duration::from_millis(2);
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1295,14 +1412,22 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
+    /// A session on `conn`, signed in as `auth` says: who the peer is,
+    /// the stream of this side's last authentication frame, if any, and
+    /// the rate the peer stated.
     fn new(
         id: u64,
         conn: Connection,
-        peer: PeerId,
+        auth: Responded,
         initiated_by_us: bool,
         link: LinkSettings,
         handshake: Duration,
     ) -> Self {
+        let Responded {
+            peer,
+            last,
+            stated_kbps,
+        } = auth;
         // Only now are the handshake's lost packets known for lost: a
         // later packet had to be acknowledged.
         let handshake_lost = conn.stats().path.lost_packets > 0;
@@ -1316,6 +1441,13 @@ impl Session {
                 handshake,
                 handshake_lost,
                 link: Mutex::new(link),
+                confirmed: Confirmed::new(last),
+                stated_kbps,
+                timing: Timing {
+                    sink: Mutex::new(None),
+                    slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                    samples: Mutex::new(Vec::new()),
+                },
             }),
         }
     }
@@ -1353,6 +1485,18 @@ impl Session {
         self.inner.handshake_lost
     }
 
+    /// Whether the peer is known to have finished signing in on this
+    /// session. Always for one this side dialled: the peer sent its last
+    /// authentication frame before this side's sign-in could end. For one
+    /// the peer dialled, once the peer has acknowledged all of this side's
+    /// last authentication frame (see [`Responded`]); until then, as on a
+    /// link that dropped just after this side sent it, the peer's sign-in
+    /// may still time out and give the session up. False for good if the
+    /// peer stopped that stream first or the connection closed before.
+    pub fn peer_confirmed(&self) -> bool {
+        self.inner.confirmed.get()
+    }
+
     pub fn remote_address(&self) -> SocketAddr {
         self.inner.conn.remote_address()
     }
@@ -1370,6 +1514,85 @@ impl Session {
 
     pub fn rtt(&self) -> Duration {
         self.inner.conn.rtt()
+    }
+
+    /// The smallest RTT the connection has measured (any packet size).
+    pub fn min_rtt(&self) -> Duration {
+        self.inner.conn.stats().path.min_rtt
+    }
+
+    /// The path's current MTU.
+    pub fn path_mtu(&self) -> u16 {
+        self.inner.conn.stats().path.current_mtu
+    }
+
+    /// The rate the peer stated in its Hello: the rate at which it
+    /// receives from this side (§8.4 key 2, §14.6), if it stated one.
+    pub fn stated_kbps(&self) -> Option<u64> {
+        self.inner.stated_kbps
+    }
+
+    /// Times the peer's answers from now on (design §14.6): each answer
+    /// to a request this side sends is timed over its first three
+    /// datagrams, one flight at a time, and every sample goes to the
+    /// session's list ([`Self::rate_samples`]), after which `sink` is
+    /// called. Node sessions only: device sessions do not use it.
+    pub fn time_answers(&self, sink: RateSink) {
+        *lock(&self.inner.timing.sink) = Some(sink);
+    }
+
+    /// The samples this session's timed answers gave, in kbit/s, oldest
+    /// first (at most [`MAX_SAMPLES`]).
+    pub fn rate_samples(&self) -> Vec<f64> {
+        lock(&self.inner.timing.samples).clone()
+    }
+
+    /// Forgets this session's samples, so its answers are timed again
+    /// (the estimate they gave went stale).
+    pub fn clear_rate_samples(&self) {
+        lock(&self.inner.timing.samples).clear();
+    }
+
+    fn timing_on(&self) -> bool {
+        lock(&self.inner.timing.sink).is_some()
+            && lock(&self.inner.timing.samples).len() < MAX_SAMPLES
+    }
+
+    fn add_sample(&self, kbps: f64) {
+        {
+            let mut samples = lock(&self.inner.timing.samples);
+            if samples.len() >= MAX_SAMPLES {
+                return;
+            }
+            samples.push(kbps);
+        }
+        tracing::debug!(peer = %self.inner.peer, kbps, "link rate sample");
+        let sink = lock(&self.inner.timing.sink).clone();
+        if let Some(sink) = sink {
+            sink(self);
+        }
+    }
+
+    /// Sends one request whose answer is timed (a LinkProbe, op 15): it
+    /// waits, within `timeout`, for any other timed flight to end.
+    pub async fn call_timed(
+        &self,
+        req: &Request,
+        prio: i32,
+        timeout: Duration,
+    ) -> Result<Response, CallError> {
+        let slot = self.inner.timing.slot.clone();
+        let permit = tokio::time::timeout(timeout, slot.acquire_owned())
+            .await
+            .map_err(|_| CallError::Timeout)?
+            .map_err(|_| CallError::NoResponse)?;
+        let mut first = None;
+        self.call_frames_with(req, prio, timeout, timeout, Some(permit), |r| {
+            first = Some(r);
+            Ok(false)
+        })
+        .await?;
+        first.ok_or(CallError::NoResponse)
     }
 
     /// Live measurements, for classification and PeerRecords.
@@ -1428,11 +1651,37 @@ impl Session {
         prio: i32,
         first_timeout: Duration,
         idle_timeout: Duration,
+        on_frame: F,
+    ) -> Result<(), CallError>
+    where
+        F: FnMut(Response) -> Result<bool, CallError>,
+    {
+        let permit = if self.timing_on() {
+            self.inner.timing.slot.clone().try_acquire_owned().ok()
+        } else {
+            None
+        };
+        self.call_frames_with(req, prio, first_timeout, idle_timeout, permit, on_frame)
+            .await
+    }
+
+    /// [`Self::call_frames`], timing the answer when `permit` holds the
+    /// session's timing slot.
+    async fn call_frames_with<F>(
+        &self,
+        req: &Request,
+        prio: i32,
+        first_timeout: Duration,
+        idle_timeout: Duration,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
         mut on_frame: F,
     ) -> Result<(), CallError>
     where
         F: FnMut(Response) -> Result<bool, CallError>,
     {
+        // The first look is taken before the request leaves, so the look
+        // before the answer's first datagram is always one of the flight's.
+        let timer = permit.map(|p| FlightTimer::new(self.clone(), p));
         let opened = tokio::time::timeout(first_timeout, async {
             let (mut send, recv) = self.inner.conn.open_bi().await?;
             let _ = send.set_priority(prio);
@@ -1444,7 +1693,12 @@ impl Session {
         })
         .await
         .map_err(|_| CallError::Timeout)??;
-        let mut recv = opened;
+        let mut recv = TimedRecv {
+            recv: opened,
+            timer,
+            buf: Vec::new(),
+            pos: 0,
+        };
         let mut wait = first_timeout;
         loop {
             let next = tokio::time::timeout(wait, frame::read(&mut recv, ABSOLUTE_MAX_FRAME))
@@ -1454,8 +1708,8 @@ impl Session {
                 return Ok(());
             };
             if !on_frame(Response::from_value(v)?)? {
-                if !end_arrived(&mut recv).await {
-                    let _ = recv.stop(VarInt::from_u32(0));
+                if !end_arrived(&mut recv.recv).await {
+                    let _ = recv.recv.stop(VarInt::from_u32(0));
                 }
                 return Ok(());
             }
@@ -1480,6 +1734,142 @@ async fn end_arrived(recv: &mut RecvStream) -> bool {
         tokio::time::timeout(Duration::ZERO, recv.read_chunk(1, true)).await,
         Ok(Ok(None))
     )
+}
+
+/// Times one answer's first datagrams (design §14.6): a look at the
+/// connection's receive counts before the request leaves, at each wake of
+/// the answer's stream, and every [`LOOK_TICK`] between.
+struct FlightTimer {
+    session: Session,
+    started: Instant,
+    tick: tokio::time::Interval,
+    looks: Vec<crate::rate::Look>,
+    answer: u64,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl FlightTimer {
+    fn new(session: Session, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        let mut tick = tokio::time::interval(LOOK_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut t = Self {
+            session,
+            started: Instant::now(),
+            tick,
+            looks: Vec::new(),
+            answer: 0,
+            _permit: permit,
+        };
+        t.look();
+        t
+    }
+
+    fn look(&mut self) {
+        let stats = self.session.inner.conn.stats();
+        let l = crate::rate::Look {
+            at: self.started.elapsed(),
+            datagrams: stats.udp_rx.datagrams,
+            bytes: stats.udp_rx.bytes,
+            answer: self.answer,
+        };
+        if self
+            .looks
+            .last()
+            .is_some_and(|p| (p.datagrams, p.bytes, p.answer) == (l.datagrams, l.bytes, l.answer))
+        {
+            return;
+        }
+        if self.answer == 0 {
+            // Before the answer only the latest look counts.
+            self.looks.clear();
+        }
+        self.looks.push(l);
+    }
+
+    fn verdict(&self, ended: bool) -> crate::rate::Flight {
+        let stats = self.session.inner.conn.stats();
+        crate::rate::judge(
+            &self.looks,
+            ended,
+            stats.path.min_rtt,
+            stats.path.current_mtu,
+        )
+    }
+}
+
+/// A response stream whose first datagrams may be timed. While timed it
+/// reads all that has arrived at each wake, so each look counts every
+/// answer byte that arrived by then.
+struct TimedRecv {
+    recv: RecvStream,
+    timer: Option<FlightTimer>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl TimedRecv {
+    /// Reads what has arrived into the buffer and looks. Returns the
+    /// stream's end or error, if it came.
+    fn fill(&mut self, cx: &mut Context<'_>) -> Option<io::Result<()>> {
+        let timer = self.timer.as_mut()?;
+        let mut tmp = [0u8; 16 * 1024];
+        let mut rb = tokio::io::ReadBuf::new(&mut tmp);
+        let mut end = None;
+        match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.recv), cx, &mut rb) {
+            Poll::Ready(Ok(())) if rb.filled().is_empty() => end = Some(Ok(())),
+            Poll::Ready(Ok(())) => {
+                self.buf.extend_from_slice(rb.filled());
+                timer.answer += rb.filled().len() as u64;
+                timer.look();
+            }
+            Poll::Ready(Err(e)) => {
+                self.timer = None;
+                return Some(Err(e));
+            }
+            Poll::Pending => {
+                while timer.tick.poll_tick(cx).is_ready() {
+                    timer.look();
+                }
+            }
+        }
+        let verdict = timer.verdict(end.is_some());
+        if verdict != crate::rate::Flight::Pending {
+            tracing::trace!(?verdict, looks = ?timer.looks, "timed flight");
+            let session = timer.session.clone();
+            self.timer = None;
+            if let Some(kbps) = verdict.kbps() {
+                session.add_sample(kbps);
+            }
+        }
+        end
+    }
+}
+
+impl tokio::io::AsyncRead for TimedRecv {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let timed = this.timer.is_some();
+        let end = this.fill(cx);
+        if this.pos < this.buf.len() {
+            let n = (this.buf.len() - this.pos).min(out.remaining());
+            out.put_slice(&this.buf[this.pos..this.pos + n]);
+            this.pos += n;
+            if this.pos == this.buf.len() {
+                this.buf.clear();
+                this.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        match end {
+            Some(r) => Poll::Ready(r),
+            None if timed => Poll::Pending,
+            None => tokio::io::AsyncRead::poll_read(Pin::new(&mut this.recv), cx, out),
+        }
+    }
 }
 
 /// A request stream the peer opened, not yet read.
@@ -1698,7 +2088,7 @@ mod tests {
         fn respond<'a>(
             &'a self,
             _conn: &'a Connection,
-        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
             Box::pin(async { Err(AuthError::Refused("gave up".into())) })
         }
     }
@@ -1785,6 +2175,7 @@ mod tests {
             max_wait: Duration::from_secs(10),
             give_up: Duration::from_secs(60),
             hold: None,
+            stuck_after: None,
         };
         let h = Duration::from_secs(2);
         let waits: Vec<u64> = (0..6).map(|n| r.interval(h, n).as_secs()).collect();
@@ -1823,6 +2214,7 @@ mod tests {
             max_wait: Duration::from_secs(1),
             give_up: Duration::from_secs(20),
             hold: None,
+            stuck_after: None,
         };
         let start = Instant::now();
         let dial = tokio::spawn(async move {
@@ -1888,7 +2280,7 @@ mod tests {
         fn respond<'a>(
             &'a self,
             conn: &'a Connection,
-        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
             Box::pin(async move {
                 tokio::time::sleep(self.1).await;
                 self.0.respond(conn).await
@@ -1944,6 +2336,7 @@ mod tests {
             max_wait: ms(100),
             give_up: Duration::from_secs(20),
             hold: None,
+            stuck_after: None,
         };
         let s = tokio::time::timeout(
             Duration::from_secs(10),
@@ -2071,6 +2464,107 @@ mod tests {
         assert!(cids.validate(&quinn::ConnectionId::new(&[0; 8])).is_err());
     }
 
+    /// A session the peer dialled is confirmed only once the peer has this
+    /// side's AuthAccept: until then the peer's sign-in may still time out
+    /// and give it up. Through a relay that holds this side's datagrams
+    /// back 0.6 s, the AuthAccept is on its way for that long after the
+    /// session is up here. The dialler's end is confirmed at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_the_peer_dialled_is_confirmed_once_the_peer_has_the_accept() {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let (dialler, peer) = (transport(a, 1), Arc::new(transport(b, 2)));
+        let via = relay(peer.local_addr().unwrap(), ms(0), ms(600)).await;
+        let dial = tokio::spawn(async move {
+            let s = dialler.dial(via, b, LinkClass::Lan.settings()).await;
+            (s, dialler)
+        });
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer.admit(peer.incoming().await.unwrap()),
+        )
+        .await
+        .expect("admit returns")
+        .expect("admitted");
+        assert!(
+            !admitted.peer_confirmed(),
+            "the AuthAccept is still on its way"
+        );
+        let (dialled, _dialler) = dial.await.unwrap();
+        let dialled = dialled.expect("dial succeeds");
+        assert!(dialled.peer_confirmed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !admitted.peer_confirmed() {
+            assert!(Instant::now() < deadline, "never confirmed");
+            tokio::time::sleep(ms(20)).await;
+        }
+        assert!(!admitted.is_closed());
+    }
+
+    /// Honest sign-ins, one after another as fast as they go: every
+    /// admitted session is confirmed soon after it is up. An initiator
+    /// that dropped its sign-in stream after the AuthAccept frame sent
+    /// STOP_SENDING, which now and then overtook the acknowledgement, and
+    /// the session stayed unconfirmed while it was open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_honest_sign_in_is_confirmed() {
+        use crate::SharedSecretTrust;
+        // Without the fix, 4 to 15 of 300 stayed unconfirmed here.
+        let pairs: u64 = 300;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let mut never = Vec::new();
+        for i in 0..pairs {
+            let (dialler, peer) = (transport(a, 100 + i), Arc::new(transport(b, 7 + i)));
+            let to = peer.local_addr().unwrap();
+            let dial = tokio::spawn(async move {
+                let s = dialler.dial(to, b, LinkClass::Lan.settings()).await;
+                (s, dialler)
+            });
+            let admitted = tokio::time::timeout(
+                Duration::from_secs(10),
+                peer.admit(peer.incoming().await.unwrap()),
+            )
+            .await
+            .expect("admit returns")
+            .expect("admitted");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !admitted.peer_confirmed() && Instant::now() < deadline {
+                tokio::time::sleep(ms(1)).await;
+            }
+            let (dialled, _dialler) = dial.await.unwrap();
+            let _dialled = dialled.expect("dial succeeds");
+            assert!(!admitted.is_closed());
+            if !admitted.peer_confirmed() {
+                never.push(i);
+            }
+        }
+        assert!(
+            never.is_empty(),
+            "{} of {pairs} honest sessions never confirmed: {never:?}",
+            never.len()
+        );
+    }
+
     /// A handshake whose packets had to be resent says so: its time holds
     /// the wait for the resending. Here the peer's first answer is lost;
     /// the same handshake with nothing lost says it lost nothing.
@@ -2163,6 +2657,7 @@ mod tests {
             max_wait: ms(10),
             give_up: Duration::from_secs(20),
             hold: None,
+            stuck_after: None,
         };
         let dial = tokio::spawn(async move {
             dialler
@@ -2211,6 +2706,7 @@ mod tests {
             min_wait: ms(100),
             max_wait: ms(100),
             give_up: Duration::from_secs(20),
+            stuck_after: None,
             hold: Some(Hold::new({
                 let held = held.clone();
                 move || held.load(Ordering::SeqCst)
@@ -2279,6 +2775,7 @@ mod tests {
             max_wait: ms(100),
             give_up: Duration::from_secs(20),
             hold: None,
+            stuck_after: None,
         };
         let dial = tokio::spawn({
             let dialler = dialler.clone();
@@ -2462,6 +2959,7 @@ mod tests {
             max_wait: ms(100),
             give_up: Duration::from_secs(20),
             hold: None,
+            stuck_after: None,
         };
         let dial = tokio::spawn(async move {
             dialler
@@ -2472,6 +2970,57 @@ mod tests {
         let n = lock(&attempts).len();
         dial.abort();
         assert_eq!(n, 1, "attempts that reached the peer");
+    }
+
+    /// Design §8.7 (b), row 44: where the link's rate is known to be at
+    /// least 32 kbit/s, an authentication that still hears the peer counts
+    /// as slow only while its attempt has run less than
+    /// [`Redial::stuck_after`]; past it, a fresh attempt joins it. Through
+    /// the same [`stalling_relay`] as above, with a limit of 0.5 s, a
+    /// second attempt reaches the peer before the stall ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_authentication_heard_past_its_limit_is_joined() {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let (dialler, peer) = (transport(a, 1), Arc::new(transport(b, 2)));
+        tokio::spawn({
+            let peer = peer.clone();
+            async move {
+                while let Some(incoming) = peer.incoming().await {
+                    let peer = peer.clone();
+                    tokio::spawn(async move { peer.admit(incoming).await });
+                }
+            }
+        });
+        let stall = ms(1500);
+        let (via, attempts) = stalling_relay(peer.local_addr().unwrap(), stall).await;
+        let redial = Redial {
+            handshake: None,
+            min_wait: ms(100),
+            max_wait: ms(100),
+            give_up: Duration::from_secs(20),
+            hold: None,
+            stuck_after: Some(ms(500)),
+        };
+        let dial = tokio::spawn(async move {
+            dialler
+                .dial_with(via, b, LinkClass::Lan.settings(), Some(redial))
+                .await
+        });
+        tokio::time::sleep(stall - ms(100)).await;
+        let n = lock(&attempts).len();
+        dial.abort();
+        assert!(n >= 2, "attempts that reached the peer: {n}");
     }
 
     /// Whether a QUIC datagram carries more than Initial packets: a
@@ -2642,7 +3191,7 @@ mod tests {
         fn respond<'a>(
             &'a self,
             conn: &'a Connection,
-        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
             self.0.respond(conn)
         }
     }
@@ -2838,6 +3387,7 @@ mod tests {
             max_wait: Duration::from_secs(1),
             give_up: Duration::from_secs(20),
             hold: None,
+            stuck_after: None,
         };
         let s = tokio::time::timeout(
             Duration::from_secs(10),
