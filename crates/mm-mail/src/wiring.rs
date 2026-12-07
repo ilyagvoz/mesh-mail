@@ -9,7 +9,9 @@ use mm_client::{Client, ClientParts, KeyVault, Params};
 use mm_core::ids::MeshId;
 use mm_net::auth::Authenticator;
 use mm_net::{EndpointSettings, PeerId, Transport};
-use mm_node::{Clock, Node, NodeConfig, NodeHandle, NodeParams, NodeTrust, SessionHook, Spawner};
+use mm_node::{
+    Clock, MeshTime, Node, NodeConfig, NodeHandle, NodeParams, NodeTrust, SessionHook, Spawner,
+};
 
 use crate::client::{
     CachedNode, ClientDirectory, CoreCrypto, DeviceSecrets, LinkConfig, QuicHomeNode,
@@ -22,6 +24,8 @@ use crate::node::{Account, MailCodec, MailCore, MeshTrust, NodeIdentity};
 pub struct MailNode {
     pub core: Arc<MailCore>,
     pub handle: NodeHandle,
+    /// The node's mesh time (design §13.2): its clock, state and samples.
+    pub time: Arc<MeshTime>,
 }
 
 /// What a mail node needs besides its identity.
@@ -45,6 +49,7 @@ pub struct NodeSetup {
 }
 
 /// Starts a node with its mail service. Call inside a Tokio runtime.
+/// `clock` is the system clock: the node keeps mesh time over it.
 pub fn start_node(
     me: NodeIdentity,
     setup: NodeSetup,
@@ -53,10 +58,43 @@ pub fn start_node(
     clock: Arc<dyn Clock>,
     spawn: Spawner,
 ) -> Result<MailNode, String> {
+    let time = Arc::new(MeshTime::new(clock));
+    start_node_with_time(me, setup, data_dir, socket, time, spawn)
+}
+
+/// As [`start_node`], with mesh time built by the caller, who may already
+/// read it: give its [`MeshTime::admission_clock`] to the node's
+/// authenticator, so certificates are judged by mesh time and its state
+/// (design §13.3). The node signs its time answers with its
+/// identity key and checks its neighbours' against the keys `setup.trust`
+/// holds for them; the mail service dates everything by it.
+pub fn start_node_with_time(
+    me: NodeIdentity,
+    setup: NodeSetup,
+    data_dir: &Path,
+    socket: std::net::UdpSocket,
+    time: Arc<MeshTime>,
+    spawn: Spawner,
+) -> Result<MailNode, String> {
     let name = me.name.clone();
     let id = me.id();
     let mesh = me.mesh;
     let identity = mm_crypto::SigningKey::from_seed(&me.signing.to_seed());
+    time.set_signer(
+        mm_node::meshtime::SigningKey::from_seed(&me.signing.to_seed()),
+        mesh.0,
+    );
+    let keys = setup.trust.clone();
+    time.set_keys(
+        mesh.0,
+        Arc::new(move |peer: &PeerId| {
+            keys.node_key(&mm_core::ids::Kid(peer.0))
+                .map(|k| k.to_bytes())
+                .into_iter()
+                .collect()
+        }),
+    );
+    let clock: Arc<dyn Clock> = time.clone();
     let core = MailCore::open(
         me,
         setup.accounts,
@@ -72,6 +110,7 @@ pub fn start_node(
     config.seed = setup.seed;
     config.hooks = setup.hooks;
     config.trust = setup.trust_store;
+    config.mesh_time = Some(time.clone());
     let handle = Node::start_with(
         config,
         socket,
@@ -83,7 +122,7 @@ pub fn start_node(
     )
     .map_err(|e| e.to_string())?;
     core.attach(handle.clone());
-    Ok(MailNode { core, handle })
+    Ok(MailNode { core, handle, time })
 }
 
 /// A client device's parts, before the client opens its database.
