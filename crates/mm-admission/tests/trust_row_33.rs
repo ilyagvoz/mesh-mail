@@ -1080,19 +1080,34 @@ fn probe_a_lagging_node_holds_back_after_a_root_key_change() {
 // (c) Kit key 7 by subject, and key 9.
 // ---------------------------------------------------------------------------
 
-/// A thief of op2's key, after op2 retired it, signs `n` more Revocations
-/// of it, each near the object limit.
+/// How many Revocations with the most `evidence` design v1.4 row 35 (d)
+/// allows (16 oids) weigh about as much as one with 340 oids, near the
+/// object limit, as these tests made before row 35.
+const BLOAT: u64 = 15;
+
+/// The most `evidence` a Revocation may carry (row 35 (d)), varied by `i`.
+fn evidence(i: u64) -> Vec<Oid> {
+    (0..16u32)
+        .map(|k| {
+            let mut o = [(k % 251) as u8; 32];
+            o[30..].copy_from_slice(&(i as u16).to_be_bytes());
+            Oid(o)
+        })
+        .collect()
+}
+
+/// A thief of op2's key, after op2 retired it, signs Revocations of it
+/// weighing about `n` near the object limit ([`BLOAT`] × `n`, each with
+/// the most `evidence` allowed).
 fn bloat(m: &mut Mesh, op: &str, n: u64, at_ms: u64) -> Vec<SignedObject> {
     let mesh = m.mesh;
     let first = m.nodes[&format!("n{}", &op[2..])].cert.oid();
     let o = m.ops.get_mut(op).unwrap();
     let kid = o.key.kid();
-    (0..n)
+    (0..n * BLOAT)
         .map(|i| {
             let mut r = op_revocation(kid, first, revoke::COMPROMISE, T0);
-            r.evidence = (0..340u32)
-                .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
-                .collect();
+            r.evidence = evidence(i);
             mint::revoke_chained(&o.key, &mut o.chain, mesh, r, hlc(at_ms) + i).unwrap()
         })
         .collect()
@@ -1383,12 +1398,14 @@ fn a_run_link_keeps_its_resolver_when_its_subjects_group_is_left_out() {
     .unwrap();
     let mut t = m.trust(&["n1", "n2", "n3", "n4", "k"]);
     insert(&mut t, &x_cert);
+    // Row 35 (a): x's own Revocations verify only under an anchored
+    // NodeCert.
+    let anchor = m.endorse("op1", &x_cert, hlc(T0) + 30);
+    insert(&mut t, &anchor);
     insert(&mut t, &rev_x);
-    for i in 0..50u64 {
+    for i in 0..50 * BLOAT {
         let mut r = node_revocation(x, T0 + i);
-        r.evidence = (0..340u32)
-            .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
-            .collect();
+        r.evidence = evidence(i);
         insert(
             &mut t,
             &mint::revoke_self(&xkey, mesh, r, hlc(T0 + DAY) + i).unwrap(),
@@ -1417,13 +1434,11 @@ fn a_run_link_keeps_its_resolver_when_its_subjects_group_is_left_out() {
 fn self_revocations(m: &Mesh, name: &str, n: u64) -> Vec<SignedObject> {
     let node = &m.nodes[name];
     let kid = node.key.kid();
-    (0..n)
+    (0..n * BLOAT)
         .map(|i| {
             let mut r = node_revocation(kid, T0);
             r.reason = revoke::COMPROMISE;
-            r.evidence = (0..340u32)
-                .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
-                .collect();
+            r.evidence = evidence(i);
             mint::revoke_self(&node.key, m.mesh, r, hlc(T0 + 1000) + i).unwrap()
         })
         .collect()
@@ -1617,7 +1632,10 @@ fn a_foreign_link_alerts_while_the_lowest_kept_statement_names_it() {
     )
     .unwrap();
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
-    for o in [&cert5, &w_cert, &self_rev, &old, &named, &end] {
+    // Row 35 (a): w's own Revocation verifies only under an anchored
+    // NodeCert.
+    let anchor = m.endorse("op1", &w_cert, hlc(T0 - DAY / 2) + 1);
+    for o in [&cert5, &w_cert, &anchor, &self_rev, &old, &named, &end] {
         insert(&mut t, o);
     }
     let tau = T0 + 750 * DAY;
@@ -1736,6 +1754,9 @@ fn a_node_revocation_kept_as_a_link_keeps_its_signers_nodecert() {
         None,
         hlc(T0) + 3,
     );
+    // Row 35 (a): a NodeCert lives in its own right, and keeps its
+    // signer's run, only while an Endorsement anchors it.
+    let anchor = m.endorse("op1", &keeper, hlc(T0) + 10);
     let o5 = m.ops.get_mut("op5").unwrap();
     let rev = mint::revoke_chained(
         &o5.key,
@@ -1751,7 +1772,7 @@ fn a_node_revocation_kept_as_a_link_keeps_its_signers_nodecert() {
     let late = m.endorse("op5", &n1_cert, hlc(T0 + 2 * DAY));
     let end = retire(&mut m, "op5", late.oid(), T0 + 3 * DAY);
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
-    for o in [&moved, &e1, &e2, &keeper, &rev, &own, &late, &end] {
+    for o in [&moved, &e1, &e2, &keeper, &anchor, &rev, &own, &late, &end] {
         insert(&mut t, o);
     }
     // Past `moved`'s own row (not_after + 365 d); `keeper`, above it,
@@ -1800,7 +1821,7 @@ fn the_roots_revocation_releases_what_its_walk_excludes() {
             &mut o3.chain,
             mesh,
             node_revocation(n3, T0 + 2 * DAY),
-            hlc(T0 + 2 * DAY) + 10,
+            hlc(T0 + 2 * DAY) + 1000,
         )
         .unwrap(),
     );
@@ -1808,9 +1829,19 @@ fn the_roots_revocation_releases_what_its_walk_excludes() {
         insert(&mut t, o);
     }
     let tau = T0 + 5 * DAY;
-    for o in thief.iter().chain([&own, &on_walk]) {
+    for o in [&own, &on_walk] {
         assert!(t.kept_as_link(&o.oid(), tau), "{o:?}");
     }
+    // Row 35 (d): of op3's own Revocations of itself only those that decide
+    // live (`own`, whose `last_good` is highest, and one naming n3's
+    // NodeCert, the lowest), and of its node Revocations of n3 only
+    // `on_walk` (lowest in the chain and earliest in effect); above the
+    // highest `last_good`, no run keeps the rest.
+    let kept = thief
+        .iter()
+        .filter(|o| t.kept_as_link(&o.oid(), tau))
+        .count();
+    assert_eq!(kept, 1, "one of the thief's names the lowest last_good");
     let root = root_revokes(&mut m, op3, on_walk.oid(), T0 + 3 * DAY);
     insert(&mut t, &root);
     for o in thief.iter().chain([&own]) {
@@ -1971,21 +2002,48 @@ fn several_root_revocations_all_decide() {
 fn minting_refuses_an_oversized_statement_without_taking_a_position() {
     let mut m = Mesh::new(33_022);
     let n3_cert = m.nodes["n3"].cert.oid();
+    let subject = m.nodes["n4"].cert.clone();
     let o3 = m.ops.get_mut("op3").unwrap();
     let kid = o3.key.kid();
-    let mut big = op_revocation(kid, n3_cert, revoke::RETIRED, T0);
-    big.evidence = (0..380u32).map(|k| Oid([(k % 251) as u8; 32])).collect();
+    // Row 35 (d) caps a Revocation's `evidence` at 16 oids, so a
+    // PendingAdmission's message makes the statement over the limit.
+    let message = "m".repeat(12 * 1024);
     let before = o3.chain.clone();
-    let r = mint::revoke_chained(&o3.key, &mut o3.chain, m.mesh, big.clone(), hlc(T0));
+    let r = mint::pending_admission(
+        &o3.key,
+        &mut o3.chain,
+        m.mesh,
+        &subject,
+        T0 + DAY,
+        &message,
+        hlc(T0),
+    );
     assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
     assert_eq!(o3.chain, before);
     let mut wide = Chain {
         max_object_bytes: 16 * 1024,
         ..o3.chain.clone()
     };
-    let ok = mint::revoke_chained(&o3.key, &mut wide, m.mesh, big, hlc(T0)).unwrap();
+    let ok = mint::pending_admission(
+        &o3.key,
+        &mut wide,
+        m.mesh,
+        &subject,
+        T0 + DAY,
+        &message,
+        hlc(T0),
+    )
+    .unwrap();
     assert_eq!(wide.next, before.next + 1);
     assert!(ok.body().len() > 12 * 1024);
+    // So does `evidence` over 16 oids (row 35 (d)): malformed, no position.
+    let mut wide_ev = op_revocation(kid, n3_cert, revoke::RETIRED, T0);
+    wide_ev.evidence = (0..17u32).map(|k| Oid([k as u8; 32])).collect();
+    assert!(matches!(
+        mint::revoke_chained(&o3.key, &mut o3.chain, m.mesh, wide_ev, hlc(T0)),
+        Err(Error::Malformed(_))
+    ));
+    assert_eq!(o3.chain, before);
     // A statement that does not parse is refused the same way.
     let mut no_last_good = op_revocation(kid, n3_cert, revoke::RETIRED, T0);
     no_last_good.last_good = None;
@@ -2002,23 +2060,40 @@ fn minting_refuses_an_oversized_statement_without_taking_a_position() {
 fn probe_minting_measures_the_whole_object() {
     let mut m = Mesh::new(33_045);
     let mesh = m.mesh;
-    let n2 = m.nodes["n2"].key.kid();
+    let subject = m.nodes["n4"].cert.clone();
     let o2 = m.ops.get_mut("op2").unwrap();
     let wide = Chain {
         max_object_bytes: 16 * 1024,
         ..o2.chain.clone()
     };
-    let found = (300..400u32).find_map(|n| {
-        let mut r = node_revocation(n2, T0);
-        r.evidence = (0..n).map(|k| Oid([(k % 251) as u8; 32])).collect();
-        let obj = mint::revoke_chained(&o2.key, &mut wide.clone(), mesh, r.clone(), hlc(T0 + DAY))
-            .unwrap();
+    // A PendingAdmission's message sets the size (row 35 (d) caps a
+    // Revocation's `evidence`).
+    let found = (10_000..12_400usize).step_by(8).find_map(|n| {
+        let msg = "m".repeat(n);
+        let obj = mint::pending_admission(
+            &o2.key,
+            &mut wide.clone(),
+            mesh,
+            &subject,
+            T0 + 2 * DAY,
+            &msg,
+            hlc(T0 + DAY),
+        )
+        .unwrap();
         let whole = obj.encode().len();
-        (obj.body().len() <= MAX_OBJECT_BYTES && whole > MAX_OBJECT_BYTES).then_some((r, whole))
+        (obj.body().len() <= MAX_OBJECT_BYTES && whole > MAX_OBJECT_BYTES).then_some((msg, whole))
     });
-    let (r, whole) = found.expect("a size between the body and the whole object");
+    let (msg, whole) = found.expect("a size between the body and the whole object");
     let before = o2.chain.clone();
-    let refused = mint::revoke_chained(&o2.key, &mut o2.chain, mesh, r, hlc(T0 + DAY));
+    let refused = mint::pending_admission(
+        &o2.key,
+        &mut o2.chain,
+        mesh,
+        &subject,
+        T0 + 2 * DAY,
+        &msg,
+        hlc(T0 + DAY),
+    );
     assert!(
         matches!(refused, Err(Error::TooLarge { len, limit }) if len == whole && limit == MAX_OBJECT_BYTES),
         "{refused:?}"
@@ -2064,12 +2139,17 @@ fn a_waiting_entry_whose_signer_never_fits_is_dropped() {
         hlc(T0),
     )
     .unwrap();
-    let ov = t.overlay(std::slice::from_ref(&x));
+    // Row 35 (a): the stranger's key is known only from a NodeCert an
+    // Endorsement anchors; an unanchored one resolves nothing.
+    assert!(t.overlay(std::slice::from_ref(&x)).discard().is_empty());
+    let anchor = m.endorse("op1", &x, hlc(T0) + 1);
+    let bundle = [x, anchor];
+    let ov = t.overlay(&bundle);
     let d = ov.discard();
     assert_eq!(d.len(), 1);
     assert_eq!(t.discard_waiting(&d), 1);
     assert_eq!(t.pending_len(), waiting - 1);
-    assert!(t.overlay(&[x]).discard().is_empty());
+    assert!(t.overlay(&bundle).discard().is_empty());
 }
 
 /// A refused bundle that resolves an operator's waiting node Revocation
@@ -2149,12 +2229,10 @@ fn thiefs_revocations(
     at_ms: u64,
 ) -> Vec<SignedObject> {
     let kid = key.kid();
-    (0..n)
+    (0..n * BLOAT)
         .map(|i| {
             let mut r = op_revocation(kid, last_good, revoke::COMPROMISE, T0);
-            r.evidence = (0..340u32)
-                .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
-                .collect();
+            r.evidence = evidence(i);
             mint::revoke_chained(key, chain, m.mesh, r, hlc(at_ms) + i).unwrap()
         })
         .collect()
@@ -2347,14 +2425,21 @@ fn key_7_counts_its_own_array_head_against_the_bound() {
     );
     let size = |o: &SignedObject| cbor::encode(&o.embed()).len();
     let mut sum = key7_bytes(&t.revocation_set().objects);
-    for o in self_revocations(&m, "n2", 60) {
-        // n2's NodeCert rides with its first Revocation: re-measure.
+    for (i, o) in self_revocations(&m, "n2", 60).into_iter().enumerate() {
         if sum + size(&o) + 1_000 > KIT_REVOCATIONS_MAX_BYTES - 2_000 {
             break;
         }
         insert(&mut t, &o);
-        sum = key7_bytes(&t.revocation_set().objects);
+        // n2's NodeCert rides with its first Revocation: re-measure then,
+        // and now and again (the array's head grows); between, add the
+        // item and a byte of head.
+        sum = if i % 64 == 0 {
+            key7_bytes(&t.revocation_set().objects)
+        } else {
+            sum + size(&o) + 1
+        };
     }
+    let sum = key7_bytes(&t.revocation_set().objects);
     let gap = KIT_REVOCATIONS_MAX_BYTES - sum;
     assert!((2_000..14_000).contains(&gap), "{gap}");
     // Two more votes of op1 (its OperatorCert already travels), their
@@ -2733,6 +2818,9 @@ fn a_node_revocation_link_keeps_one_nodecert_of_its_node() {
         None,
         hlc(T0) + 3,
     );
+    // Row 35 (a): a NodeCert lives in its own right, and keeps its
+    // signer's run, only while an Endorsement anchors it.
+    let anchor = m.endorse("op1", &keeper, hlc(T0) + 10);
     let o5 = m.ops.get_mut("op5").unwrap();
     let rev = mint::revoke_chained(
         &o5.key,
@@ -2761,7 +2849,7 @@ fn a_node_revocation_link_keeps_one_nodecert_of_its_node() {
         })
         .collect();
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
-    for o in [&moved, &e1, &e2, &keeper, &rev, &own, &late, &end]
+    for o in [&moved, &e1, &e2, &keeper, &anchor, &rev, &own, &late, &end]
         .into_iter()
         .chain(&thiefs)
     {
@@ -3326,6 +3414,9 @@ fn a_node_revocation_link_keeps_the_lowest_nodecert_its_chain_does_not_exclude()
         None,
         hlc(T0) + 4,
     );
+    // Row 35 (a): a NodeCert lives in its own right, and keeps its
+    // signer's run, only while an Endorsement anchors it.
+    let anchor = m.endorse("op1", &keeper, hlc(T0) + 10);
     let o5 = m.ops.get_mut("op5").unwrap();
     let rev = mint::revoke_chained(
         &o5.key,
@@ -3357,7 +3448,7 @@ fn a_node_revocation_link_keeps_the_lowest_nodecert_its_chain_does_not_exclude()
     .unwrap();
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
     for o in [
-        &x, &moved, &e1, &e2, &moved2, &keeper, &rev, &own, &late, &end, &thiefs,
+        &x, &moved, &e1, &e2, &moved2, &keeper, &anchor, &rev, &own, &late, &end, &thiefs,
     ] {
         insert(&mut t, o);
     }

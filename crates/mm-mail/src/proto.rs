@@ -20,7 +20,11 @@ pub mod op {
     pub const CHUNK_PUT: u64 = 22;
     pub const SUBMIT: u64 = 23;
     pub const RELEASE: u64 = 24;
+    /// Certified read: a status-2 ReadReceipt in, the K3 grant out (§11.5).
+    pub const OPEN_RELEASE: u64 = 25;
     pub const SEND_RECEIPT: u64 = 26;
+    /// The user's own DeviceCerts and KeyBundles (§8.5, §11.4).
+    pub const PUBLISH_KEYS: u64 = 28;
     pub const LOOKUP: u64 = 33;
 }
 
@@ -32,6 +36,10 @@ pub mod status {
     pub const STALE_KEY: u64 = 9;
     /// The sync cursor is no longer valid.
     pub const CURSOR_EXPIRED: u64 = 10;
+    pub const UNSUPPORTED_SUITE: u64 = 16;
+    /// Op 28: a certificate stored, but whose `not_before` is later than
+    /// the node's HLC (design §11.4, v1.4 row 31).
+    pub const NOT_YET_VALID: u64 = 23;
 }
 
 /// Why a frame did not parse.
