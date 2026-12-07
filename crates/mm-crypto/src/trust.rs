@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use mm_core::ids::{Kid, MailboxId, MeshId, NodeId};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
-use mm_core::types::{DeviceCert, KeyBundle, Message, UserCert, parse_address};
+use mm_core::types::{DeviceCert, KeyBundle, Message, NodeKeys, UserCert, parse_address};
 
 use crate::error::CryptoError;
 use crate::kem::AnyKemPublicKey;
@@ -296,6 +296,38 @@ pub fn verify_key_bundle(
         AnyKemPublicKey::from_suite_bytes(body.suite, &body.mek_pk)?;
     }
     Ok(kb)
+}
+
+/// Checks a NodeKeys record under its node's signing key `node_key`. A
+/// release key of a suite this build can seal to must be one that may be
+/// published (see [`verify_device_cert`]): in suite 2, an X-Wing key whose
+/// ML-KEM part is canonical and whose X25519 part is not of small order; in
+/// suite 1, a 32-byte X25519 key not of small order (design v1.4 row 34
+/// (c)). Else [`CryptoError::BadPublicKey`], so that no sender holds a
+/// release key it cannot seal a recipient list to. The suites this build
+/// lacks are checked as before; [`node_release_key`] then refuses them.
+pub fn verify_node_keys(
+    obj: &SignedObject,
+    node_key: &PublicKey,
+    mesh: &MeshId,
+    limits: &Limits,
+) -> Result<Verified<NodeKeys>, CryptoError> {
+    let nk = sig::verify::<NodeKeys>(obj, node_key, mesh, limits)?;
+    let body = nk.body();
+    if let Ok(suite) = Suite::from_code(body.suite)
+        && suite.require_usable().is_ok()
+    {
+        AnyKemPublicKey::from_suite_bytes(body.suite, &body.release_pk)?;
+    }
+    Ok(nk)
+}
+
+/// The release key a NodeKeys record names, read in the record's own suite
+/// (key 17), never in another: a key of a suite this build lacks is
+/// [`CryptoError::SuiteUnsupported`], and one that may not be published is
+/// [`CryptoError::BadPublicKey`] (design v1.4 row 34 (c)).
+pub fn node_release_key(nk: &NodeKeys) -> Result<AnyKemPublicKey, CryptoError> {
+    AnyKemPublicKey::from_suite_bytes(nk.suite, &nk.release_pk)
 }
 
 /// Whether a device of `user` could sign at `hlc`: the UIK was current for

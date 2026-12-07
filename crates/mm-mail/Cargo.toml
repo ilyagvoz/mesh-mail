@@ -16,14 +16,20 @@ workspace = true
 slow-tests = []
 # The acceptance run's cheating hooks (`cheats`), for its fault cases only.
 fault-hooks = ["mm-client/fault-hooks"]
+# Suite 2 (post-quantum), off by default as in mm-crypto. CI builds default
+# features only; run the suite-2 tests locally:
+#   cargo test -p mm-mail --locked --features suite2
+suite2 = ["mm-crypto/suite2"]
 
 [[test]]
 name = "end_to_end"
 required-features = ["slow-tests"]
 
 [dependencies]
+mm-admission.workspace = true
 mm-core.workspace = true
 mm-crypto.workspace = true
+mm-discovery.workspace = true
 mm-net.workspace = true
 mm-node.workspace = true
 mm-client.workspace = true
@@ -36,5 +42,6 @@ unicode-normalization = "0.1.26"
 zeroize = "1.9.2"
 
 [dev-dependencies]
+mm-acceptance = { path = "../mm-acceptance" }
 mm-testkit.workspace = true
 tempfile = "3.27.0"

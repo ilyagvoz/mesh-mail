@@ -5,12 +5,16 @@
 //!   node's kit the accounts it hosts (local part, mailbox id and identity
 //!   key of each user homed there), which a node needs to sign its users'
 //!   UserCerts. Device kits are unchanged.
-//! - [`MailNodes`] runs a node: `mm-node` with `mm-mail`'s mail service,
-//!   authenticating neighbours with `mm-admission`'s
-//!   [`AlliedAuthenticator`] built from the node's bootstrap, and devices on
-//!   the device ALPN. Allied nodes and their keys come from the live trust
-//!   set. Peers are dialled at the harness's relay addresses, by node id
-//!   (see the note on [`NodeImpl`]).
+//! - [`MailNodes`] runs a node: `mm-mail`'s allied mail node
+//!   ([`start_allied_node`]): `mm-node` with the mail service, its trust
+//!   store, `mm-admission`'s authenticator over that store, devices on the
+//!   device ALPN, and `mm-discovery` beaconing on the node's [`crate::lan::LanPort`]
+//!   (N2 and the joiner) and handing the discovery key on in sessions.
+//!   Allied nodes and their keys come from the live trust set, which
+//!   sessions sync. Peers are dialled at the harness's relay addresses, by
+//!   node id, through discovery's resolver (see the note on [`NodeImpl`]);
+//!   the joiner's stale kit contacts resolve to nothing until its first
+//!   session, so it finds the mesh by beacon.
 //! - [`MailClients`] runs a device: `mm-client` over `mm-mail`'s
 //!   `CoreCrypto` and `QuicHomeNode`, on a thread of its own, syncing every
 //!   half second and taking commands from the run. A sender's device exports
@@ -41,29 +45,30 @@
 //! variant under the id of the message's first, which the run knows it by.
 //!
 //! Not built yet, so declared nowhere: attachments (a draft's attachments
-//! are left out and logged; the content checks catch it), beacons, the
-//! joiner, rogues, mesh-time sampling (clock skew), another device fetching
-//! the server's list hashes (list swap) and a relay's report of the
-//! AcceptReceipts it resent (lost acceptance).
+//! are left out and logged; the content checks catch it), mesh-time
+//! sampling (clock skew), another device fetching the server's list hashes
+//! (list swap) and a relay's report of the AcceptReceipts it resent (lost
+//! acceptance). The rogues are in [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
-//! 31), but [`crate::sut::Part::DeviceRenewal`] is not declared: its check
-//! also needs certified read on the client (a draft's `certified_read`, and
-//! the certified open at display) and the verifier's `grant_certs`.
+//! 31), and so is certified read (a draft's `certified_read`, and the
+//! certified open at display, design §11.5), but
+//! [`crate::sut::Part::DeviceRenewal`] is not declared: its check also
+//! needs the verifier's `grant_certs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mm_admission::kit::NodeBootstrap;
-use mm_admission::net::{AlliedAuthenticator, Clock as AdmissionClock};
-use mm_admission::{ClockState, TrustSet};
+use mm_admission::net::Clock as AdmissionClock;
+use mm_admission::{ClockState, DialTarget};
 use mm_client::{Client, DirectoryRecord, FileVault, Folder, SignatureState, StatementKind};
-use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
+use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
 use mm_core::types::{
@@ -75,25 +80,27 @@ use mm_crypto::evidence::{
     Verdict as ReportVerdict,
 };
 use mm_crypto::keys::MailboxKey;
-use mm_crypto::sig::PublicKey;
 use mm_crypto::{KemSecretKey, Signer as _, SigningKey, StaticDirectory, receipt};
+use mm_discovery::{DiscoveryParams, Lan, Resolver};
+use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node};
 use mm_mail::cheats;
 use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, evidence};
-use mm_mail::node::{Account, MailCore, MeshTrust, NodeIdentity};
-use mm_mail::proto::NodeEntry;
-use mm_mail::wiring::{self, NodeSetup};
+use mm_mail::node::{Account, MeshTrust, NodeIdentity};
+use mm_mail::wiring;
 use mm_net::PeerId;
 use mm_net::cbor::Value;
 use mm_net::link::LinkClass;
-use mm_node::{NodeHandle, NodeParams, PeerAddr, Spawner};
+use mm_node::{NodeHandle, NodeParams, Spawner};
 use mm_testkit::{NodeCtx, Proto};
 use sha2::{Digest, Sha256};
 
-use crate::admission::{AdmissionAdmin, DeviceKit, wire_name};
+use crate::admission::{AdmissionAdmin, DeviceKit};
+use crate::lan::PortLan;
 use crate::sut::{
-    Admin, Backlog, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, CrashPoint, Draft,
-    Error, EvidenceVerifier, Filing, Founding, GrantCert, MsgId, NodeImpl, NodeSpec, NodeView,
-    Party, Plan, Receipt, ReceiptKind, Received, Sent, StoredReceipt, Verdict,
+    Admin, Backlog, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, Contact,
+    ContactSource, CrashPoint, Draft, Error, EvidenceVerifier, Filing, Founding, GrantCert, MsgId,
+    NodeImpl, NodeSpec, NodeView, Party, Plan, Receipt, ReceiptKind, Received, Refusal, Sent,
+    StoredReceipt, Verdict,
 };
 
 fn now_ms() -> u64 {
@@ -123,11 +130,16 @@ fn release_seed(identity_seed: &[u8; 32]) -> [u8; 32] {
 // ---------------------------------------------------------------------------
 // Founding
 
-/// A node's kit as [`MailAdmin`] issues it: its admission bootstrap and the
-/// accounts it hosts.
+/// A node's kit as [`MailAdmin`] issues it: its admission bootstrap, the
+/// accounts it hosts, and whether it is the run's joiner.
 struct NodeKit {
     boot: Vec<u8>,
     accounts: Vec<Hosted>,
+    /// It starts in joiner mode (design §7.6).
+    joining: bool,
+    /// Its kit contacts' recorded addresses are stale (design §19.3 step
+    /// 5): until its first session, the dial resolver answers nothing.
+    stale_contacts: bool,
 }
 
 /// One hosted account: local part, mailbox id, identity key.
@@ -152,6 +164,8 @@ impl NodeKit {
                         .collect(),
                 ),
             ),
+            (2, Value::Bool(self.joining)),
+            (3, Value::Bool(self.stale_contacts)),
         ])
         .encode()
     }
@@ -182,7 +196,13 @@ impl NodeKit {
                 .ok_or("account uik")?;
             accounts.push((local.to_owned(), mb, uik));
         }
-        Ok(Self { boot, accounts })
+        let flag = |k| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        Ok(Self {
+            boot,
+            accounts,
+            joining: flag(2),
+            stale_contacts: flag(3),
+        })
     }
 }
 
@@ -299,9 +319,17 @@ impl Admin for MailAdmin {
             }
         }
         for (name, kit) in founding.nodes.iter_mut() {
+            let joining = *name == plan.joiner.name;
+            let stale_contacts = plan
+                .genesis_nodes
+                .iter()
+                .chain(std::iter::once(&plan.joiner))
+                .any(|n| n.name == *name && n.stale_contacts);
             *kit = NodeKit {
                 boot: std::mem::take(kit),
                 accounts: hosted.remove(name).unwrap_or_default(),
+                joining,
+                stale_contacts,
             }
             .encode();
         }
@@ -315,43 +343,6 @@ impl Admin for MailAdmin {
 // ---------------------------------------------------------------------------
 // Nodes
 
-/// Allied nodes from the live trust set, judged at the node's own time.
-struct AdmissionTrust {
-    set: Arc<RwLock<TrustSet>>,
-    clock: AdmissionClock,
-    me: NodeEntry,
-}
-
-impl MeshTrust for AdmissionTrust {
-    fn node_key(&self, id: &NodeId) -> Option<PublicKey> {
-        self.nodes()
-            .into_iter()
-            .find(|n| n.id == id.0)
-            .and_then(|n| PublicKey::from_bytes(&n.key).ok())
-    }
-
-    fn nodes(&self) -> Vec<NodeEntry> {
-        let (now, clock) = (self.clock)();
-        let set = self.set.read().unwrap_or_else(|e| e.into_inner());
-        let judge = set.judge(now, clock);
-        let mut out: Vec<NodeEntry> = judge
-            .allied_nodes()
-            .into_iter()
-            .filter_map(|p| {
-                judge.allied_cert(&p.node).map(|c| NodeEntry {
-                    id: p.node.0,
-                    key: c.node_pk,
-                    name: p.name.clone(),
-                })
-            })
-            .collect();
-        if !out.iter().any(|n| n.id == self.me.id) {
-            out.push(self.me.clone());
-        }
-        out
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct OffsetClock(i64);
 
@@ -363,20 +354,40 @@ impl mm_node::Clock for OffsetClock {
 
 #[derive(Clone)]
 struct Running {
-    core: Arc<MailCore>,
-    handle: NodeHandle,
-    trust: Arc<AdmissionTrust>,
+    node: AlliedNode,
     me: [u8; 32],
+    /// Which start of the node this is, so a stopping run never removes
+    /// the entry of the run that replaced it.
+    run: u64,
+}
+
+/// How a rogue reaches a node: its id and the keys its AuthInit is sealed
+/// and checked with. All of it is public mesh state.
+#[derive(Clone, Debug)]
+pub(crate) struct Target {
+    pub(crate) id: [u8; 32],
+    pub(crate) dial: DialTarget,
 }
 
 #[derive(Default)]
-struct NodesState {
+pub(crate) struct NodesState {
     running: HashMap<String, Running>,
     /// Harness name → node id, for every node this adapter has started.
     ids: HashMap<String, [u8; 32]>,
+    /// Harness name → how to dial it, for every node started.
+    pub(crate) targets: HashMap<String, Target>,
+    /// Node id → harness name, for parties that are no node of this
+    /// adapter (the rogues), so a node's views name them as the run does.
+    pub(crate) others: HashMap<[u8; 32], String>,
+    /// Per node name: its refusals over all its runs, and how many of its
+    /// current run's were read.
+    refusals: HashMap<String, (Vec<u64>, u64)>,
+    runs: u64,
 }
 
-/// Runs nodes over `mm-node`, `mm-mail` and `mm-admission`.
+/// Runs nodes over `mm-mail`'s allied node: `mm-node` with the mail
+/// service, `mm-admission`'s authenticator over the node's trust store,
+/// and `mm-discovery`.
 #[derive(Default)]
 pub struct MailNodes {
     state: Arc<Mutex<NodesState>>,
@@ -398,17 +409,62 @@ impl std::fmt::Debug for MailNodes {
     }
 }
 
+impl MailNodes {
+    /// What the nodes this adapter started publish: for the rogues.
+    pub(crate) fn state(&self) -> Arc<Mutex<NodesState>> {
+        self.state.clone()
+    }
+}
+
 /// Stops a node when its run is aborted.
 struct StopNode {
     state: Arc<Mutex<NodesState>>,
     name: String,
-    handle: NodeHandle,
+    node: AlliedNode,
+    run: u64,
 }
 
 impl Drop for StopNode {
     fn drop(&mut self) {
-        self.handle.shutdown();
-        lock(&self.state).running.remove(&self.name);
+        self.node.shutdown();
+        let mut st = lock(&self.state);
+        if st
+            .running
+            .get(&self.name)
+            .is_some_and(|r| r.run == self.run)
+        {
+            st.running.remove(&self.name);
+        }
+    }
+}
+
+/// Discovery's timers in the run. The run compresses protocol time
+/// ([`NodeSpec::time_scale`]), so beacons and reviews come sooner than the
+/// design's defaults; the stale-key gap stays, as it keeps a joiner under
+/// a responder's per-address refusal bound (5 a minute). The op-13
+/// timeout is left at its default: [`start_allied_node`] never lets it
+/// below the node's own request timeout, as a peer holds an op 13 for up
+/// to half that before it answers BUSY (§7.3).
+fn discovery_params() -> DiscoveryParams {
+    DiscoveryParams {
+        beacon_fast: Duration::from_secs(1),
+        beacon_fast_for: Duration::from_secs(60),
+        beacon_slow: Duration::from_secs(5),
+        beacon_redial: Duration::from_secs(5),
+        allied_refresh: Duration::from_secs(1),
+        rotation_jitter: Duration::from_secs(10),
+        contact_fallback: Duration::from_secs(2),
+        review_interval: Duration::from_secs(10),
+        tick: Duration::from_millis(500),
+        ..DiscoveryParams::default()
+    }
+}
+
+/// The node's parameters in the run.
+fn node_params(refusal_host_limit: u32) -> NodeParams {
+    NodeParams {
+        refusals_per_minute_per_host: refusal_host_limit as usize,
+        ..NodeParams::default()
     }
 }
 
@@ -422,26 +478,33 @@ async fn run_node(
     let offset = spec.clock_offset_ms;
     let clock: AdmissionClock =
         Arc::new(move || (now_ms().saturating_add_signed(offset), ClockState::Synced));
-    let auth = Arc::new(
-        AlliedAuthenticator::from_bootstrap(&boot, clock.clone())
-            .map_err(|e| format!("authenticator: {e}"))?,
+    let mesh = MeshId(
+        boot.kit
+            .charter_chain
+            .first()
+            .ok_or("bootstrap: no Charter")?
+            .oid()
+            .0,
     );
-    let set = auth.trust();
-    let mesh = MeshId(set.read().unwrap_or_else(|e| e.into_inner()).mesh_id().0);
     let seed: [u8; 32] = *boot.identity_seed;
     let signing = SigningKey::from_seed(&seed);
     let id = signing.kid().0;
-    let me_entry = NodeEntry {
-        id,
-        key: signing.public_key().to_bytes(),
-        name: boot.name.clone(),
-    };
-    lock(&state).ids.insert(spec.name.clone(), id);
-    let trust = Arc::new(AdmissionTrust {
-        set,
-        clock,
-        me: me_entry,
-    });
+    {
+        let mut st = lock(&state);
+        st.ids.insert(spec.name.clone(), id);
+        st.targets.insert(
+            spec.name.clone(),
+            Target {
+                id,
+                dial: DialTarget {
+                    node: mm_admission::Kid(id),
+                    node_pk: mm_admission::sig::Signer::public_key(&boot.identity()),
+                    kem_epoch: boot.handshake_epoch,
+                    handshake_pk: boot.handshake().public(),
+                },
+            },
+        );
+    }
     let me = NodeIdentity {
         name: boot.name.clone(),
         mesh,
@@ -465,19 +528,51 @@ async fn run_node(
         sctx.spawn(f);
     });
     let socket = ctx.bind_udp_std().map_err(|e| format!("bind: {e}"))?;
-    let node = wiring::start_node(
+    let params = node_params(spec.refusal_host_limit);
+    // Every peer sits behind a relay whose address differs per viewer, so
+    // no PeerRecord can carry a dialable address (see the note on
+    // `NodeImpl`): kit contacts and allied nodes are dialled by node id at
+    // the relay this node sees them at. A joiner whose kit contacts are
+    // stale reaches nobody that way until its first session, so it has to
+    // find the mesh by beacon.
+    //
+    // Discovery calls the resolver while it holds its own locks (the trust
+    // set, then its state), so the resolver never calls into discovery or
+    // the trust set: it reads a flag, which the loop below sets once
+    // discovery reports a first contact, and then takes only leaf locks
+    // (`NodesState`, the harness's), under which nothing here takes those.
+    let joined = Arc::new(AtomicBool::new(!kit.stale_contacts));
+    let resolver: Resolver = {
+        let (state, ctx, joined) = (state.clone(), ctx.clone(), joined.clone());
+        Arc::new(move |node: &mm_admission::NodeId| {
+            if !joined.load(Ordering::Acquire) {
+                return None;
+            }
+            let name = lock(&state)
+                .ids
+                .iter()
+                .find(|(_, v)| **v == node.0)
+                .map(|(n, _)| n.clone())?;
+            ctx.peer(&name, Proto::Udp)
+        })
+    };
+    let lan: Option<Arc<dyn Lan>> = spec.lan.clone().map(|port| {
+        let l: Arc<dyn Lan> = PortLan::attach(port, &ctx);
+        l
+    });
+    let node = start_allied_node(
+        &boot,
         me,
-        NodeSetup {
+        AlliedSetup {
             accounts,
-            trust: trust.clone(),
-            node_auth: auth,
-            params: NodeParams {
-                // Every peer reaches a node through the harness's loopback
-                // relays, so all share one host (see NodeSpec).
-                refusals_per_minute_per_host: spec.refusal_host_limit as usize,
-                ..NodeParams::default()
-            },
+            params,
+            discovery: discovery_params(),
             seed: ctx.seed(),
+            clock,
+            lan,
+            resolver: Some(resolver),
+            joining: kit.joining,
+            advertise: Vec::new(),
         },
         &spec.data_dir,
         socket,
@@ -485,58 +580,64 @@ async fn run_node(
         spawn,
     )?;
     if spec.crash_at == Some(CrashPoint::AfterCommitBeforeReceipt) {
-        node.handle
+        node.mail
+            .handle
             .arm_crash_after_commit()
             .map_err(|e| format!("arming the crash point: {e}"))?;
     }
-    lock(&state).running.insert(
-        spec.name.clone(),
-        Running {
-            core: node.core.clone(),
-            handle: node.handle.clone(),
-            trust,
-            me: id,
-        },
-    );
+    let handle = node.mail.handle.clone();
+    let run = {
+        let mut st = lock(&state);
+        st.runs += 1;
+        let run = st.runs;
+        st.running.insert(
+            spec.name.clone(),
+            Running {
+                node: node.clone(),
+                me: id,
+                run,
+            },
+        );
+        // A new run's refusal log starts empty.
+        st.refusals.entry(spec.name.clone()).or_default().1 = 0;
+        run
+    };
     let _stop = StopNode {
         state: state.clone(),
         name: spec.name.clone(),
-        handle: node.handle.clone(),
+        node: node.clone(),
+        run,
     };
-    // Neighbours are dialled at relay addresses, by node id.
-    let mut known: HashSet<String> = HashSet::new();
-    let mut neighbours: Vec<[u8; 32]> = Vec::new();
+    // Discovery dials the kit contacts and every allied node it learns of.
+    // mm-node routes only by static next hops until the link-state routes
+    // of design §10.2 land: reach each allied node through any other when
+    // its own link is down. The router never picks a node already on the
+    // item's path.
+    let mut routed: BTreeSet<[u8; 32]> = BTreeSet::new();
     loop {
-        let mut added = false;
-        for (peer, addr) in ctx.peers(Proto::Udp) {
-            let pid = lock(&state).ids.get(&peer).copied();
-            if let Some(pid) = pid
-                && pid != id
-                && known.insert(peer.clone())
-            {
-                let _ = node.handle.add_peer(PeerAddr {
-                    id: PeerId(pid),
-                    name: wire_name(&peer),
-                    addr,
-                    link_rate_kbps: None,
-                });
-                neighbours.push(pid);
-                added = true;
-            }
+        if !joined.load(Ordering::Relaxed) && node.discovery.first_contact().is_some() {
+            joined.store(true, Ordering::Release);
+            // The review the first session started may have run before
+            // the flag: the allied nodes resolve now.
+            node.discovery.review();
         }
-        if added {
-            // mm-node routes only by static next hops until the link-state
-            // routes of design §10.2 land: reach each node through any
-            // other neighbour when its own link is down. The router never
-            // picks a node already on the item's path.
-            for dest in &neighbours {
-                let via = neighbours
+        let allied: BTreeSet<[u8; 32]> = node
+            .mesh
+            .nodes()
+            .into_iter()
+            .map(|n| n.id)
+            .filter(|n| *n != id)
+            .collect();
+        if allied != routed {
+            for dest in &allied {
+                let via = allied
                     .iter()
                     .filter(|n| *n != dest)
                     .map(|n| PeerId(*n))
                     .collect();
-                let _ = node.handle.set_route(PeerId(*dest), via);
+                let _ = handle.set_route(PeerId(*dest), via);
             }
+            routed = allied;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -559,6 +660,81 @@ impl MailNodes {
     }
 }
 
+/// Every refusal the node `name` logged over all its runs, in order. One
+/// that dropped out of the node's bounded log before it was read counts
+/// with code 0, which no check accepts.
+fn refusals(
+    state: &Mutex<NodesState>,
+    name: &str,
+    run: u64,
+    handle: &NodeHandle,
+) -> Result<Vec<u64>, Error> {
+    let log = handle.refusals().map_err(|e| e.to_string())?;
+    let mut st = lock(state);
+    if st.running.get(name).is_none_or(|r| r.run != run) {
+        return Err("the node restarted".into());
+    }
+    let seen = st.refusals.entry(name.to_owned()).or_default();
+    read_refusals(seen, &log);
+    Ok(seen.0.clone())
+}
+
+/// Adds to `seen` (every refusal so far, and how many of this run's log
+/// were read) what `log` holds beyond them.
+fn read_refusals(seen: &mut (Vec<u64>, u64), log: &mm_node::RefusalLog) {
+    let (lost, new) = log.since(seen.1);
+    seen.0.extend(std::iter::repeat_n(0, lost as usize));
+    seen.0.extend(new.into_iter().map(u64::from));
+    seen.1 = log.total();
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    /// In the run, a node's op-13 calls wait longer than a peer holds an
+    /// op 13 for its trust sync (§7.3): a BUSY answer is never taken for
+    /// no answer, which would end the key's offers on that link after
+    /// `key_sends` of them.
+    #[test]
+    fn the_runs_op13_calls_outwait_a_peers_hold() {
+        let node = node_params(crate::scenario::REFUSAL_HOST_LIMIT);
+        let configured = discovery_params().request_timeout;
+        let t = mm_mail::allied::op13_timeout(&node, configured);
+        assert!(t > node.sync_hold(), "{t:?} vs {:?}", node.sync_hold());
+        // Not only through the raise in the wiring: the run asks for it.
+        assert!(configured > node.sync_hold(), "{configured:?}");
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn log(dropped: u64, codes: &[u32]) -> mm_node::RefusalLog {
+        mm_node::RefusalLog {
+            dropped,
+            codes: codes.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn refusals_read_twice_are_counted_once_and_lost_ones_show() {
+        let mut seen = (Vec::new(), 0);
+        read_refusals(&mut seen, &log(0, &[0x10, 0x11]));
+        read_refusals(&mut seen, &log(0, &[0x10, 0x11]));
+        assert_eq!(seen.0, [0x10, 0x11]);
+        // Three more; the log dropped three entries, the two read and
+        // one new one that was never read.
+        read_refusals(&mut seen, &log(3, &[0x10, 0x11]));
+        assert_eq!(seen.0, [0x10, 0x11, 0, 0x10, 0x11]);
+        // A restarted node's log starts over.
+        seen.1 = 0;
+        read_refusals(&mut seen, &log(0, &[0x11]));
+        assert_eq!(seen.0, [0x10, 0x11, 0, 0x10, 0x11, 0x11]);
+    }
+}
+
 impl NodeImpl for MailNodes {
     fn set_disk_full(&self, spec: &NodeSpec, full: bool) -> Result<(), Error> {
         let r = lock(&self.state)
@@ -566,7 +742,11 @@ impl NodeImpl for MailNodes {
             .get(&spec.name)
             .cloned()
             .ok_or("the node is not running")?;
-        r.handle.set_disk_full(full).map_err(|e| e.to_string())?;
+        r.node
+            .mail
+            .handle
+            .set_disk_full(full)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -599,38 +779,56 @@ impl NodeImpl for MailNodes {
     }
 
     fn inspect(&self, spec: &NodeSpec) -> BoxFut<'_, Result<NodeView, Error>> {
-        let (running, ids) = {
+        let (running, ids, others) = {
             let s = lock(&self.state);
-            (s.running.get(&spec.name).cloned(), s.ids.clone())
+            (
+                s.running.get(&spec.name).cloned(),
+                s.ids.clone(),
+                s.others.clone(),
+            )
         };
         let shared = self.shared.clone();
+        let state = self.state.clone();
+        let name = spec.name.clone();
         Box::pin(async move {
             let r = running.ok_or("the node is not running")?;
-            let names: HashMap<[u8; 32], String> =
-                ids.into_iter().map(|(name, id)| (id, name)).collect();
+            let mut names: HashMap<[u8; 32], String> = others;
+            names.extend(ids.into_iter().map(|(name, id)| (id, name)));
+            let name_of = |id: &[u8; 32], wire: &str| {
+                names
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| wire.to_ascii_uppercase())
+            };
             let allied: BTreeSet<String> = r
-                .trust
+                .node
+                .mesh
                 .nodes()
                 .into_iter()
                 .filter(|n| n.id != r.me)
-                .map(|n| {
-                    names
-                        .get(&n.id)
-                        .cloned()
-                        .unwrap_or_else(|| n.name.to_ascii_uppercase())
-                })
+                .map(|n| name_of(&n.id, &n.name))
                 .collect();
+            let handle = &r.node.mail.handle;
+            let core = &r.node.mail.core;
+            let stats = handle.stats().map_err(|e| e.to_string())?;
+            let first_contact = r.node.discovery.first_contact().map(|f| Contact {
+                peer: name_of(&f.peer.0, &f.peer.to_string()),
+                via: match f.via {
+                    mm_discovery::ContactSource::Kit => ContactSource::Kit,
+                    mm_discovery::ContactSource::Record => ContactSource::PeerRecord,
+                    mm_discovery::ContactSource::Beacon => ContactSource::Beacon,
+                    mm_discovery::ContactSource::Inbound => ContactSource::Inbound,
+                },
+            });
             Ok(NodeView {
                 allied,
-                state_fingerprint: r.core.fingerprint(),
-                origin_copies: r
-                    .handle
+                state_fingerprint: core.fingerprint(),
+                origin_copies: handle
                     .origin_copies()
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .unwrap_or(usize::MAX),
-                filed: r
-                    .core
+                filed: core
                     .filings()
                     .into_iter()
                     .map(|(msg, mailbox)| Filing {
@@ -638,18 +836,22 @@ impl NodeImpl for MailNodes {
                         mailbox,
                     })
                     .collect(),
-                relayed_receipts: r
-                    .core
-                    .relayed_receipts(r.handle.held_receipts().map_err(|e| e.to_string())?)
+                refusals: refusals(&state, &name, r.run, handle)?
+                    .into_iter()
+                    .map(|code| Refusal { code })
+                    .collect(),
+                hosts_blocked: stats.hosts_blocked,
+                first_contact,
+                relayed_receipts: core
+                    .relayed_receipts(handle.held_receipts().map_err(|e| e.to_string())?)
                     .into_iter()
                     .map(|(msg, bytes)| StoredReceipt {
                         msg: msg.map(|m| shared.message_of(&m.0)),
                         bytes,
                     })
                     .collect(),
-                hosts_blocked: r.handle.stats().map_err(|e| e.to_string())?.hosts_blocked,
-                busy_answers: r.handle.busy_answers().map_err(|e| e.to_string())?,
-                crash_point_reached: r.handle.crash_point_reached().map_err(|e| e.to_string())?,
+                busy_answers: handle.busy_answers().map_err(|e| e.to_string())?,
+                crash_point_reached: handle.crash_point_reached().map_err(|e| e.to_string())?,
                 ..NodeView::default()
             })
         })
@@ -662,7 +864,12 @@ impl NodeImpl for MailNodes {
             // Every item state is work in hand: waiting for chunks, queued,
             // handed on without custody yet, or an origin copy waiting for
             // its acceptance.
-            let counts = r.handle.state_counts().map_err(|e| e.to_string())?;
+            let counts = r
+                .node
+                .mail
+                .handle
+                .state_counts()
+                .map_err(|e| e.to_string())?;
             Ok(Some(Backlog {
                 moving: counts.iter().sum(),
                 passes: 0,
@@ -1006,6 +1213,12 @@ impl DeviceLoop {
         let held = lock(&self.held);
         let missing: Vec<&String> = wanted.iter().filter(|a| !held.contains(*a)).collect();
         if !missing.is_empty() {
+            // On a constrained link the device keeps only its own node's
+            // users and what it asks for (design §12.9): its contacts are
+            // asked for here, as an app asks for those in its address book.
+            for a in &missing {
+                self.dir.want(a);
+            }
             return Err(format!("no keys yet for {missing:?}"));
         }
         drop(held);
@@ -1170,6 +1383,7 @@ impl DeviceLoop {
                 body: String::from_utf8_lossy(&d.body).into_owned(),
                 in_reply_to: None,
                 read_receipt: d.want_read_receipt,
+                certified_read: d.certified_read,
                 updated_ms: now_ms(),
             })
             .map_err(|e| e.to_string())?;
@@ -1202,6 +1416,13 @@ impl DeviceLoop {
         let (id, _) = self.inbox_entry(msg)?;
         let mut last = String::new();
         for _ in 0..10 {
+            // A certified message is opened first (design §11.5 step 2):
+            // the client signs its status-2 receipt once, however often
+            // this asks, and the sync passes below fetch K3.
+            let detail = self.client.message(id).map_err(|e| e.to_string())?;
+            if detail.certified == Some(mm_client::Certified::Waiting) {
+                self.client.open_certified(id).map_err(|e| e.to_string())?;
+            }
             match self.client.open_message(id) {
                 Ok(d) if d.locked_reason.is_none() => return Ok(()),
                 Ok(d) => last = d.locked_reason.unwrap_or_default(),
@@ -1425,6 +1646,13 @@ impl DeviceLoop {
                             )
                         }),
                     ),
+                    StatementKind::CertifiedOpen => (
+                        ReceiptKind::ReadReceipt,
+                        Some(2),
+                        None,
+                        statement::<ReadReceipt>(&r.statement, &limits)
+                            .is_some_and(|x| x.delivery.is_some_and(|d| has(&deliveries, &d))),
+                    ),
                     StatementKind::Declined => (
                         ReceiptKind::ReadReceipt,
                         Some(4),
@@ -1447,8 +1675,13 @@ impl DeviceLoop {
                     recipient: if covers_message {
                         None
                     } else {
+                        // A recipient is (home node, mailbox): mailbox ids
+                        // are unique only per node (design v1.4 row 34 (a)).
                         r.mailbox
-                            .and_then(|m| self.dir.by_mailbox(&MailboxId(m.0)))
+                            .and_then(|m| match r.home {
+                                Some(h) => self.dir.by_home_mailbox(&Kid(h), &MailboxId(m.0)),
+                                None => self.dir.by_mailbox(&MailboxId(m.0)),
+                            })
                             .map(|rec| rec.address)
                     },
                     device: match kind {

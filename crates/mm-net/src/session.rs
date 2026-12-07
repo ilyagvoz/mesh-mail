@@ -250,7 +250,7 @@ struct Abuse {
     given_up: HashMap<Source, VecDeque<Instant>>,
     blocked: HashMap<Source, Instant>,
     last_prune: Option<Instant>,
-    /// Times a host (not one address) was blocked.
+    /// Times a whole host was blocked (its bound, not one address's).
     hosts_blocked: u64,
 }
 
@@ -429,6 +429,67 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Length of this endpoint's connection IDs: 4 bytes where QUIC's usual
+/// are 8. Every packet carries its receiver's ID, so on a 9.6 kbit/s link
+/// the bytes saved on each of a mail's hundred or so packets add up
+/// (design §14.1).
+const CID_LEN: usize = 4;
+
+/// Connection IDs of [`CID_LEN`] bytes: three random ones, which tell 16
+/// million live IDs apart, and a keyed check byte, so most stray packets
+/// are dropped unread, as quinn's own hashed IDs are.
+struct ShortCids {
+    random: quinn_proto::RandomConnectionIdGenerator,
+    key: [u8; 16],
+}
+
+impl ShortCids {
+    fn new() -> Self {
+        let mut key = [0; 16];
+        let mut random = quinn_proto::RandomConnectionIdGenerator::new(key.len());
+        key.copy_from_slice(&quinn_proto::ConnectionIdGenerator::generate_cid(
+            &mut random,
+        ));
+        Self {
+            random: quinn_proto::RandomConnectionIdGenerator::new(CID_LEN - 1),
+            key,
+        }
+    }
+
+    fn check(&self, nonce: &[u8]) -> u8 {
+        use sha2::{Digest, Sha256};
+        Sha256::new()
+            .chain_update(self.key)
+            .chain_update(nonce)
+            .finalize()[0]
+    }
+}
+
+impl quinn_proto::ConnectionIdGenerator for ShortCids {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let nonce = self.random.generate_cid();
+        let mut id = [0; CID_LEN];
+        id[..CID_LEN - 1].copy_from_slice(&nonce);
+        id[CID_LEN - 1] = self.check(&nonce);
+        quinn::ConnectionId::new(&id)
+    }
+
+    fn validate(&self, cid: &quinn::ConnectionId) -> Result<(), quinn_proto::InvalidCid> {
+        match cid.split_last() {
+            Some((check, nonce)) if cid.len() == CID_LEN && *check == self.check(nonce) => Ok(()),
+            _ => Err(quinn_proto::InvalidCid),
+        }
+    }
+
+    fn cid_len(&self) -> usize {
+        CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
 impl Transport {
     /// Starts an endpoint on `socket` (bind it first; in tests the harness
     /// hands one out). Needs a Tokio runtime.
@@ -439,13 +500,11 @@ impl Transport {
         seed: u64,
     ) -> Result<Self, TransportError> {
         let server = Self::server_config(&settings)?;
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(TransportError::Io)?;
+        let mut config = quinn::EndpointConfig::default();
+        config.cid_generator(|| Box::new(ShortCids::new()));
+        let endpoint =
+            quinn::Endpoint::new(config, Some(server), socket, Arc::new(quinn::TokioRuntime))
+                .map_err(TransportError::Io)?;
         let client_crypto = tls::client_crypto(&settings.alpn)?;
         Ok(Self {
             endpoint,
@@ -480,11 +539,6 @@ impl Transport {
 
     pub fn settings(&self) -> &EndpointSettings {
         &self.settings
-    }
-
-    /// Times the per-host refusal bound blocked a host (design §8.3).
-    pub fn hosts_blocked(&self) -> u64 {
-        lock(&self.abuse).hosts_blocked
     }
 
     /// Replaces the ephemeral server certificate (every 24 h, design §8.1).
@@ -764,6 +818,14 @@ impl Transport {
 
     fn is_blocked(&self, addr: SocketAddr) -> bool {
         lock(&self.abuse).is_blocked(addr, Instant::now())
+    }
+
+    /// Times a per-host bound (`refusals_per_minute_per_host`, or
+    /// `given_up_per_minute_per_host`) blocked a whole host since this
+    /// endpoint started. Peers behind one NAT or relay share a host, so
+    /// each such block shuts them all out.
+    pub fn hosts_blocked(&self) -> u64 {
+        lock(&self.abuse).hosts_blocked
     }
 
     /// How much the host of `addr` has been heard to send on connections
@@ -1392,7 +1454,9 @@ impl Session {
                 return Ok(());
             };
             if !on_frame(Response::from_value(v)?)? {
-                let _ = recv.stop(VarInt::from_u32(0));
+                if !end_arrived(&mut recv).await {
+                    let _ = recv.stop(VarInt::from_u32(0));
+                }
                 return Ok(());
             }
             wait = idle_timeout;
@@ -1405,6 +1469,17 @@ impl Session {
         let (send, recv) = self.inner.conn.accept_bi().await?;
         Ok(RequestStream { send, recv })
     }
+}
+
+/// Whether the stream's end has already arrived, with no data before it:
+/// read without waiting. Once it has, dropping the stream sends nothing;
+/// otherwise QUIC sends STOP_SENDING, a packet and an acknowledgement
+/// that slow links pay for on every call (design §14.1).
+async fn end_arrived(recv: &mut RecvStream) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::ZERO, recv.read_chunk(1, true)).await,
+        Ok(Ok(None))
+    )
 }
 
 /// A request stream the peer opened, not yet read.
@@ -1422,6 +1497,10 @@ impl RequestStream {
             .map_err(|_| CallError::Timeout)??
             .ok_or(CallError::NoResponse)?;
         let request = Request::from_value(v)?;
+        // The caller ends its side with the request. Taking that end now
+        // means dropping the stream sends no STOP_SENDING, which would cost
+        // a packet and its acknowledgement on every call.
+        end_arrived(&mut self.recv).await;
         Ok(IncomingRequest {
             request,
             send: self.send,
@@ -1540,13 +1619,11 @@ mod tests {
         }
         let now = start + Duration::from_secs(7);
         assert!(abuse.is_blocked(addr, now));
+        // One address's block is not a host block.
+        assert_eq!(abuse.hosts_blocked, 0);
         // A neighbour behind the same NAT, on another port, is still served.
         let neighbour = SocketAddr::from(([198, 51, 100, 9], 4001));
         assert!(!abuse.is_blocked(neighbour, now));
-        assert_eq!(
-            abuse.hosts_blocked, 0,
-            "an address block is not a host block"
-        );
     }
 
     /// Attempts given up with 0x18 before authenticating are no refusals,
@@ -1918,6 +1995,80 @@ mod tests {
         let (d, p) = (dialled.handshake_time(), admitted.handshake_time());
         assert!(d >= ms(280) && d < ms(1000), "dialler: {d:?}");
         assert!(p >= ms(480) && p < ms(1200), "peer: {p:?}");
+    }
+
+    /// Row 45: neither end of a call sends STOP_SENDING. Each reads the
+    /// other's end of stream before it lets the stream go; quinn sends
+    /// one for a stream dropped unfinished, a packet and an
+    /// acknowledgement a slow link pays for on every call. Connection IDs
+    /// are [`CID_LEN`] bytes, and the check byte turns stray ones away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_leaves_no_stream_to_stop() {
+        use crate::SharedSecretTrust;
+        use quinn_proto::ConnectionIdGenerator as _;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let (dialler, peer) = (transport(a, 1), Arc::new(transport(b, 2)));
+        let to = peer.local_addr().unwrap();
+        let admitted = tokio::spawn({
+            let peer = peer.clone();
+            async move { peer.admit(peer.incoming().await.unwrap()).await }
+        });
+        let dialled = dialler
+            .dial(to, b, LinkClass::Lan.settings())
+            .await
+            .unwrap();
+        let admitted = admitted.await.unwrap().unwrap();
+        // Authentication's own streams are not what this test is about.
+        tokio::time::sleep(ms(300)).await;
+        let stops = |s: &Session| {
+            let f = s.inner.conn.stats().frame_tx;
+            (f.stop_sending, f.reset_stream)
+        };
+        let before = (stops(&dialled), stops(&admitted));
+        let server = tokio::spawn({
+            let admitted = admitted.clone();
+            async move {
+                for _ in 0..3 {
+                    let stream = admitted.accept_stream().await.unwrap();
+                    let req = stream.read(Duration::from_secs(5)).await.unwrap();
+                    req.respond(&Response::ok(Value::Uint(7))).await.unwrap();
+                }
+            }
+        });
+        for _ in 0..3 {
+            let r = dialled
+                .call(&Request::new(1, Value::Uint(1)), 0, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(r.body, Value::Uint(7));
+        }
+        server.await.unwrap();
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(
+            (stops(&dialled), stops(&admitted)),
+            before,
+            "a stream was stopped or reset"
+        );
+
+        let mut cids = ShortCids::new();
+        let cid = cids.generate_cid();
+        assert_eq!(cid.len(), CID_LEN);
+        assert!(cids.validate(&cid).is_ok());
+        let mut bad = [0; CID_LEN];
+        bad.copy_from_slice(&cid);
+        bad[CID_LEN - 1] ^= 1;
+        assert!(cids.validate(&quinn::ConnectionId::new(&bad)).is_err());
+        assert!(cids.validate(&quinn::ConnectionId::new(&[0; 8])).is_err());
     }
 
     /// A handshake whose packets had to be resent says so: its time holds
@@ -2369,12 +2520,29 @@ mod tests {
     /// Notes the attempt a datagram from the dialler belongs to, if it is
     /// a long-header one: its source connection ID is the attempt's own.
     fn note_attempt(data: &[u8], attempts: &Attempts) {
+        if let Some(cid) = source_cid(data) {
+            lock(attempts).insert(cid.to_vec());
+        }
+    }
+
+    /// The source connection ID of a long-header datagram.
+    fn source_cid(data: &[u8]) -> Option<&[u8]> {
         if data.len() > 6 && data[0] & 0x80 != 0 {
             let at = 7 + usize::from(data[5]);
             let len = data.get(at - 1).map_or(0, |n| usize::from(*n));
-            if let Some(cid) = data.get(at..at + len) {
-                lock(attempts).insert(cid.to_vec());
-            }
+            data.get(at..at + len)
+        } else {
+            None
+        }
+    }
+
+    /// The destination connection ID of a datagram, given the length of
+    /// those its receiver chose: a short header does not carry it.
+    fn destination_cid(data: &[u8], short_len: usize) -> Option<&[u8]> {
+        if data.len() > 6 && data[0] & 0x80 != 0 {
+            data.get(6..6 + usize::from(data[5]))
+        } else {
+            data.get(1..1 + short_len)
         }
     }
 
@@ -2389,6 +2557,12 @@ mod tests {
         let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let attempts = Attempts::default();
+        // One queue each way: datagrams that share a delay leave in the
+        // order they came. Each on a timer of its own, several due in one
+        // millisecond left in any order, and a handshake whose packets
+        // were swapped could stall for seconds (the dial then took 8.8 s
+        // in about one run in three, not 0.8 s).
+        let (up_queue, down_queue) = (in_order(socket.clone()), in_order(socket.clone()));
         tokio::spawn({
             let attempts = attempts.clone();
             async move {
@@ -2419,15 +2593,27 @@ mod tests {
                         let _ = socket.send_to(&data, to).await;
                         continue;
                     }
-                    let socket = socket.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = socket.send_to(&data, to).await;
-                    });
+                    let queue = if to == peer { &up_queue } else { &down_queue };
+                    let _ = queue.send((tokio::time::Instant::now() + delay, data, to));
                 }
             }
         });
         (addr, attempts)
+    }
+
+    /// A queue that sends each datagram from `socket` at its time, in the
+    /// order they were queued.
+    fn in_order(
+        socket: Arc<tokio::net::UdpSocket>,
+    ) -> mpsc::UnboundedSender<(tokio::time::Instant, Vec<u8>, SocketAddr)> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>, SocketAddr)>();
+        tokio::spawn(async move {
+            while let Some((at, data, to)) = rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                let _ = socket.send_to(&data, to).await;
+            }
+        });
+        tx
     }
 
     /// Authenticates like [`crate::SharedSecretTrust`], but the dialler
@@ -2461,15 +2647,140 @@ mod tests {
         }
     }
 
+    /// A UDP relay to `peer` for a dial whose fresh attempt starts while
+    /// its first attempt's handshake waits to be confirmed, and comes
+    /// through after the confirmation. It sets that order by what it sees
+    /// rather than by the clock, so a loaded machine cannot change it:
+    /// - The dialler's datagrams beyond its Initials (the first attempt's
+    ///   Finished, and its authentication) wait until a fresh attempt's
+    ///   first packet reaches the relay, as on a slow link where they wait
+    ///   behind what was sent before. Only then can the peer confirm.
+    /// - The peer's datagrams wait `down`. Those to a fresh attempt also
+    ///   wait until `down` after the dialler has been passed the peer's
+    ///   first datagram to the first attempt since it was let through: the
+    ///   one with the confirmation.
+    ///
+    /// Each wait ends after `bound` at most, so a dial that starts no fresh
+    /// attempt still finishes, and the test's own check fails. It counts
+    /// the attempts that reach the peer, and the datagrams passed on from
+    /// the peer to fresh attempts.
+    ///
+    /// The fixed delays of [`relay`] left the order to the clock: a
+    /// datagram of the peer's first answer passed on a few ms late counts
+    /// as hearing from it after the handshake, which put the fresh attempt
+    /// off until after the confirmation, and none started.
+    async fn confirming_relay(
+        peer: SocketAddr,
+        down: Duration,
+        bound: Duration,
+    ) -> (SocketAddr, Attempts, tokio::sync::watch::Receiver<u64>) {
+        use tokio::time::Instant;
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let attempts = Attempts::default();
+        let (answered, answers) = tokio::sync::watch::channel(0u64);
+        let answered = Arc::new(answered);
+        // When the peer's confirmation of the first attempt reaches the
+        // dialler.
+        let (confirmed, _) = tokio::sync::watch::channel(None::<Instant>);
+        tokio::spawn({
+            let (attempts, answered) = (attempts.clone(), answered.clone());
+            async move {
+                let mut dialler = None;
+                // The first attempt's source connection ID.
+                let mut first: Option<Vec<u8>> = None;
+                // What waits for a fresh attempt; `None` once let through.
+                let mut held = Some(Vec::<Vec<u8>>::new());
+                // Till when, from the first datagram it held.
+                let mut hold_until = None;
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    let got = tokio::select! {
+                        got = socket.recv_from(&mut buf) => got,
+                        () = tokio::time::sleep_until(hold_until.unwrap_or_else(Instant::now)),
+                            if held.is_some() && hold_until.is_some() => {
+                            for data in held.take().unwrap_or_default() {
+                                let _ = socket.send_to(&data, peer).await;
+                            }
+                            continue;
+                        }
+                    };
+                    let Ok((n, from)) = got else { break };
+                    let data = buf[..n].to_vec();
+                    if from != peer {
+                        dialler = Some(from);
+                        note_attempt(&data, &attempts);
+                        if let Some(cid) = source_cid(&data) {
+                            if first.is_none() {
+                                first = Some(cid.to_vec());
+                            } else if first.as_deref() != Some(cid) {
+                                // A fresh attempt: let the first one's
+                                // datagrams through, in order.
+                                for data in held.take().unwrap_or_default() {
+                                    let _ = socket.send_to(&data, peer).await;
+                                }
+                            }
+                        }
+                        match &mut held {
+                            Some(held) if beyond_initial(&data) => {
+                                hold_until.get_or_insert(Instant::now() + bound);
+                                held.push(data);
+                            }
+                            _ => {
+                                let _ = socket.send_to(&data, peer).await;
+                            }
+                        }
+                        continue;
+                    }
+                    let (Some(to), Some(first)) = (dialler, first.as_deref()) else {
+                        continue;
+                    };
+                    let due = Instant::now() + down;
+                    let socket = socket.clone();
+                    // To a fresh attempt, by the connection ID it chose.
+                    // Once the first attempt's handshake is through, the
+                    // peer may address it by another one.
+                    let to_fresh = destination_cid(&data, first.len())
+                        .is_some_and(|cid| cid != first && lock(&attempts).contains(cid));
+                    if !to_fresh {
+                        if held.is_none() && confirmed.borrow().is_none() {
+                            confirmed.send_replace(Some(due));
+                        }
+                        tokio::spawn(async move {
+                            tokio::time::sleep_until(due).await;
+                            let _ = socket.send_to(&data, to).await;
+                        });
+                    } else {
+                        let (mut confirmed, answered) = (confirmed.subscribe(), answered.clone());
+                        tokio::spawn(async move {
+                            let at =
+                                tokio::time::timeout(bound, confirmed.wait_for(Option::is_some))
+                                    .await
+                                    .ok()
+                                    .and_then(|c| c.ok().and_then(|c| *c))
+                                    .map_or(due, |at| due.max(at + down));
+                            tokio::time::sleep_until(at).await;
+                            let _ = socket.send_to(&data, to).await;
+                            answered.send_modify(|n| *n += 1);
+                        });
+                    }
+                }
+            }
+        });
+        (addr, attempts, answers)
+    }
+
     /// Tester's note on #35: once the peer has confirmed an attempt's
     /// handshake, a fresh attempt that comes through later must not
     /// replace it. The peer may have registered the first already, and
     /// would be left a session this end drops.
     ///
-    /// Through the relay the attempt's handshake takes 400 ms and its
-    /// confirmation 640 ms more, so a fresh attempt starts (450 ms after
-    /// the handshake) before the confirmation and comes through after it,
-    /// while this end still finishes authenticating the first.
+    /// Through a [`confirming_relay`] the attempt's handshake takes 400
+    /// ms, and the dial starts a fresh attempt after about 450 ms more,
+    /// while the peer has not confirmed it. Only then does the peer
+    /// confirm, and the fresh attempt comes through 400 ms after the
+    /// confirmation, while this end still finishes authenticating the
+    /// first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_confirmed_authentication_is_kept_when_a_fresh_attempt_comes_through() {
         use crate::SharedSecretTrust;
@@ -2487,20 +2798,25 @@ mod tests {
             .unwrap(),
         );
         let admitted = Arc::new(Mutex::new(Vec::new()));
+        // How many attempts the peer has finished admitting or refusing.
+        let settled = Arc::new(tokio::sync::watch::Sender::new(0usize));
         tokio::spawn({
-            let (peer, admitted) = (peer.clone(), admitted.clone());
+            let (peer, admitted, settled) = (peer.clone(), admitted.clone(), settled.clone());
             async move {
                 while let Some(incoming) = peer.incoming().await {
-                    let (peer, admitted) = (peer.clone(), admitted.clone());
+                    let (peer, admitted, settled) =
+                        (peer.clone(), admitted.clone(), settled.clone());
                     tokio::spawn(async move {
                         if let Ok(s) = peer.admit(incoming).await {
                             lock(&admitted).push(s);
                         }
+                        settled.send_modify(|n| *n += 1);
                     });
                 }
             }
         });
-        let (addr, attempts) = relay_counting(peer_addr, ms(240), ms(400), false).await;
+        let (addr, attempts, mut answers) =
+            confirming_relay(peer_addr, ms(400), Duration::from_secs(5)).await;
         let dialler = Transport::new(
             std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
             EndpointSettings::new(b"mm1".to_vec()),
@@ -2530,8 +2846,23 @@ mod tests {
         .await
         .expect("dial returns")
         .expect("dial succeeds");
-        tokio::time::sleep(ms(1000)).await;
+        // The relay lets the first attempt's authentication through only
+        // once a fresh attempt has reached it.
         assert!(lock(&attempts).len() >= 2, "a fresh attempt started");
+        tokio::time::timeout(Duration::from_secs(10), answers.wait_for(|n| *n > 0))
+            .await
+            .expect("the fresh attempt comes through")
+            .unwrap();
+        // Once the peer has settled every attempt that reached it, a fresh
+        // one it let in is registered; a second's wait more lets a close
+        // either end sent arrive through the relay.
+        let reached = lock(&attempts).len();
+        let mut settled = settled.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), settled.wait_for(|n| *n >= reached))
+            .await
+            .expect("the peer settles every attempt")
+            .unwrap();
+        tokio::time::sleep(ms(1000)).await;
         let admitted = lock(&admitted);
         assert_eq!(admitted.len(), 1, "the peer registered one session");
         assert!(!s.is_closed() && !admitted[0].is_closed());

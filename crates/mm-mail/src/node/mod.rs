@@ -18,7 +18,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
@@ -33,6 +33,7 @@ use mm_core::types::{
     ReleaseReceipt, SentCopy, Stamp, StampKind, Submission, SubmissionDest, SubmissionDests,
     SubmissionReceipt, Submit, UserCert, UserCertKind, Which,
 };
+use mm_crypto::kem::AnyKemPublicKey;
 use mm_crypto::sig::{self, PublicKey, Signer, SigningKey, Verified};
 use mm_crypto::{KemPublicKey, KemSecretKey, node as cnode, receipt as creceipt};
 use mm_net::cbor::Value;
@@ -436,6 +437,13 @@ impl MailCore {
         *lock(&self.stats)
     }
 
+    /// The milliseconds of the last HLC the service used (design §13.1):
+    /// a node another's far-ahead clock dragged forward shows here, since
+    /// an HLC never moves back.
+    pub fn hlc_ms(&self) -> u64 {
+        lock(&self.hlc).last_ms()
+    }
+
     fn store(&self) -> MutexGuard<'_, MailStore> {
         lock(&self.store)
     }
@@ -580,15 +588,34 @@ impl MailCore {
         out
     }
 
+    /// Lookup (op 33) as a LAN or WAN device asks it.
+    #[cfg(test)]
     fn lookup(&self, addresses: &[String]) -> Vec<Vec<u8>> {
+        self.lookup_lazy(addresses, &BTreeSet::new(), false)
+    }
+
+    /// Lookup (op 33). With no address and no `home`, every record this
+    /// node holds (directory sync on LAN and WAN links). Otherwise the
+    /// records of `addresses`, and with `home` every record of this node's
+    /// own users too (the lazy sync of constrained and severe links, design
+    /// §12.9). A record whose digest is in `have` is left out: the device
+    /// holds it already.
+    fn lookup_lazy(
+        &self,
+        addresses: &[String],
+        have: &BTreeSet<[u8; 8]>,
+        home: bool,
+    ) -> Vec<Vec<u8>> {
         let all = self.records();
-        if addresses.is_empty() {
-            return all.into_iter().map(|(_, _, m)| m).collect();
-        }
-        addresses
-            .iter()
-            .filter_map(|a| all.iter().find(|(addr, _, _)| addr == a))
-            .map(|(_, _, m)| m.clone())
+        let suffix = format!("@{}", self.me.name);
+        let wanted = |addr: &String| {
+            (addresses.is_empty() && !home)
+                || addresses.contains(addr)
+                || (home && addr.ends_with(&suffix))
+        };
+        all.into_iter()
+            .filter(|(addr, _, m)| wanted(addr) && !have.contains(&proto::record_digest(m)))
+            .map(|(_, _, m)| m)
             .collect()
     }
 
@@ -617,18 +644,25 @@ impl MailCore {
             return Err("address does not match its certificate".into());
         }
         let uik = PublicKey::from_bytes(&uc.body().uik_pk).map_err(|e| e.to_string())?;
+        // A KEM key that may not be published refuses the record, as a
+        // device would (design v1.4 row 34 (c)).
         for d in &m.device_certs {
             let d = SignedObject::decode(d, &self.limits).map_err(|e| e.to_string())?;
-            sig::verify::<DeviceCert>(&d, &uik, &self.me.mesh, &self.limits)
+            let d = sig::verify::<DeviceCert>(&d, &uik, &self.me.mesh, &self.limits)
                 .map_err(|e| e.to_string())?;
+            publishable_kem(d.body().suite, &d.body().kem_pk).map_err(|e| e.to_string())?;
         }
         let kb = SignedObject::decode(&m.key_bundle, &self.limits).map_err(|e| e.to_string())?;
-        sig::verify::<KeyBundle>(&kb, &uik, &self.me.mesh, &self.limits)
+        let kb = sig::verify::<KeyBundle>(&kb, &uik, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
+        publishable_kem(kb.body().suite, &kb.body().mek_pk).map_err(|e| e.to_string())?;
         let nk = SignedObject::decode(&m.node_keys, &self.limits).map_err(|e| e.to_string())?;
-        let nk = sig::verify::<NodeKeys>(&nk, &node_key, &self.me.mesh, &self.limits)
+        // A release key that may not be published (of small order, or a
+        // suite-2 key no sender can seal to) refuses the record (design
+        // v1.4 row 34 (c)).
+        let nk = mm_crypto::trust::verify_node_keys(&nk, &node_key, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
-        if let Ok(pk) = KemPublicKey::from_slice(&nk.body().release_pk) {
+        if let Some(pk) = suite_1_release_key(nk.body()) {
             let learned = keep_newest(
                 &mut self.release_keys.write().unwrap_or_else(|e| e.into_inner()),
                 signer,
@@ -1794,11 +1828,12 @@ impl MailCore {
             .ok_or_else(|| invalid("the receipt names no delivery"))?;
         let m = r.msg_id;
         let mailbox = dev.mailbox;
+        let key = (m, mailbox, *device, Which::K3 as u8);
         let cached = self
             .store()
             .release(&m, &mailbox, device, Which::K3 as u8)?;
         if let Some(g) = cached {
-            self.resend_k3_receipts(&m, &mailbox, &obj, &g.grant)?;
+            self.resend_k3_receipts(&key, &obj, &g);
             return Ok(Value::map([(0, Value::bytes(g.grant))]));
         }
         let k2 = self
@@ -1855,7 +1890,7 @@ impl MailCore {
             if let Some(g) = store::release(&tx, &m, &mailbox, device, Which::K3 as u8)? {
                 drop(tx);
                 drop(st);
-                self.resend_k3_receipts(&m, &mailbox, &obj, &g.grant)?;
+                self.resend_k3_receipts(&key, &obj, &g);
                 return Ok(Value::map([(0, Value::bytes(g.grant))]));
             }
             let hlc = self.tick()?;
@@ -1872,6 +1907,8 @@ impl MailCore {
                 release: rr,
             };
             let grant_bytes = mm_core::cbor::encode(&grant.to_value());
+            // Kept with the status-2 receipt it answers, as a K2 grant is
+            // with its DeliveryReceipt, so a held send sends that one.
             store::put_release(
                 &tx,
                 &m,
@@ -1879,14 +1916,27 @@ impl MailCore {
                 device,
                 Which::K3 as u8,
                 &grant_bytes,
-                &delivery_bytes,
+                &bytes,
             )?;
+            // Marked as unsent in the same transaction, as for K2.
+            store::put_release_send(&tx, &key)?;
             tx.commit()?;
             grant_bytes
         };
         lock(&self.stats).releases += 1;
-        self.resend_k3_receipts(&m, &mailbox, &obj, &grant_bytes)?;
-        Ok(Value::map([(0, Value::bytes(grant_bytes))]))
+        #[cfg(test)]
+        if tests::take(&self.faults.stop_after_release) {
+            return Err(Refuse(status::INTERNAL, "injected stop".into()));
+        }
+        // The grant is stored: the device gets it whatever becomes of the
+        // send, which is held for the node's retry if it fails.
+        let stored = store::StoredRelease {
+            grant: grant_bytes,
+            delivery: Some(bytes),
+        };
+        let items = self.release_items(&key, &stored)?;
+        self.send_release(&key, &row.origin, items);
+        Ok(Value::map([(0, Value::bytes(stored.grant))]))
     }
 
     /// The ReleaseReceipt body of a stored grant.
@@ -1900,35 +1950,56 @@ impl MailCore {
     }
 
     /// Sends a K3 release's status-2 ReadReceipt and ReleaseReceipt to the
-    /// origin, in clear (§11.5 step 2); the origin files each once.
+    /// origin again, in clear (§11.5 step 2), on a repeat OpenRelease; the
+    /// origin files each once. A row that does not keep the receipt its
+    /// ReleaseReceipt answers (one stored before it was kept, which holds
+    /// the DeliveryReceipt there) keeps the repeat's, when it is that one.
+    /// A failed send is held for the node's retry, and the device gets its
+    /// grant whatever becomes of this: a fault here is the node's.
     fn resend_k3_receipts(
         &self,
-        m: &MessageId,
-        mailbox: &MailboxId,
+        key: &store::ReleaseKey,
         read: &SignedObject,
-        grant_bytes: &[u8],
+        stored: &store::StoredRelease,
+    ) {
+        if let Err(Refuse(code, why)) = self.try_resend_k3_receipts(key, read, stored) {
+            tracing::warn!(node = %self.me.name, code, "K3 receipts held for a retry: {why}");
+            if let Err(e) = self.store().hold_release_send(key) {
+                tracing::warn!(node = %self.me.name, "cannot mark a release's receipts: {e}");
+            }
+        }
+    }
+
+    fn try_resend_k3_receipts(
+        &self,
+        key: &store::ReleaseKey,
+        read: &SignedObject,
+        stored: &store::StoredRelease,
     ) -> Result<(), Refuse> {
-        let Some(row) = self.store().escrow(m, mailbox)? else {
+        let Some(row) = self.store().escrow(&key.0, &key.1)? else {
             return Ok(());
         };
-        let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
-            .ok()
-            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
-            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
-        let answers = self.stored_release(grant_bytes)?.predecessor;
-        let item = |data: Vec<u8>| ReceiptItem {
-            msg_id: *m,
-            kind: ReceiptItemKind::Statement,
-            data,
-            stamp: None,
-            mailbox: Some(*mailbox),
-        };
-        let mut items = Vec::with_capacity(2);
-        if answers == read.oid() {
-            items.push(item(read.to_bytes()));
+        let mut stored = stored.clone();
+        if self.answered(&stored)?.is_none()
+            && Self::answered_delivery(&stored, &self.limits)? == read.oid()
+        {
+            let bytes = read.to_bytes();
+            self.store().put_release_answer(key, &bytes)?;
+            stored.delivery = Some(bytes);
         }
-        items.push(item(grant.release.to_bytes()));
-        self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
+        let items = self.release_items(key, &stored)?;
+        self.send_release(key, &row.origin, items);
+        Ok(())
+    }
+
+    /// The receipt a stored release keeps that its ReleaseReceipt answers:
+    /// `None` when the row keeps none, or another one.
+    fn answered(&self, stored: &store::StoredRelease) -> Result<Option<Vec<u8>>, Refuse> {
+        let answers = Self::answered_delivery(stored, &self.limits)?;
+        Ok(stored
+            .delivery
+            .clone()
+            .filter(|b| SignedObject::decode(b, &self.limits).is_ok_and(|o| o.oid() == answers)))
     }
 
     // ----- device certificates (design §8.5 op 28, §11.4) -----
@@ -2045,6 +2116,8 @@ impl MailCore {
             ObjectType::KeyBundle => {
                 let kb = sig::verify::<KeyBundle>(&obj, &uik, &self.me.mesh, &self.limits)
                     .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
+                publishable_kem(kb.body().suite, &kb.body().mek_pk)
+                    .map_err(|e| Refuse(status::UNSUPPORTED_SUITE, e.to_string()))?;
                 let new = self
                     .store()
                     .put_bundle(&account.mailbox, kb.body().epoch, bytes)?;
@@ -2152,8 +2225,8 @@ impl MailCore {
         Ok(())
     }
 
-    /// The oid of the DeliveryReceipt that a stored grant's
-    /// ReleaseReceipt answers.
+    /// The oid of the receipt that a stored grant's ReleaseReceipt answers:
+    /// the DeliveryReceipt for K2, the status-2 ReadReceipt for K3.
     fn answered_delivery(stored: &store::StoredRelease, limits: &Limits) -> Result<Oid, Refuse> {
         Ok(Self::stored_grant(stored, limits)?
             .release
@@ -2170,14 +2243,16 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))
     }
 
-    /// The receipt items of a stored release: its DeliveryReceipt, when
-    /// the row keeps it, and its ReleaseReceipt.
+    /// The receipt items of a stored release: the receipt its
+    /// ReleaseReceipt answers (the DeliveryReceipt for K2, the status-2
+    /// ReadReceipt for K3), when the row keeps it, and its ReleaseReceipt.
     fn release_items(
         &self,
         key: &store::ReleaseKey,
         stored: &store::StoredRelease,
     ) -> Result<Vec<ReceiptItem>, Refuse> {
         let grant = Self::stored_grant(stored, &self.limits)?;
+        let answered = self.answered(stored)?;
         let item = |data: Vec<u8>| ReceiptItem {
             msg_id: key.0,
             kind: ReceiptItemKind::Statement,
@@ -2186,8 +2261,8 @@ impl MailCore {
             mailbox: Some(key.1),
         };
         let mut items = Vec::with_capacity(2);
-        if let Some(original) = &stored.delivery {
-            items.push(item(original.clone()));
+        if let Some(original) = answered {
+            items.push(item(original));
         }
         items.push(item(grant.release.to_bytes()));
         Ok(items)
@@ -2479,9 +2554,50 @@ impl MailCore {
         let max_items = u32::try_from(proto::u64_at(body, 3, "max_items")?).unwrap_or(u32::MAX);
         let (rows, more) = store.entries(&dev.mailbox, after, max_items, max_bytes)?;
         let last = rows.last().map_or(after, |r| r.0);
+        // A device that pulls on from a state it holds and asks for it
+        // (key 4) gets the Sent copies of its own submissions in brief,
+        // their msg_id alone: it sealed them, and holds the rest (design
+        // §12.1). A device starting afresh gets them whole.
+        // A DeviceAck may ride in the Pull (key 5) instead of an Ack call
+        // of its own (design §12.2): it is taken as op 21 would take it.
+        if let Some(ack) = body.get(5) {
+            ack.as_bytes()
+                .ok_or_else(|| invalid("ack is not a byte string"))?;
+        }
+        let brief = body.get(0).is_some() && body.get(4).and_then(Value::as_bool) == Some(true);
+        // Key 6 names this device's own submissions whose Submit and
+        // SubmissionReceipt it holds (it signed the one and was answered
+        // the other): those come in brief, by their index in key 6.
+        let own: Vec<MessageId> = match body.get(6) {
+            None => Vec::new(),
+            Some(v) => {
+                let a = v.as_array().ok_or_else(|| invalid("own is not an array"))?;
+                if a.len() > proto::MAX_PULL_OWN {
+                    return Err(Refuse(
+                        status::BAD_REQUEST,
+                        "too many own submissions".into(),
+                    ));
+                }
+                a.iter()
+                    .map(|m| {
+                        m.as_bytes()
+                            .and_then(|b| b.try_into().ok())
+                            .map(MessageId)
+                            .ok_or_else(|| invalid("own msg_id"))
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+        };
         let entries = rows
             .into_iter()
             .map(|(seq, kind, filed_hlc, body)| {
+                let body = if brief && kind == kind::SENT_COPY {
+                    own_copy_in_brief(&store, device, &body).unwrap_or(body)
+                } else if !own.is_empty() && kind == kind::STATEMENT {
+                    own_statement_in_brief(&body, &own, device, &self.limits).unwrap_or(body)
+                } else {
+                    body
+                };
                 WireEntry {
                     seq,
                     kind,
@@ -2514,10 +2630,47 @@ impl MailCore {
                     .iter()
                     .filter_map(|a| a.as_text().map(str::to_owned))
                     .collect();
-                Ok(Value::map([(
-                    0,
-                    Value::Array(self.lookup(&addrs).into_iter().map(Value::bytes).collect()),
-                )]))
+                let have: BTreeSet<[u8; 8]> = req
+                    .body
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_bytes().and_then(|b| b.try_into().ok()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if have.len() > proto::MAX_LOOKUP_HAVE {
+                    return Err(Refuse(status::BAD_REQUEST, "too many held records".into()));
+                }
+                let home = req.body.get(2).and_then(Value::as_bool).unwrap_or(false);
+                let records = Value::Array(
+                    self.lookup_lazy(&addrs, &have, home)
+                        .into_iter()
+                        .map(Value::bytes)
+                        .collect(),
+                );
+                // Key 3 names the trust feed the device holds (empty when
+                // none): the feed comes along in key 1, or `true` when it
+                // is the same, which saves a GetObjects round trip on each
+                // refresh (design §12.9).
+                let feed = match req.body.get(3) {
+                    None => None,
+                    Some(held) => {
+                        let held = held.as_bytes().ok_or_else(|| invalid("feed digest"))?;
+                        let nodes = Value::Array(
+                            self.trust.nodes().iter().map(NodeEntry::to_value).collect(),
+                        );
+                        Some(if held == proto::feed_digest(&nodes) {
+                            Value::Bool(true)
+                        } else {
+                            nodes
+                        })
+                    }
+                };
+                Ok(Value::map(
+                    std::iter::once((0, records)).chain(feed.map(|n| (1, n))),
+                ))
             }
             op::GET_OBJECTS => Ok(Value::map([(
                 0,
@@ -2553,17 +2706,78 @@ impl MailCore {
     }
 }
 
+/// A Sent copy's brief form, `{0: msg_id}`, if `device` submitted it.
+fn own_copy_in_brief(store: &MailStore, device: &Kid, body: &[u8]) -> Option<Vec<u8>> {
+    let v = Value::decode(body).ok()?;
+    let msg_id = MessageId(proto::fixed_at(&v, 0, "sent copy msg_id").ok()?);
+    let (_, submitter) = store.origin_of(&msg_id).ok()??;
+    (submitter == *device).then(|| proto::brief_sent_copy(&msg_id))
+}
+
+/// A kind-2 body's brief form (design §12.1), if it holds `device`'s own
+/// Submit or the SubmissionReceipt that answered it, for a msg_id in
+/// `own`. The device named those msg_ids itself, so a brief tells it
+/// nothing new.
+fn own_statement_in_brief(
+    body: &[u8],
+    own: &[MessageId],
+    device: &Kid,
+    limits: &Limits,
+) -> Option<Vec<u8>> {
+    let (statement, stamp) = proto::read_statement_body(body).ok()?;
+    if stamp.is_some() {
+        return None;
+    }
+    let obj = SignedObject::decode(&statement, limits).ok()?;
+    let (msg_id, which) = match obj.t() {
+        ObjectType::Submit => {
+            let s = obj.parse::<Submit>(limits).ok()?;
+            (s.header.signer == *device).then_some((s.body.msg_id, proto::OWN_SUBMIT))?
+        }
+        ObjectType::SubmissionReceipt => {
+            let r = obj.parse::<SubmissionReceipt>(limits).ok()?.body;
+            (r.device == *device).then_some((r.msg_id, proto::OWN_SUBMISSION_RECEIPT))?
+        }
+        _ => return None,
+    };
+    let i = own.iter().position(|m| *m == msg_id)?;
+    Some(proto::brief_own_statement(i, which))
+}
+
 /// A NodeKeys' signer, epoch and release key, read without checking its
 /// signature (for records checked when they were stored).
 fn release_key_of(node_keys: &[u8], limits: &Limits) -> Option<(NodeId, u64, KemPublicKey)> {
     let obj = SignedObject::decode(node_keys, limits).ok()?;
     let signer = obj.header(limits).ok()?.signer;
     let nk = obj.parse::<NodeKeys>(limits).ok()?.body;
-    Some((
-        signer,
-        nk.epoch,
-        KemPublicKey::from_slice(&nk.release_pk).ok()?,
-    ))
+    Some((signer, nk.epoch, suite_1_release_key(&nk)?))
+}
+
+/// Refuses a KEM key (a DeviceCert's or a KeyBundle's) that may not be
+/// published, in a suite this build has: in suite 1 a 32-byte X25519 key
+/// not of small order, in suite 2 an X-Wing key no sender can seal to
+/// (design v1.4 row 34 (c)). Suites this build lacks are checked as
+/// before, as `mm-crypto`'s certificate checks do.
+fn publishable_kem(suite: u64, key: &[u8]) -> Result<(), mm_crypto::CryptoError> {
+    match mm_crypto::Suite::from_code(suite) {
+        Ok(s) if s.require_usable().is_ok() => {
+            AnyKemPublicKey::from_suite_bytes(suite, key).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The release key of a NodeKeys record, if the record is of suite 1, the
+/// only suite this node's mail path seals in, and the key may be published
+/// (design v1.4 row 34 (c)): the key is read in the record's own suite, so
+/// a 32-byte key in a record of another suite is never taken for an X25519
+/// key, and a key of small order is never learned, even from a record
+/// stored before the check.
+fn suite_1_release_key(nk: &NodeKeys) -> Option<KemPublicKey> {
+    match mm_crypto::trust::node_release_key(nk) {
+        Ok(AnyKemPublicKey::One(pk)) => Some(pk),
+        _ => None,
+    }
 }
 
 fn keep_newest(
@@ -2781,6 +2995,7 @@ impl MailCore {
             return Err("device certificate outside its validity".into());
         }
         let device_pk = PublicKey::from_bytes(&dc.body().device_pk).map_err(|e| e.to_string())?;
+        publishable_kem(dc.body().suite, &dc.body().kem_pk).map_err(|e| e.to_string())?;
         Ok((account, dc, device_pk))
     }
 }
@@ -2801,6 +3016,7 @@ impl DeviceGate for MailCore {
         if let Some(kb) = key_bundle {
             let kb = sig::verify::<KeyBundle>(kb, &uik, &self.me.mesh, &self.limits)
                 .map_err(|e| e.to_string())?;
+            publishable_kem(kb.body().suite, &kb.body().mek_pk).map_err(|e| e.to_string())?;
             changed |= self
                 .store()
                 .put_bundle(&account.mailbox, kb.body().epoch, &kb.object().to_bytes())

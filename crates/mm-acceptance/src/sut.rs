@@ -366,6 +366,8 @@ pub enum ContactSource {
     Config,
     PeerRecord,
     Beacon,
+    /// The peer dialled this node first.
+    Inbound,
 }
 
 /// The first authenticated session a node made.
