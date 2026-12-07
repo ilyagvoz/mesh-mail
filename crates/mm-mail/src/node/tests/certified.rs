@@ -729,6 +729,32 @@ fn the_stored_open_receipt_must_be_this_deliverys() {
         matches!(open(&elsewhere), Err(mm_client::IncomingError::Local(_))),
         "a receipt for another delivery"
     );
+    // Another status-2 receipt of this device for this delivery (signed
+    // before its store was restored, say): the K3 release answers the
+    // first, and that is no fault of the node's.
+    let again = f.bob_signs(mm_crypto::receipt::certified_open(m, d_oid));
+    assert_ne!(again.oid(), read.oid());
+    assert!(
+        matches!(open(&again), Err(mm_client::IncomingError::Local(_))),
+        "the node blamed for another receipt of this device's"
+    );
     let opened = open(&read).expect("the right receipt opens");
     assert_eq!(opened.body, "open me");
+}
+
+/// A repeat OpenRelease answers the stored grant even when its resend
+/// fails before the send (here, a stored grant that no longer reads): the
+/// grant is the device's to check, and the node holds the send.
+#[test]
+fn a_repeat_open_release_answers_its_grant_whatever_the_resend_does() {
+    let f = Fixture::new();
+    let (m, _, read) = signed_open(&f);
+    Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()).unwrap();
+    let key = (m, f.bob.mailbox(), f.bob.kid(), Which::K3 as u8);
+    f.core().store().set_release_grant(&key, b"not a grant");
+    assert_eq!(
+        Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()),
+        Ok(b"not a grant".to_vec())
+    );
+    assert_eq!(held(&f), 1);
 }

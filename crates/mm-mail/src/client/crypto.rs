@@ -765,21 +765,32 @@ impl MailCrypto for CoreCrypto {
         {
             return Err(err("the stored open receipt is not this delivery's").into());
         }
-        let (Some(g2), Some(g3)) = (self.grant(k2_grant), self.grant(k3_grant)) else {
-            let releases = self
-                .grant(k2_grant)
-                .map(|g| g.release)
-                .into_iter()
-                .collect();
+        // The K2 grant passed its check when it came: one that no longer
+        // reads is this device's fault.
+        let g2 = self
+            .grant(k2_grant)
+            .ok_or_else(|| err("the stored K2 grant no longer reads"))?;
+        let Some(g3) = self.grant(k3_grant) else {
             return Err(self.reject(
                 mail.msg_id,
                 &entry,
                 Some(d_oid),
                 RejectCode::GrantMismatch,
-                releases,
+                vec![g2.release],
                 counter,
             ));
         };
+        // A K3 release that answers another status-2 receipt of this
+        // device's (one signed before its store was restored, say) is not
+        // the node's fault, and a rejection could not show it: the
+        // receipt it names is not this device's to embed.
+        if g3
+            .release
+            .parse::<ReleaseReceipt>(self.limits())
+            .is_ok_and(|r| r.body.predecessor != robj.oid())
+        {
+            return Err(err("the key answers another open receipt of this device").into());
+        }
         let releases = vec![g2.release.clone(), g3.release.clone()];
         let own = self.own_kems();
         let refuse = |c: RejectCode, counter: &mut dyn DeviceCounter| {

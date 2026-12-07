@@ -324,6 +324,7 @@ impl App {
 
     /// Reloads everything shown from the client.
     fn refresh(&mut self) {
+        let reader_shown = self.compose.is_none();
         let result = (|| -> Result<(), mm_client::ClientError> {
             let client = self.client();
             let list = if self.search.trim().is_empty() {
@@ -336,8 +337,26 @@ impl App {
             };
             let drafts = client.drafts()?;
             let (unseen, waiting) = client.counts()?;
+            let mut client = client;
             let detail = match self.selected {
-                Some(id) => client.message(id).ok(),
+                Some(id) => {
+                    let d = client.message(id).ok();
+                    // A certified message on screen that a sync made
+                    // readable is shown now, through `open_message`: that
+                    // is when its status-1 receipt is due (§11.5).
+                    let due = reader_shown
+                        && d.as_ref().is_some_and(|d| {
+                            d.certified == Some(Certified::Opened)
+                                && d.locked_reason.is_none()
+                                && d.read_receipt_requested
+                                && !d.read_receipt_sent
+                        });
+                    if due {
+                        Some(client.open_message(id)?)
+                    } else {
+                        d
+                    }
+                }
                 None => None,
             };
             drop(client);
@@ -441,7 +460,7 @@ impl App {
                 // with the next sync that reaches the server.
                 let opened = self.client().open_certified(id);
                 match opened {
-                    Ok(_) => {
+                    Ok(d) if d.certified == Some(Certified::Opening) => {
                         self.status = if self.connectivity.is_online() {
                             "Opening the certified message…".into()
                         } else {
@@ -449,6 +468,12 @@ impl App {
                                 .into()
                         };
                         task = self.start_sync(true);
+                    }
+                    Ok(d) => {
+                        self.status = match d.locked_reason {
+                            Some(why) => format!("The message cannot be opened: {why}"),
+                            None => String::new(),
+                        }
                     }
                     Err(e) => self.status = format!("Could not open the message: {e}"),
                 }
@@ -579,7 +604,6 @@ impl App {
                     }
                     Err(e) => self.status = format!("Sync failed: {e}"),
                 }
-                self.show_opened();
                 if !self.syncing
                     && let Some(now) = self.sync_again.take()
                 {
@@ -589,31 +613,6 @@ impl App {
         }
         self.refresh();
         task
-    }
-
-    /// A message on screen that a sync just made readable (a certified
-    /// message the user opened) is shown now: that is when its read
-    /// receipt is due (design §11.5).
-    fn show_opened(&mut self) {
-        let Some(id) = self.selected else {
-            return;
-        };
-        let due = self.client().message(id).is_ok_and(|d| {
-            d.folder == Folder::Inbox
-                && d.locked_reason.is_none()
-                && d.read_receipt_requested
-                && !d.read_receipt_sent
-                && self
-                    .detail
-                    .as_ref()
-                    .is_some_and(|shown| shown.id == id && shown.locked_reason.is_some())
-        });
-        if due {
-            let shown = self.client().open_message(id);
-            if let Err(e) = shown {
-                self.status = format!("Could not show the message: {e}");
-            }
-        }
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut Compose)) {
@@ -791,7 +790,7 @@ impl App {
                 .size(14)
                 .font(if m.seen { Font::DEFAULT } else { BOLD });
         let date = text(format::datetime(m.date_ms)).size(11);
-        let subject = if m.certified == Some(Certified::Waiting) {
+        let subject = if matches!(m.certified, Some(Certified::Waiting | Certified::Opening)) {
             "(certified message)"
         } else if m.locked {
             "(locked message)"

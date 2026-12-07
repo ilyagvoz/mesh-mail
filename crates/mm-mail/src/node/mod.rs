@@ -1671,7 +1671,7 @@ impl MailCore {
             .store()
             .release(&m, &mailbox, device, Which::K3 as u8)?;
         if let Some(g) = cached {
-            self.resend_k3_receipts(&key, &obj, &g)?;
+            self.resend_k3_receipts(&key, &obj, &g);
             return Ok(Value::map([(0, Value::bytes(g.grant))]));
         }
         let k2 = self
@@ -1728,7 +1728,7 @@ impl MailCore {
             if let Some(g) = store::release(&tx, &m, &mailbox, device, Which::K3 as u8)? {
                 drop(tx);
                 drop(st);
-                self.resend_k3_receipts(&key, &obj, &g)?;
+                self.resend_k3_receipts(&key, &obj, &g);
                 return Ok(Value::map([(0, Value::bytes(g.grant))]));
             }
             let hlc = self.tick()?;
@@ -1793,8 +1793,22 @@ impl MailCore {
     /// ReleaseReceipt answers (one stored before it was kept, which holds
     /// the DeliveryReceipt there) keeps the repeat's, when it is that one.
     /// A failed send is held for the node's retry, and the device gets its
-    /// grant.
+    /// grant whatever becomes of this: a fault here is the node's.
     fn resend_k3_receipts(
+        &self,
+        key: &store::ReleaseKey,
+        read: &SignedObject,
+        stored: &store::StoredRelease,
+    ) {
+        if let Err(Refuse(code, why)) = self.try_resend_k3_receipts(key, read, stored) {
+            tracing::warn!(node = %self.me.name, code, "K3 receipts held for a retry: {why}");
+            if let Err(e) = self.store().hold_release_send(key) {
+                tracing::warn!(node = %self.me.name, "cannot mark a release's receipts: {e}");
+            }
+        }
+    }
+
+    fn try_resend_k3_receipts(
         &self,
         key: &store::ReleaseKey,
         read: &SignedObject,

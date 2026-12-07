@@ -65,7 +65,9 @@ const OPEN_CLAIM_MS: u64 = 60_000;
 /// Statuses after which OpenRelease of the same receipt cannot succeed
 /// (the receipt is stored and never signed again).
 fn permanent_open_status(code: u16) -> bool {
-    matches!(code, 1 | 2 | 3 | 5 | 6 | 7 | 8 | 17 | 18 | 21)
+    // Not 2 (unknown operation): a node not yet updated may take op 25
+    // later, and the signed receipt waits for it.
+    matches!(code, 1 | 3 | 5 | 6 | 7 | 8 | 17 | 18 | 21)
 }
 
 /// One of this device's renewed certificates, as [`Client::device_certs`]
@@ -967,9 +969,10 @@ impl Client {
                         devices.push(d);
                     }
                 }
-                // A device that signed a certified open had the message
-                // shown to it, as a status-1 receipt says.
-                "read" | "certified" if mine(mb) => read = true,
+                // A certified open (status 2) is signed before the message
+                // is even checked, so it is no proof of reading (§11.5):
+                // the status-1 receipt on display is.
+                "read" if mine(mb) => read = true,
                 _ => {}
             }
         }
@@ -1064,7 +1067,8 @@ impl Client {
         }
         let Some(delivery) = delivery else {
             return Err(ClientError::Invalid(
-                "this message has not been checked on this device yet".into(),
+                "this message has not been checked on this device yet: try again after the next sync"
+                    .into(),
             ));
         };
         // Claim the signing: only a message this device has checked and not
@@ -1089,9 +1093,11 @@ impl Client {
             {
                 Ok(r) => r,
                 Err(e) => {
+                    // Only this connection's own claim.
                     self.store.conn.execute(
-                        "UPDATE messages SET open_claim_ms = NULL WHERE id = ?1",
-                        [id.0],
+                        "UPDATE messages SET open_claim_ms = NULL
+                         WHERE id = ?1 AND open_claim_ms = ?2",
+                        params![id.0, now_i(now)],
                     )?;
                     return Err(e.into());
                 }

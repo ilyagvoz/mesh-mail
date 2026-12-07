@@ -297,6 +297,32 @@ fn a_certified_message_opens_with_its_button() {
     assert!(ui.find("The terms, signed for.").is_ok());
 }
 
+/// A certified message whose key arrives while the compose form covers
+/// the reader is not shown yet, so its status-1 receipt waits until it is.
+#[test]
+fn a_certified_message_is_signed_as_read_only_once_on_screen() {
+    let rig = Rig::new();
+    rig.node
+        .deliver_certified_from("ada@north", &[ME], "Lease", "The terms.");
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::SetWorkOffline(true));
+    let _ = app.update(Message::OpenCertified(id));
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::SetWorkOffline(false));
+    let d = app.detail().unwrap();
+    assert_eq!(d.certified, Some(Certified::Opened));
+    assert!(
+        !d.read_receipt_sent,
+        "signed as read behind the compose form"
+    );
+    let _ = app.update(Message::CloseCompose);
+    assert!(app.detail().unwrap().read_receipt_sent);
+}
+
 /// Renders the main screens to PNG files under `target/screenshots`, for
 /// the pull request and for a look without a display.
 #[test]

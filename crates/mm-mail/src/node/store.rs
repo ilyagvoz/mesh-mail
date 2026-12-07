@@ -509,6 +509,20 @@ impl MailStore {
             .unwrap();
     }
 
+    /// Replaces a release's stored grant (a test's stand-in for a row that
+    /// no longer reads).
+    #[cfg(test)]
+    pub fn set_release_grant(&self, key: &ReleaseKey, grant: &[u8]) {
+        let (m, mailbox, device, which) = key;
+        self.conn
+            .execute(
+                "UPDATE releases SET grant_bytes = ?5 WHERE msg_id = ?1 AND mailbox = ?2
+                 AND device = ?3 AND which = ?4",
+                params![&m.0[..], &mailbox.0[..], &device.0[..], which, grant],
+            )
+            .unwrap();
+    }
+
     /// Drops a release's DeliveryReceipt, as rows stored before the store
     /// kept it have none.
     #[cfg(test)]

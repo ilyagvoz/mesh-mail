@@ -80,13 +80,15 @@ fn a_certified_message_is_signed_for_only_when_opened() {
 
     bob.open_certified(id).unwrap();
     settle(&mut bob);
-    // The signed open alone tells Alice it was read, before Bob's app shows
-    // the message and sends its status-1 receipt.
+    // The signed open is signed before the message is checked: it is no
+    // proof of reading (§11.5), so Alice sees "read" only once Bob's app
+    // shows the message and sends its status-1 receipt.
     settle(&mut alice);
+    assert_eq!(alice_holds(&alice, &m, &StatementKind::CertifiedOpen), 1);
     assert_eq!(alice_holds(&alice, &m, &StatementKind::Read), 0);
     assert_eq!(
         alice.list(Folder::Sent).unwrap()[0].delivery,
-        Some(DeliveryState::Read)
+        Some(DeliveryState::Delivered(1))
     );
     let d = bob.open_message(id).unwrap();
     assert_eq!(d.certified, Some(Certified::Opened));
@@ -164,6 +166,8 @@ fn every_repeat_sends_the_same_receipt() {
         Fault::Unreachable,
         Fault::Busy { retry_after_ms: 10 },
         Fault::Refuse { code: 15 },
+        // A node that does not know op 25 yet.
+        Fault::Refuse { code: 2 },
     ] {
         let (node, clock) = mesh();
         let b = Device::new(BOB, &clock);
