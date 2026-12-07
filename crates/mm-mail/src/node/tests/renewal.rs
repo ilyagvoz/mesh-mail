@@ -328,6 +328,69 @@ fn a_certificate_not_yet_valid_is_held_and_answered_23() {
     assert_eq!(cert_of(&g), oid_of(&ahead));
 }
 
+/// Op 28's success dates the certificate's acceptance on the node's HLC:
+/// a wall clock that then steps back cannot date a later release before
+/// the `not_before` that success vouched for (§13.1, row 31 (4)).
+#[test]
+fn a_clock_stepping_back_after_op_28_keeps_the_renewal() {
+    let f = Fixture::new();
+    f.clock.advance(HOUR as i64);
+    let now = f.clock.now();
+    let kem = KemSecretKey::from_bytes(seed("bob's renewed kem"));
+    let renewal = f.cert(&f.bob, now, now, &kem);
+    assert_eq!(
+        Fixture::publish(f.core(), &f.bob.kid(), std::slice::from_ref(&renewal)),
+        vec![status::OK]
+    );
+    f.clock.advance(-20_000);
+    let m = f.send();
+    let g = Fixture::release(f.core(), &f.bob.kid(), &f.delivery_for(&m)).unwrap();
+    assert_eq!(
+        cert_of(&g),
+        oid_of(&renewal),
+        "a release after op 28's success fell back to the old certificate"
+    );
+}
+
+/// New mail carries the sender's current certificate: the renewal once its
+/// `not_before` has come, not the enrolment one, which may since have
+/// expired; the recipient's device takes mail that carries it.
+#[test]
+fn new_mail_carries_the_renewed_certificate() {
+    let f = Fixture::new();
+    let enrolment = enrolled(&f, &f.alice);
+    let now = f.clock.now();
+    assert_eq!(f.alice.crypto.sending_cert(now).oid(), enrolment);
+    // A renewal not yet valid is not used.
+    let ahead = f.cert(
+        &f.alice,
+        now,
+        now + HOUR,
+        &KemSecretKey::from_bytes(seed("alice's later kem")),
+    );
+    f.alice.crypto.add_own_certs(&[OwnCert {
+        oid: mm_client::Oid(oid_of(&ahead).0),
+        cert: ahead.clone(),
+        secret: seed("alice's later kem").to_vec(),
+        hlc: now << 16,
+        not_before_ms: now + HOUR,
+        not_after_ms: now + 3650 * 86_400_000,
+    }]);
+    assert_eq!(f.alice.crypto.sending_cert(now).oid(), enrolment);
+    let renewal = f.alice.crypto.renew_device(f.clock.now()).unwrap();
+    assert_eq!(
+        f.alice.crypto.sending_cert(f.clock.now()).oid().0,
+        renewal.oid.0
+    );
+    let m = f.send();
+    let d = f.delivery_for(&m);
+    let g = Fixture::release(f.core(), &f.bob.kid(), &d).unwrap();
+    assert!(
+        f.bob_opens(&m, &g, &d),
+        "mail carrying the renewal does not open"
+    );
+}
+
 /// Row 18's limit on the choice: a node that is not allied at the
 /// release keeps to certificates also valid at the DeliveryReceipt's
 /// `hlc`, since the verifier then dates the delivery by it. A renewal valid

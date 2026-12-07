@@ -392,11 +392,6 @@ impl MailCore {
             .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
     }
 
-    /// The node's HLC now, in milliseconds, without using a value.
-    fn hlc_now_ms(&self) -> u64 {
-        lock(&self.hlc).now_ms(self.clock.now_ms())
-    }
-
     fn sign<B: Body>(&self, hlc: u64, body: B) -> Result<SignedObject, Refuse> {
         sign_with(&self.me.signing, &self.me.mesh, hlc, body)
             .map_err(|e| Refuse(status::INTERNAL, format!("signing: {e}")))
@@ -1719,7 +1714,11 @@ impl MailCore {
                 let device_pk = PublicKey::from_bytes(&c.device_pk).map_err(invalid)?;
                 mm_crypto::kem::AnyKemPublicKey::from_suite_bytes(c.suite, &c.kem_pk)
                     .map_err(|e| Refuse(status::UNSUPPORTED_SUITE, e.to_string()))?;
-                let now = self.hlc_now_ms();
+                // A tick, not a read: once op 28 answers success, the HLC
+                // (persisted, §13.1) has reached `not_before`, so no later
+                // release is dated before it, even if the wall clock steps
+                // back (row 31 (4)).
+                let now = hlc::ms(self.tick()?);
                 if c.not_after < now {
                     return Err(Refuse(
                         status::EXPIRED,
@@ -1734,7 +1733,7 @@ impl MailCore {
                 // newest certificate that is valid now.
                 let changed = self.store().device(&kid)?.is_some()
                     && self.keep_newest_device_cert(account, &kid, &cert)?;
-                let code = if c.not_before > self.hlc_now_ms() {
+                let code = if c.not_before > now {
                     status::NOT_YET_VALID
                 } else if new {
                     status::OK

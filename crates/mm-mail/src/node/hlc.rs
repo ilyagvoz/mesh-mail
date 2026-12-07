@@ -52,6 +52,14 @@ impl Hlc {
             Err(e) => return Err(e),
         };
         let (last, persisted_ms) = match persisted {
+            // The milliseconds fill 48 bits: a stored value whose restart
+            // point would not fit is damaged, not a time to start from.
+            Some(p) if ms(p) + PERSIST_MS >= 1 << 48 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the stored clock is out of range",
+                ));
+            }
             Some(p) => ((ms(p) + PERSIST_MS) << 16, ms(p)),
             None => (0, 0),
         };
@@ -64,6 +72,7 @@ impl Hlc {
 
     /// The clock's milliseconds now, without using a value: the greater of
     /// the last HLC used and the wall clock.
+    #[cfg(test)]
     pub fn now_ms(&self, wall_ms: u64) -> u64 {
         ms(self.last).max(wall_ms)
     }
@@ -144,6 +153,15 @@ mod tests {
         let mut h = Hlc::open(&path).unwrap();
         assert!(h.tick(0).unwrap() > jump);
         assert!(h.now_ms(0) >= ms(jump) + PERSIST_MS);
+    }
+
+    #[test]
+    fn a_stored_value_past_the_48_bit_range_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.hlc");
+        fs::write(&path, u64::MAX.to_be_bytes()).unwrap();
+        let e = Hlc::open(&path).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

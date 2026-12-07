@@ -215,6 +215,22 @@ impl CoreCrypto {
             .collect()
     }
 
+    /// The certificate a message sent at `now_ms` carries: the newest own
+    /// one valid then with no tolerance (a renewal, once its `not_before`
+    /// has come), else the enrolment one. Grants still open with any own
+    /// key; this only keeps new mail from carrying an expired certificate.
+    pub(crate) fn sending_cert(&self, now_ms: u64) -> SignedObject {
+        let own = self.own.read().unwrap_or_else(|e| e.into_inner());
+        own.iter()
+            .filter_map(|k| {
+                let c = k.cert.parse::<DeviceCert>(self.limits()).ok()?;
+                (c.body.not_before <= now_ms && now_ms <= c.body.not_after)
+                    .then_some(((c.header.hlc, c.body.not_before), &k.cert))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map_or_else(|| self.device_cert.clone(), |(_, cert)| cert.clone())
+    }
+
     /// Checks that `cert` is this device's, for this mailbox, carrying the
     /// public half of `secret`.
     fn is_own(&self, cert: &SignedObject, secret: &KemSecretKey) -> bool {
@@ -463,6 +479,7 @@ impl CoreCrypto {
         let uid: [u8; 16] = OsRng.bytes();
         let now = self.clock.now_ms();
         let ttl = now + MSG_TTL_MS;
+        let device_cert = self.sending_cert(now);
         let mek = self.s.current_mek();
         let own_mb = OwnMailbox {
             mailbox: self.s.mailbox,
@@ -489,7 +506,7 @@ impl CoreCrypto {
                     read: message.read_receipt,
                     certified_read: certified,
                 },
-                device_cert: self.device_cert.clone(),
+                device_cert: device_cert.clone(),
                 user_cert: own.user_cert.clone(),
                 resend_of: None,
                 expires: None,
