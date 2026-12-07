@@ -3,8 +3,9 @@
 //! session, and a notice when each neighbour's session comes up.
 //!
 //! The node serves its own operations first; a request for an operation it
-//! does not know goes to the first hook that lists it, and any other gets
-//! status 2 (unknown op). Hooks see only node sessions, never a device's.
+//! does not know goes to the first hook that lists it, ahead of the
+//! client service, and the service gets the rest (with no service, status
+//! 2, unknown op). Hooks see only node sessions, never a device's.
 
 use std::fmt;
 
