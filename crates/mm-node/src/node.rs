@@ -1739,11 +1739,10 @@ impl Inner {
                 self.store().widen_chunk_size(object)?;
                 break;
             }
-            // A partial manifest begun for another count or size is
-            // started over by the first page stored.
-            let start = info
-                .filter(|m| (m.chunk_size, m.total) == (object.chunk_size, object.count))
-                .map_or(0, |m| m.have);
+            // Where this count's pages stopped: fetches for items that
+            // state another count of this root keep their own pages, and
+            // those that state another size share these (design §11.6).
+            let start = self.store().manifest_progress(&root, object.count)?;
             let req = Request::new(
                 op::MANIFEST_GET,
                 Value::map([(0, Value::bytes(root)), (1, Value::Uint(start))]),
