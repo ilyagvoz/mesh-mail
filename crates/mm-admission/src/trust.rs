@@ -53,6 +53,11 @@ pub const MAX_PENDING_REVOCATIONS_PER_PEER: usize = 4096;
 /// (§6.6, design v1.4 row 35 (f)).
 pub const MAX_PENDING_REVOCATION_BYTES_PER_PEER: usize = 1024 * 1024;
 
+/// How many subjects of the Endorsements one peer sent this set remembers,
+/// newest kept, so a NodeCert of which the peer sent an Endorsement is not
+/// charged as junk when it is dropped (§9.4, design v1.4 row 35 (f)).
+pub const MAX_ENDORSED_SUBJECTS_PER_PEER: usize = 4096;
+
 /// What a waiting revocation or vote needs before it can be verified: the
 /// certificate that names its signer (§6.6 "indexed by `subject` and
 /// `signer`"). Only an object that names this key is checked against it, so
@@ -705,6 +710,11 @@ pub struct TrustSet {
     waiting_by_key: HashMap<WaitKey, BTreeSet<Oid>>,
     /// How many waiting entries each peer sent, and their bytes.
     waiting_per_peer: HashMap<NodeId, (usize, usize)>,
+    /// The subjects of the Endorsements each peer sent whose signature
+    /// verified or whose signer is not known yet, stored, waiting or
+    /// refused by a rule that reads this set: at most
+    /// [`MAX_ENDORSED_SUBJECTS_PER_PEER`] each, newest kept.
+    endorsed_by: HashMap<NodeId, VecDeque<Oid>>,
     /// The mesh time intake tests read; `None` until the node sets it, and
     /// then no test reads τ (as an unsynced node).
     now: Option<Now>,
@@ -750,6 +760,7 @@ impl TrustSet {
             pending_revocations: BTreeMap::new(),
             waiting_by_key: HashMap::new(),
             waiting_per_peer: HashMap::new(),
+            endorsed_by: HashMap::new(),
             now: None,
             junk: Vec::new(),
             displaced: Vec::new(),
@@ -857,8 +868,9 @@ impl TrustSet {
     /// a peer and the bytes it sent that count against its
     /// `peer_junk_budget` (§9.4 "Junk budget", design v1.4 row 35 (f)).
     /// Here that is the NodeCerts its own pending overflow dropped
-    /// unanchored, whose signer this set knows from nothing else and of
-    /// which no Endorsement was held or waiting. The node adds the
+    /// unanchored, whose signer this set knows from nothing else, of which
+    /// no Endorsement was held or waiting and the peer sent none (stored,
+    /// waiting or refused by a rule that reads what this set holds). The node adds the
     /// refusals that [`Error::counts_as_junk`] marks and its own count of
     /// the peer's PeerRecords beyond `peer_record_pace`.
     pub fn take_junk(&mut self) -> Vec<(NodeId, u64)> {
@@ -908,6 +920,74 @@ impl TrustSet {
         }
     }
 
+    /// Whether this set wants `s` as a link, the only answers to a
+    /// GetObjects stored without the intake rules (row 35 (a)): a NodeCert
+    /// a stored Endorsement names; a statement its own key's held chain
+    /// statement names as `cprev` (row 23); or the `last_good` a waiting
+    /// Revocation of its own signer by itself names.
+    fn wanted_as_link(&self, s: &Statement) -> bool {
+        let oid = s.oid();
+        let signer = s.header.signer;
+        let view = self.view();
+        if matches!(s.body, Body::NodeCert(_)) && view.anchored(&oid) {
+            return true;
+        }
+        if s.header.chain.is_some()
+            && view
+                .chain(&signer)
+                .iter()
+                .any(|x| x.header.chain.and_then(|c| c.cprev) == Some(oid))
+        {
+            return true;
+        }
+        self.waiting_by_key
+            .get(&WaitKey::Link(oid))
+            .into_iter()
+            .flatten()
+            .filter_map(|w| self.pending_revocations.get(w))
+            .any(|w| self.waiting_signer(w) == Some(signer))
+    }
+
+    /// The signer of a waiting entry.
+    fn waiting_signer(&self, w: &Waiting) -> Option<Kid> {
+        Statement::parse(w.obj.clone(), Some(&self.mesh))
+            .ok()
+            .map(|s| s.header.signer)
+    }
+
+    /// Drops the waiting Revocations of a key by itself whose `last_good`
+    /// is `s` while `s` is not that key's: a `last_good` is a statement of
+    /// the revoked key (§6.6), so they can never place anything.
+    fn drop_mislinked(&mut self, s: &Statement) {
+        let Some(ws) = self.waiting_by_key.get(&WaitKey::Link(s.oid())) else {
+            return;
+        };
+        let gone: Vec<Oid> = ws
+            .iter()
+            .filter(|w| {
+                self.pending_revocations
+                    .get(w)
+                    .is_some_and(|w| self.waiting_signer(w) != Some(s.header.signer))
+            })
+            .copied()
+            .collect();
+        for o in gone {
+            self.take_waiting(&o);
+        }
+    }
+
+    /// Remembers the subject of an Endorsement a peer sent (row 35 (f)).
+    fn note_endorsement(&mut self, s: &Statement, from: Source) {
+        let (Body::Endorsement(e), Some(peer)) = (&s.body, from.peer()) else {
+            return;
+        };
+        let q = self.endorsed_by.entry(peer).or_default();
+        q.push_back(e.subject);
+        while q.len() > MAX_ENDORSED_SUBJECTS_PER_PEER {
+            q.pop_front();
+        }
+    }
+
     fn admit(&mut self, obj: SignedObject, from: Source) -> Result<Admit> {
         if self.index.stmts.contains_key(&obj.oid()) {
             return Ok(Admit::Done(Inserted::Duplicate));
@@ -929,10 +1009,17 @@ impl TrustSet {
         {
             return Ok(Admit::Done(Inserted::Stale));
         }
+        // A key's Revocation of itself that waits for this as its
+        // `last_good`, signed by another key, can never place anything.
+        self.drop_mislinked(&s);
         match self.view().signer_key(&s, &self.mesh)? {
-            None => Ok(Admit::Unresolved(s.header.signer, WaitKey::of(&s))),
+            None => {
+                self.note_endorsement(&s, from);
+                Ok(Admit::Unresolved(s.header.signer, WaitKey::of(&s)))
+            }
             Some(key) => {
                 s.obj.verify(&key)?;
+                self.note_endorsement(&s, from);
                 if let Some((signer, wait)) = self.intake(&s, from, &params)? {
                     return Ok(Admit::Unresolved(signer, wait));
                 }
@@ -969,11 +1056,19 @@ impl TrustSet {
     /// judge it otherwise.
     ///
     /// What a peer sends of its own accord meets every rule. What this
-    /// node asked for by `oid` is stored as a link: no anchor, no keep rule
-    /// for Revocations, no standing asked of a PendingAdmission's signer.
+    /// node asked for by `oid`, and wants as a link
+    /// ([`Self::wanted_as_link`]), is stored as a link: no anchor, no keep
+    /// rule for Revocations, no standing asked of a PendingAdmission's
+    /// signer.
     /// What the node itself or a kit brings meets none of them.
     fn intake(&self, s: &Statement, from: Source, p: &Params) -> Result<Option<(Kid, WaitKey)>> {
-        let sent = matches!(from, Source::Peer(_));
+        // An answer to a GetObjects is a link only if this set wants it as
+        // one; anything else meets every rule, as if sent.
+        let sent = match from {
+            Source::Peer(_) => true,
+            Source::Asked(_) => !self.wanted_as_link(s),
+            Source::Local | Source::Kit => false,
+        };
         if from.peer().is_none() {
             return Ok(None);
         }
@@ -1267,7 +1362,15 @@ impl TrustSet {
                 && Statement::parse(p.obj.clone(), Some(&self.mesh))
                     .is_ok_and(|e| matches!(e.body, Body::Endorsement(en) if en.subject == oid))
         });
-        if !view.anchored(&oid) && !endorsed_waiting && !view.knows_key(&s.header.signer) {
+        let sent_endorsement = self
+            .endorsed_by
+            .get(&peer)
+            .is_some_and(|q| q.contains(&oid));
+        if !view.anchored(&oid)
+            && !endorsed_waiting
+            && !sent_endorsement
+            && !view.knows_key(&s.header.signer)
+        {
             self.junk.push((peer, h.bytes as u64));
         }
     }
@@ -2738,6 +2841,12 @@ impl TrustSet {
                 _ => None,
             })
             .collect();
+        // What waits here, the resolvers below retry.
+        let was_waiting: HashSet<Oid> = overlay_objects
+            .iter()
+            .map(SignedObject::oid)
+            .filter(|o| self.pending_revocations.contains_key(o))
+            .collect();
         let mut stored = Vec::new();
         for o in overlay_objects {
             if anchored_only
@@ -2745,6 +2854,12 @@ impl TrustSet {
                 && !named.contains(&o.oid())
                 && !self.view().anchored(&o.oid())
             {
+                continue;
+            }
+            // A waiting revocation the bundle resolved is tried when its
+            // resolver is stored, from the peer that sent it, and meets the
+            // rules a peer's do (row 35 (d)); never here, as the node's own.
+            if was_waiting.contains(&o.oid()) {
                 continue;
             }
             if let Ok(Admit::Done(Inserted::Stored { oid, .. })) = self.admit(o, Source::Local) {
@@ -3194,6 +3309,35 @@ impl Overlay<'_> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The bundle's verified Endorsements that name `cert`, and whether
+    /// one is held already (design v1.4 row 35 (a): a bundle's NodeCert is
+    /// stored only with its Endorsements).
+    pub fn endorsements_naming(&self, cert: &Oid) -> (Vec<Oid>, bool) {
+        let bundle = self
+            .extra
+            .endorsements
+            .get(cert)
+            .cloned()
+            .unwrap_or_default();
+        (bundle, self.base.view().anchored(cert))
+    }
+
+    /// Whether `cert` is a NodeCert that renews a NodeCert held here,
+    /// signed by the same operator key: a renewal whose endorsements have
+    /// not come yet, which the bundle may start with (row 25 (f)). A thief
+    /// of the node's key alone cannot sign one.
+    pub fn renews_held(&self, cert: &SignedObject) -> bool {
+        let Ok(s) = Statement::parse(cert.clone(), Some(&self.base.mesh)) else {
+            return false;
+        };
+        let Body::NodeCert(n) = &s.body else {
+            return false;
+        };
+        n.renews.and_then(|r| self.base.get(&r)).is_some_and(|old| {
+            old.header.signer == s.header.signer && matches!(old.body, Body::NodeCert(_))
+        })
     }
 
     /// The bundle objects that verified, to store once the joiner is

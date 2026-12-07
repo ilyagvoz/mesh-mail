@@ -213,10 +213,12 @@ fn a_a_nodecert_waits_for_its_endorsement_then_is_stored() {
     assert!(t.judge(T0, SYNCED).node(&n4.key.kid()).is_allied());
 }
 
-/// What the node asked for by `oid` is stored as a link, anchored or not,
-/// but gives its node no standing: that node's NodeKeys still wait.
+/// An answer to a GetObjects that this set does not want as a link (no
+/// stored Endorsement names it, no held chain statement of its key, no
+/// waiting Revocation of its own signer) meets every rule, as if sent:
+/// an unendorsed NodeCert waits.
 #[test]
-fn a_an_asked_for_nodecert_is_stored_as_a_link_without_standing() {
+fn a_an_asked_for_nodecert_nobody_wants_waits_like_one_sent() {
     let mut m = Mesh::new(35_003);
     let mut t = m.genesis_trust();
     at_t0(&mut t);
@@ -224,18 +226,60 @@ fn a_an_asked_for_nodecert_is_stored_as_a_link_without_standing() {
     let o = SigningKey::generate(&mut m.rng);
     let k = SigningKey::generate(&mut m.rng);
     let c = junk_cert(&mut m, &o, &mut Chain::new(), &k, (T0, T0 + 300 * DAY), T0);
-    assert!(
-        t.insert_from(c.clone(), Source::Asked(n1))
-            .unwrap()
-            .is_stored()
-    );
     assert_eq!(
-        t.insert_from(keys(&k, &m, 1, T0, T0 + DAY, T0), Source::Peer(n1))
-            .unwrap(),
+        t.insert_from(c.clone(), Source::Asked(n1)).unwrap(),
         Inserted::Pending
     );
-    // Not live in its own right: nothing keeps it.
-    assert!(!t.kept_as_link(&c.oid(), T0));
+    assert!(!t.contains(&c.oid()));
+}
+
+/// The Cryptographer's objection 2 to pull request #41, turned round: a
+/// node key's Revocation of itself whose `last_good` names an unendorsed
+/// NodeCert under a fresh key. The node asks for it; the answer is not the
+/// revoking key's, so it is not stored, and the Revocation, which can
+/// place nothing, waits no more.
+#[test]
+fn a_a_last_good_signed_by_another_key_is_no_link() {
+    let mut m = Mesh::new(35_777);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    t.set_now(T0 + DAY, SYNCED);
+    let n4 = m.nodes["n4"].key.kid();
+    let rogue = Source::Peer(n4);
+    for i in 0..20u64 {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let c = junk_cert(
+            &mut m,
+            &o,
+            &mut Chain::new(),
+            &k,
+            (T0, T0 + 300 * DAY),
+            T0 + i,
+        );
+        let r = mint::revoke_self(
+            &m.nodes["n4"].key,
+            m.mesh,
+            Revocation {
+                subject: n4,
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: T0 + 1 + i,
+                last_good: Some(c.oid()),
+                evidence: vec![],
+            },
+            hlc(T0 + 100 + i),
+        )
+        .unwrap();
+        assert_eq!(t.insert_from(r.clone(), rogue).unwrap(), Inserted::Pending);
+        assert!(t.missing_links(T0 + DAY).contains(&c.oid()));
+        assert_eq!(
+            t.insert_from(c.clone(), Source::Asked(n4)).unwrap(),
+            Inserted::Pending
+        );
+        assert!(!t.contains(&c.oid()));
+        assert!(!t.is_pending(&r.oid()), "the Revocation waits no more");
+        assert!(!t.missing_links(T0 + DAY).contains(&c.oid()));
+    }
 }
 
 /// A stored Endorsement whose NodeCert is not held names that NodeCert to
@@ -357,11 +401,37 @@ fn a_a_pending_admission_needs_a_sponsor_with_right_4() {
         t.insert_from(pa4.clone(), Source::Peer(n1)).unwrap(),
         Inserted::Pending
     );
-    assert!(
-        t.insert_from(pa4.clone(), Source::Asked(n1))
-            .unwrap()
-            .is_stored()
+    // Asked for while nothing wants it: as if sent.
+    assert_eq!(
+        t.insert_from(pa4.clone(), Source::Asked(n1)).unwrap(),
+        Inserted::Pending
     );
+    // op4's Revocation of itself names it as `last_good`: the answer is
+    // then a link of op4's own and is stored, and the Revocation with it.
+    let o4 = m.ops.get_mut("op4").unwrap();
+    let r = mint::revoke_chained(
+        &o4.key,
+        &mut o4.chain,
+        m.mesh,
+        Revocation {
+            subject: o4.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: Some(pa4.oid()),
+            evidence: vec![],
+        },
+        hlc(T0 + 4),
+    )
+    .unwrap();
+    assert_eq!(
+        t.insert_from(r.clone(), Source::Peer(n1)).unwrap(),
+        Inserted::Pending
+    );
+    match t.insert_from(pa4.clone(), Source::Asked(n1)).unwrap() {
+        Inserted::Stored { also, .. } => assert!(also.contains(&r.oid()), "{also:?}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A refused joiner's bundle stores the revocation it resolved with its
@@ -1401,4 +1471,113 @@ fn kept_objects_cover_nodekeys_and_peer_records() {
     let gone = t.kept_objects(T0 + 700 * DAY);
     assert!(!gone.contains(&n4.record.oid()));
     let _ = NodeStatus::Revoked;
+}
+
+/// The Cryptographer's objection 1 to pull request #41, turned round: the
+/// root revoked op3 with a `last_good`; an honest relay that stored a
+/// thief's Endorsements above it, and their NodeCerts, before it heard of
+/// that forwards each Endorsement and then its NodeCert. The receiver
+/// refuses each Endorsement under (e), a rule that reads what it holds,
+/// and the NodeCerts its pending bound drops are not charged to the relay:
+/// it sent an Endorsement of each. A peer that sent no Endorsement of what
+/// it dropped is still charged.
+#[test]
+fn f_nodecerts_whose_endorsements_the_receiver_refused_are_not_junk() {
+    let mut m = Mesh::new(35_040);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    t.set_now(T0 + DAY, SYNCED);
+    let from = peer(&m, "n1");
+    let n4_cert = m.nodes["n4"].cert.clone();
+    let lg = m.endorse("op3", &n4_cert, hlc(T0));
+    let op3 = m.ops["op3"].key.kid();
+    assert!(t.insert_from(lg.clone(), from).unwrap().is_stored());
+    let mut pairs = Vec::new();
+    for i in 0..500u64 {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let c = junk_cert(
+            &mut m,
+            &o,
+            &mut Chain::new(),
+            &k,
+            (T0, T0 + 300 * DAY),
+            T0 + 10 + i,
+        );
+        let e = m.endorse("op3", &c, hlc(T0) + 10 + i);
+        pairs.push((e, c));
+    }
+    let signer = m.root.signer(&[1, 3, 5]).unwrap();
+    let at = hlc(T0 + DAY).max(m.root_chain.last_hlc);
+    let root = mint::revoke_chained(
+        &signer,
+        &mut m.root_chain,
+        m.mesh,
+        Revocation {
+            subject: op3,
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(lg.oid()),
+            evidence: vec![],
+        },
+        at,
+    )
+    .unwrap();
+    assert!(t.insert(root).unwrap().is_stored());
+    let mut refused = 0;
+    for (e, c) in &pairs {
+        if t.insert_from(e.clone(), from).is_err() {
+            refused += 1;
+        }
+        assert_eq!(t.insert_from(c.clone(), from).unwrap(), Inserted::Pending);
+    }
+    assert_eq!(refused, pairs.len(), "each Endorsement refused under (e)");
+    assert!(t.take_junk().is_empty());
+    // Such NodeCerts from a peer that sent none of their Endorsements.
+    let other = peer(&m, "n2");
+    for i in 0..300u64 {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let c = junk_cert(
+            &mut m,
+            &o,
+            &mut Chain::new(),
+            &k,
+            (T0, T0 + 300 * DAY),
+            T0 + 600 + i,
+        );
+        let _ = t.insert_from(c, other);
+    }
+    let junk: u64 = t.take_junk().iter().map(|j| j.1).sum();
+    assert!(junk > 0, "{junk}");
+}
+
+/// Waiting Revocations that a joiner's bundle resolves come from the peer
+/// that sent them, so the keep rule of (d) holds for them too: of 30
+/// Revocations of n4 by itself, only the deciding one is stored.
+#[test]
+fn d_revocations_a_bundle_resolves_meet_the_keep_rule() {
+    let m = Mesh::new(35_041);
+    let mut t = m.trust(&["n1", "n2", "n3"]);
+    at_t0(&mut t);
+    let n4 = &m.nodes["n4"];
+    let k = SigningKey::from_seed(&n4.key.to_seed());
+    let own: Vec<SignedObject> = (0..30u64)
+        .map(|i| self_revocation(&k, &m, T0 + (30 - i) * DAY, T0 + 40 * DAY + i))
+        .collect();
+    for r in &own {
+        assert_eq!(
+            t.insert_from(r.clone(), peer(&m, "n1")).unwrap(),
+            Inserted::Pending
+        );
+    }
+    let bundle: Vec<SignedObject> = std::iter::once(n4.cert.clone())
+        .chain(n4.endorsements.iter().cloned())
+        .collect();
+    let resolved = t.overlay(&bundle).resolved_objects();
+    assert!(resolved.len() > own.len(), "{}", resolved.len());
+    t.absorb_resolved(resolved);
+    let held = own.iter().filter(|r| t.contains(&r.oid())).count();
+    assert_eq!(held, 1);
+    assert!(t.contains(&own[29].oid()), "the earliest day decides");
 }
