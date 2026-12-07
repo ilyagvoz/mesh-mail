@@ -1132,6 +1132,21 @@ impl App {
                     ]
                     .spacing(8),
                 );
+                // Receipts this computer holds for the recipient and does
+                // not count, and why (design v1.4 row 38).
+                for why in &r.not_counted {
+                    receipts =
+                        receipts.push(text(why.as_str()).size(12).style(text::warning).width(Fill));
+                }
+            }
+            // Those that name no one recipient, under their own heading so
+            // they don't read as the last recipient's.
+            if !d.not_counted.is_empty() {
+                receipts = receipts.push(text("For this message:").size(12));
+            }
+            for why in &d.not_counted {
+                receipts =
+                    receipts.push(text(why.as_str()).size(12).style(text::warning).width(Fill));
             }
             page = page.push(
                 container(receipts)

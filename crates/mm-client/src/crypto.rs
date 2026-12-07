@@ -291,6 +291,91 @@ pub struct StatementInfo {
     pub at_ms: u64,
 }
 
+/// A statement this device does not count, and why (design v1.4 row 38).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotCounted {
+    /// The message it names, if it reads that far (not checked).
+    pub msg_id: Option<MessageId>,
+    /// What it claims to be (not checked).
+    pub kind: Option<StatementKind>,
+    /// The recipient it was settled to, by its mailbox and `home`: set,
+    /// both, only once the statement agrees with what fixes its recipient
+    /// (for a device's statement, the acceptance it names; for a server's,
+    /// its own signature). An unchecked claim is never put here, so a note
+    /// about it goes under the message, not on anyone's line (design v1.4
+    /// row 38).
+    pub mailbox: Option<MailboxId>,
+    /// That recipient's home node; see `mailbox`.
+    pub home: Option<[u8; 32]>,
+    /// It may count later: something it needs has not reached this device
+    /// yet (its signer's record, or the statement it names). The client
+    /// checks it again when the directory or the statements it counts
+    /// change. `false`: it never counts (a bad signature, a malformed body).
+    pub waits: bool,
+    /// Why, in words for the user.
+    pub why: String,
+}
+
+impl NotCounted {
+    /// One that never counts, for `why`.
+    pub fn refused(why: impl Into<String>) -> Self {
+        Self {
+            msg_id: None,
+            kind: None,
+            mailbox: None,
+            home: None,
+            waits: false,
+            why: why.into(),
+        }
+    }
+
+    /// One that may count later, for `why`.
+    pub fn waiting(why: impl Into<String>) -> Self {
+        Self {
+            waits: true,
+            ..Self::refused(why)
+        }
+    }
+}
+
+impl From<CryptoError> for NotCounted {
+    fn from(e: CryptoError) -> Self {
+        Self::refused(e.0)
+    }
+}
+
+impl fmt::Display for NotCounted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+/// The statements this device already counts, by `oid` (design v1.4 row
+/// 38). A device's receipt is settled by the one it names: a
+/// DeliveryReceipt (and a rejection before delivery) by its AcceptReceipt,
+/// whose signer is the recipient's home node; a ReadReceipt by its
+/// signer's DeliveryReceipt.
+pub trait CountedStatements {
+    /// The bytes of a statement this device counts, as it was signed.
+    fn statement(&self, oid: &Oid) -> Option<Vec<u8>>;
+}
+
+/// No statement counted yet.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoStatements;
+
+impl CountedStatements for NoStatements {
+    fn statement(&self, _oid: &Oid) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+impl CountedStatements for std::collections::BTreeMap<Oid, Vec<u8>> {
+    fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
+        self.get(oid).cloned()
+    }
+}
+
 /// One of this device's own DeviceCerts made by a renewal (design §11.4,
 /// "Which certificate a release uses"), with the private key of the KEM
 /// key it carries. The client keeps it in its encrypted database and hands
@@ -398,21 +483,33 @@ pub trait MailCrypto: Send {
         counter: &mut dyn DeviceCounter,
     ) -> Result<OutgoingReceipt, CryptoError>;
 
-    /// Verifies a statement filed in this user's log, and its Stamp.
+    /// Verifies a statement filed in this user's log, and its Stamp. A
+    /// device's receipt counts only for the recipient it names, through
+    /// the statement it names among `counted` (design v1.4 row 38).
     fn verify_statement(
         &self,
         statement: &[u8],
         stamp: Option<&[u8]>,
-    ) -> Result<StatementInfo, CryptoError>;
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted>;
 
     /// Opens a read-receipt capsule for one of this user's sent messages
-    /// and verifies the receipt and its Stamp (§11.5).
+    /// and verifies the receipt and its Stamp (§11.5), as
+    /// [`verify_statement`](Self::verify_statement) does.
     fn open_capsule(
         &self,
         msg_id: &MessageId,
         capsule: &[u8],
         stamp: &[u8],
-    ) -> Result<StatementInfo, CryptoError>;
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted>;
+
+    /// A number that changes whenever what this device knows of the
+    /// directory changes. The client then checks again the receipts that
+    /// wait for it (design v1.4 row 38).
+    fn directory_generation(&self) -> u64 {
+        0
+    }
 
     /// Opens one attachment from its encrypted chunks, in order: checks
     /// them against the reference's root, decrypts, and checks the size

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use fake_node::{FakeLink, FakeNode, Fault, Op};
-pub use test_crypto::{TEST_CHUNK_SIZE, TestCrypto};
+pub use test_crypto::{TEST_CHUNK_SIZE, TestCrypto, TestDirectory};
 
 use crate::clock::{Clock, Rng};
 

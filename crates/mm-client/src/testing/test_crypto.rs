@@ -4,16 +4,17 @@
 //! delivery receipts before opening, rejections with reason codes, one
 //! counter value per signed statement.
 
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use super::wire::{
     self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, TestAttachment, device_kid,
 };
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    BlobRef, CryptoError, DeviceCounter, IncomingError, MailCrypto, OpenedAttachment,
-    OpenedMessage, Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo,
-    StatementKind, chunk_id, merkle_root,
+    BlobRef, CountedStatements, CryptoError, DeviceCounter, IncomingError, MailCrypto, NotCounted,
+    OpenedAttachment, OpenedMessage, Rejection, SealedBlob, SealedVariant, SignatureState,
+    StatementInfo, StatementKind, chunk_id, merkle_root,
 };
 use crate::node::{DirectoryRecord, IncomingMail, OutgoingReceipt, SentCopy};
 use crate::store::{from_cbor, to_cbor};
@@ -59,11 +60,100 @@ fn test_blob(
     )
 }
 
+/// What a [`TestCrypto`] knows of the directory: every signer, but those
+/// hidden. A receipt a hidden signer signed waits, as one whose signer's
+/// record the real layer has not seen yet does (design v1.4 row 38).
+/// Clones share the same view.
+#[derive(Clone, Debug, Default)]
+pub struct TestDirectory {
+    inner: Arc<Mutex<Seen>>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    hidden: BTreeSet<String>,
+    /// Statements (by oid) that name another, which must count first.
+    names: BTreeMap<Oid, Oid>,
+    /// How many times each statement (by oid) was checked.
+    checked: BTreeMap<Oid, u32>,
+    generation: u64,
+}
+
+impl TestDirectory {
+    /// From now on, receipts `address`'s devices sign wait.
+    pub fn hide(&self, address: &str) {
+        let mut i = self.inner.lock().expect("directory lock");
+        i.hidden.insert(address.to_owned());
+        i.generation += 1;
+    }
+
+    /// `address`'s devices are known again: the directory changed.
+    pub fn show(&self, address: &str) {
+        let mut i = self.inner.lock().expect("directory lock");
+        i.hidden.remove(address);
+        i.generation += 1;
+    }
+
+    /// `statement` names `named`, as a ReadReceipt names its
+    /// DeliveryReceipt: it waits until `named` counts on this device. This
+    /// changes no directory.
+    pub fn names(&self, statement: &[u8], named: &[u8]) {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .names
+            .insert(oid(statement), oid(named));
+    }
+
+    /// How many times this device checked `statement`.
+    pub fn checked(&self, statement: &[u8]) -> u32 {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .checked
+            .get(&oid(statement))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn check(&self, statement: &[u8]) {
+        *self
+            .inner
+            .lock()
+            .expect("directory lock")
+            .checked
+            .entry(oid(statement))
+            .or_default() += 1;
+    }
+
+    fn hidden(&self, address: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .hidden
+            .contains(address)
+    }
+
+    fn named(&self, statement: &[u8]) -> Option<Oid> {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .names
+            .get(&oid(statement))
+            .copied()
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.lock().expect("directory lock").generation
+    }
+}
+
 /// The insecure test double. One per device.
 pub struct TestCrypto {
     address: String,
     clock: Box<dyn Clock>,
     rng: Mutex<Box<dyn Rng>>,
+    directory: TestDirectory,
     chunk_size: usize,
 }
 
@@ -81,6 +171,7 @@ impl TestCrypto {
             address: address.to_owned(),
             clock,
             rng: Mutex::new(rng),
+            directory: TestDirectory::default(),
             chunk_size: TEST_CHUNK_SIZE,
         }
     }
@@ -91,6 +182,30 @@ impl TestCrypto {
     pub fn with_chunk_size(mut self, n: usize) -> Self {
         self.chunk_size = n;
         self
+    }
+
+    /// This device's view of the directory, to hide and show signers in.
+    pub fn directory(&self) -> TestDirectory {
+        self.directory.clone()
+    }
+
+    /// Whether `s` counts: a hidden signer's device statement waits.
+    fn counts(&self, s: &Statement) -> Result<(), NotCounted> {
+        if s.device.is_some() && self.directory.hidden(&s.signer) {
+            return Err(NotCounted {
+                msg_id: Some(MessageId(s.msg_id)),
+                kind: Some(s.kind.clone()),
+                mailbox: s.mailbox.map(MailboxId),
+                home: s.home,
+                waits: true,
+                why: format!(
+                    "the device that signed it is not one of {}'s devices that this computer \
+                     knows",
+                    s.signer
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn salt(&self) -> [u8; 16] {
@@ -176,11 +291,16 @@ fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
     })
 }
 
+/// A statement's content id.
+fn oid(statement: &[u8]) -> Oid {
+    Oid(wire::sha(&[b"test-oid", statement]))
+}
+
 fn info(s: &Statement, oid_of: &[u8]) -> StatementInfo {
     StatementInfo {
         msg_id: MessageId(s.msg_id),
         kind: s.kind.clone(),
-        oid: Oid(wire::sha(&[b"test-oid", oid_of])),
+        oid: oid(oid_of),
         mailbox: s.mailbox.map(MailboxId),
         home: s.home,
         device: s.device,
@@ -442,9 +562,23 @@ impl MailCrypto for TestCrypto {
         &self,
         statement: &[u8],
         _stamp: Option<&[u8]>,
-    ) -> Result<StatementInfo, CryptoError> {
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
+        self.directory.check(statement);
         let s = Statement::verify(statement)
-            .ok_or_else(|| CryptoError("signature does not verify".into()))?;
+            .ok_or_else(|| NotCounted::refused("signature does not verify"))?;
+        self.counts(&s)?;
+        if let Some(named) = self.directory.named(statement)
+            && counted.statement(&named).is_none()
+        {
+            return Err(NotCounted {
+                msg_id: Some(MessageId(s.msg_id)),
+                kind: Some(s.kind.clone()),
+                mailbox: s.mailbox.map(MailboxId),
+                home: s.home,
+                ..NotCounted::waiting("the statement it names has not counted on this computer yet")
+            });
+        }
         Ok(info(&s, statement))
     }
 
@@ -453,13 +587,19 @@ impl MailCrypto for TestCrypto {
         msg_id: &MessageId,
         capsule: &[u8],
         _stamp: &[u8],
-    ) -> Result<StatementInfo, CryptoError> {
+        _counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
         let s = Statement::verify(capsule)
-            .ok_or_else(|| CryptoError("signature does not verify".into()))?;
+            .ok_or_else(|| NotCounted::refused("signature does not verify"))?;
         if s.msg_id != msg_id.0 || s.kind != StatementKind::Read {
-            return Err(CryptoError("the capsule is for another message".into()));
+            return Err(NotCounted::refused("the capsule is for another message"));
         }
+        self.counts(&s)?;
         Ok(info(&s, capsule))
+    }
+
+    fn directory_generation(&self) -> u64 {
+        self.directory.generation()
     }
 
     fn device_ack(

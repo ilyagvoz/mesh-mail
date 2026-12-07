@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -254,6 +254,38 @@ CREATE TABLE blob_chunks (
 );
 ";
 
+/// Version 6: a receipt that does not count is kept whole, with what it
+/// claims, so it can be checked again and the user told why (design v1.4
+/// row 38). Statements kept before with "did not verify" are checked again
+/// once; capsules kept before lack their message id and Stamp, and stay.
+/// (Unreleased builds of this work wrote it as version 4; see `migrate`.)
+const SCHEMA_V6: &str = "
+-- The message it names and what it claims to be (a receipts.kind tag and
+-- code), unchecked; and the recipient it was settled to, its mailbox and
+-- home node, both or neither (design v1.4 row 38).
+ALTER TABLE raw_entries ADD COLUMN msg_id BLOB;
+ALTER TABLE raw_entries ADD COLUMN claim TEXT;
+ALTER TABLE raw_entries ADD COLUMN claim_code INTEGER;
+ALTER TABLE raw_entries ADD COLUMN mailbox BLOB;
+ALTER TABLE raw_entries ADD COLUMN home BLOB;
+-- The Stamp that came with it.
+ALTER TABLE raw_entries ADD COLUMN stamp BLOB;
+-- 1: it may count later; checked again when the directory or the counted
+-- statements change.
+ALTER TABLE raw_entries ADD COLUMN waits INTEGER NOT NULL DEFAULT 0;
+-- Statements an older client refused only for what it did not know yet:
+-- whose device signed one, or whether a server was allied or a mailbox's
+-- home. They are checked once more, without the Stamp that client did not
+-- keep, so one that counts then has its signer's time, not a stamped one.
+UPDATE raw_entries SET waits = 1 WHERE kind = 2 AND (
+    note LIKE 'did not verify: the signing device is not known%'
+    OR note LIKE 'did not verify: the signing node is not allied%'
+    OR note LIKE 'did not verify: signed by a node that is not its home%'
+    OR note LIKE 'did not verify: a DeliveryReceipt for another user''s mailbox%');
+CREATE INDEX raw_entries_waiting ON raw_entries (waits) WHERE waits = 1;
+CREATE INDEX raw_entries_msg_id ON raw_entries (msg_id);
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -334,7 +366,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=4 => {
+            0..=5 => {
                 let tx = self.conn.transaction()?;
                 // Builds of the attachments work made before it took
                 // version 5 wrote its tables as version 3 (with no home
@@ -347,8 +379,24 @@ impl Store {
                     [],
                     |r| r.get(0),
                 )?;
-                let files_early = has_files && version >= 3;
-                let version = if files_early { version - 1 } else { version };
+                // Builds of the receipt-claims work (design v1.4 row 38) made
+                // before it took version 6 wrote its columns as version 4,
+                // on a version 3 database. Such a database gets versions 4
+                // and 5, and not those columns again. Those builds were never
+                // released either.
+                let has_claims: bool = tx.query_row(
+                    "SELECT count(*) > 0 FROM pragma_table_info('raw_entries')
+                     WHERE name = 'waits'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let files_early = has_files && (version == 3 || version == 4);
+                let claims_early = has_claims && version == 4;
+                let version = if files_early || claims_early {
+                    version - 1
+                } else {
+                    version
+                };
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
                 }
@@ -369,8 +417,11 @@ impl Store {
                         [OLD_CERTIFIED_NOTE],
                     )?;
                 }
-                if !files_early {
+                if version <= 4 && !files_early {
                     tx.execute_batch(SCHEMA_V5)?;
+                }
+                if !claims_early {
+                    tx.execute_batch(SCHEMA_V6)?;
                 }
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
@@ -596,18 +647,22 @@ mod tests {
     /// How an older database was laid out.
     #[derive(Clone, Copy, Debug)]
     enum Old {
-        /// A released schema version, 1 to 4, as that version made it.
+        /// A released schema version, 1 to 5, as that version made it.
         Released(i64),
         /// An unreleased build of the attachments work from before it took
         /// version 5: 3 is versions 1 and 2 with the files tables, 4 adds
         /// the home columns. Neither has the certified-read columns.
         EarlyFiles(i64),
+        /// An unreleased build of the receipt-claims work from before it
+        /// took version 6: 4 is versions 1 to 3 with the version 6 columns,
+        /// and neither certified read nor the files tables.
+        EarlyClaims(i64),
     }
 
     impl Old {
         fn version(self) -> i64 {
             match self {
-                Old::Released(v) | Old::EarlyFiles(v) => v,
+                Old::Released(v) | Old::EarlyFiles(v) | Old::EarlyClaims(v) => v,
             }
         }
 
@@ -615,18 +670,21 @@ mod tests {
             match self {
                 Old::Released(v) => v >= 3,
                 Old::EarlyFiles(v) => v >= 4,
+                Old::EarlyClaims(_) => true,
             }
         }
     }
 
     /// Every layout an older build may have left, oldest first.
-    const OLD_LAYOUTS: [Old; 6] = [
+    const OLD_LAYOUTS: [Old; 8] = [
         Old::Released(1),
         Old::Released(2),
         Old::Released(3),
         Old::Released(4),
+        Old::Released(5),
         Old::EarlyFiles(3),
         Old::EarlyFiles(4),
+        Old::EarlyClaims(4),
     ];
 
     /// A database as an older build wrote it, holding the `set_aside`
@@ -649,6 +707,9 @@ mod tests {
                 if version >= 4 {
                     conn.execute_batch(SCHEMA_V4).unwrap();
                 }
+                if version >= 5 {
+                    conn.execute_batch(SCHEMA_V5).unwrap();
+                }
             }
             Old::EarlyFiles(_) => {
                 assert!(version >= 3);
@@ -656,6 +717,11 @@ mod tests {
                 if version >= 4 {
                     conn.execute_batch(SCHEMA_V3).unwrap();
                 }
+            }
+            Old::EarlyClaims(_) => {
+                assert_eq!(version, 4);
+                conn.execute_batch(SCHEMA_V3).unwrap();
+                conn.execute_batch(SCHEMA_V6).unwrap();
             }
         }
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
@@ -684,7 +750,7 @@ mod tests {
         }
     }
 
-    /// A database written at a released `version` (1 to 4).
+    /// A database written at a released `version` (1 to 5).
     fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[SetAside<'_>]) {
         seed_db(path, key, Old::Released(version), set_aside);
     }
@@ -967,6 +1033,7 @@ mod tests {
             Old::Released(3),
             Old::EarlyFiles(3),
             Old::EarlyFiles(4),
+            Old::EarlyClaims(4),
         ] {
             let path = temp_db();
             let key = DbKey::generate(&mut SeededRng::new(9));
@@ -1051,6 +1118,105 @@ mod tests {
         drop(store);
         let store = Store::open(&path, &key).unwrap();
         assert_eq!(user_version(&store), SCHEMA_VERSION);
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// A database of an older schema opens and keeps its rows. Statements
+    /// it kept because they did not verify are checked again; other kept
+    /// entries, and capsules (stored without their message id and Stamp),
+    /// are not (design v1.4 row 38).
+    #[test]
+    fn an_older_database_checks_its_refused_statements_again() {
+        for old in [
+            Old::Released(3),
+            Old::Released(4),
+            Old::Released(5),
+            Old::EarlyFiles(4),
+        ] {
+            let path = temp_db();
+            let key = DbKey::generate(&mut SeededRng::new(8));
+            seed_db(&path, &key, old, &[]);
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                    .unwrap();
+                conn.execute_batch(
+                    "INSERT INTO raw_entries (log_epoch, seq, kind, body, note) VALUES
+                         (x'00', 1, 2, x'01', 'did not verify: the signing device is not known'),
+                         (x'00', 2, 3, x'02', 'did not open: the capsule does not open'),
+                         (x'00', 3, 5, x'03', 'sync operations are not applied yet'),
+                         (x'00', 4, 2, x'04', 'did not verify: the signing node is not allied'),
+                         (x'00', 5, 2, x'05', 'did not verify: the Stamp is for something else'),
+                         (x'00', 6, 2, x'06', 'did not verify: bad signature');",
+                )
+                .unwrap();
+            }
+            let store = Store::open(&path, &key).unwrap();
+            assert_eq!(user_version(&store), SCHEMA_VERSION, "{old:?}");
+            let waits: Vec<(i64, i64)> = store
+                .conn
+                .prepare("SELECT seq, waits FROM raw_entries ORDER BY seq")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            // Refused for what that client did not know: checked again. For
+            // a bad Stamp or signature, or a capsule it could not open: not.
+            assert_eq!(
+                waits,
+                vec![(1, 1), (2, 0), (3, 0), (4, 1), (5, 0), (6, 0)],
+                "{old:?}"
+            );
+            drop(store);
+            remove_db(&path);
+        }
+    }
+
+    /// A database from an unreleased build of the receipt-claims work,
+    /// written as version 4, keeps the receipts it holds and what it
+    /// marked as waiting, and gains certified read and the files tables.
+    #[test]
+    fn an_early_claims_database_keeps_its_waiting_receipts() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(13));
+        seed_db(&path, &key, Old::EarlyClaims(4), &[]);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO raw_entries
+                     (log_epoch, seq, kind, body, note, msg_id, claim, waits) VALUES
+                     (x'00', 1, 2, x'01', 'not yet', x'02', 'delivery', 1),
+                     (x'00', 2, 2, x'03', 'did not verify: the signing device is not known',
+                      x'02', 'read', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        let rows: Vec<(i64, i64, Option<String>)> = store
+            .conn
+            .prepare("SELECT seq, waits, claim FROM raw_entries ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // That build already checked its old refusals once: its own rows
+        // stay as it left them.
+        assert_eq!(
+            rows,
+            vec![(1, 1, Some("delivery".into())), (2, 0, Some("read".into()))]
+        );
+        assert_certified_columns(&store);
+        let files: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 0);
         drop(store);
         remove_db(&path);
     }
