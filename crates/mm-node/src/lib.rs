@@ -22,8 +22,8 @@ pub mod store;
 
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
 pub use node::{
-    Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Spawner, SystemClock,
-    tokio_spawner,
+    BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Service,
+    Spawner, SystemClock, tokio_spawner,
 };
 pub use params::NodeParams;
 pub use store::{FiledEntry, Filing, Held, ItemView, Store};

@@ -137,6 +137,9 @@ pub struct OpenedMessage {
 /// What a verified statement says about one of the user's messages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatementKind {
+    /// The Submit (t = 47) one of this user's devices signed, as the origin
+    /// filed it in the sender's log (design v1.4 row 5).
+    Submit,
     /// SubmissionReceipt (t = 33).
     Submission,
     /// AcceptReceipt (t = 35).

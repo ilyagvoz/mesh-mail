@@ -19,8 +19,21 @@ slow-tests = []
 name = "stand_in"
 required-features = ["slow-tests"]
 
+# With the node and client adapters registered the run takes minutes.
+[[test]]
+name = "acceptance"
+required-features = ["slow-tests"]
+
 [dependencies]
 mm-admission.workspace = true
+mm-client.workspace = true
+mm-core.workspace = true
+mm-crypto.workspace = true
+mm-mail.workspace = true
+mm-net.workspace = true
+mm-node.workspace = true
+sha2.workspace = true
+tracing = "0.1.44"
 mm-testkit.workspace = true
 ruzstd = "0.9.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
