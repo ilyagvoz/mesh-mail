@@ -2175,34 +2175,13 @@ impl Inner {
                 self.push_batch(&targets, &batch);
             }
             for s in &targets {
-                let mut send = Vec::new();
-                let mut owed = Vec::new();
-                for (o, origin) in &records {
-                    if nt.pace_record(kid(s.peer()), *origin, slow_link(s)) {
-                        // The newest held of its origin: one stored
-                        // meanwhile supersedes `o`.
-                        send.push((nt.peer_record_of(origin).unwrap_or(*o), *origin));
-                    } else {
-                        owed.push(*origin);
-                    }
-                }
+                let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
                 for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
                     self.push_batch(std::slice::from_ref(s), &batch);
                 }
-                // What went out clears what was owed of its origin; a record
-                // superseded before it was encoded leaves it owed, so the
-                // backlog sends the newest (§7.1, row 35 (c)).
                 let mut b = lock(&self.record_backlog);
-                let backlog = b.entry(s.peer()).or_default();
-                for (o, origin) in send {
-                    if nt.contains(&o) {
-                        backlog.remove(&origin);
-                    } else {
-                        backlog.insert(origin);
-                    }
-                }
-                backlog.extend(owed);
+                nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
             }
         }
         if standing {
