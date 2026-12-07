@@ -372,6 +372,33 @@ fn a_refused_upload_shows_why_and_passes_later() {
     assert_eq!(sent.problem, None);
 }
 
+/// Status 13 on an upload: the mailbox's files not sent yet fill the
+/// server's quota for them (design §11.6 item 8). That passes as other
+/// mail goes out or the server collects what was left unsent, so the
+/// message waits and goes later, where a 13 on the Submit fails it.
+#[test]
+fn an_upload_over_the_servers_quota_waits_and_passes_later() {
+    let (node, clock) = mesh();
+    let alice = Device::new("alice@north", &clock);
+    let mut a = alice.open(&node);
+    node.inject(Op::PutBlob, Fault::Refuse { code: 13 });
+    let id = a
+        .send(&with_file("bob@south", "see the file", noise(40_000, 3)))
+        .unwrap();
+    let report = a.sync_now().unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    let held = a.message(id).unwrap();
+    assert_eq!(held.outbox, Some(OutboxState::Sealed), "not failed");
+    let why = held.problem.clone().expect("the reason is shown");
+    assert!(why.contains("full"), "{why}");
+
+    clock.advance_ms(60 * 60 * 1000);
+    settle(&mut a);
+    let sent = a.message(id).unwrap();
+    assert_eq!(sent.outbox, Some(OutboxState::Submitted));
+    assert_eq!(sent.problem, None);
+}
+
 #[test]
 fn drafts_keep_their_files() {
     let (node, clock) = mesh();
