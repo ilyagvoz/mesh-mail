@@ -528,10 +528,13 @@ mod tests {
         }
     }
 
+    /// One message set aside as unavailable: id, folder, note, and whether
+    /// its delivery receipt was already signed.
+    type SetAside<'a> = (i64, &'a str, &'a str, bool);
+
     /// A database written at `version` (2 or 3), as that version made it,
-    /// holding one inbox message per `(id, note)`, all set aside as
-    /// unavailable, and one receipt.
-    fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[(i64, &str)]) {
+    /// holding the `set_aside` messages, one receipt and one draft.
+    fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[SetAside<'_>]) {
         sqlcipher_ready().unwrap();
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
@@ -543,17 +546,22 @@ mod tests {
         }
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
             .unwrap();
-        for &(id, note) in set_aside {
+        for &(id, folder, note, signed) in set_aside {
+            let receipt: Option<Vec<u8>> = signed.then(|| vec![1]);
             conn.execute(
-                "INSERT INTO messages (id, msg_id, folder, state, note, incoming)
-                 VALUES (?1, ?2, 'inbox', 'unavailable', ?3, x'00')",
-                params![id, vec![id as u8; 32], note],
+                "INSERT INTO messages
+                     (id, msg_id, folder, state, note, incoming, delivery_receipt)
+                 VALUES (?1, ?2, ?3, 'unavailable', ?4, x'00', ?5)",
+                params![id, vec![id as u8; 32], folder, note, receipt],
             )
             .unwrap();
         }
         conn.execute_batch(
             "INSERT INTO receipts (oid, msg_id, kind, at_ms, statement)
-                 VALUES (x'01', x'02', 'accept', 0, x'');",
+                 VALUES (x'01', x'02', 'accept', 0, x'');
+             INSERT INTO drafts (id, to_line, cc_line, bcc_line, subject, body,
+                                 read_receipt, updated_ms)
+                 VALUES (1, 'bob@south', '', '', 'kept', '', 1, 0);",
         )
         .unwrap();
         if version >= 3 {
@@ -569,7 +577,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The columns version 4 adds are there and readable.
+    /// The columns version 4 adds are there and readable, and the draft
+    /// written before asks for no certified read.
     fn assert_certified_columns(store: &Store) {
         store
             .conn
@@ -583,16 +592,18 @@ mod tests {
         store
             .conn
             .query_row(
-                "SELECT count(*) FROM drafts WHERE certified_read = 0",
+                "SELECT subject, certified_read FROM drafts WHERE id = 1",
                 [],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
             )
+            .map(|row| assert_eq!(row, ("kept".to_owned(), 0)))
             .unwrap();
     }
 
     /// Certified mail that schema version 2 or 3 set aside (it could not
     /// open it) is checked again after the upgrade; other unavailable mail
-    /// stays as it was.
+    /// stays as it was: another reason, a delivery receipt already signed,
+    /// or a sent message.
     #[test]
     fn the_upgrade_checks_set_aside_certified_mail_again() {
         for from in [2, 3] {
@@ -603,8 +614,10 @@ mod tests {
                 &key,
                 from,
                 &[
-                    (1, OLD_CERTIFIED_NOTE),
-                    (2, "your server could not release"),
+                    (1, "inbox", OLD_CERTIFIED_NOTE, false),
+                    (2, "inbox", "your server could not release", false),
+                    (3, "inbox", OLD_CERTIFIED_NOTE, true),
+                    (4, "sent", OLD_CERTIFIED_NOTE, false),
                 ],
             );
             let store = Store::open(&path, &key).unwrap();
@@ -619,7 +632,9 @@ mod tests {
                     .unwrap()
             };
             assert_eq!(state(1), ("new".into(), None), "from version {from}");
-            assert_eq!(state(2).0, "unavailable", "from version {from}");
+            for kept in [2, 3, 4] {
+                assert_eq!(state(kept).0, "unavailable", "{kept} from version {from}");
+            }
             assert_eq!(user_version(&store), SCHEMA_VERSION);
             drop(store);
             remove_db(&path);

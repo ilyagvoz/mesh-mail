@@ -91,10 +91,12 @@ struct State {
     tamper_next_wrap: bool,
     tamper_next_grant: bool,
     refuse_next_release: Option<u16>,
-    /// (msg_id, mailbox) whose K2 was released.
-    k2_released: HashSet<([u8; 32], [u8; 16])>,
-    /// (msg_id, mailbox) -> the K3 grant given, the same for every repeat.
-    k3_grants: HashMap<([u8; 32], [u8; 16]), Vec<u8>>,
+    /// (msg_id, home node, mailbox) whose K2 was released: mailbox ids
+    /// are unique only per node, so namesakes on two nodes are two keys.
+    k2_released: HashSet<Filed>,
+    /// (msg_id, home node, mailbox) -> the K3 grant given, the same for
+    /// every repeat.
+    k3_grants: HashMap<Filed, Vec<u8>>,
     /// Every OpenRelease request body, in order.
     open_requests: Vec<Vec<u8>>,
     tamper_next_k3: bool,
@@ -711,7 +713,7 @@ impl HomeNode for FakeLink {
                 key_ok,
                 which: 2,
             });
-            st.k2_released.insert((s.msg_id, mine));
+            st.k2_released.insert((s.msg_id, home, mine));
             if let Some(sender) = st.senders.get(&s.msg_id).cloned() {
                 let rr = statement(
                     &mut st,
@@ -761,7 +763,7 @@ impl HomeNode for FakeLink {
         {
             return Err(refuse(1, "not a status-2 receipt of this mailbox"));
         }
-        let key = (s.msg_id, mine);
+        let key = (s.msg_id, home_of(&self.address), mine);
         if let Some(g) = st.k3_grants.get(&key) {
             let g = g.clone();
             return finish(fault, g);
