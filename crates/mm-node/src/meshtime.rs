@@ -32,9 +32,11 @@
 //! So that one dishonest source among four (3f + 1, f = 1) can neither
 //! split the agreement, narrow it to its own, nor get honest nodes called
 //! liars (row 39, second part): the agreed interval is the span every
-//! point of which a quorum covers, not the one region most share; no
-//! source counts as more precise than the second most precise; an answer
-//! stating more than an hour is refused; the loose test leaves out the
+//! point of which a quorum covers, not the one region most share; a node
+//! is synced only when two of the sources meeting that span each state a
+//! margin within 5 s, so neither one precise answer nor two wide ones
+//! that barely overlap make it synced; an answer stating more than an
+//! hour is refused; the loose test leaves out the
 //! farthest-off centres; and the lying-clock check allows an honest
 //! node's slew and skips answers stating an hour (it steps once from
 //! there).
@@ -57,7 +59,8 @@ pub use mm_admission::sig::SigningKey;
 /// `radi` of a node that is unsynced (§13.2), and the most a loose node
 /// states.
 pub const UNSYNCED_RADIUS_MS: u32 = 3_600_000;
-/// Synced: the agreed interval's half-width is at most this (§13.2).
+/// Synced: the agreed interval's half-width is at most this (§13.2), and
+/// so is that of at least two of the sources meeting it (row 39).
 pub const SYNCED_HALF_WIDTH_MS: u64 = 5_000;
 /// Loose: the agreeing sources' centres lie within this of each other.
 pub const LOOSE_SPREAD_MS: u64 = 3_600_000;
@@ -295,27 +298,11 @@ pub fn quorum(n: usize) -> usize {
     (2 * n).div_ceil(3)
 }
 
-/// No source counts as more precise than the second most precise one:
-/// precision needs two sources (§13.2 never moves a node toward what only
-/// one source supports), so one answer stating a tiny radius cannot make
-/// the agreed interval narrow, and the node synced, on its own.
-fn precision_floor(sources: &[Interval]) -> Vec<Interval> {
-    let mut widths: Vec<u64> = sources.iter().map(Interval::half_width).collect();
-    widths.sort_unstable();
-    let Some(&floor) = widths.get(1) else {
-        return sources.to_vec();
-    };
-    sources
-        .iter()
-        .map(|s| {
-            if s.half_width() < floor {
-                Interval::around(s.centre(), floor)
-            } else {
-                *s
-            }
-        })
-        .collect()
-}
+/// How many sources must each state a margin within
+/// [`SYNCED_HALF_WIDTH_MS`] for a node to be synced: two, so one answer
+/// cannot make it synced, and two wide ones that overlap by a few
+/// seconds cannot either (row 39).
+pub const SYNCED_PRECISE_SOURCES: usize = 2;
 
 /// The narrowest spread of `k` of `centres`: how far apart the closest
 /// `k` lie, the farthest-off left out.
@@ -378,11 +365,11 @@ pub struct Decision {
 /// The rules of §13.2 over the sources' intervals, `own` being the node's
 /// own clock as one more source: `[offset − r, offset + r]`.
 ///
-/// No source counts as more precise than the second most precise
-/// ([`precision_floor`]). (a) With `n ≥ 2` sources and `k` =
+/// (a) With `n ≥ 2` sources and `k` =
 /// [`quorum`]`(n)`, the agreed interval is the span every point of which
 /// at least `k` sources cover ([`agreement`]): synced when its half-width
-/// is ≤ 5 s; loose when the `k` closest centres of the sources meeting it
+/// is ≤ 5 s and at least [`SYNCED_PRECISE_SOURCES`] of the sources
+/// meeting it each have a half-width ≤ 5 s; loose when the `k` closest centres of the sources meeting it
 /// lie within an hour; either way the node may move into it. (b)
 /// Otherwise it may move only into what a strict majority agrees on with
 /// its own clock counted as one more source, and stays unsynced: when
@@ -390,13 +377,17 @@ pub struct Decision {
 /// span that majority's count of sources agree on without it.
 pub fn decide(sources: &[Interval], own: Interval) -> Decision {
     let n = sources.len();
-    let sources = precision_floor(sources);
     if n >= 2
-        && let Some(a) = agreement(&sources, quorum(n))
+        && let Some(a) = agreement(sources, quorum(n))
     {
         let hw = a.best.half_width();
         let centres: Vec<i64> = a.members.iter().map(|&i| sources[i].centre()).collect();
-        let state = if hw <= SYNCED_HALF_WIDTH_MS {
+        let precise = a
+            .members
+            .iter()
+            .filter(|&&i| sources[i].half_width() <= SYNCED_HALF_WIDTH_MS)
+            .count();
+        let state = if hw <= SYNCED_HALF_WIDTH_MS && precise >= SYNCED_PRECISE_SOURCES {
             Some(TimeState::Synced { half_width_ms: hw })
         } else if spread_of(centres, a.count) <= LOOSE_SPREAD_MS {
             Some(TimeState::Loose { half_width_ms: hw })
@@ -407,13 +398,13 @@ pub fn decide(sources: &[Interval], own: Interval) -> Decision {
             return Decision {
                 state,
                 adopt: Some(a.best),
-                disagreeing: disagreeing(&sources, &a.best),
+                disagreeing: disagreeing(sources, &a.best),
             };
         }
     }
     // A strict majority of the n + 1 with its own clock.
     let majority = (n + 2).div_ceil(2);
-    let mut all = sources.clone();
+    let mut all = sources.to_vec();
     all.push(own);
     let adopt = match agreement(&all, majority) {
         // Its own clock is in what the majority agrees on: stay.
@@ -421,13 +412,13 @@ pub fn decide(sources: &[Interval], own: Interval) -> Decision {
         // Moving needs that many sources without its own clock, never
         // fewer than two: §13.2 never moves a node toward an offset only
         // one source supports (row 39).
-        Some(_) if n >= 1 => agreement(&sources, majority).map(|s| s.best),
+        Some(_) if n >= 1 => agreement(sources, majority).map(|s| s.best),
         _ => None,
     };
     Decision {
         state: TimeState::Unsynced,
         adopt,
-        disagreeing: adopt.map_or_else(Vec::new, |b| disagreeing(&sources, &b)),
+        disagreeing: adopt.map_or_else(Vec::new, |b| disagreeing(sources, &b)),
     }
 }
 
@@ -1426,9 +1417,13 @@ mod tests {
 
     /// A rogue answering first with radius 0 at the edge of the honest
     /// span used to make the node synced on its precision alone, step it
-    /// about an hour, and get it called a liar by a neighbour.
+    /// about an hour, and get it called a liar by a neighbour. While it
+    /// and the first honest answer are the only two sources it may still
+    /// move the node, but only within the honest sources' stated
+    /// intervals and never to synced: the limit row 39 states for fewer
+    /// than four sources.
     #[test]
-    fn one_rogue_cannot_step_a_node_an_hour_or_have_it_called_a_liar() {
+    fn one_rogue_moves_a_node_only_within_honest_intervals_and_gets_none_called_a_liar() {
         let t = Instant::now();
         let xc = clock(T0);
         let x = MeshTime::new(xc.clone());
@@ -1443,6 +1438,7 @@ mod tests {
             .unwrap();
         let mut st = TimeState::Unsynced;
         for i in 0..3u8 {
+            assert!(!matches!(st, TimeState::Synced { .. }), "{st:?}");
             let midp = T0 + 20_000 + u64::from(i) * 100;
             st = x
                 .add_sample_at(
@@ -1457,13 +1453,118 @@ mod tests {
         }
         let r = x.report();
         assert!(!matches!(st, TimeState::Synced { .. }), "{st:?}");
-        assert!(r.applied_ms.abs() < HOUR, "moved {} ms", r.applied_ms);
+        // Each honest answer's interval: its offset ± (1 h + half the
+        // round trip).
+        for i in 0..3i64 {
+            let off = 20_000 + i * 100;
+            assert!(
+                (r.applied_ms - off).abs() <= HOUR + 20,
+                "moved {} ms, outside honest {off} ± 1 h",
+                r.applied_ms
+            );
+        }
         xc.0.store(T0 + 60_000, Ordering::Relaxed);
         let after = x.respond(nonce);
         let later = t + Duration::from_secs(60);
         nb.add_sample_at(node(50), &nonce, after, T0 + 60_000, rtt, later)
             .unwrap();
         assert!(nb.report().lying.is_empty());
+    }
+
+    /// Two sources stating ±1 h whose intervals overlap by 8 s (one honest
+    /// at the true time, one a liar 2 h − 8 s off) used to make the node
+    /// synced to within 4 s and step it an hour. Neither states a margin
+    /// within 5 s, so it is not synced, and its own clock keeps it put.
+    #[test]
+    fn two_wide_answers_that_barely_overlap_do_not_make_a_node_synced() {
+        let t = Instant::now();
+        let x = MeshTime::new(clock(T0));
+        let nonce = [5; NONCE_LEN];
+        let rtt = Duration::ZERO;
+        x.add_sample_at(
+            node(0),
+            &nonce,
+            answer(T0, UNSYNCED_RADIUS_MS, nonce),
+            T0,
+            rtt,
+            t,
+        )
+        .unwrap();
+        let rogue = T0 + 2 * HOUR as u64 - 8_000;
+        let st = x
+            .add_sample_at(
+                node(9),
+                &nonce,
+                answer(rogue, UNSYNCED_RADIUS_MS, nonce),
+                T0,
+                rtt,
+                t,
+            )
+            .unwrap();
+        assert_eq!(st, TimeState::Unsynced);
+        assert_eq!(x.report().applied_ms, 0);
+        assert_eq!(x.respond(nonce).radi, UNSYNCED_RADIUS_MS);
+    }
+
+    /// The same with no liar: three nodes, one whose clock is 2 h − 8 s
+    /// ahead stating ±1 h as an unsynced node does. The node that sees it
+    /// and one honest neighbour used to decide synced at +1 h, and the
+    /// error spread to the next node from there.
+    #[test]
+    fn one_clock_two_hours_off_in_three_does_not_make_the_mesh_synced() {
+        let own = Interval::around(0, UNSYNCED_RADIUS_MS.into());
+        let n1 = Interval::around(0, UNSYNCED_RADIUS_MS.into());
+        let n2 = Interval::around(2 * HOUR - 8_000, UNSYNCED_RADIUS_MS.into());
+        let d = decide(&[n1, n2], own);
+        assert_eq!(d.state, TimeState::Unsynced, "{d:?}");
+        assert!(d.adopt.is_none_or(|a| a.contains(0)), "{d:?}");
+    }
+
+    /// One honest source stating ±4.3 s and one liar stating about ±28 min
+    /// centred 44 min off: their intervals do not meet. The honest one
+    /// used to be widened to the liar's width, so they met and the node
+    /// moved 22 min, outside the honest interval. A node with two sources
+    /// moves only within an honest source's stated interval.
+    #[test]
+    fn one_rogue_of_two_cannot_move_a_node_outside_a_precise_honest_interval() {
+        let honest = Interval::around(0, 4_300);
+        let rogue = Interval::around(2_620_000, 1_660_000);
+        let own = Interval::around(0, UNSYNCED_RADIUS_MS.into());
+        for sources in [[honest, rogue], [rogue, honest]] {
+            let d = decide(&sources, own);
+            assert!(!matches!(d.state, TimeState::Synced { .. }), "{d:?}");
+            let target = d
+                .adopt
+                .map_or(0, |a| if a.contains(0) { 0 } else { a.centre() });
+            assert!(honest.contains(target), "{d:?} moves to {target}");
+        }
+    }
+
+    /// Synced needs both a narrow agreed span and two precise sources
+    /// meeting it: two precise answers far from the span do not make a
+    /// narrow overlap of wide ones synced, and two precise answers an hour
+    /// apart, joined by a wide one, give a wide span that is not.
+    #[test]
+    fn synced_needs_a_narrow_span_and_two_precise_sources_meeting_it() {
+        let wide = |c: i64| Interval::around(c, UNSYNCED_RADIUS_MS.into());
+        let far = Interval::around(10 * HOUR, 1_000);
+        let sources = [
+            wide(0),
+            wide(0),
+            wide(HOUR),
+            wide(2 * HOUR - 8_000),
+            far,
+            far,
+        ];
+        let d = decide(&sources, wide(0));
+        assert!(!matches!(d.state, TimeState::Synced { .. }), "{d:?}");
+        let apart = [
+            Interval::around(0, 1_000),
+            Interval::around(HOUR, 1_000),
+            wide(HOUR / 2),
+        ];
+        let d = decide(&apart, wide(0));
+        assert!(matches!(d.state, TimeState::Loose { .. }), "{d:?}");
     }
 
     /// An honest synced node whose agreed interval moves slews several
