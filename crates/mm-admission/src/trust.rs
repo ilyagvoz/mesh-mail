@@ -2022,6 +2022,7 @@ impl TrustSet {
                         key,
                         last_good: lg,
                         undecided,
+                        kind: LinkKind::Walk,
                     });
                 }
             }
@@ -2040,10 +2041,11 @@ impl TrustSet {
                     key: signer,
                     last_good: lg,
                     undecided: held_at_or_below(&view, &signer, u64::MAX),
+                    kind: LinkKind::LastGood,
                 });
             }
         }
-        out.sort_by_key(|m| (m.oid, m.key, m.last_good));
+        out.sort_by_key(|m| (m.oid, m.key, m.last_good, m.kind));
         out
     }
 
@@ -3134,6 +3136,69 @@ pub struct MissingLink {
     pub last_good: Oid,
     /// The key's held statements left undecided until it arrives.
     pub undecided: Vec<Oid>,
+    /// What names it: a walk down a revoked key's chain, or a key's
+    /// Revocation of itself that waits for it.
+    pub kind: LinkKind,
+}
+
+/// What names a [`MissingLink`], which sets the order it is asked for in
+/// ([`MissingLink::fetch_order`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkKind {
+    /// A walk down a revoked operator key's chain, from the `last_good` of
+    /// a Revocation that decides, breaks at it (row 23).
+    Walk,
+    /// It is the `last_good` that a key's Revocation of itself waits for
+    /// (row 35 (d)). Any certified key can name any bytes here, so in each
+    /// turn these are asked for after the walk links.
+    LastGood,
+}
+
+impl MissingLink {
+    /// The order to ask for `links` in, without repeats (design v1.4 row
+    /// 35 (e)): in turns, each turn the next walk link of each key, then
+    /// the next `last_good` of each key that a Revocation of the key by
+    /// itself waits for (keys in id order, a key's own links in `oid`
+    /// order). So a key takes at most one place of each kind in a turn,
+    /// however many links it names and wherever their `oid`s sort: one
+    /// key's thousands of made-up `last_good`s, or of walk links it breaks
+    /// on purpose, push no other key's first link of either kind past the
+    /// first turn. Only some 4096 keys, each with a NodeCert or an
+    /// OperatorCert, could push one past what a round asks for, and walk
+    /// links still come ahead of their `last_good`s.
+    pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {
+        let turns = |kind: LinkKind| -> Vec<std::vec::IntoIter<Oid>> {
+            let mut by_key: BTreeMap<Kid, Vec<Oid>> = BTreeMap::new();
+            for m in links.iter().filter(|m| m.kind == kind) {
+                by_key.entry(m.key).or_default().push(m.oid);
+            }
+            by_key
+                .into_values()
+                .map(|mut v| {
+                    v.sort();
+                    v.dedup();
+                    v.into_iter()
+                })
+                .collect()
+        };
+        let (mut walks, mut last_goods) = (turns(LinkKind::Walk), turns(LinkKind::LastGood));
+        let mut out = Vec::with_capacity(links.len());
+        let mut seen = HashSet::new();
+        while !walks.is_empty() || !last_goods.is_empty() {
+            for keys in [&mut walks, &mut last_goods] {
+                keys.retain_mut(|t| match t.next() {
+                    Some(o) => {
+                        if seen.insert(o) {
+                            out.push(o);
+                        }
+                        true
+                    }
+                    None => false,
+                });
+            }
+        }
+        out
+    }
 }
 
 /// A waiting revocation or vote found, while judging a mode-4 bundle, to
