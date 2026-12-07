@@ -3784,12 +3784,12 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
 }
 
 /// Probes a Ready session's link (op 15, §14.6) while the peer has no
-/// current estimate and the session has given fewer than two samples: one
-/// LinkProbe whenever the probe wait has passed. Its answer is timed like
-/// any other. A session with traffic gives samples for nothing and needs
-/// none. The design sends one probe per session; a second, a probe wait
-/// later, lets a long session with no other traffic set the estimate
-/// itself, where a one-sample value would wait for the next session.
+/// current estimate: one LinkProbe whenever the probe wait has passed. Its
+/// answer is timed like any other. A session with traffic gives samples
+/// for nothing and needs none. The design sends one probe per session; a
+/// second, a probe wait later, lets a long session with no other traffic
+/// set the estimate itself, where a one-sample value would wait for the
+/// next session. A session that outlives its estimate measures afresh.
 async fn link_probe(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
     let t = inner.params.rate_timers();
@@ -3812,24 +3812,24 @@ async fn link_probe(inner: Arc<Inner>, s: Session) {
         if s.is_closed()
             || !inner.is_current(&s)
             || matches!(inner.link_rate(peer), LinkRate::Configured(_))
-            || s.rate_samples().len() >= 2
         {
             return;
         }
+        // While an estimate stands this waits until it would go stale by
+        // age; then this session measures afresh, so a session that lasts
+        // longer than `link_est_life` keeps an estimate.
+        let samples = s.rate_samples().len();
         let now = inner.now();
-        let due = inner.with_rate(peer, |r| match r.probe_due(now, &t) {
-            Some(wait) if wait.is_zero() => {
-                r.probed(now, &t);
-                (Some(Duration::ZERO), true)
-            }
-            due => (due, false),
+        let step = inner.with_rate(peer, |r| {
+            let step = r.probe_step(samples, now, &t);
+            (step, step.wait.is_zero())
         });
-        let Some(wait) = due else {
-            return;
-        };
-        if !wait.is_zero() {
+        if step.clear {
+            s.clear_rate_samples();
+        }
+        if !step.wait.is_zero() {
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
+                _ = tokio::time::sleep(step.wait) => {}
                 _ = s.closed() => return,
             }
             continue;

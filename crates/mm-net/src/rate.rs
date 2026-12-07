@@ -174,13 +174,13 @@ pub fn judge(looks: &[Look], ended: bool, min_rtt: Duration, mtu: u16) -> Flight
     if dt1.is_zero() || dt2.is_zero() {
         return Flight::Void(Void::Bunched);
     }
-    let r1 = (m1.bytes - m0.bytes) as f64 / dt1.as_secs_f64();
-    let r2 = (m2.bytes - m1.bytes) as f64 / dt2.as_secs_f64();
+    let r1 = m1.bytes.saturating_sub(m0.bytes) as f64 / dt1.as_secs_f64();
+    let r2 = m2.bytes.saturating_sub(m1.bytes) as f64 / dt2.as_secs_f64();
     if r1.max(r2) > AGREEMENT * r1.min(r2) {
         return Flight::Void(Void::Disagree);
     }
-    let secs = (m2.at - m0.at).as_secs_f64();
-    Flight::Sample((m2.bytes - m0.bytes) as f64 * 8.0 / secs / 1000.0)
+    let secs = m2.at.saturating_sub(m0.at).as_secs_f64();
+    Flight::Sample(m2.bytes.saturating_sub(m0.bytes) as f64 * 8.0 / secs / 1000.0)
 }
 
 /// A session's value: the median of its samples, the lower of the middle

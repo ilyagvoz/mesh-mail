@@ -610,8 +610,9 @@ impl Transport {
     /// hold it up further. One that has heard nothing gets a fresh
     /// attempt as before. Where the caller knows the link's rate to be at
     /// least 32 kbit/s, an authentication heard but running past
-    /// [`Redial::stuck_after`] counts as stuck too (design §8.7 (b)). While no authentication runs, the caller keeps
-    /// attempts apart by [`Redial::min_wait`].
+    /// [`Redial::stuck_after`] counts as stuck too (design §8.7 (b)).
+    /// While no authentication runs, the caller keeps attempts apart by
+    /// [`Redial::min_wait`].
     ///
     /// While [`Redial::hold`] says so, as when the caller already holds a
     /// session with the peer, the dial starts no fresh attempt. Nor does
@@ -800,12 +801,10 @@ impl Transport {
                     return Ok(Session::new(
                         self.next_id.fetch_add(1, Ordering::Relaxed),
                         conn,
-                        a.peer,
+                        a.into(),
                         true,
                         link,
                         took,
-                        None,
-                        a.stated_kbps,
                     ));
                 }
                 Event::Authed(Err(e), conn, _) if auth_stuck(&e, &conn) => {
@@ -953,19 +952,13 @@ impl Transport {
             .unwrap_or(Err(AuthError::Timeout));
         drop(admitting);
         match result {
-            Ok(Responded {
-                peer,
-                last,
-                stated_kbps,
-            }) => Ok(Session::new(
+            Ok(responded) => Ok(Session::new(
                 self.next_id.fetch_add(1, Ordering::Relaxed),
                 conn,
-                peer,
+                responded,
                 false,
                 link,
                 took,
-                last,
-                stated_kbps,
             )),
             // Not a refusal: the peer's dial gave this attempt up (an
             // honest node on a flapping link does that often). Still
@@ -1419,16 +1412,22 @@ impl fmt::Debug for Session {
 }
 
 impl Session {
+    /// A session on `conn`, signed in as `auth` says: who the peer is,
+    /// the stream of this side's last authentication frame, if any, and
+    /// the rate the peer stated.
     fn new(
         id: u64,
         conn: Connection,
-        peer: PeerId,
+        auth: Responded,
         initiated_by_us: bool,
         link: LinkSettings,
         handshake: Duration,
-        last: Option<SendStream>,
-        stated_kbps: Option<u64>,
     ) -> Self {
+        let Responded {
+            peer,
+            last,
+            stated_kbps,
+        } = auth;
         // Only now are the handshake's lost packets known for lost: a
         // later packet had to be acknowledged.
         let handshake_lost = conn.stats().path.lost_packets > 0;
@@ -1546,6 +1545,12 @@ impl Session {
     /// first (at most [`MAX_SAMPLES`]).
     pub fn rate_samples(&self) -> Vec<f64> {
         lock(&self.inner.timing.samples).clone()
+    }
+
+    /// Forgets this session's samples, so its answers are timed again
+    /// (the estimate they gave went stale).
+    pub fn clear_rate_samples(&self) {
+        lock(&self.inner.timing.samples).clear();
     }
 
     fn timing_on(&self) -> bool {

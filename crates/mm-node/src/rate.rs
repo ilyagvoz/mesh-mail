@@ -218,6 +218,28 @@ impl PeerRate {
         Some(Duration::from_millis(at.saturating_sub(now)))
     }
 
+    /// What a session's probe loop does next (§14.6), where the session
+    /// has given `samples` so far. While an estimate stands it waits until
+    /// the estimate would go stale by age. With none, a session with two
+    /// or more samples has outlived them (they aged, or the path changed):
+    /// it clears them, so its answers are timed again. Then it probes once
+    /// the probe wait has passed, marking the probe sent.
+    pub fn probe_step(&mut self, samples: usize, now: u64, t: &RateTimers) -> ProbeStep {
+        if self.current(now, t).is_some() {
+            let left = ms(t.life).saturating_sub(now.saturating_sub(self.est_at));
+            return ProbeStep {
+                clear: false,
+                wait: Duration::from_millis(left.max(1)),
+            };
+        }
+        let clear = samples >= 2;
+        let wait = self.probe_due(now, t).unwrap_or_default();
+        if wait.is_zero() {
+            self.probed(now, t);
+        }
+        ProbeStep { clear, wait }
+    }
+
     /// A probe went: the next waits the probe wait, which starts at
     /// `probe_retry` and doubles after each probe, up to
     /// `probe_retry_max`.
@@ -231,6 +253,15 @@ impl PeerRate {
         };
         self.last_probe = Some(now);
     }
+}
+
+/// See [`PeerRate::probe_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeStep {
+    /// Clear the session's samples first.
+    pub clear: bool,
+    /// Wait this long and ask again; zero: probe now.
+    pub wait: Duration,
 }
 
 /// How long a sign-in that still hears the peer counts as slow, not
@@ -417,6 +448,49 @@ mod tests {
         assert_eq!(p.probe_wait_ms, 0);
         p.probed(now + 30 * 24 * HOUR, &T);
         assert_eq!(p.probe_wait_ms, 10 * 60_000);
+    }
+
+    #[test]
+    fn a_session_waits_out_the_estimate_then_measures_afresh() {
+        let mut p = PeerRate::default();
+        // No estimate, no samples: probe now.
+        let step = p.probe_step(0, 0, &T);
+        assert_eq!(
+            step,
+            ProbeStep {
+                clear: false,
+                wait: Duration::ZERO
+            }
+        );
+        assert_eq!(p.last_probe, Some(0));
+        // One sample in: the probe wait first.
+        let step = p.probe_step(1, 1000, &T);
+        assert_eq!(
+            (step.clear, step.wait),
+            (false, Duration::from_millis(599_000))
+        );
+        // Two samples set the estimate: wait until it would go stale.
+        p.on_samples(1, &[9.0, 9.0], 2000, &T);
+        let step = p.probe_step(2, 2000, &T);
+        assert_eq!(
+            step,
+            ProbeStep {
+                clear: false,
+                wait: T.life
+            }
+        );
+        // Once it has, the session's old samples are cleared, and it
+        // probes again.
+        let later = 2000 + ms(T.life);
+        let step = p.probe_step(16, later, &T);
+        assert_eq!(
+            step,
+            ProbeStep {
+                clear: true,
+                wait: Duration::ZERO
+            }
+        );
+        assert_eq!(p.last_probe, Some(later));
     }
 
     #[test]
