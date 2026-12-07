@@ -184,9 +184,6 @@ struct State {
     /// kept after the trust set prunes their objects, so an object that
     /// comes back is not news again.
     revocations: BTreeSet<[u8; 32]>,
-    /// The trust set's size when they were last counted. Kept apart from
-    /// `trust_len`, which a beacon's allied refresh may update first.
-    revocations_at_len: usize,
     /// Last beacon address and dial time per node heard.
     beacon_dials: HashMap<NodeId, (SocketAddr, Instant)>,
     /// Nodes reached, or being tried, by a stale-key attempt.
@@ -333,7 +330,6 @@ impl Discovery {
                 allied_at: None,
                 trust_len: usize::MAX,
                 revocations: BTreeSet::new(),
-                revocations_at_len: 0,
                 beacon_dials: HashMap::new(),
                 probed: HashSet::new(),
                 live: Vec::new(),
@@ -364,7 +360,6 @@ impl Discovery {
             d.refresh_allied(&trust, &mut st, true);
             let held = revocation_ids(&trust);
             drop(trust);
-            st.revocations_at_len = st.trust_len;
             if let Some(acted) = &acted_on
                 && !held.is_subset(acted)
             {
@@ -947,17 +942,15 @@ impl Discovery {
         let (rotate, review) = {
             let (trust, mut st) = self.lock_with_trust();
             self.refresh_allied(&trust, &mut st, false);
-            let len = trust.len();
-            let held = (len != st.revocations_at_len).then(|| revocation_ids(&trust));
+            // Every tick, by object id: a trust set that lost one and gained
+            // another has as many objects as before, so its size says nothing.
+            let held = revocation_ids(&trust);
             drop(trust);
-            if let Some(held) = held {
-                st.revocations_at_len = len;
-                if !held.is_subset(&st.revocations) {
-                    // §7.3: a revoked node must stop recognising beacons.
-                    let st = &mut *st;
-                    if let Some(r) = st.ring.as_ref() {
-                        st.rotation.trigger(r, now_ms, &mut OsRng, params);
-                    }
+            if !held.is_subset(&st.revocations) {
+                // §7.3: a revoked node must stop recognising beacons.
+                let st = &mut *st;
+                if let Some(r) = st.ring.as_ref() {
+                    st.rotation.trigger(r, now_ms, &mut OsRng, params);
                 }
                 st.revocations.extend(held);
             }

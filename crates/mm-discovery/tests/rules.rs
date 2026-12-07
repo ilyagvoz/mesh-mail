@@ -965,14 +965,13 @@ fn a_running_node_notices_a_new_revocation_among_as_many() {
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     d.tick();
     assert_eq!(d.planned_rotation(), None);
-    // The store rebuilt: N3's revocation gone, N2's new, and one more
-    // object of another kind, so the set's size changed.
+    // The store rebuilt: N3's revocation gone and N2's new, so the set
+    // holds as many objects as before.
     let mut fresh = boot.kit.trust_set().unwrap();
     fresh.insert(revocation(&net, "N2")).unwrap();
-    fresh.insert(boot.node_keys.clone()).unwrap();
     let before = trust.read().unwrap().len();
     *trust.write().unwrap() = fresh;
-    assert_ne!(trust.read().unwrap().len(), before);
+    assert_eq!(trust.read().unwrap().len(), before);
     d.tick();
     assert!(d.planned_rotation().is_some(), "N2's revocation is news");
 }
