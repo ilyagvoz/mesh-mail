@@ -2033,7 +2033,8 @@ fn a_lazy_lookup_leaves_out_what_the_device_holds() {
 }
 
 /// Design §12.9 (row 45): a Lookup that names the trust feed the device
-/// holds (key 3) gets the feed along (key 1) unless it is the same.
+/// holds (key 3) gets the feed along (key 1), or `true` when it is the
+/// same.
 #[test]
 fn an_unchanged_trust_feed_is_not_sent_again() {
     let f = Fixture::new();
@@ -2056,7 +2057,11 @@ fn an_unchanged_trust_feed_is_not_sent_again() {
             .clone()
     );
     let digest = proto::feed_digest(&nodes).to_vec();
-    assert_eq!(lookup(Some(digest)).get(1), None, "unchanged");
+    assert_eq!(
+        lookup(Some(digest)).get(1),
+        Some(&Value::Bool(true)),
+        "unchanged"
+    );
     assert_eq!(lookup(Some(vec![0; 8])).get(1), Some(&nodes));
     assert_eq!(
         ask(
@@ -2232,4 +2237,41 @@ fn a_missed_address_waits_for_the_timed_refresh() {
     assert_eq!(dir.take_missed(), std::slice::from_ref(&a));
     dir.want(&a);
     assert!(dir.has_wanted());
+}
+
+/// Row 45: against a node that does not know Lookup key 3 (it sends no
+/// key 1), a refresh reads the trust feed with GetObjects as before, so
+/// the records it gets can still be checked.
+#[test]
+fn a_refresh_reads_the_feed_from_a_node_without_key_3() {
+    let f = Fixture::new();
+    let core = f.core().clone();
+    let kid = f.alice.kid();
+    let ops: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let o = ops.clone();
+    let node: crate::client::InProcess = Box::new(move |req: &mm_net::Request| {
+        o.lock().unwrap().push(req.op);
+        let mut r = core.handle_now(PeerId(kid.0), req);
+        if req.op == proto::op::LOOKUP
+            && let Value::Map(m) = &mut r.body
+        {
+            m.retain(|(k, _)| *k != Value::Uint(1));
+        }
+        Some(r)
+    });
+    let cfg = crate::client::LinkConfig {
+        home: f.core().id(),
+        address: Arc::new(|| None),
+        dial_timeout: std::time::Duration::from_secs(1),
+        call_timeout: std::time::Duration::from_secs(1),
+        refresh: std::time::Duration::from_secs(3600),
+        link: mm_net::link::LinkClass::Severe.settings(),
+    };
+    let mut link = crate::client::QuicHomeNode::in_process(cfg, ClientDirectory::new(f.mesh), node);
+    let records = link.refresh().unwrap();
+    assert_eq!(records.len(), 2, "both of n1's users, checked");
+    assert_eq!(
+        *ops.lock().unwrap(),
+        [proto::op::LOOKUP, proto::op::GET_OBJECTS]
+    );
 }

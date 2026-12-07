@@ -335,15 +335,16 @@ impl QuicHomeNode {
                 return Err(e);
             }
         };
-        if let Some(list) = body.get(1) {
-            let nodes: Vec<NodeEntry> = list
-                .as_array()
-                .ok_or_else(|| malformed("nodes"))?
-                .iter()
-                .filter_map(|v| NodeEntry::from_value(v).ok())
-                .collect();
-            self.dir.set_nodes(&nodes);
-            self.feed = Some(proto::feed_digest(list));
+        match body.get(1) {
+            Some(Value::Bool(true)) => {}
+            Some(list) => self.take_feed(list)?,
+            // A node that does not know key 3 sent no feed: read it as
+            // before.
+            None if timed => {
+                let feed = self.call(op::GET_OBJECTS, Value::map([]))?;
+                self.take_feed(feed.get(0).unwrap_or(&Value::Array(vec![])))?;
+            }
+            None => {}
         }
         let records = self.records_from(&body)?;
         self.dir.missed(
@@ -355,6 +356,19 @@ impl QuicHomeNode {
             self.refreshed = Some(Instant::now());
         }
         Ok(records)
+    }
+
+    /// Keeps the trust feed's node list.
+    fn take_feed(&mut self, list: &Value) -> Result<(), NodeError> {
+        let nodes: Vec<NodeEntry> = list
+            .as_array()
+            .ok_or_else(|| malformed("nodes"))?
+            .iter()
+            .filter_map(|v| NodeEntry::from_value(v).ok())
+            .collect();
+        self.dir.set_nodes(&nodes);
+        self.feed = Some(proto::feed_digest(list));
+        Ok(())
     }
 
     /// The body of a lazy refresh's Lookup (design §12.9): key 0 names the

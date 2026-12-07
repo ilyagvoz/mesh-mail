@@ -2516,8 +2516,8 @@ impl MailCore {
                         .collect(),
                 );
                 // Key 3 names the trust feed the device holds (empty when
-                // none): the feed comes along in key 1 unless it is the
-                // same, which saves a GetObjects round trip on each
+                // none): the feed comes along in key 1, or `true` when it
+                // is the same, which saves a GetObjects round trip on each
                 // refresh (design §12.9).
                 let feed = match req.body.get(3) {
                     None => None,
@@ -2526,7 +2526,11 @@ impl MailCore {
                         let nodes = Value::Array(
                             self.trust.nodes().iter().map(NodeEntry::to_value).collect(),
                         );
-                        (held != proto::feed_digest(&nodes)).then_some(nodes)
+                        Some(if held == proto::feed_digest(&nodes) {
+                            Value::Bool(true)
+                        } else {
+                            nodes
+                        })
                     }
                 };
                 Ok(Value::map(
