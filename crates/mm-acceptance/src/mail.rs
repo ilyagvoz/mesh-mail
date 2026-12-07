@@ -30,19 +30,24 @@
 //! message and mailbox.
 //!
 //! What the test mesh derives rather than being handed (the founding kit
-//! carries no such keys): each node's release key from its identity seed,
-//! and each user's mailbox key (MEK, epoch 1) from the identity seed its
-//! devices share. A real enrolment hands the MEK between devices (§12.5).
+//! carries no such key): each node's release key from its identity seed.
+//! Each user's mailbox keys (MEKs) come from the founding kit, the same on
+//! each of its devices, epochs 1, 2, ... in the kit's order, as a real
+//! enrolment hands them between devices (§12.5). A user of
+//! [`Plan::two_meks`] holds two, but its devices publish only the newest as
+//! their KeyBundle: a node keeps one KeyBundle per mailbox, not the several
+//! of design §12.5. The run's cheating sender gets the other MEK's public
+//! key from the founding (as it would from an earlier KeyBundle after a
+//! rotation), seals to it, and names the published one: the mislabelled
+//! MEK.
 //!
 //! Each Bcc variant has its own `msg_id` (§11.2): the adapters report every
 //! variant under the id of the message's first, which the run knows it by.
 //!
-//! Not built yet, so declared nowhere: mesh-time sampling (clock skew), a
-//! display of mail whose sender does not verify (forged From), a second
-//! published mailbox key (mislabelled MEK), another device fetching the
-//! server's list hashes (list swap) and a relay's report of the
-//! AcceptReceipts it resent (lost acceptance). The rogues are in
-//! [`crate::rogue`].
+//! Not built yet, so declared nowhere: mesh-time sampling (clock skew),
+//! another device fetching the server's list hashes (list swap) and a
+//! relay's report of the AcceptReceipts it resent (lost acceptance). The
+//! rogues are in [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
@@ -119,11 +124,6 @@ fn derive(label: &[u8], seed: &[u8; 32]) -> [u8; 32] {
 /// The test mesh's release key for a node (see the module notes).
 fn release_seed(identity_seed: &[u8; 32]) -> [u8; 32] {
     derive(b"MM1-ACCEPTANCE-RELEASE\0", identity_seed)
-}
-
-/// The test mesh's MEK for a user (see the module notes).
-fn mek_seed(uik_seed: &[u8; 32]) -> [u8; 32] {
-    derive(b"MM1-ACCEPTANCE-MEK\0", uik_seed)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +218,9 @@ pub struct Shared {
     aliases: Mutex<HashMap<[u8; 32], [u8; 32]>>,
     /// Each account's address → its mailbox id, for the node hooks.
     mailboxes: Mutex<HashMap<String, [u8; 16]>>,
+    /// Each account's address → the public keys of its MEKs, as its
+    /// KeyBundles publish them, for a cheating sender to seal to.
+    meks: Mutex<HashMap<String, Vec<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -287,6 +290,10 @@ impl Admin for MailAdmin {
             let k = DeviceKit::decode(kit)?;
             mesh = Some(MeshId(k.mesh.0));
             lock(&self.shared.mailboxes).insert(k.address.clone(), k.mailbox_id);
+            lock(&self.shared.meks).insert(
+                k.address.clone(),
+                meks_of(&k)?.iter().map(|m| m.public().0.to_vec()).collect(),
+            );
             dir.set_uik(
                 Kid(k.home_node.0),
                 MailboxId(k.mailbox_id),
@@ -957,8 +964,25 @@ fn issued_ms(dir: &Path) -> u64 {
     ms
 }
 
-fn secrets_of(kit: &DeviceKit) -> DeviceSecrets {
-    DeviceSecrets {
+/// The user's MEKs from its founding kit, epochs 1, 2, ... in order: the
+/// newest is the current one, which the device publishes.
+fn meks_of(kit: &DeviceKit) -> Result<Vec<MailboxKey>, Error> {
+    if kit.mek_seeds.is_empty() {
+        return Err(format!("{}'s kit holds no mailbox key", kit.device).into());
+    }
+    Ok(kit
+        .mek_seeds
+        .iter()
+        .zip(1..)
+        .map(|(seed, epoch)| MailboxKey {
+            epoch,
+            secret: KemSecretKey::from_bytes(**seed),
+        })
+        .collect())
+}
+
+fn secrets_of(kit: &DeviceKit) -> Result<DeviceSecrets, Error> {
+    Ok(DeviceSecrets {
         address: kit.address.clone(),
         mailbox: MailboxId(kit.mailbox_id),
         home: Kid(kit.home_node.0),
@@ -967,11 +991,8 @@ fn secrets_of(kit: &DeviceKit) -> DeviceSecrets {
         device_kem: KemSecretKey::from_bytes(*kit.device_kem_seed),
         device_name: kit.device.clone(),
         primary: true,
-        meks: vec![MailboxKey {
-            epoch: 1,
-            secret: KemSecretKey::from_bytes(mek_seed(&kit.uik_seed)),
-        }],
-    }
+        meks: meks_of(kit)?,
+    })
 }
 
 async fn run_client(
@@ -982,7 +1003,7 @@ async fn run_client(
 ) -> Result<(), Error> {
     let kit = DeviceKit::decode(&spec.kit)?;
     let mesh = MeshId(kit.mesh.0);
-    let secrets = Arc::new(secrets_of(&kit));
+    let secrets = Arc::new(secrets_of(&kit)?);
     let home = spec.home.clone();
     let lctx = ctx.clone();
     // Client links in the run are slow (P2: 1.2 s RTT, 64 kbit/s).
@@ -1306,14 +1327,35 @@ impl DeviceLoop {
                 &d.junk_k2_uncommitted_for,
                 cheats::EntryCheat::JunkK2Uncommitted,
             ),
+            (&d.mislabel_mek_for, cheats::EntryCheat::MislabelledMek),
         ]
         .into_iter()
         .filter_map(|(a, c)| a.clone().map(|a| (a, c)))
         .collect();
+        // The recipient's published MEKs, for the mislabelled one.
+        let meks = d
+            .mislabel_mek_for
+            .iter()
+            .map(|a| {
+                let keys = lock(&self.shared.meks)
+                    .iter()
+                    .find(|(x, _)| x.eq_ignore_ascii_case(a))
+                    .map(|(_, k)| k.clone())
+                    .unwrap_or_default();
+                (a.clone(), keys)
+            })
+            .collect();
         let kid = self.secrets.device.kid();
-        let armed = !entries.is_empty();
+        let armed = !entries.is_empty() || d.forge_from.is_some();
         if armed {
-            cheats::arm_seal(&kid, cheats::SealCheats { entries });
+            cheats::arm_seal(
+                &kid,
+                cheats::SealCheats {
+                    entries,
+                    meks,
+                    forge_from: d.forge_from.clone(),
+                },
+            );
         }
         let sent = self.send_draft(d);
         if armed {
@@ -1428,9 +1470,9 @@ impl DeviceLoop {
                 key_commit_ok: opened,
                 signature_ok: opened && verified,
                 chain_ok: opened && verified,
-                // mm-client reports no status-3 reason code for a message
-                // it could not verify; `signature_ok` carries that.
-                unverified: None,
+                // A message the device refused shows as unverified, with
+                // the status-3 reason code it sent (§11.4 step 7).
+                unverified: d.rejected_code,
             });
         }
         let mut sent = self.client.list(Folder::Sent).map_err(|e| e.to_string())?;
