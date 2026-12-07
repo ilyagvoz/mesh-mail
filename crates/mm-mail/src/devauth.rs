@@ -369,4 +369,48 @@ mod tests {
         assert_eq!(pk.kid(), device.kid());
         assert_eq!(*gate.stored.lock().unwrap(), vec![cert.to_bytes()]);
     }
+
+    /// A gate whose stored key is not the one the device proved (its
+    /// certificate replaced between the check and the store, say).
+    struct Swapping(SigningKey);
+
+    impl DeviceGate for Swapping {
+        fn device_key(&self, cert: &SignedObject) -> Result<PublicKey, String> {
+            device_key(cert, &Limits::default()).ok_or_else(|| "no key".into())
+        }
+
+        fn admit_device(
+            &self,
+            _cert: &SignedObject,
+            _bundle: Option<&SignedObject>,
+        ) -> Result<PublicKey, String> {
+            Ok(self.0.public_key())
+        }
+    }
+
+    /// The review of #37: a session is admitted only as the key it proved.
+    /// If the gate admits another key, the session is refused.
+    #[test]
+    fn a_changed_device_key_is_refused() {
+        let mesh = MeshId([1; 32]);
+        let device = SigningKey::from_seed(&[2; 32]);
+        let node = Kid([4; 32]);
+        let e = [5u8; 32];
+        let cert = cert(&mesh, &device);
+        let good: [u8; 64] = device.sign_bytes(&concat(&[DEVICE_LABEL, &e, &node.0]));
+
+        let same = Swapping(SigningKey::from_seed(&[2; 32]));
+        assert_eq!(
+            admit(&same, &cert, None, &good, &e, &node).unwrap().kid(),
+            device.kid()
+        );
+        let other = Swapping(SigningKey::from_seed(&[8; 32]));
+        assert!(
+            matches!(
+                admit(&other, &cert, None, &good, &e, &node),
+                Err(AuthError::Refused(_))
+            ),
+            "admitted though the gate stored another key"
+        );
+    }
 }
