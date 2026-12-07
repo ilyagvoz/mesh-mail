@@ -938,8 +938,8 @@ fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
 /// Slow (8192 Revocations signed and checked): run with `--features
 /// slow-tests`. In CI the turns are the unit test
 /// `links_are_asked_for_one_key_in_turn_walk_links_first` (mm-admission's
-/// chain_links), and that the node asks in that order past one peer's
-/// 4096 is `fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link`.
+/// chain_links), and that the node itself asks for `last_good`s in those
+/// turns is `two_keys_made_up_last_goods_are_asked_in_turns`.
 #[test]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -989,6 +989,55 @@ fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
         async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
     }));
     assert!(stored.contains(&good.oid()), "{}", stored.len());
+    assert!(nt.contains(&good.oid()));
+}
+
+/// The node asks in per-key turns with few made-up `last_good`s too (row
+/// 35 (e)): the honest key's `last_good`, whose `oid` sorts after the six
+/// made-up ones of two other keys, is in the first turn of the first ask.
+/// The quick CI check that the node uses `MissingLink::fetch_order`; the
+/// full-size case is the slow test above.
+#[test]
+fn two_keys_made_up_last_goods_are_asked_in_turns() {
+    let m = Mesh::new(35_918);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n2"].key.kid();
+    let n1 = &m.nodes["n1"].key;
+    let good = record(n1, &m, 7, false, T0);
+    let rv = mint::revoke_self(
+        n1,
+        m.mesh,
+        Revocation {
+            subject: n1.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    assert!(nt.insert_from(rv, Source::Peer(honest)).unwrap().is_empty());
+    for (n, tag) in [("n3", 1), ("n4", 2)] {
+        assert_eq!(fake_last_goods(&m, &nt, n, tag, 3), 3);
+    }
+    // In `oid` order the honest `last_good` comes after all six.
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(details.iter().position(|d| d.oid == good.oid()), Some(6));
+    let first = std::sync::Mutex::new(None::<Vec<Oid>>);
+    let peers = vec![(honest, ())];
+    let g = good.clone();
+    futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |_, ids| {
+        first.lock().unwrap().get_or_insert(ids.clone());
+        let give = ids.contains(&g.oid());
+        let c = g.clone();
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    let first = first.lock().unwrap().clone().unwrap();
+    let at = first.iter().position(|o| *o == good.oid()).unwrap();
+    assert!(at < 3, "honest last_good asked at {at} of {}", first.len());
     assert!(nt.contains(&good.oid()));
 }
 
