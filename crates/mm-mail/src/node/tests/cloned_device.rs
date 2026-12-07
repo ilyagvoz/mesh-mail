@@ -499,7 +499,8 @@ fn a_new_device_s_receipt_counts_once_its_record_arrives() {
 
 /// What never counts is refused for good, not kept waiting: a bad
 /// signature, and a ReadReceipt that names another device's
-/// DeliveryReceipt.
+/// DeliveryReceipt. A bad signature on a receipt whose recipient is
+/// settled is shown as that recipient's.
 #[test]
 fn bad_receipts_are_refused_for_good() {
     let f = Fixture::new();
@@ -512,6 +513,30 @@ fn bad_receipts_are_refused_for_good() {
         .verify_statement(&bad, None, &s.counted(&f, false))
         .unwrap_err();
     assert!(!not.waits, "{not:?}");
+    about_bob(&f, &not);
+    let mut bad = s.read.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let not = alice
+        .verify_statement(&bad, None, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(!not.waits, "{not:?}");
+    about_bob(&f, &not);
+    // The same, sealed to Alice in a capsule.
+    let capsule = receipt::seal_capsule(
+        &mut OsRng,
+        &f.alice.secrets.current_mek().public(),
+        &f.mesh,
+        &f.alice.secrets.mailbox,
+        &s.msg_id,
+        &SignedObject::decode(&bad, &f.core().limits).unwrap(),
+    )
+    .unwrap();
+    let not = alice
+        .open_capsule(&s.msg_id, &capsule, &s.stamp, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(!not.waits, "{not:?}");
+    about_bob(&f, &not);
     // Bob's phone names his laptop's DeliveryReceipt.
     let phone = bob_s_second_device(&f);
     let (alice, _) = alice_with(&f, &[]);
@@ -580,6 +605,38 @@ fn bad_receipts_are_refused_for_good() {
     }
 }
 
+/// Whom a receipt that fails once its recipient is settled is about: Bob
+/// on n1, the recipient of the acceptance it names, so the app shows why
+/// it does not count on Bob's line alone, never on a namesake's on another
+/// node (design v1.4 row 38).
+fn about_bob(f: &Fixture, not: &NotCounted) {
+    assert_eq!(
+        (not.home, not.mailbox),
+        (
+            Some(identity("n1", f.mesh).signing.kid().0),
+            Some(mm_client::MailboxId(f.bob.mailbox().0)),
+        ),
+        "{not:?}"
+    );
+}
+
+/// A Stamp that n9, a server not known as allied, signs for `of`.
+fn n9_stamp(f: &Fixture, msg_id: MessageId, of: &[u8]) -> Vec<u8> {
+    sign_with(
+        &identity("n9", f.mesh).signing,
+        &f.mesh,
+        now_ms() << 16,
+        Stamp {
+            digest: receipt::digest(of),
+            msg_id: Some(msg_id),
+            mailbox: f.alice.secrets.mailbox,
+            kind: StampKind::Receipt,
+        },
+    )
+    .unwrap()
+    .to_bytes()
+}
+
 /// What a server signs about a mailbox waits, rather than being refused,
 /// while the directory knows only a copy of that mailbox on another
 /// server, and says meanwhile whom it is about; it counts once Bob's own
@@ -616,23 +673,22 @@ fn what_the_directory_may_settle_later_waits() {
     dir.add(&bob).unwrap();
     alice.verify_statement(&s.accept, None, &none).unwrap();
 
-    let stamp = sign_with(
-        &identity("n9", f.mesh).signing,
-        &f.mesh,
-        now_ms() << 16,
-        Stamp {
-            digest: receipt::digest(&s.capsule),
-            msg_id: Some(s.msg_id),
-            mailbox: f.alice.secrets.mailbox,
-            kind: StampKind::Receipt,
-        },
-    )
-    .unwrap()
-    .to_bytes();
+    // The Stamp is checked once the receipt's recipient is settled: it
+    // waits as Bob's, beside a whole copy of him on n3.
+    let stamp = n9_stamp(&f, s.msg_id, &s.capsule);
     let not = alice
         .open_capsule(&s.msg_id, &s.capsule, &stamp, &s.counted(&f, true))
         .unwrap_err();
     assert!(not.waits && not.why.contains("not allied"), "{not:?}");
+    about_bob(&f, &not);
+    for (statement, delivery) in [(&s.delivery, false), (&s.read, true)] {
+        let stamp = n9_stamp(&f, s.msg_id, statement);
+        let not = alice
+            .verify_statement(statement, Some(&stamp), &s.counted(&f, delivery))
+            .unwrap_err();
+        assert!(not.waits && not.why.contains("not allied"), "{not:?}");
+        about_bob(&f, &not);
+    }
 }
 
 /// A DeliveryReceipt counts only through the acceptance it names, and only

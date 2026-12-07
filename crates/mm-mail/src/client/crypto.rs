@@ -788,7 +788,7 @@ impl CoreCrypto {
                 }
                 let key = self.user_device_key(&home, &mb, &signer).map_err(not)?;
                 let v = sig::verify::<DeliveryReceipt>(&obj, &key, &mesh, &l)
-                    .map_err(|e| not(err(e).into()))?;
+                    .map_err(|e| settled(not(err(e).into()), &home, &mb))?;
                 (
                     v.body().msg_id,
                     StatementKind::Delivery,
@@ -814,7 +814,7 @@ impl CoreCrypto {
                 let not = |e| claimed(e, claim.msg_id, kind.clone(), None);
                 let (home, mb, key) = self.settle_read(counted, &claim, &signer).map_err(not)?;
                 let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l)
-                    .map_err(|e| not(err(e).into()))?;
+                    .map_err(|e| settled(not(err(e).into()), &home, &mb))?;
                 (v.body().msg_id, kind, Some((home, mb)), Some(signer.0))
             }
             ObjectType::Bounce => {
@@ -833,8 +833,13 @@ impl CoreCrypto {
             }
             t => return Err(err(format!("not a statement about mail: {t:?}")).into()),
         };
+        // A Stamp that fails leaves the statement about the recipient it
+        // settled on, never a namesake of theirs on another node.
         let at_ms = match stamp {
-            Some(s) => self.check_stamp(s, statement)?,
+            Some(s) => self.check_stamp(s, statement).map_err(|e| match &mailbox {
+                Some((home, mb)) => settled(e, home, mb),
+                None => e,
+            })?,
             None => hlc_ms(h.hlc),
         };
         Ok(StatementInfo {
@@ -1115,8 +1120,11 @@ impl MailCrypto for CoreCrypto {
             )));
         }
         let (home, mb, key) = self.settle_read(counted, &claim, &signer).map_err(not)?;
-        sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(|e| not(err(e).into()))?;
-        let at_ms = self.check_stamp(stamp, capsule).map_err(not)?;
+        sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l)
+            .map_err(|e| settled(not(err(e).into()), &home, &mb))?;
+        let at_ms = self
+            .check_stamp(stamp, capsule)
+            .map_err(|e| settled(not(e), &home, &mb))?;
         Ok(StatementInfo {
             msg_id: *msg_id,
             kind: StatementKind::Read,
@@ -1252,6 +1260,16 @@ fn claimed(
     if e.mailbox.is_none() {
         e.mailbox = mailbox.map(|m| mm_client::MailboxId(m.0));
     }
+    e
+}
+
+/// What a statement that fails once its recipient is settled is about:
+/// that recipient, (`home`, `mailbox`), so the app shows why it does not
+/// count on that recipient's line alone, never on a namesake's on another
+/// node (design v1.4 row 38).
+fn settled(mut e: NotCounted, home: &NodeId, mailbox: &MailboxId) -> NotCounted {
+    e.home = Some(home.0);
+    e.mailbox = Some(mm_client::MailboxId(mailbox.0));
     e
 }
 
