@@ -205,6 +205,69 @@ fn a_message_shown_before_its_text_arrives_is_read_once_it_opens() {
     assert_eq!(app.counts().0, 0);
 }
 
+/// A message whose text arrives while a new message is being written in
+/// the reader's place is not read then: it is read once the reader shows
+/// it again.
+#[test]
+fn a_message_that_opens_behind_the_compose_form_is_read_only_when_shown() {
+    let rig = Rig::new();
+    rig.node.add_user("cat@east");
+    let sender_vault = MemoryVault::default();
+    let mut cat = Client::open(
+        &rig.dir.join("cat.db"),
+        "cat@east",
+        &sender_vault,
+        ClientParts {
+            node: Box::new(rig.node.link("cat@east")),
+            crypto: Box::new(TestCrypto::new(
+                "cat@east",
+                Box::new(rig.clock.clone()),
+                Box::new(SeededRng::new(6)),
+            )),
+            clock: Box::new(rig.clock.clone()),
+            rng: Box::new(SeededRng::new(7)),
+            params: Params::default(),
+        },
+    )
+    .unwrap();
+    let body = "a line of the long report.\n".repeat(800);
+    cat.send(&Draft {
+        to: ME.into(),
+        subject: "Report".into(),
+        body: body.clone(),
+        read_receipt: true,
+        ..Draft::default()
+    })
+    .unwrap();
+    for _ in 0..5 {
+        let _ = cat.sync_now();
+    }
+
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    rig.node.cut_after_pieces(1);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    assert!(app.detail().unwrap().locked_reason.is_some());
+    // The user turns to write a new message: the reader is hidden.
+    let _ = app.update(Message::NewMessage);
+    rig.clock.advance_ms(60_000);
+    let _ = app.update(Message::SyncNow);
+    let d = app.detail().unwrap();
+    assert!(app.compose().is_some());
+    assert!(d.locked_reason.is_none(), "{d:?}");
+    assert!(!d.read_receipt_sent, "not read while hidden");
+    assert_eq!(app.counts().0, 1);
+    // Back to the reader: the message is shown, and read then.
+    let _ = app.update(Message::CloseCompose);
+    let d = app.detail().unwrap();
+    assert!(app.compose().is_none());
+    assert_eq!(d.body, body);
+    assert!(d.read_receipt_sent);
+    assert_eq!(app.counts().0, 0);
+}
+
 #[test]
 fn reply_drafts_and_validation() {
     let rig = Rig::new();

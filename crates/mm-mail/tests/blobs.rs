@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mm_client::{
-    Attachment, ChunkPiece, Composed, CryptoError, DeviceCounter, HomeNode, MailCrypto, NodeError,
-    SealedBlob, chunk_id, merkle_root,
+    Attachment, ChunkPiece, Composed, CryptoError, DeviceCounter, DirectoryRecord, EntryBody,
+    HomeNode, MailCrypto, NodeError, PullRequest, SealedBlob, chunk_id, merkle_root,
 };
 use mm_core::ids::{MailboxId, MeshId};
 use mm_crypto::keys::MailboxKey;
@@ -17,6 +17,7 @@ use mm_mail::client::{DeviceSecrets, LinkConfig};
 use mm_mail::node::{Account, NodeIdentity, StaticTrust};
 use mm_mail::proto::NodeEntry;
 use mm_mail::wiring::{self, DeviceParts, MailNode, NodeSetup};
+use mm_net::cbor::Value;
 use mm_net::{PeerId, SharedSecretTrust};
 use mm_node::{NodeParams, SystemClock};
 use sha2::{Digest, Sha256};
@@ -211,6 +212,15 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
     let page = a.node.manifest_page(&blob.root, 0).unwrap();
     assert_eq!((page.total, page.ids), (3, ids));
     assert_eq!(fetch(&mut a.node, &blob.root, 3).unwrap(), data);
+    // Pieces come no larger than the device asked for (at most 15 KiB).
+    let mut sizes = Vec::new();
+    a.node
+        .get_chunks(&blob.root, &[(0, 0)], &mut |p| sizes.push(p.data.len()))
+        .unwrap();
+    assert!(
+        sizes.len() > 1 && sizes.iter().all(|n| *n <= 15 * 1024),
+        "{sizes:?}"
+    );
 
     // A device asks for at most 64 chunks in one ChunkGet, each once.
     let twice = [(0, 0), (0, 0)];
@@ -279,5 +289,259 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
     assert_eq!(status(a.node.submit(&v.submission)), 20);
     a.node.put_blob(&v.blobs[1]).unwrap();
     assert!(!a.node.submit(&v.submission).unwrap().is_empty());
+
+    // The sent copy's destination list is kept for the sender's mailbox,
+    // so its other devices can fetch it, and for nobody else.
+    let dests = sent_copy_dests(&mut a.node);
+    assert_eq!(
+        fetch(&mut a.node, &dests.root, dests.count).unwrap().len() as u64,
+        dests.total
+    );
+    assert_eq!(status(z.node.manifest_page(&dests.root, 0)), 5);
+
+    // A file uploaded with one chunk size and submitted with another is
+    // refused for good (status 8): the Submission must state the upload.
+    let other = a
+        .crypto
+        .seal(&composed, &z_record, &mut Counter(10))
+        .unwrap();
+    let ov = &other[0];
+    for b in &ov.blobs {
+        a.node
+            .put_blob(&SealedBlob {
+                chunk_size: b.chunk_size * 2,
+                ..b.clone()
+            })
+            .unwrap();
+    }
+    assert_eq!(status(a.node.submit(&ov.submission)), 8);
+    n1.handle.shutdown();
+}
+
+/// The destination list of the one sent copy in the device's log.
+fn sent_copy_dests(node: &mut dyn HomeNode) -> mm_core::types::BlobRef {
+    let limits = mm_core::params::Limits::default();
+    let page = node
+        .pull(&PullRequest {
+            state: None,
+            max_bytes: 1 << 20,
+            max_items: 100,
+        })
+        .unwrap();
+    page.entries
+        .into_iter()
+        .find_map(|e| match e.body {
+            EntryBody::SentCopy(c) => {
+                let v = mm_core::cbor::decode(&c.entry, limits.max_envelope_bytes).unwrap();
+                Some(
+                    mm_core::types::SentCopy::from_value(&v, &limits)
+                        .unwrap()
+                        .dests,
+                )
+            }
+            _ => None,
+        })
+        .expect("a sent copy in the log")
+}
+
+fn records_of_both(
+    a: &mut DeviceParts,
+    z: &mut DeviceParts,
+) -> (Vec<DirectoryRecord>, Vec<DirectoryRecord>) {
+    z.node.refresh().unwrap();
+    let start = std::time::Instant::now();
+    let records = loop {
+        let got = a.node.refresh().unwrap();
+        if got.len() == 2 {
+            break got;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{got:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let of = |addr: &str| -> Vec<DirectoryRecord> {
+        records
+            .iter()
+            .filter(|r| r.address == addr)
+            .cloned()
+            .collect()
+    };
+    (of("a1@n1"), of("z1@n1"))
+}
+
+fn with_file(from: &str, to: &str, seed: u64) -> Composed {
+    Composed {
+        from: format!("{from}@n1"),
+        to: vec![format!("{to}@n1")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "a file".into(),
+        body: "see the file".into(),
+        in_reply_to: None,
+        read_receipt: false,
+        created_ms: now_ms(),
+        attachments: vec![Attachment {
+            name: "f.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: noise(70_000, seed),
+        }],
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// One device's ChunkPut, as a misbehaving device might send it: the
+/// answer's bitmap of chunks held, how much of the chunk list is held,
+/// and whether the object is whole.
+fn raw_put(
+    node: &mut mm_mail::client::QuicHomeNode,
+    root: [u8; 32],
+    start: u64,
+    ids: &[[u8; 32]],
+    count: u64,
+) -> Result<(Vec<u8>, u64, bool), NodeError> {
+    let page = Value::map([
+        (0, Value::Uint(start)),
+        (
+            1,
+            Value::Array(ids.iter().map(|i| Value::bytes(*i)).collect()),
+        ),
+    ]);
+    let r = node.raw_call(
+        22,
+        Value::map([
+            (0, Value::bytes(root)),
+            (1, page),
+            (3, Value::Uint(count)),
+            (4, Value::Uint(16 * 1024)),
+        ]),
+    )?;
+    Ok((
+        r.get(0).and_then(Value::as_bytes).unwrap().to_vec(),
+        r.get(1).and_then(Value::as_u64).unwrap(),
+        r.get(3).and_then(Value::as_bool).unwrap(),
+    ))
+}
+
+/// A device that knows the chunk ids of another mailbox's file (every
+/// recipient does) names them in an upload under a made-up root and never
+/// finishes it. It learns nothing of them and reads nothing through it.
+#[test]
+fn a_chunk_list_naming_anothers_chunks_gives_no_way_in() {
+    let rt = runtime();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh blobs"));
+    let n1 = start(&rt, mesh, tmp.path());
+    let mut a = device(&rt, mesh, &n1, "a1");
+    let mut z = device(&rt, mesh, &n1, "z1");
+    z.node.refresh().unwrap();
+    a.node.refresh().unwrap();
+
+    let data = noise(40_000, 5);
+    let chunks: Vec<Vec<u8>> = data.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
+    let ids: Vec<[u8; 32]> = chunks.iter().map(|c| chunk_id(c)).collect();
+    let blob = SealedBlob {
+        root: merkle_root(&ids),
+        chunk_size: 16 * 1024,
+        chunks,
+    };
+    a.node.put_blob(&blob).unwrap();
+
+    // A's three ids, then a fourth that never comes.
+    let fake = [0xEE; 32];
+    let (bitmap, have, whole) = raw_put(&mut z.node, fake, 0, &ids, 4).unwrap();
+    assert_eq!(
+        (bitmap, have, whole),
+        (vec![0], 3, false),
+        "nothing shown held"
+    );
+    let chunk_have = z.node.raw_call(8, Value::map([(0, Value::bytes(fake))]));
+    assert_eq!(status(chunk_have), 5);
+    assert_eq!(status(z.node.manifest_page(&fake, 0)), 5);
+    assert_eq!(status(fetch(&mut z.node, &fake, 3)), 5);
+    // Its pieces go nowhere either.
+    let piece = z.node.raw_call(
+        22,
+        Value::map([
+            (0, Value::bytes(fake)),
+            (
+                2,
+                Value::Array(vec![Value::map([
+                    (0, Value::Uint(3)),
+                    (1, Value::Uint(0)),
+                    (2, Value::bytes(vec![1u8; 100])),
+                    (3, Value::Bool(true)),
+                ])]),
+            ),
+            (3, Value::Uint(4)),
+            (4, Value::Uint(16 * 1024)),
+        ]),
+    );
+    let piece = piece.unwrap();
+    assert_eq!(piece.get(0).and_then(Value::as_bytes), Some(&[0u8][..]));
+    // Finishing the list shows it does not make its root: refused.
+    let fourth = [[4u8; 32]];
+    assert_eq!(status(raw_put(&mut z.node, fake, 3, &fourth, 4)), 8);
+    assert_eq!(status(fetch(&mut z.node, &fake, 3)), 5);
+    // A's file is untouched, and still A's alone.
+    assert_eq!(fetch(&mut a.node, &blob.root, 3).unwrap(), data);
+    assert_eq!(status(fetch(&mut z.node, &blob.root, 3)), 5);
+
+    // A mailbox has at most 16 lists under way: a 17th drops the oldest.
+    for i in 0..17u8 {
+        let (_, have, _) = raw_put(&mut z.node, [i; 32], 0, &[[i; 32]], 4).unwrap();
+        assert_eq!(have, 1);
+    }
+    let (_, have, _) = raw_put(&mut z.node, [1; 32], 1, &[[1; 32]], 4).unwrap();
+    assert_eq!(have, 2, "a recent list is kept");
+    let (_, have, _) = raw_put(&mut z.node, [0; 32], 1, &[[0; 32]], 4).unwrap();
+    assert_eq!(have, 0, "the oldest list was dropped");
+    n1.handle.shutdown();
+}
+
+/// A Submission that names a file only another mailbox uploaded, with a
+/// Submit its own device signed, is refused for good (status 8).
+#[test]
+fn a_submission_naming_anothers_file_is_refused() {
+    use mm_core::object::Statement;
+    use mm_core::types::Submit;
+    let rt = runtime();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh blobs"));
+    let n1 = start(&rt, mesh, tmp.path());
+    let mut a = device(&rt, mesh, &n1, "a1");
+    let mut z = device(&rt, mesh, &n1, "z1");
+    let (a_rec, z_rec) = records_of_both(&mut a, &mut z);
+    let limits = mm_core::params::Limits::default();
+    let decode = |b: &[u8]| mm_core::types::Submission::decode(b, 256 * 1024, &limits).unwrap();
+
+    // A uploads a file of its own message to Z.
+    let va = a
+        .crypto
+        .seal(&with_file("a1", "z1", 11), &z_rec, &mut Counter(0))
+        .unwrap();
+    a.node.put_blob(&va[0].blobs[0]).unwrap();
+    let a_file = decode(&va[0].submission).attachments[0];
+
+    // Z seals a message of its own, swaps in A's file, and signs the
+    // Submit again with its own device key.
+    let vz = z
+        .crypto
+        .seal(&with_file("z1", "a1", 12), &a_rec, &mut Counter(0))
+        .unwrap();
+    let mut forged = decode(&vz[0].submission);
+    let mut submit = Statement::<Submit>::decode(forged.submit.body(), &limits).unwrap();
+    submit.body.attachments[0] = a_file.root;
+    submit.body.size = submit.body.size - forged.attachments[0].total + a_file.total;
+    forged.attachments[0] = a_file;
+    forged.submit =
+        mm_crypto::sig::sign(&SigningKey::from_seed(&seed("device z1")), &submit).unwrap();
+    let forged = mm_core::cbor::encode(&forged.to_value());
+    assert_eq!(status(z.node.submit(&forged)), 8);
     n1.handle.shutdown();
 }

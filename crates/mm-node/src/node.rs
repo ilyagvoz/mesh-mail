@@ -624,14 +624,23 @@ impl NodeHandle {
         start: u64,
         ids: &[[u8; 32]],
     ) -> Result<(), NodeError> {
+        self.check_chunking(object)?;
+        lock(&self.get()?.store).put_manifest_page(object, start, ids)?;
+        Ok(())
+    }
+
+    /// Whether `object`'s chunking is one this node takes: a chunk size
+    /// that is a power of two within its bounds, and a count within
+    /// `max_message_bytes`.
+    pub fn check_chunking(&self, object: &ChunkRef) -> Result<(), NodeError> {
+        let params = &self.get()?.params;
         if !object.chunk_size.is_power_of_two()
-            || !(self.get()?.params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&object.chunk_size)
+            || !(params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&object.chunk_size)
             || object.count == 0
-            || object.count > self.get()?.params.max_message_bytes / object.chunk_size + 1
+            || object.count > params.max_message_bytes / object.chunk_size + 1
         {
             return Err(ItemError::Malformed("chunked object out of bounds".into()).into());
         }
-        lock(&self.get()?.store).put_manifest_page(object, start, ids)?;
         Ok(())
     }
 

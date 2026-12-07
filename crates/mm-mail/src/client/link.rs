@@ -240,6 +240,14 @@ impl QuicHomeNode {
         PutState::from_value(&r).map_err(malformed)
     }
 
+    /// One request as it goes on the wire, and the node's answer body:
+    /// for tests and tools that speak to a node the way a misbehaving
+    /// device might.
+    #[doc(hidden)]
+    pub fn raw_call(&mut self, op: u64, body: Value) -> Result<Value, NodeError> {
+        self.call(op, body)
+    }
+
     fn call(&mut self, op: u64, body: Value) -> Result<Value, NodeError> {
         let req = Request::new(op, body);
         let r = if let Wire::Direct(node) = &mut self.wire {

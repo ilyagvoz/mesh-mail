@@ -2235,12 +2235,9 @@ impl Client {
                 let mut ids: Vec<[u8; 32]> = Vec::new();
                 while (ids.len() as u64) < f.count {
                     let page = self.node.manifest_page(&f.root, ids.len() as u64)?;
-                    // The list comes from the server, not the sender: one
+                    // The list comes from the server, not the sender: it
+                    // is checked against the signed root below, and one
                     // that does not match is not kept, and asked for again.
-                    if page.total != f.count {
-                        self.note_file(f, "your server's list of its chunks does not match it")?;
-                        return Ok(());
-                    }
                     if page.ids.is_empty() {
                         self.note_file(f, "your server sent no more of its chunk list")?;
                         return Ok(());

@@ -238,6 +238,35 @@ fn a_file_cut_into_odd_chunks_fails_at_once() {
     assert_eq!(node.pieces_served(), 0);
 }
 
+/// A long body that can never be fetched keeps its message shut for good:
+/// it is not shown half there, and opening it sends no read receipt.
+#[test]
+fn a_long_body_that_cannot_be_fetched_keeps_its_message_shut() {
+    let (node, clock) = mesh();
+    let mut alice = Device::new("alice@north", &clock);
+    alice.chunk_size = 5000;
+    let bob = Device::new("bob@south", &clock);
+    let (mut a, mut b) = (alice.open(&node), bob.open(&node));
+    a.send(&Draft {
+        read_receipt: true,
+        ..draft("bob@south", "long", &long_text(20_000))
+    })
+    .unwrap();
+    settle(&mut a);
+    settle(&mut b);
+    let id = b.list(Folder::Inbox).unwrap()[0].id;
+    let got = b.open_message(id).unwrap();
+    assert!(
+        got.locked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cannot be fetched")),
+        "{got:?}"
+    );
+    assert!(got.body.is_empty());
+    assert!(!got.read_receipt_sent);
+    assert!(!b.list(Folder::Inbox).unwrap()[0].seen);
+}
+
 /// A server that keeps sending bytes that do not check does not hold the
 /// sync up: the pass ends with a note, and a later one fetches the file.
 #[test]
