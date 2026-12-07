@@ -30,6 +30,10 @@ pub enum Error {
     NotAuthorised(&'static str),
     /// A rule of design §6 is broken.
     Invalid(&'static str),
+    /// Over a bound that the object's own content breaks, whoever judges
+    /// it (design v1.4 row 35 (c), §8.2): a PeerRecord over its size or
+    /// counts, a NodeKeys key of the wrong length.
+    OverBound(&'static str),
     /// A feature of the design this build does not implement yet.
     Unsupported(&'static str),
     /// Encryption or decryption failed.
@@ -58,6 +62,7 @@ impl fmt::Display for Error {
             Self::UnknownSigner => f.write_str("signing key not known yet"),
             Self::NotAuthorised(why) => write!(f, "signer not authorised: {why}"),
             Self::Invalid(why) => write!(f, "invalid: {why}"),
+            Self::OverBound(what) => write!(f, "over its bound: {what}"),
             Self::Unsupported(what) => write!(f, "not supported in this build: {what}"),
             Self::Crypto(what) => write!(f, "crypto failure: {what}"),
             Self::KitTooLarge {
@@ -69,6 +74,23 @@ impl fmt::Display for Error {
                 "kit key 7 needs {len} bytes, over its {limit}; the largest group it cannot leave out is {subject}'s"
             ),
         }
+    }
+}
+
+impl Error {
+    /// Whether a peer that sent an object refused with this error is
+    /// charged for it under `peer_junk_budget` (design §9.4 "Junk budget",
+    /// v1.4 row 35 (f)): only a refusal on the object's content alone,
+    /// which every node judges alike (malformed, a bad signature, a
+    /// PeerRecord over its size or counts, a NodeKeys key of the wrong
+    /// length). A refusal that reads the clock or what the receiver holds
+    /// never counts, so a clock off by more than an hour or a sync in
+    /// progress never makes an honest peer junk.
+    pub fn counts_as_junk(&self) -> bool {
+        matches!(
+            self,
+            Self::Cbor(_) | Self::Malformed(_) | Self::BadSignature | Self::OverBound(_)
+        )
     }
 }
 

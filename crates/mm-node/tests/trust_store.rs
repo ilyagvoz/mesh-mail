@@ -171,8 +171,9 @@ fn kit_export_surfaces_kit_too_large() {
     let n2_cert = m.nodes["n2"].cert.oid();
     let dir = tempfile::tempdir().unwrap();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
-    // op2 retires its key; a thief of it then signs 60 large Revocations
-    // of it, each on op2's chain.
+    // op2 retires its key; a thief of it then signs 900 Revocations of it,
+    // each on op2's chain with the most `evidence` allowed (16 oids, row
+    // 35 (d)): about 0.9 MiB.
     let mesh = m.mesh;
     let o = m.ops.get_mut("op2").unwrap();
     let mut own = |last_good: Oid, at: u64, evidence: Vec<Oid>| {
@@ -193,9 +194,13 @@ fn kit_export_surfaces_kit_too_large() {
         .unwrap()
     };
     nt.insert(own(n2_cert, hlc(T0 + DAY), vec![])).unwrap();
-    for i in 0..60u64 {
-        let evidence = (0..340u32)
-            .map(|k| Oid([(k % 251) as u8 ^ (i as u8); 32]))
+    for i in 0..900u64 {
+        let evidence = (0..16u32)
+            .map(|k| {
+                let mut o = [k as u8; 32];
+                o[1..9].copy_from_slice(&i.to_be_bytes());
+                Oid(o)
+            })
             .collect();
         nt.insert(own(n2_cert, hlc(T0 + 2 * DAY) + i, evidence))
             .unwrap();
@@ -406,13 +411,15 @@ fn the_pruner_keeps_what_kept_links_names_and_deletes_the_rest() {
     let after = trust_oids(&nt.read(), &genesis);
     let want: BTreeSet<Oid> = before.intersection(&kept).copied().collect();
     assert_eq!(after, want);
-    // NodeKeys and PeerRecords follow their own rows: not deleted here
-    // (their rows stay, though the NodeKeys of a pruned NodeCert are no
-    // longer verified, held or served).
+    // NodeKeys and PeerRecords are pruned by their own rows (row 35): far
+    // on, no NodeKeys is live, and only the PeerRecords of nodes whose
+    // NodeCert is still kept stay.
     let rows = log_rows(dir.path());
-    for t in [ObjectType::NodeKeys, ObjectType::PeerRecord] {
-        assert_eq!(rows.iter().filter(|(.., c)| *c == t.code()).count(), 4);
-    }
+    let kept_all: BTreeSet<Oid> = nt.read().kept_objects(FAR).into_iter().collect();
+    let of = |t: ObjectType| rows.iter().filter(move |(.., c)| *c == t.code());
+    assert_eq!(of(ObjectType::NodeKeys).count(), 0);
+    assert!(of(ObjectType::PeerRecord).count() < 4);
+    assert!(of(ObjectType::PeerRecord).all(|(o, ..)| kept_all.contains(o)));
     // Rebuilt with the same hold.
     assert_eq!(nt.withheld(), vec![s.m.nodes["n2"].key.kid()]);
     drop(nt);

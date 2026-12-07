@@ -6,8 +6,10 @@
 //!
 //! From the review of #26 (findings 1–5).
 
+mod renewal;
+
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto};
@@ -20,7 +22,7 @@ use mm_crypto::keys::MailboxKey;
 use mm_crypto::sig::{self, Signer as _, SigningKey};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, SharedSecretTrust};
-use mm_node::{NodeParams, SystemClock};
+use mm_node::NodeParams;
 use sha2::{Digest, Sha256};
 
 use super::{Account, MailCore, NodeIdentity, StaticTrust, kind, status};
@@ -38,6 +40,9 @@ pub(super) struct Faults {
     /// answer: a stand-in for the same call from another session that got
     /// there first.
     pub(super) before_store: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once inside a first release's transaction, after it read the
+    /// device's certificates and before it commits.
+    pub(super) during_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Filing an Envelope fails this many more times (a crash or a failure
     /// after the node filed it).
     pub(super) file_envelope: AtomicU32,
@@ -91,11 +96,45 @@ impl User {
     }
 }
 
+/// The wall clock moved by an offset a test sets.
+#[derive(Debug, Default)]
+struct TestClock {
+    offset_ms: AtomicI64,
+}
+
+impl TestClock {
+    fn now(&self) -> u64 {
+        now_ms().saturating_add_signed(self.offset_ms.load(Ordering::SeqCst))
+    }
+
+    fn advance(&self, ms: i64) {
+        self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl mm_node::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.now()
+    }
+}
+
+/// A [`TestClock`] shared with a client.
+#[derive(Debug, Clone)]
+struct SharedClock(Arc<TestClock>);
+
+impl mm_client::Clock for SharedClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now()
+    }
+}
+
 struct Fixture {
     _rt: tokio::runtime::Runtime,
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     mesh: MeshId,
     node: MailNode,
+    /// The node's clock.
+    clock: Arc<TestClock>,
     alice: User,
     bob: User,
     /// An allied second node, n2, with one account, Carol, enrolled. It is
@@ -165,6 +204,7 @@ fn start(
     locals: &[&str],
     allies: &[NodeEntry],
     dir: &std::path::Path,
+    clock: Arc<TestClock>,
 ) -> MailNode {
     let _g = rt.enter();
     let h = rt.handle().clone();
@@ -191,7 +231,7 @@ fn start(
         },
         &dir.join(name),
         UdpSocket::bind("127.0.0.1:0").unwrap(),
-        Arc::new(SystemClock),
+        clock,
         Arc::new(move |f| {
             h.spawn(f);
         }),
@@ -201,21 +241,28 @@ fn start(
 
 impl Fixture {
     fn new() -> Self {
-        Self::build(false)
+        Self::build(false, true)
     }
 
     /// The fixture, plus an allied second node that n1 cannot reach.
     fn with_remote() -> Self {
-        Self::build(true)
+        Self::build(true, true)
     }
 
-    fn build(remote: bool) -> Self {
+    /// A fixture whose node is allied, or not (its own NodeCert lapsed:
+    /// it is not in the trust set it holds).
+    fn with_trust(self_allied: bool) -> Self {
+        Self::build(false, self_allied)
+    }
+
+    fn build(remote: bool, self_allied: bool) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(TestClock::default());
         let mesh = MeshId(seed("mesh"));
         let entries: Vec<NodeEntry> = if remote {
             vec![node_entry("n1"), node_entry("n2")]
@@ -223,7 +270,21 @@ impl Fixture {
             vec![node_entry("n1")]
         };
         let home = Kid(entries[0].id);
-        let node = start(&rt, mesh, "n1", &["alice", "bob"], &entries, tmp.path());
+        // n1's own trust set: without n1 when its NodeCert lapsed.
+        let n1_trust: Vec<NodeEntry> = entries
+            .iter()
+            .filter(|e| self_allied || e.id != entries[0].id)
+            .cloned()
+            .collect();
+        let node = start(
+            &rt,
+            mesh,
+            "n1",
+            &["alice", "bob"],
+            &n1_trust,
+            tmp.path(),
+            clock.clone(),
+        );
         let issued = now_ms();
         let secrets: Vec<Arc<DeviceSecrets>> = ["alice", "bob"]
             .iter()
@@ -234,7 +295,15 @@ impl Fixture {
             node.core.admit_device(&cert, Some(&bundle)).unwrap();
         }
         let remote = remote.then(|| {
-            let node = start(&rt, mesh, "n2", &["carol"], &entries, tmp.path());
+            let node = start(
+                &rt,
+                mesh,
+                "n2",
+                &["carol"],
+                &entries,
+                tmp.path(),
+                clock.clone(),
+            );
             let carol = device_secrets("carol", "n2", Kid(entries[1].id));
             let (cert, bundle) = carol.enrolment(&mesh, issued);
             node.core.admit_device(&cert, Some(&bundle)).unwrap();
@@ -269,10 +338,11 @@ impl Fixture {
             alice: user(&secrets[0]),
             bob: user(&secrets[1]),
             _rt: rt,
-            _tmp: tmp,
+            tmp,
             mesh,
             node,
             remote,
+            clock,
         }
     }
 
@@ -729,7 +799,7 @@ fn a_repeat_of_an_old_release_files_only_the_answered_delivery_receipt() {
     let grant = Fixture::release(f.core(), &f.bob.kid(), &first).unwrap();
     assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
     // What a database from before the upgrade holds: no receipt kept.
-    let db = rusqlite::Connection::open(f._tmp.path().join("n1").join("mail.db")).unwrap();
+    let db = rusqlite::Connection::open(f.tmp.path().join("n1").join("mail.db")).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(
         db.execute("UPDATE releases SET delivery = NULL", [])
@@ -1141,7 +1211,7 @@ fn only_live_local_envelopes_must_be_filed_before_ok() {
     assert_eq!(f.core().file_here(&stored).map_err(|e| e.0), Ok(()));
     let resign = |e: mm_core::types::Envelope| {
         let core = f.core();
-        vec![core.sign(core.tick(), e).unwrap().to_bytes()]
+        vec![core.sign(core.tick().unwrap(), e).unwrap().to_bytes()]
     };
     let unfiled = mm_core::types::Envelope {
         msg_id: MessageId([3; 32]),
@@ -1278,7 +1348,7 @@ fn expired_mail_is_not_kept_for_the_next_pull() {
     let core = f.core();
     let expired = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 msg_id: MessageId([6; 32]),
                 ttl: 1,
@@ -1492,7 +1562,7 @@ fn mail_for_another_node_is_kept_until_queued() {
     let core = f.core();
     let elsewhere = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 dest: Kid([9; 32]),
                 ..sent

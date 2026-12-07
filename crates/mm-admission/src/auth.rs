@@ -623,12 +623,27 @@ impl Responder<'_> {
                 let mut keep: Vec<Oid> = Vec::new();
                 if let NodeStatus::Allied(p) = &status {
                     let first = objs[0].oid();
-                    keep.push(first);
-                    if p.node_cert != first
-                        && let NodeStatus::Allied(f) = judge.cert(&peer, &first)
-                    {
-                        provenances.push(*f);
+                    if p.node_cert != first {
+                        if let NodeStatus::Allied(f) = judge.cert(&peer, &first) {
+                            provenances.push(*f);
+                        } else {
+                            // Row 35 (a): the bundle's NodeCert is stored
+                            // only with an Endorsement that names it, or as
+                            // a renewal by the operator of one held here.
+                            let (named, held) = overlay.endorsements_naming(&first);
+                            if named.is_empty() && !held && !overlay.renews_held(&objs[0]) {
+                                return Err(Refusal {
+                                    store: overlay.resolved_objects(),
+                                    discard: overlay.discard(),
+                                    ..Refusal::generic(
+                                        "bundle's NodeCert has no Endorsement (row 35 (a))",
+                                    )
+                                });
+                            }
+                            keep.extend(named);
+                        }
                     }
+                    keep.push(first);
                     provenances.push((**p).clone());
                 }
                 for p in &provenances {
