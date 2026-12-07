@@ -760,7 +760,7 @@ impl<'a> View<'a> {
     /// OperatorCert have their Endorsements stored, and only the root signs
     /// OperatorCerts, so whatever a thief of one operator key mints, node
     /// keys or operator keys, is vouched for by that key alone. Sorted,
-    /// without repeats; [`UNVOUCHED`] if none is held, so keys that nobody
+    /// without repeats; [`NO_VOUCHER`] if none is held, so keys that nobody
     /// with standing vouches for share one group.
     fn vouchers(&self, key: &Kid, roots: &[Kid]) -> Vec<Kid> {
         let standing = |k: &Kid| roots.contains(k) || !self.op_certs(k).is_empty();
@@ -791,7 +791,7 @@ impl<'a> View<'a> {
         out.sort();
         out.dedup();
         if out.is_empty() {
-            out.push(UNVOUCHED);
+            out.push(NO_VOUCHER);
         }
         out
     }
@@ -4234,20 +4234,20 @@ pub struct MissingLink {
     /// The keys with standing that vouch for `key`: `key` itself when it
     /// is a root key or holds an OperatorCert, otherwise the operators and
     /// endorsers of the anchored NodeCerts that make it known (design v1.4
-    /// row 35 (e)); sorted, without repeats; [`UNVOUCHED`] when none is
+    /// row 35 (e)); sorted, without repeats; [`NO_VOUCHER`] when none is
     /// held. Sets the groups that take turns ([`MissingLink::fetch_order`]);
     /// empty, as in a link built by hand, counts as `key` itself. No
     /// evidence: an alert leaves it out.
     pub vouchers: Vec<Kid>,
 }
 
-/// The group of the keys that no key with standing vouches for, in
-/// [`MissingLink::vouchers`] (design v1.4 row 35 (e)): one key known only
-/// from a root key's Revocation of it, or whose anchors are gone. They
-/// share its turns, so such keys take one place of each kind a turn
-/// between them, after every other group. No key's id is all ones but by
-/// a hash preimage.
-pub const UNVOUCHED: Kid = Kid([0xff; 32]);
+/// The group, in [`MissingLink::vouchers`], of the keys that no key with
+/// standing vouches for (design v1.4 row 35 (e)), such as an operator key
+/// known only from a root key's Revocation of it, or a key whose anchors
+/// are gone. They share its turns, so such keys take one place of each
+/// kind a turn between them, after every other group. No key's id is all
+/// ones but by a hash preimage.
+pub const NO_VOUCHER: Kid = Kid([0xff; 32]);
 
 /// What names a [`MissingLink`], which sets the order it is asked for in
 /// ([`MissingLink::fetch_order`]).
@@ -4268,7 +4268,7 @@ impl MissingLink {
     /// link's key (its [`MissingLink::vouchers`]), each turn the next walk
     /// link of each such key's group, then the next `last_good` of each
     /// such key's group that a Revocation of a key by itself waits for
-    /// (groups in id order, so [`UNVOUCHED`] last). A link is in the group
+    /// (groups in id order, so [`NO_VOUCHER`] last). A link is in the group
     /// of each key that
     /// vouches for its key, and each turn of a list takes its next `oid`
     /// not already taken, so each `oid` comes once, at its first place.

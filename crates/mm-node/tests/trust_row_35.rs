@@ -934,12 +934,14 @@ fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
 
 /// Two rogue keys' made-up `last_good`s (4096 each) do not crowd out the
 /// `last_good` an honest node's Revocation of itself waits for (row 35
-/// (e)): each key takes one place in each turn, so the honest one is asked
-/// for in the first round, though its `oid` sorts after all 8192.
+/// (e)): each key takes one place in each turn of each group that vouches
+/// for it, so the honest one is asked for in the first round, though its
+/// `oid` sorts after all 8192.
 ///
 /// Slow (8192 Revocations signed and checked): run with `--features
-/// slow-tests`. In CI the turns are the unit test
-/// `links_are_asked_for_one_key_in_turn_walk_links_first` (mm-admission's
+/// slow-tests`. In CI the turns are the unit tests
+/// `links_are_asked_for_one_key_in_turn_walk_links_first` and
+/// `links_are_asked_for_one_voucher_group_in_turn` (mm-admission's
 /// chain_links), and that the node itself asks for `last_good`s in those
 /// turns is `two_keys_made_up_last_goods_are_asked_in_turns`.
 #[test]
@@ -994,10 +996,13 @@ fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
     assert!(nt.contains(&good.oid()));
 }
 
-/// The node asks in per-key turns with few made-up `last_good`s too (row
-/// 35 (e)): the honest key's `last_good`, whose `oid` sorts after the six
-/// made-up ones of two other keys, is in the first turn of the first ask.
-/// The quick CI check that the node uses `MissingLink::fetch_order`; the
+/// The node asks in turns with few made-up `last_good`s too (row 35 (e)):
+/// the honest key's `last_good`, whose `oid` sorts after the six made-up
+/// ones of two other keys, is in the first two turns of the first ask.
+/// Four groups vouch for these keys (the root and op1 for n1, op1 and op2
+/// for n4, the root and op3 for n3), and n1 is first or second of the
+/// root's, so the root's group takes it in its first or second turn. The
+/// quick CI check that the node uses `MissingLink::fetch_order`; the
 /// full-size case is the slow test above.
 #[test]
 fn two_keys_made_up_last_goods_are_asked_in_turns() {
@@ -1039,7 +1044,11 @@ fn two_keys_made_up_last_goods_are_asked_in_turns() {
     }));
     let first = first.lock().unwrap().clone().unwrap();
     let at = first.iter().position(|o| *o == good.oid()).unwrap();
-    assert!(at < 3, "honest last_good asked at {at} of {}", first.len());
+    assert!(
+        at < 2 * 4,
+        "honest last_good asked at {at} of {}",
+        first.len()
+    );
     assert!(nt.contains(&good.oid()));
 }
 

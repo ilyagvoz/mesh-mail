@@ -26,8 +26,8 @@ use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{
-    HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender, TrustSet,
-    UNVOUCHED,
+    HELD_BACK, LinkKind, MissingLink, NO_VOUCHER, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender,
+    TrustSet,
 };
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
@@ -673,12 +673,13 @@ fn missing(oid: u8, key: u8, kind: LinkKind) -> MissingLink {
     }
 }
 
-/// The order links are asked for in (design v1.4 row 35 (e)): in turns,
-/// each turn the next walk link of each key, then the next `last_good` of
-/// each key that its Revocation of itself waits for, whatever their
-/// `oid`s; a key's own in `oid` order; no `oid` twice. So neither key 1's
-/// made-up `last_good`s nor key 8's many walk links hold back another
-/// key's first link.
+/// The order links are asked for in (design v1.4 row 35 (e)), for links
+/// built without vouchers, each its key's own group: in turns, each turn
+/// the next walk link of each key, then the next `last_good` of each key
+/// that its Revocation of itself waits for, whatever their `oid`s; a key's
+/// own in `oid` order; no `oid` twice. So neither key 1's made-up
+/// `last_good`s nor key 8's many walk links hold back another key's first
+/// link.
 #[test]
 fn links_are_asked_for_one_key_in_turn_walk_links_first() {
     use LinkKind::{LastGood, Walk};
@@ -769,11 +770,11 @@ fn links_are_asked_for_one_voucher_group_in_turn() {
         vouched(230, 3, Walk, &[3]),
         missing(100, 60, LastGood),
         MissingLink {
-            vouchers: vec![UNVOUCHED],
+            vouchers: vec![NO_VOUCHER],
             ..missing(101, 70, LastGood)
         },
         MissingLink {
-            vouchers: vec![UNVOUCHED],
+            vouchers: vec![NO_VOUCHER],
             ..missing(102, 71, LastGood)
         },
     ]);
