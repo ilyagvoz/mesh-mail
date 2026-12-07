@@ -522,18 +522,40 @@ impl State {
     /// or kept near its edge, never states an interval that leaves the
     /// agreed time out.
     fn radius_ms(&self, applied: i64) -> u32 {
+        match self.reach(applied) {
+            None => UNSYNCED_RADIUS_MS,
+            Some(reach) => u32::try_from(reach)
+                .unwrap_or(UNSYNCED_RADIUS_MS)
+                .max(self.time.radius_ms())
+                .min(UNSYNCED_RADIUS_MS),
+        }
+    }
+
+    /// How far the time in force may be from the time agreed on: from the
+    /// applied offset to the farther end of the agreed interval. `None`
+    /// while unsynced.
+    fn reach(&self, applied: i64) -> Option<u64> {
         match (self.time, self.agreed) {
-            (TimeState::Unsynced, _) | (_, None) => UNSYNCED_RADIUS_MS,
-            (t, Some(a)) => {
-                let reach = applied
+            (TimeState::Unsynced, _) | (_, None) => None,
+            (_, Some(a)) => Some(
+                applied
                     .saturating_sub(a.lo)
                     .unsigned_abs()
-                    .max(a.hi.saturating_sub(applied).unsigned_abs());
-                u32::try_from(reach)
-                    .unwrap_or(UNSYNCED_RADIUS_MS)
-                    .max(t.radius_ms())
-                    .min(UNSYNCED_RADIUS_MS)
+                    .max(a.hi.saturating_sub(applied).unsigned_abs()),
+            ),
+        }
+    }
+
+    /// The state the time in force has (§13.3): while a slew has not yet
+    /// caught up with the agreed time, the correction still to come
+    /// widens it, so certificates are not judged as if it were done.
+    fn effective(&self, applied: i64) -> TimeState {
+        match (self.time, self.reach(applied)) {
+            (TimeState::Synced { .. }, Some(r)) if r <= SYNCED_HALF_WIDTH_MS => {
+                TimeState::Synced { half_width_ms: r }
             }
+            (TimeState::Unsynced, _) | (_, None) => TimeState::Unsynced,
+            (_, Some(r)) => TimeState::Loose { half_width_ms: r },
         }
     }
 
@@ -675,15 +697,24 @@ impl MeshTime {
     /// closed for what the handshake did not enforce.
     pub fn admission_clock(self: &Arc<Self>) -> mm_admission::net::Clock {
         let time = self.clone();
-        Arc::new(move || {
-            let st = time.clock_state();
-            (time.now_ms(), st)
-        })
+        Arc::new(move || time.now_and_state())
+    }
+
+    /// The time in force and its state, read together.
+    pub fn now_and_state(&self) -> (u64, ClockState) {
+        let mut st = self.lock();
+        let applied = st.applied_at(Instant::now());
+        (
+            self.base.now_ms().saturating_add_signed(applied),
+            st.effective(applied).clock_state(),
+        )
     }
 
     /// The state certificate checks use now (§13.3).
+    /// While a slew is catching up, the correction still to come widens
+    /// it (loose until it is within 5 s).
     pub fn clock_state(&self) -> ClockState {
-        self.lock().time.clock_state()
+        self.now_and_state().1
     }
 
     pub fn time_state(&self) -> TimeState {
@@ -1235,6 +1266,12 @@ mod tests {
         assert_eq!(r.offset_ms, Some(10_000));
         // Its answers state that radius.
         assert!(me.respond(nonce).radi >= 10_000, "{:?}", me.respond(nonce));
+        // Certificates are judged as loose until the slew catches up.
+        assert!(
+            matches!(me.clock_state(), ClockState::Loose { half_width_ms } if half_width_ms >= 10_000),
+            "{:?}",
+            me.clock_state()
+        );
         let mut st = me.lock();
         let applied = st.applied_at(t);
         assert_eq!(applied, 0, "slews, not steps, after the first adoption");
