@@ -23,6 +23,10 @@ suite2-xcheck = ["suite2", "dep:hpke", "hpke/mlkem"]
 # only: never in a production build (review finding). This crate's own
 # integration tests turn it on through the dev-dependency below.
 test-rng = []
+# Larger sizes for some tests, on request only, never in CI (see
+# CLAUDE.md):
+#   cargo test --workspace --locked --features slow-tests
+slow-tests = []
 
 [dependencies]
 mm-core.workspace = true

@@ -228,6 +228,16 @@ impl Source {
             Self::Local | Self::Kit => None,
         }
     }
+
+    /// Whether `other` is the same sender: the same peer, asked or not, or
+    /// the same of the node itself and a kit.
+    fn same_sender(&self, other: &Source) -> bool {
+        match (self.peer(), other.peer()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self == other,
+            _ => false,
+        }
+    }
 }
 
 /// What a peer's own pending overflow dropped whose charge waits on an
@@ -346,6 +356,11 @@ struct Index {
     lifts: HashMap<Kid, Vec<Oid>>,
     node_keys: HashMap<NodeId, Vec<Oid>>,
     peer_records: HashMap<NodeId, Oid>,
+    /// Each NodeCert's node key, parsed once when it is added, by the
+    /// NodeCert's oid: every NodeKeys, PeerRecord and Revocation a node
+    /// signs is checked under it, and parsing a key costs a point
+    /// decompression. NodeCerts never leave an index.
+    node_pks: HashMap<Oid, PublicKey>,
     /// Kit key 9 (design v1.4 row 33 (c)): subjects whose Revocations the
     /// kit left out, held back until the first trust sync.
     withheld: BTreeSet<Kid>,
@@ -365,7 +380,12 @@ impl Index {
                 .entry(crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk))
                 .or_default()
                 .push(oid),
-            Body::NodeCert(n) => self.node_certs.entry(n.node_id()).or_default().push(oid),
+            Body::NodeCert(n) => {
+                if let Ok(pk) = PublicKey::from_bytes(&n.node_pk) {
+                    self.node_pks.insert(oid, pk);
+                }
+                self.node_certs.entry(n.node_id()).or_default().push(oid);
+            }
             Body::Endorsement(e) => self.endorsements.entry(e.subject).or_default().push(oid),
             Body::Revocation(r) => self.revocations.entry(r.subject).or_default().push(oid),
             Body::SuspensionVote(v) => self.votes.entry(v.subject).or_default().push(oid),
@@ -619,9 +639,10 @@ impl<'a> View<'a> {
         self.node_certs(node)
             .into_iter()
             .find_map(|s| match &s.body {
-                Body::NodeCert(n) if self.anchored(&s.oid()) => {
-                    PublicKey::from_bytes(&n.node_pk).ok()
-                }
+                Body::NodeCert(n) if self.anchored(&s.oid()) => self
+                    .layers()
+                    .find_map(|l| l.node_pks.get(&s.oid()).copied())
+                    .or_else(|| PublicKey::from_bytes(&n.node_pk).ok()),
                 _ => None,
             })
     }
@@ -871,6 +892,11 @@ impl TrustSet {
 
     pub fn is_empty(&self) -> bool {
         self.index.stmts.is_empty()
+    }
+
+    /// Revocations and suspension votes waiting here.
+    pub fn waiting_len(&self) -> usize {
+        self.pending_revocations.len()
     }
 
     /// Objects held as pending, revocations and suspension votes included.
@@ -1350,20 +1376,31 @@ impl TrustSet {
         let oid = obj.oid();
         let bytes = obj.encode().len();
         if removes_trust(obj.object_type()) {
-            // Already waiting: nothing more to hold or to check later.
-            if self.pending_revocations.contains_key(&oid) {
+            // Already waiting: nothing more to hold or to check later, but
+            // a new sender is noted, within its bound, so the fetch order's
+            // turns by sender (row 35 (e)) count it: a thief that sends an
+            // honest Revocation first does not take its turns from the
+            // honest peers that send it too.
+            if let Some(w) = self.pending_revocations.get(&oid) {
+                if w.senders.iter().any(|s| s.same_sender(&from)) {
+                    return Ok(());
+                }
+                if let Some(peer) = from.peer()
+                    && !self.charge_waiting(peer, bytes)
+                {
+                    return Ok(());
+                }
+                if let Some(w) = self.pending_revocations.get_mut(&oid) {
+                    w.senders.push(from);
+                }
                 return Ok(());
             }
-            if let Some(peer) = from.peer() {
-                let (n, b) = self.waiting_per_peer.get(&peer).copied().unwrap_or((0, 0));
-                if n >= MAX_PENDING_REVOCATIONS_PER_PEER
-                    || b.saturating_add(bytes) > MAX_PENDING_REVOCATION_BYTES_PER_PEER
-                {
-                    return Err(Error::Invalid(
-                        "peer is past its bound of waiting revocations",
-                    ));
-                }
-                self.waiting_per_peer.insert(peer, (n + 1, b + bytes));
+            if let Some(peer) = from.peer()
+                && !self.charge_waiting(peer, bytes)
+            {
+                return Err(Error::Invalid(
+                    "peer is past its bound of waiting revocations",
+                ));
             }
             self.waiting_by_key.entry(key).or_default().insert(oid);
             self.pending_revocations.insert(
@@ -1377,8 +1414,12 @@ impl TrustSet {
             );
             return Ok(());
         }
-        if self.pending.iter().any(|h| h.obj.oid() == oid) {
-            return Ok(());
+        // A plain loop: this runs on every object held, over every peer's
+        // entries.
+        for h in &self.pending {
+            if h.obj.oid() == oid {
+                return Ok(());
+            }
         }
         let endorses = (obj.object_type() == ObjectType::Endorsement)
             .then(|| Statement::parse(obj.clone(), Some(&self.mesh)).ok())
@@ -1394,37 +1435,36 @@ impl TrustSet {
             from,
             bytes,
         });
-        match from.peer() {
-            // Row 35 (f): per sending peer, its own oldest first.
-            Some(peer) => loop {
-                let mine: Vec<usize> = self
-                    .pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| h.from.peer() == Some(peer))
-                    .map(|(i, _)| i)
-                    .collect();
-                let total: usize = mine.iter().map(|i| self.pending[*i].bytes).sum();
-                if mine.len() <= MAX_PENDING_PER_PEER && total <= MAX_PENDING_BYTES_PER_PEER {
-                    break;
-                }
-                self.drop_pending(mine[0]);
-            },
-            None => loop {
-                let mine: Vec<usize> = self
-                    .pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| h.from.peer().is_none())
-                    .map(|(i, _)| i)
-                    .collect();
-                if mine.len() <= MAX_PENDING {
-                    break;
-                }
-                self.drop_pending(mine[0]);
-            },
+        // Row 35 (f): per sending peer, its own oldest first; what came
+        // from no peer is bounded as one.
+        let peer = from.peer();
+        loop {
+            let (count, total, oldest) = self.pending_of(peer);
+            let over = match peer {
+                Some(_) => count > MAX_PENDING_PER_PEER || total > MAX_PENDING_BYTES_PER_PEER,
+                None => count > MAX_PENDING,
+            };
+            match oldest {
+                Some(i) if over => self.drop_pending(i),
+                _ => break,
+            }
         }
         Ok(())
+    }
+
+    /// How many pending entries came from `peer` (`None`: from no peer),
+    /// their bytes, and the index of the oldest. One plain pass: this runs
+    /// on every object held, over every peer's entries.
+    fn pending_of(&self, peer: Option<NodeId>) -> (usize, usize, Option<usize>) {
+        let (mut count, mut total, mut oldest) = (0, 0, None);
+        for (i, h) in self.pending.iter().enumerate() {
+            if h.from.peer() == peer {
+                count += 1;
+                total += h.bytes;
+                oldest.get_or_insert(i);
+            }
+        }
+        (count, total, oldest)
     }
 
     /// The signers of the pending Endorsements that name NodeCert `cert`,
@@ -1629,6 +1669,30 @@ impl TrustSet {
         }
     }
 
+    /// Counts one more waiting revocation or vote of `bytes` against
+    /// `peer`, unless that takes it past its bound (§6.6, row 35 (f)).
+    fn charge_waiting(&mut self, peer: NodeId, bytes: usize) -> bool {
+        let (n, b) = self.waiting_per_peer.get(&peer).copied().unwrap_or((0, 0));
+        if n >= MAX_PENDING_REVOCATIONS_PER_PEER
+            || b.saturating_add(bytes) > MAX_PENDING_REVOCATION_BYTES_PER_PEER
+        {
+            return false;
+        }
+        self.waiting_per_peer.insert(peer, (n + 1, b + bytes));
+        true
+    }
+
+    /// Who sent the waiting revocation or vote `oid`, first sender first;
+    /// empty when nothing by that `oid` waits. A store that keeps the
+    /// waiting objects on disk keeps every sender, so a restart counts the
+    /// same turns (row 35 (e)) and bounds (row 35 (f)).
+    pub fn waiting_senders(&self, oid: &Oid) -> Vec<Source> {
+        self.pending_revocations
+            .get(oid)
+            .map(|w| w.senders.clone())
+            .unwrap_or_default()
+    }
+
     /// Takes a waiting revocation or vote out of the waiting store, with its
     /// index entries and its senders' counts.
     fn take_waiting(&mut self, oid: &Oid) -> Option<Waiting> {
@@ -1705,7 +1769,16 @@ impl TrustSet {
                 let Some(w) = self.take_waiting(&w_oid) else {
                     continue;
                 };
-                let from = w.senders.first().copied().unwrap_or(Source::Local);
+                // The node itself or a kit, if either sent it, so a thief
+                // that sent it first does not put it through the intake
+                // rules that a later own copy is exempt from.
+                let from = w
+                    .senders
+                    .iter()
+                    .find(|s| s.peer().is_none())
+                    .or(w.senders.first())
+                    .copied()
+                    .unwrap_or(Source::Local);
                 match self.admit(w.obj.clone(), from) {
                     Ok(Admit::Done(Inserted::Stored { oid, .. })) => {
                         unlocked.push(oid);
@@ -2277,27 +2350,44 @@ impl TrustSet {
                         last_good: lg,
                         undecided,
                         kind: LinkKind::Walk,
+                        senders: Vec::new(),
                     });
                 }
             }
         }
         // Row 35 (d): a key's Revocation of itself waits for its
-        // `last_good`, which the node fetches as a link.
+        // `last_good`, which the node fetches as a link, with the senders
+        // of every such Revocation that names it (row 35 (e)).
+        let mut at: HashMap<(Kid, Oid), usize> = HashMap::new();
         for w in self.pending_revocations.values() {
             let WaitKey::Link(lg) = w.key else { continue };
             let Ok(st) = Statement::parse(w.obj.clone(), Some(&self.mesh)) else {
                 continue;
             };
             let signer = st.header.signer;
-            if seen.insert((signer, lg)) {
+            let i = if let Some(&i) = at.get(&(signer, lg)) {
+                i
+            } else if seen.insert((signer, lg)) {
                 out.push(MissingLink {
                     oid: lg,
                     key: signer,
                     last_good: lg,
                     undecided: held_at_or_below(&view, &signer, u64::MAX),
                     kind: LinkKind::LastGood,
+                    senders: Vec::new(),
                 });
-            }
+                at.insert((signer, lg), out.len() - 1);
+                out.len() - 1
+            } else {
+                continue;
+            };
+            out[i]
+                .senders
+                .extend(w.senders.iter().map(|s| Sender::of(&view, &signer, s)));
+        }
+        for m in &mut out {
+            m.senders.sort();
+            m.senders.dedup();
         }
         out.sort_by_key(|m| (m.oid, m.key, m.last_good, m.kind));
         out
@@ -3378,6 +3468,37 @@ pub struct ChainAlert {
     pub undecided: Vec<Oid>,
 }
 
+/// Who sent a key's waiting Revocation of itself, as the fetch order
+/// takes turns by it within the key (design v1.4 row 35 (e)). In each turn
+/// the node itself and a kit come first, then the other peers, then the
+/// key's own: the key itself and the nodes holding a NodeCert it signed,
+/// which a thief of an operator key can mint at will. Each kind in node id
+/// order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sender {
+    /// The node itself (its operator's tools) or a join kit.
+    Own,
+    /// An allied peer that is neither the key nor certified by it.
+    Other(NodeId),
+    /// The key itself, or a node with a NodeCert the key signed.
+    Under(NodeId),
+}
+
+impl Sender {
+    /// `from`, a sender of a Revocation of `key` by itself, as `view`
+    /// sees it.
+    fn of(view: &View<'_>, key: &Kid, from: &Source) -> Self {
+        let Some(p) = from.peer() else {
+            return Self::Own;
+        };
+        if p == *key || view.node_certs(&p).iter().any(|c| c.header.signer == *key) {
+            Self::Under(p)
+        } else {
+            Self::Other(p)
+        }
+    }
+}
+
 /// A chain link to fetch (design v1.4 row 23), with the evidence an alert
 /// shows when no Ready peer holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3393,6 +3514,11 @@ pub struct MissingLink {
     /// What names it: a walk down a revoked key's chain, or a key's
     /// Revocation of itself that waits for it.
     pub kind: LinkKind,
+    /// For a [`LinkKind::LastGood`], who sent the key's Revocations of
+    /// itself that wait for it, sorted, without repeats; for a walk link,
+    /// none. Sets the order within the key ([`MissingLink::fetch_order`]),
+    /// and is no evidence: an alert leaves it out.
+    pub senders: Vec<Sender>,
 }
 
 /// What names a [`MissingLink`], which sets the order it is asked for in
@@ -3412,47 +3538,82 @@ impl MissingLink {
     /// The order to ask for `links` in, without repeats (design v1.4 row
     /// 35 (e)): in turns, each turn the next walk link of each key, then
     /// the next `last_good` of each key that a Revocation of the key by
-    /// itself waits for (keys in id order, a key's own links in `oid`
-    /// order). So a key takes at most one place of each kind in a turn,
-    /// however many links it names and wherever their `oid`s sort: one
-    /// key's thousands of made-up `last_good`s, or of walk links it breaks
-    /// on purpose, push no other key's first link of either kind past the
-    /// first turn. Only some 4096 keys, each with a NodeCert or an
-    /// OperatorCert, could push one past what a round asks for, and walk
-    /// links still come ahead of their `last_good`s.
+    /// itself waits for (keys in id order, a key's walk links in `oid`
+    /// order). A key's `last_good`s go in turns of their own, by the
+    /// [`Sender`]s of the Revocations that wait for them: each of the key's
+    /// turns takes the next of each sender's (senders in [`Sender`] order,
+    /// a sender's own in `oid` order). Each turn of a list takes its next
+    /// `oid` not already taken, so each `oid` comes once, at its first
+    /// place.
+    ///
+    /// So a key takes at most one place of each kind in a turn, however
+    /// many links it names and wherever their `oid`s sort: one key's
+    /// thousands of made-up `last_good`s, or of walk links it breaks on
+    /// purpose, push no other key's first link of either kind past the
+    /// first turn. Within the key, a sender's thousands push no other
+    /// sender's first `last_good` past the key's first turn of senders:
+    /// a thief of the key who signs Revocations of it, each naming a
+    /// made-up `last_good`, fills only the turns of the peers it sends
+    /// from, so the `last_good` of the key's honest Revocation of itself
+    /// is asked for once each sender ahead of an honest one has had a
+    /// place. A peer is one sender however many objects it sends, and a
+    /// node the key certified (which a thief of an operator key can mint)
+    /// comes after every other.
     pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {
-        let turns = |kind: LinkKind| -> Vec<std::vec::IntoIter<Oid>> {
-            let mut by_key: BTreeMap<Kid, Vec<Oid>> = BTreeMap::new();
-            for m in links.iter().filter(|m| m.kind == kind) {
-                by_key.entry(m.key).or_default().push(m.oid);
-            }
-            by_key
-                .into_values()
-                .map(|mut v| {
-                    v.sort();
-                    v.dedup();
-                    v.into_iter()
-                })
-                .collect()
-        };
-        let (mut walks, mut last_goods) = (turns(LinkKind::Walk), turns(LinkKind::LastGood));
-        let mut out = Vec::with_capacity(links.len());
-        let mut seen = HashSet::new();
-        while !walks.is_empty() || !last_goods.is_empty() {
-            for keys in [&mut walks, &mut last_goods] {
-                keys.retain_mut(|t| match t.next() {
-                    Some(o) => {
-                        if seen.insert(o) {
-                            out.push(o);
-                        }
-                        true
+        let mut walks: BTreeMap<Kid, Vec<Oid>> = BTreeMap::new();
+        let mut last_goods: BTreeMap<Kid, BTreeMap<Sender, Vec<Oid>>> = BTreeMap::new();
+        for m in links {
+            match m.kind {
+                LinkKind::Walk => walks.entry(m.key).or_default().push(m.oid),
+                LinkKind::LastGood => {
+                    let by = last_goods.entry(m.key).or_default();
+                    // Every waiting Revocation has a sender; one built
+                    // without counts as the node's own.
+                    if m.senders.is_empty() {
+                        by.entry(Sender::Own).or_default().push(m.oid);
                     }
-                    None => false,
-                });
+                    for s in &m.senders {
+                        by.entry(*s).or_default().push(m.oid);
+                    }
+                }
             }
         }
-        out
+        let sorted = |mut v: Vec<Oid>| {
+            v.sort();
+            v
+        };
+        let walks: Vec<Vec<Oid>> = walks.into_values().map(sorted).collect();
+        let last_goods: Vec<Vec<Oid>> = last_goods
+            .into_values()
+            .map(|by| in_turns(vec![by.into_values().map(sorted).collect()]))
+            .collect();
+        in_turns(vec![walks, last_goods])
     }
+}
+
+/// `groups` of lists, in turns: each turn takes, group after group, the
+/// next `oid` of each list in that group that is not already taken; a list
+/// with none left drops out. Each `oid` comes once, at its first place.
+fn in_turns(groups: Vec<Vec<Vec<Oid>>>) -> Vec<Oid> {
+    let mut groups: Vec<Vec<std::vec::IntoIter<Oid>>> = groups
+        .into_iter()
+        .map(|g| g.into_iter().map(Vec::into_iter).collect())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    while groups.iter().any(|g| !g.is_empty()) {
+        for lists in &mut groups {
+            lists.retain_mut(|l| match l.find(|o| !seen.contains(o)) {
+                Some(o) => {
+                    seen.insert(o);
+                    out.push(o);
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+    out
 }
 
 /// A waiting revocation or vote found, while judging a mode-4 bundle, to

@@ -35,8 +35,10 @@ pub struct NodeParams {
     /// `retry_bucket`: dials per second and burst (§8.7).
     pub retry_rate: f64,
     pub retry_burst: u32,
-    /// `custody_batch_delay` (§10.4, Charter 43).
+    /// `custody_batch_delay` (§10.4, Charter 43), and its value on severe
+    /// links, where each CustodyReceipt saved is a round trip.
     pub custody_batch_delay: Duration,
+    pub custody_batch_delay_severe: Duration,
     /// Re-offer an item handed to a neighbour that sent no custody in
     /// this long (the neighbour answers "have" if it holds it).
     pub custody_wait: Duration,
@@ -124,6 +126,15 @@ pub struct NodeParams {
     /// While the peer stays silent, the wait between fresh attempts
     /// doubles after every attempt, up to this.
     pub redial_max_wait: Duration,
+    /// Whether a node that keeps mesh time samples its neighbours' clocks
+    /// (design §13.2). Off, it still answers TimeSample, but its offset
+    /// never moves.
+    pub time_sampling: bool,
+    /// Each neighbour's clock is sampled at session start and then this
+    /// often, jittered by a tenth either way (§13.2: 10 minutes).
+    pub time_sample_interval: Duration,
+    /// A sample that failed (timeout, lost link) is tried again after this.
+    pub time_sample_retry: Duration,
 }
 
 impl Default for NodeParams {
@@ -140,6 +151,7 @@ impl Default for NodeParams {
             retry_rate: 10.0,
             retry_burst: 50,
             custody_batch_delay: Duration::from_secs(2),
+            custody_batch_delay_severe: Duration::from_secs(10),
             custody_wait: Duration::from_secs(10 * 60),
             e2e_timeout: Duration::from_secs(60 * 60),
             spray_budget: 2,
@@ -168,6 +180,9 @@ impl Default for NodeParams {
             trust_sync_max_pages: 16 * 1024,
             redial_min_wait: Duration::from_millis(500),
             redial_max_wait: Duration::from_secs(60),
+            time_sampling: true,
+            time_sample_interval: Duration::from_secs(10 * 60),
+            time_sample_retry: Duration::from_secs(30),
         }
     }
 }
@@ -188,6 +203,7 @@ impl NodeParams {
             backoff_cap: Duration::from_secs(2),
             retry_rate: 50.0,
             custody_batch_delay: Duration::from_millis(100),
+            custody_batch_delay_severe: Duration::from_millis(500),
             custody_wait: Duration::from_secs(20),
             e2e_timeout: Duration::from_secs(40),
             request_timeout: Duration::from_secs(15),
