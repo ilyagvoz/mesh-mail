@@ -22,7 +22,7 @@ use std::collections::HashSet;
 
 use mm_client::{StatementKind, StoredReceipt};
 use mm_core::MessageId;
-use mm_core::ids::{MailboxId, MeshId, Oid};
+use mm_core::ids::{MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
 use mm_core::types::{
@@ -162,11 +162,13 @@ struct HeldCopy {
 
 /// Reads a Sent copy and its key-9 list on another of the sender's devices,
 /// once it holds the SubmissionReceipt the copy names and the Submit that
-/// receipt names, signed by the sealing device: one of the devices of
-/// `own`, this device's own mailbox, as `dir` holds it. `None` until then,
-/// or while the list is too large to come inline and must be fetched.
+/// receipt names, signed by the sealing device: one of the devices of the
+/// user (`home`, `own`), this device's own home node and mailbox, as `dir`
+/// holds it. `None` until then, or while the list is too large to come
+/// inline and must be fetched.
 fn held_copy(
     dir: &ClientDirectory,
+    home: &NodeId,
     own: &MailboxId,
     msg_id: &MessageId,
     copy: &mm_client::SentCopy,
@@ -194,15 +196,22 @@ fn held_copy(
     }) else {
         return Ok(None);
     };
+    // The receipt is this device's own home node's, signed by it, as the
+    // client takes a SubmissionReceipt (it names the origin the Envelopes
+    // are rebuilt for).
+    let signed_by_home = receipt.0.header(&limits).is_ok_and(|h| h.signer == *home)
+        && dir.node_key(home).is_some_and(|key| {
+            sig::verify::<SubmissionReceipt>(&receipt.0, &key, &dir.mesh(), &limits).is_ok()
+        });
+    if !signed_by_home {
+        return Ok(None);
+    }
     // The Submit, signed by the device the receipt names, which must be one
     // of this user's own: the one thing here the server cannot write. The
-    // user is the one at the receipt's signer, this mailbox's home, and the
-    // key counts only if that user's own record lists it (design v1.4 row
-    // 38: another record may carry the same key).
-    let Ok(home) = receipt.0.header(&limits).map(|h| h.signer) else {
-        return Ok(None);
-    };
-    let Ok((_, device)) = dir.user_device(&home, own, &receipt.1.device) else {
+    // key counts only if the record of this user (`home`, `own`) lists it
+    // (design v1.4 row 38: another node's record may carry the same key and
+    // mailbox id).
+    let Ok((_, device)) = dir.user_device(home, own, &receipt.1.device) else {
         return Ok(None);
     };
     let Some((submit_obj, submit)) = statements(StatementKind::Submit).find_map(|obj| {
@@ -287,7 +296,7 @@ impl HeldCopy {
 }
 
 /// Design §11.3, "Rebuilding the Envelopes", on one of the sender's other
-/// devices, whose own mailbox is `own`: checks the Sent copy of variant
+/// devices, whose own home node and mailbox are `home` and `own`: checks the Sent copy of variant
 /// `msg_id` and its key-9 list against the Submit, and rebuilds the
 /// Envelopes from them. `changed` is "your server changed this message":
 /// the copy or the list does not agree with the Submit, the node withheld
@@ -295,13 +304,14 @@ impl HeldCopy {
 /// for. `None` until the device holds the SubmissionReceipt and the Submit.
 pub fn rebuild_sent_copy(
     dir: &ClientDirectory,
+    home: &NodeId,
     own: &MailboxId,
     msg_id: &MessageId,
     copy: &mm_client::SentCopy,
     receipts: &[StoredReceipt],
 ) -> Result<Option<Rebuild>, String> {
     let limits = *dir.limits();
-    Ok(held_copy(dir, own, msg_id, copy, receipts)?
+    Ok(held_copy(dir, home, own, msg_id, copy, receipts)?
         .map(|h| h.rebuild(&dir.mesh(), &limits).rebuild))
 }
 
@@ -321,7 +331,7 @@ pub fn export_sent_copy(
     recipient: &MailboxId,
 ) -> Result<Vec<u8>, String> {
     let limits = *dir.limits();
-    let h = held_copy(dir, &secrets.mailbox, msg_id, copy, receipts)?
+    let h = held_copy(dir, &secrets.home, &secrets.mailbox, msg_id, copy, receipts)?
         .ok_or("this device does not hold the Sent copy's statements and lists yet")?;
     let rebuilt = h.rebuild(&dir.mesh(), &limits);
     let Some(dests) = h

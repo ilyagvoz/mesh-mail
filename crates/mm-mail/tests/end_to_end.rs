@@ -412,6 +412,7 @@ fn one_message_with_every_receipt() {
     let b_receipts = alice_b.receipts(&msg_id).unwrap();
     let b_rebuilt = evidence::rebuild_sent_copy(
         &alice_b_dir,
+        &alice_b_secrets.home,
         &alice_b_secrets.mailbox,
         &msg_id,
         &copy,
@@ -454,6 +455,7 @@ fn one_message_with_every_receipt() {
     forged.dests = Some(list);
     let changed = evidence::rebuild_sent_copy(
         &alice_b_dir,
+        &alice_b_secrets.home,
         &alice_b_secrets.mailbox,
         &msg_id,
         &forged,
@@ -468,6 +470,7 @@ fn one_message_with_every_receipt() {
     withheld.dests = None;
     let changed = evidence::rebuild_sent_copy(
         &alice_b_dir,
+        &alice_b_secrets.home,
         &alice_b_secrets.mailbox,
         &msg_id,
         &withheld,
@@ -478,7 +481,14 @@ fn one_message_with_every_receipt() {
     assert!(changed.changed, "a withheld key 9 shows as a change");
     // Another user's device does not take Alice's Submit for its own.
     assert_eq!(
-        evidence::rebuild_sent_copy(&alice_b_dir, &users[1].mailbox, &msg_id, &copy, &b_receipts),
+        evidence::rebuild_sent_copy(
+            &alice_b_dir,
+            &alice_b_secrets.home,
+            &users[1].mailbox,
+            &msg_id,
+            &copy,
+            &b_receipts
+        ),
         Ok(None),
         "a Sent copy is checked against its own user's Submit only"
     );
