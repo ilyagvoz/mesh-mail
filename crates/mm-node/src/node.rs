@@ -17,6 +17,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+#[cfg(feature = "fault-hooks")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -474,6 +476,8 @@ struct Inner {
     catch_ups: Mutex<HashMap<u64, CatchUp>>,
     /// Signalled when a catch-up pull ends.
     catch_up_ended: Notify,
+    #[cfg(feature = "fault-hooks")]
+    faults: Faults,
 }
 
 /// The catch-up pulls of one session (design §7.3, row 37): one runs at a
@@ -488,6 +492,21 @@ struct CatchUp {
     running: bool,
     /// One more is wanted once it ends: a request came while it ran.
     again: bool,
+}
+
+/// The acceptance run's fault hooks (feature `fault-hooks`): a crash
+/// between commit and receipt, and a full disk.
+#[cfg(feature = "fault-hooks")]
+#[derive(Default)]
+struct Faults {
+    /// Crash once, after the next incoming mail item is committed and
+    /// before its acceptance or custody goes out.
+    crash_armed: AtomicBool,
+    crash_reached: AtomicBool,
+    /// Answer busy to every Offer and Transfer, as a node whose disk is
+    /// full: it cannot take anything in, and loses nothing.
+    disk_full: AtomicBool,
+    busy_answers: AtomicU64,
 }
 
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
@@ -607,7 +626,9 @@ impl Node {
         }
         endpoint.max_streams = p.max_streams;
         endpoint.auth_timeout_min = p.auth_timeout_min;
+        endpoint.refusals_per_minute = p.refusals_per_minute;
         endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
+        endpoint.refusal_block = p.refusal_block;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
@@ -654,6 +675,8 @@ impl Node {
             time: config.mesh_time.clone(),
             catch_ups: Mutex::new(HashMap::new()),
             catch_up_ended: Notify::new(),
+            #[cfg(feature = "fault-hooks")]
+            faults: Faults::default(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -775,6 +798,35 @@ impl NodeHandle {
 
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
+    }
+
+    /// Fault hook: crash once, after the next incoming mail item is
+    /// committed here and before its acceptance or custody goes out
+    /// (feature `fault-hooks`).
+    #[cfg(feature = "fault-hooks")]
+    pub fn arm_crash_after_commit(&self) -> Result<(), NodeError> {
+        self.get()?.faults.crash_armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Whether the node crashed at its armed crash point.
+    #[cfg(feature = "fault-hooks")]
+    pub fn crash_point_reached(&self) -> Result<bool, NodeError> {
+        Ok(self.get()?.faults.crash_reached.load(Ordering::SeqCst))
+    }
+
+    /// Fault hook: a full disk, or a freed one. While full the node
+    /// answers busy to every Offer and Transfer (feature `fault-hooks`).
+    #[cfg(feature = "fault-hooks")]
+    pub fn set_disk_full(&self, full: bool) -> Result<(), NodeError> {
+        self.get()?.faults.disk_full.store(full, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Times the node answered busy because its disk was full.
+    #[cfg(feature = "fault-hooks")]
+    pub fn busy_answers(&self) -> Result<u64, NodeError> {
+        Ok(self.get()?.faults.busy_answers.load(Ordering::SeqCst))
     }
 
     pub fn stats(&self) -> Result<NodeStats, NodeError> {
@@ -1310,12 +1362,75 @@ impl Inner {
             add(&self.stats.items_filed, 1);
         }
         add(&self.stats.accepted, filing.accepted as u64);
-        if let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly)
-            && let Err(e) = self.submit_local(&back)
+        let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly) else {
+            self.acceptance_queued(&eid);
+            return;
+        };
+        #[cfg(feature = "fault-hooks")]
+        if filing.newly
+            && meta.kind == ItemKind::Mail
+            && meta.origin != self.id
+            && self.faults.crash_armed.swap(false, Ordering::SeqCst)
         {
-            // Not lost: the origin re-sends, and on_offer re-issues the
-            // acceptance for mail filed here.
-            tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
+            // The crash point: both stores have committed the mail, and
+            // nothing has queued or sent its acceptance or custody. The
+            // node stops talking at once; the run restarts it, and the
+            // restarted node sends the acceptance the filing noted unsent.
+            self.faults.crash_reached.store(true, Ordering::SeqCst);
+            self.transport.shutdown();
+            tracing::warn!(node = %self.name, "crash point reached: stopping");
+            return;
+        }
+        match self.submit_local(&back) {
+            Ok(_) => self.acceptance_queued(&eid),
+            // Not lost: it stays noted unsent, so housekeeping tries again,
+            // and on_offer re-issues it when the origin re-sends.
+            Err(e) => tracing::warn!(node = %self.name, "cannot queue acceptance: {e}"),
+        }
+    }
+
+    fn acceptance_queued(&self, eid: &ItemId) {
+        let done = self.store().acceptance_queued(eid);
+        if let Err(e) = done {
+            tracing::warn!(node = %self.name, "cannot note an acceptance queued: {e}");
+        }
+    }
+
+    /// Queues the acceptance of mail filed here that the filing noted
+    /// unsent and nothing has queued since: the node stopped between the
+    /// filing's commit and the queuing, or the queuing failed. Design §18.1:
+    /// what was committed and not sent is sent from the database. A filing
+    /// younger than ten ticks is still in hand and is left alone.
+    fn send_unsent_acceptances(&self, now: u64) {
+        let before = now.saturating_sub((self.params.tick * 10).as_millis() as u64);
+        let unsent = self.store().unsent_acceptances(before);
+        let unsent = match unsent {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(node = %self.name, "cannot read unsent acceptances: {e}");
+                return;
+            }
+        };
+        for eid in unsent {
+            let body = self.store().filed_body(&eid);
+            match body.map(|b| b.map(|b| (self.codec.parse(&b), b))) {
+                Ok(Some((Ok(meta), body))) => self.on_filed(eid, &body, &meta, Filing::default()),
+                // Expired, or not an item this node reads: nothing to send.
+                Ok(Some((Err(_), _)) | None) => self.acceptance_queued(&eid),
+                Err(e) => tracing::warn!(node = %self.name, "cannot read a filed item: {e}"),
+            }
+        }
+    }
+
+    /// The node has crashed at its crash point and does no more work.
+    fn crashed(&self) -> bool {
+        #[cfg(feature = "fault-hooks")]
+        {
+            self.faults.crash_reached.load(Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "fault-hooks"))]
+        {
+            false
         }
     }
 
@@ -1792,6 +1907,13 @@ impl Inner {
     // ----- serving a neighbour's requests -----
 
     fn dispatch(&self, peer: NodeId, s: &Session, req: &Request) -> Response {
+        #[cfg(feature = "fault-hooks")]
+        if matches!(req.op, op::OFFER | op::TRANSFER)
+            && self.faults.disk_full.load(Ordering::SeqCst)
+        {
+            add(&self.faults.busy_answers, 1);
+            return Response::busy(1_000);
+        }
         let result = match req.op {
             op::TIME_SAMPLE => self.on_time_sample(&req.body),
             op::OFFER => self.on_offer(peer, &req.body),
@@ -1971,6 +2093,9 @@ impl Inner {
         let mut needs = Vec::new();
         let mut refused = Vec::new();
         for entry in body.req_array(0).map_err(|_| ServeError::Bad)? {
+            if self.crashed() {
+                return Err(ServeError::Internal("crashed".into()));
+            }
             let bytes = entry.req_bytes(0).map_err(|_| ServeError::Bad)?;
             let tm = entry.get(1).ok_or(ServeError::Bad)?;
             let path: Vec<NodeId> = tm
@@ -3055,9 +3180,13 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
     let mut last_rotation = Instant::now();
     loop {
         tokio::time::sleep(inner.params.tick).await;
+        if inner.crashed() {
+            return;
+        }
         inner.flush_record_backlog();
         let now = inner.now();
         let mut changed = false;
+        inner.send_unsent_acceptances(now);
         {
             let mut store = inner.store();
             let codec = inner.codec.clone();

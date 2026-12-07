@@ -127,6 +127,15 @@ pub struct StoredReceipt {
     pub stamp: Option<Vec<u8>>,
 }
 
+/// One sent variant as this device holds it ([`Client::sent_variant`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentVariant {
+    /// The recipients it was sealed to: (address, mailbox).
+    pub recipients: Vec<(String, MailboxId)>,
+    /// The Submission as submitted; `None` on a device that did not seal it.
+    pub submission: Option<Vec<u8>>,
+}
+
 /// What one sync pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -730,6 +739,31 @@ impl Client {
             .collect())
     }
 
+    /// One sent variant as this device holds it: the recipients it was
+    /// sealed to, and the Submission bytes exactly as submitted (design
+    /// §11.3), from which the device rebuilds its Envelopes and exports
+    /// evidence. The Submission is `None` on a device that did not seal the
+    /// variant (it holds the Sent copy), and `None` overall for an unknown
+    /// variant.
+    pub fn sent_variant(&self, msg_id: &MessageId) -> Result<Option<SentVariant>, ClientError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT recipients, submission FROM submissions WHERE msg_id = ?1",
+                [id_blob(msg_id)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((recipients, submission)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(SentVariant {
+            recipients: from_cbor(&recipients)?,
+            submission: (!submission.is_empty()).then_some(submission),
+        }))
+    }
+
     /// The content ids of a sent message's variants (one, plus one per Bcc
     /// recipient), once sealed.
     pub fn variants(&self, id: LocalId) -> Result<Vec<MessageId>, ClientError> {
@@ -1100,6 +1134,42 @@ impl Client {
         self.detail(id)
     }
 
+    /// Signs the read receipt of an opened message and queues it for the
+    /// node.
+    fn queue_read_receipt(&mut self, id: LocalId) -> Result<(), ClientError> {
+        let (incoming, opened, delivery): (Vec<u8>, Vec<u8>, Vec<u8>) = self.store.conn.query_row(
+            "SELECT incoming, opened, delivery_receipt FROM messages WHERE id = ?1",
+            [id.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let incoming: IncomingMail = from_cbor(&incoming)?;
+        let opened: OpenedMessage = from_cbor(&opened)?;
+        let receipt =
+            self.crypto
+                .read_receipt(&incoming, &opened, &delivery, &mut self.store.counter())?;
+        let now = self.clock.now_ms();
+        let tx = self.store.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO send_queue (msg_id, receipt, created_ms) VALUES (?1, ?2, ?3)",
+            params![id_blob(&incoming.msg_id), to_cbor(&receipt), now_i(now)],
+        )?;
+        tx.execute("UPDATE messages SET read_sent = 1 WHERE id = ?1", [id.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Signs and queues a read receipt for an opened Inbox message, whether
+    /// or not its sender asked for one or one went already. Only for the
+    /// acceptance run, whose crypto then signs a lie in its place.
+    #[cfg(feature = "fault-hooks")]
+    pub fn force_read_receipt(&mut self, id: LocalId) -> Result<(), ClientError> {
+        let detail = self.detail(id)?;
+        if detail.folder != Folder::Inbox || detail.locked_reason.is_some() {
+            return Err(ClientError::Invalid("not an opened Inbox message".into()));
+        }
+        self.queue_read_receipt(id)
+    }
+
     /// The user opens a certified-read message (design §11.5 step 2): this
     /// device signs the status-2 ReadReceipt that says it opens it, and
     /// stores it; the next sync pass hands it to the home node
@@ -1178,30 +1248,6 @@ impl Client {
             params![id.0, receipt],
         )?;
         self.detail(id)
-    }
-
-    /// Signs the read receipt of a shown message and queues it for the
-    /// node.
-    fn queue_read_receipt(&mut self, id: LocalId) -> Result<(), ClientError> {
-        let (incoming, opened, delivery): (Vec<u8>, Vec<u8>, Vec<u8>) = self.store.conn.query_row(
-            "SELECT incoming, opened, delivery_receipt FROM messages WHERE id = ?1",
-            [id.0],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        let incoming: IncomingMail = from_cbor(&incoming)?;
-        let opened: OpenedMessage = from_cbor(&opened)?;
-        let receipt =
-            self.crypto
-                .read_receipt(&incoming, &opened, &delivery, &mut self.store.counter())?;
-        let now = self.clock.now_ms();
-        let tx = self.store.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO send_queue (msg_id, receipt, created_ms) VALUES (?1, ?2, ?3)",
-            params![id_blob(&incoming.msg_id), to_cbor(&receipt), now_i(now)],
-        )?;
-        tx.execute("UPDATE messages SET read_sent = 1 WHERE id = ?1", [id.0])?;
-        tx.commit()?;
-        Ok(())
     }
 
     /// Makes the read receipts of shown messages that could not be made

@@ -272,6 +272,13 @@ CREATE TABLE IF NOT EXISTS peers (
     srtt_ms INTEGER,
     backoff INTEGER NOT NULL DEFAULT 0
 );
+-- Mail filed here whose acceptance is not queued yet: noted in the
+-- filing's own transaction and cleared once it is, so a crash between the
+-- two still sends it (design §18.1).
+CREATE TABLE IF NOT EXISTS unsent_acceptances (
+    eid BLOB PRIMARY KEY,
+    since_ms INTEGER NOT NULL
+);
 ";
 
 fn path_bytes(path: &[NodeId]) -> Vec<u8> {
@@ -552,6 +559,12 @@ impl Store {
             "INSERT OR IGNORE INTO delivered (eid_prefix, expires_ms) VALUES (?1, ?2)",
             params![prefix(eid), meta.ttl_ms],
         )? == 1;
+        if meta.kind == ItemKind::Mail && new {
+            tx.execute(
+                "INSERT OR IGNORE INTO unsent_acceptances (eid, since_ms) VALUES (?1, ?2)",
+                params![&eid.0[..], now],
+            )?;
+        }
         let mut accepted = 0;
         if meta.kind == ItemKind::Receipt {
             new = first_delivery;
@@ -1742,6 +1755,28 @@ impl Store {
         Ok(rows)
     }
 
+    /// Mail filed here at `before_ms` or earlier whose acceptance is not
+    /// queued yet.
+    pub fn unsent_acceptances(&self, before_ms: u64) -> Result<Vec<ItemId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT eid FROM unsent_acceptances WHERE since_ms <= ?1")?;
+        let rows = stmt
+            .query_map([before_ms], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| r.map(|v| ItemId(id32(v))))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// The acceptance of mail filed here is queued (or there is none).
+    pub fn acceptance_queued(&mut self, eid: &ItemId) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM unsent_acceptances WHERE eid = ?1",
+            [&eid.0[..]],
+        )?;
+        Ok(())
+    }
+
     /// The bytes of an item filed here.
     pub fn filed_body(&self, eid: &ItemId) -> Result<Option<Vec<u8>>> {
         Ok(self
@@ -2309,6 +2344,25 @@ mod tests {
         assert_eq!(s.filed_count(&eid).unwrap(), 2);
         assert_eq!(s.mailbox(&[1; 16]).unwrap()[0].seq, 1);
         assert_eq!(s.lookup(&eid).unwrap(), Held::Filed);
+    }
+
+    #[test]
+    fn a_filing_notes_its_acceptance_unsent_until_it_is_queued() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (eid, bytes, meta) = mail("unsent");
+        s.file(&eid, &bytes, &meta, Some(node("b")), 100).unwrap();
+        assert_eq!(s.unsent_acceptances(99).unwrap(), vec![]);
+        assert_eq!(s.unsent_acceptances(100).unwrap(), vec![eid]);
+        // A duplicate does not note it again once it is queued.
+        s.acceptance_queued(&eid).unwrap();
+        s.file(&eid, &bytes, &meta, Some(node("b")), 200).unwrap();
+        assert_eq!(s.unsent_acceptances(1_000).unwrap(), vec![]);
+        // A receipt filed here has no acceptance to send.
+        let r = TestCodec.accept_receipt(eid, &meta, node("c")).unwrap();
+        let r_meta = TestCodec.parse(&r).unwrap();
+        s.file(&TestCodec.id(&r), &r, &r_meta, Some(node("b")), 300)
+            .unwrap();
+        assert_eq!(s.unsent_acceptances(1_000).unwrap(), vec![]);
     }
 
     #[test]

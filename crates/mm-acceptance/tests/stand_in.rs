@@ -319,16 +319,32 @@ impl World {
         Some((u.name.clone(), u.home.clone(), u.devices.clone()))
     }
 
-    /// How many Envelopes a message's Submission makes: one per
-    /// destination node.
+    /// How many Envelopes a message's Submissions make: one per
+    /// destination node of its visible variant (To and Cc), and one for
+    /// each Bcc recipient's own variant (design §11.2: each is sealed and
+    /// submitted on its own).
     fn envelopes_of(&self, msg: &MsgId) -> u32 {
         let Some((_, d)) = self.drafts.get(msg) else {
             return 0;
         };
+        let bcc = d.bcc.iter().filter(|a| bcc_only(d, a)).count() as u32;
+        self.visible_envelopes(d) + bcc
+    }
+
+    /// How many Envelopes the variant sealed to `recipient` makes: those
+    /// its evidence file carries.
+    fn envelopes_for(&self, msg: &MsgId, recipient: &str) -> u32 {
+        match self.drafts.get(msg) {
+            None => 0,
+            Some((_, d)) if bcc_only(d, recipient) => 1,
+            Some((_, d)) => self.visible_envelopes(d),
+        }
+    }
+
+    fn visible_envelopes(&self, d: &Draft) -> u32 {
         let homes: BTreeSet<String> =
             d.to.iter()
                 .chain(&d.cc)
-                .chain(&d.bcc)
                 .filter_map(|a| self.user_of_addr(a).map(|(_, h, _)| h))
                 .collect();
         homes.len() as u32
@@ -345,6 +361,13 @@ impl World {
             c.receipts_due.push((msg.clone(), r));
         }
     }
+}
+
+/// `addr` is only in the draft's Bcc, so it gets a variant of its own
+/// (design §11.2).
+fn bcc_only(d: &Draft, addr: &str) -> bool {
+    let has = |list: &[String]| list.iter().any(|a| a == addr);
+    has(&d.bcc) && !has(&d.to) && !has(&d.cc)
 }
 
 fn receipt(kind: ReceiptKind, rcpt: Option<&str>, device: Option<&str>) -> Receipt {
@@ -1647,7 +1670,7 @@ impl ClientImpl for StandIn {
             } else {
                 None
             };
-            let all = w.envelopes_of(&msg);
+            let all = w.envelopes_for(&msg, &recipient);
             let f = Facts {
                 accepted: has(ReceiptKind::AcceptReceipt, None),
                 delivery_receipt: delivered,

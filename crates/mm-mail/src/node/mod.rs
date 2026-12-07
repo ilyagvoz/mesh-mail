@@ -227,23 +227,55 @@ impl MailCore {
         let limits = Limits::default();
         let now = clock.now_ms();
         let mut hlc = Hlc::open(&data_dir.join("mail.hlc")).map_err(|e| format!("clock: {e}"))?;
-        let keys_hlc = hlc.tick(now).map_err(|e| format!("clock: {e}"))?;
-        let node_keys = sign_with(
-            &me.signing,
-            &me.mesh,
-            keys_hlc,
-            NodeKeys {
-                epoch: me.release_epoch,
-                suite: 1,
-                handshake_pk: me.signing.public_key().to_bytes().to_vec(),
-                release_pk: me.release.public_key().0.to_vec(),
-                not_before: now.saturating_sub(DAY_MS),
-                not_after: now + 365 * DAY_MS,
-                bundle_pk: me.release.public_key().0.to_vec(),
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .to_bytes();
+        // The NodeKeys every local record carries are signed once and kept,
+        // like the UserCerts below. Signed again at each start, they would
+        // change this node's records at the same version, and its peers,
+        // which replace a record only by a higher version, would keep the
+        // old copy: the mesh state would never converge again (design §9).
+        let kept = store
+            .meta(NODE_KEYS)
+            .map_err(|e| e.to_string())?
+            .filter(|b| node_keys_hold(b, &me, now, &limits));
+        let node_keys = match kept {
+            Some(b) => b,
+            None => {
+                let b = sign_with(
+                    &me.signing,
+                    &me.mesh,
+                    hlc.tick(now).map_err(|e| format!("clock: {e}"))?,
+                    NodeKeys {
+                        epoch: me.release_epoch,
+                        suite: 1,
+                        handshake_pk: me.signing.public_key().to_bytes().to_vec(),
+                        release_pk: me.release.public_key().0.to_vec(),
+                        not_before: now.saturating_sub(DAY_MS),
+                        not_after: now + 365 * DAY_MS,
+                        bundle_pk: me.release.public_key().0.to_vec(),
+                    },
+                )
+                .map_err(|e| e.to_string())?
+                .to_bytes();
+                // A store that already signed UserCerts has published
+                // records with other NodeKeys (or, made before the keys were
+                // kept, with keys signed at an earlier start).
+                let mut published = false;
+                for a in &accounts {
+                    published |= store
+                        .user_cert(&a.mailbox)
+                        .map_err(|e| e.to_string())?
+                        .is_some();
+                }
+                store.set_meta(NODE_KEYS, &b).map_err(|e| e.to_string())?;
+                if published {
+                    // New keys: a higher version, so peers take the records
+                    // that carry them (sent at each node session's start).
+                    for a in &accounts {
+                        store.bump_version(&a.mailbox).map_err(|e| e.to_string())?;
+                    }
+                }
+                b
+            }
+        };
         for a in &accounts {
             if store
                 .user_cert(&a.mailbox)
@@ -1110,6 +1142,9 @@ impl MailCore {
         }
         let obj = SignedObject::decode(bytes, &self.limits).map_err(invalid)?;
         let origin = obj.header(&self.limits).map_err(invalid)?.signer;
+        // Bound first, so the store is not held while the node queues: the
+        // node calls in here holding its own store (lock order: node store,
+        // then this one).
         let stored = self.store().filed_envelope(eid)?;
         if let Some(stored) = stored {
             return Ok(self.filed_before(&origin, &stored));
@@ -1207,6 +1242,21 @@ impl MailCore {
                         if store::has_escrow(&tx, &e.msg_id, &entry.mailbox)? {
                             continue;
                         }
+                        // The acceptance run's swapped-K2 case: a node
+                        // framing the sender files a K2 of its own.
+                        #[cfg(feature = "fault-hooks")]
+                        let swapped =
+                            crate::cheats::take_swap_k2(&self.me.id(), &e.msg_id, &entry.mailbox)
+                                .then(|| {
+                                    let mut x = entry.clone();
+                                    x.k2 = crate::cheats::SWAPPED;
+                                    x
+                                });
+                        #[cfg(feature = "fault-hooks")]
+                        let (entry, filing) = match &swapped {
+                            Some(x) => (x, cnode::file_entry(x).map_err(invalid)?),
+                            None => (entry, filing),
+                        };
                         let seq = store::next_seq(&tx, &entry.mailbox)?;
                         let accept = self.sign(
                             hlc,
@@ -1387,6 +1437,55 @@ impl MailCore {
             .collect())
     }
 
+    /// Design §10.5: this node, the origin of Envelope `eid`, saw its copy
+    /// expire with no acceptance. It signs a Bounce with reason 1 (TTL
+    /// expired), keeps it, and files it in its sender's log, where the
+    /// sender's devices read it like any other Bounce. Asked again (the
+    /// node's expiry rolled back, or it crashed), it files the Bounce it
+    /// kept, so the sender gets exactly one. Returns the sender's mailbox,
+    /// the Bounce's oid and bytes; `None` when the Envelope is not one this
+    /// node signed for its own users, or cannot be read.
+    ///
+    /// The node calls this holding its own store, which is the lock order
+    /// everywhere: node store, then this core's store.
+    pub fn ttl_bounce(&self, eid: &Oid, bytes: &[u8]) -> Option<([u8; 16], Oid, Vec<u8>)> {
+        let obj = SignedObject::decode(bytes, &self.limits).ok()?;
+        // Only an Envelope this node signed itself: its own user's copy.
+        let key = self.me.signing.public_key();
+        let env = sig::verify::<Envelope>(&obj, &key, &self.me.mesh, &self.limits).ok()?;
+        let env = env.body();
+        let (sender, _) = self.store().origin_of(&env.msg_id).ok()??;
+        let kept = self.store().ttl_bounce(eid).ok()?;
+        let data = match kept {
+            Some(data) => data,
+            None => {
+                let b = self
+                    .sign(
+                        self.tick().ok()?,
+                        Bounce {
+                            msg_id: env.msg_id,
+                            eid: *eid,
+                            mailbox: None,
+                            reason: 1,
+                            detail: Default::default(),
+                        },
+                    )
+                    .ok()?;
+                self.store().keep_ttl_bounce(eid, &b.to_bytes()).ok()?
+            }
+        };
+        let b = SignedObject::decode(&data, &self.limits).ok()?;
+        self.file_receipt_items(&[ReceiptItem {
+            msg_id: env.msg_id,
+            kind: ReceiptItemKind::Bounce,
+            data: data.clone(),
+            stamp: None,
+            mailbox: None,
+        }])
+        .ok()?;
+        Some((sender.0, b.oid(), data))
+    }
+
     fn file_receipt_items(&self, items: &[ReceiptItem]) -> Result<(), Refuse> {
         let mut st = self.store();
         let tx = st.tx()?;
@@ -1533,7 +1632,7 @@ impl MailCore {
         // §11.4, "Which certificate a release uses", v1.4 rows 30 and 31).
         // A PublishKeys that stores a renewal waits for the lock, so it
         // lands wholly before this release or wholly after it.
-        let (grant_bytes, rr) = {
+        let (grant_bytes, to_origin) = {
             let mut st = self.store();
             let tx = st.tx().map_err(|e| (m, e.into()))?;
             // A release of the same delivery from another session may have
@@ -1566,6 +1665,35 @@ impl MailCore {
                 .map_err(|e| (m, Refuse(status::INTERNAL, e.to_string())))?;
             let rr = cnode::release_receipt(obj.oid(), d, *device, Which::K2, &release);
             let rr = self.sign(hlc, rr).map_err(|e| (m, e))?;
+            // The acceptance run's cheating home node: the device gets a
+            // wrong K2, under a ReleaseReceipt that matches it, and the
+            // origin gets that receipt or (two releases) the correct one.
+            #[cfg(feature = "fault-hooks")]
+            let (release, rr, to_origin) =
+                match crate::cheats::take_release(&self.me.id(), &m, &d.mailbox) {
+                    None => (release, rr.clone(), rr),
+                    Some(cheat) => {
+                        let wrong = cnode::release_grant(
+                            &crate::cheats::JUNK,
+                            Which::K2,
+                            d,
+                            device,
+                            &cert,
+                            &self.me.mesh,
+                        )
+                        .map_err(|e| (m, Refuse(status::INTERNAL, e.to_string())))?;
+                        let wrong_rr =
+                            cnode::release_receipt(obj.oid(), d, *device, Which::K2, &wrong);
+                        let wrong_rr = self.sign(hlc, wrong_rr).map_err(|e| (m, e))?;
+                        let to_origin = match cheat {
+                            crate::cheats::ReleaseCheat::WrongK2 => wrong_rr.clone(),
+                            crate::cheats::ReleaseCheat::TwoReleases => rr,
+                        };
+                        (wrong, wrong_rr, to_origin)
+                    }
+                };
+            #[cfg(not(feature = "fault-hooks"))]
+            let to_origin = rr.clone();
             let grant = Grant {
                 msg_id: m,
                 mailbox: d.mailbox,
@@ -1592,7 +1720,7 @@ impl MailCore {
             // send below leaves the mark, and the retry sends them.
             store::put_release_send(&tx, &key).map_err(|e| (m, e.into()))?;
             tx.commit().map_err(|e| (m, e.into()))?;
-            (grant_bytes, rr)
+            (grant_bytes, to_origin)
         };
         lock(&self.stats).releases += 1;
         #[cfg(test)]
@@ -1613,7 +1741,7 @@ impl MailCore {
         self.send_release(
             &key,
             &row.origin,
-            vec![item(obj.to_bytes()), item(rr.to_bytes())],
+            vec![item(obj.to_bytes()), item(to_origin.to_bytes())],
         );
         Ok((m, grant_bytes))
     }
@@ -2753,6 +2881,29 @@ fn node_statement_ok(data: &[u8], key: &PublicKey, mesh: &MeshId, limits: &Limit
     }
 }
 
+/// The `meta` key of this node's signed NodeKeys.
+const NODE_KEYS: &str = "node_keys";
+
+/// Whether kept NodeKeys still serve: this node signed them for its current
+/// keys and release epoch, and they stay valid for more than 30 days.
+fn node_keys_hold(bytes: &[u8], me: &NodeIdentity, now: u64, limits: &Limits) -> bool {
+    let Ok(obj) = SignedObject::decode(bytes, limits) else {
+        return false;
+    };
+    let Ok(nk) = sig::verify::<NodeKeys>(&obj, &me.signing.public_key(), &me.mesh, limits) else {
+        return false;
+    };
+    let k = nk.body();
+    let release = me.release.public_key().0.to_vec();
+    k.epoch == me.release_epoch
+        && k.suite == 1
+        && k.handshake_pk == me.signing.public_key().to_bytes().to_vec()
+        && k.release_pk == release
+        && k.bundle_pk == release
+        && k.not_before <= now
+        && now + 30 * DAY_MS < k.not_after
+}
+
 fn sign_with<B: Body>(
     key: &SigningKey,
     mesh: &MeshId,
@@ -2995,6 +3146,19 @@ impl ItemCodec for MailCodec {
 
     fn accept_receipt(&self, _id: ItemId, _meta: &ItemMeta, _filed_by: PeerId) -> Option<Vec<u8>> {
         None
+    }
+
+    fn ttl_bounce(
+        &self,
+        id: ItemId,
+        bytes: &[u8],
+        meta: &ItemMeta,
+    ) -> Option<([u8; 16], ItemId, Vec<u8>)> {
+        if meta.kind != ItemKind::Mail {
+            return None;
+        }
+        let (mailbox, oid, data) = self.core.ttl_bounce(&Oid(id.0), bytes)?;
+        Some((mailbox, ItemId(oid.0), data))
     }
 
     fn filed(
