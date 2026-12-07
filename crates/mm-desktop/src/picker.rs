@@ -23,11 +23,16 @@ pub trait FilePicker: Send + Sync {
     fn open_files(&self) -> Pick<Vec<PathBuf>>;
 
     /// Lets the user choose where to save a file called `name`. `None`
-    /// when they cancel. The dialog itself asks before replacing a file.
+    /// when they cancel. The system's dialog asks before replacing a file
+    /// (zenity is told to; the others do so by default).
     fn save_file(&self, name: &str) -> Pick<Option<PathBuf>>;
 }
 
 /// The operating system's own dialogs.
+///
+/// Each dialog starts in the call itself, on the calling thread (the app's
+/// main thread, in `update`), and only its answer is awaited elsewhere:
+/// macOS builds its panels from the main thread only.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemPicker;
 
@@ -37,10 +42,9 @@ impl FilePicker for SystemPicker {
         if let Some(home) = home_dir() {
             dialog = dialog.set_directory(home);
         }
+        let pick = dialog.pick_files();
         Box::pin(async move {
-            dialog
-                .pick_files()
-                .await
+            pick.await
                 .unwrap_or_default()
                 .iter()
                 .map(|f| f.path().to_path_buf())
@@ -56,7 +60,8 @@ impl FilePicker for SystemPicker {
         if downloads.is_dir() {
             dialog = dialog.set_directory(downloads);
         }
-        Box::pin(async move { dialog.save_file().await.map(|f| f.path().to_path_buf()) })
+        let save = dialog.save_file();
+        Box::pin(async move { save.await.map(|f| f.path().to_path_buf()) })
     }
 }
 
