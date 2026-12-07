@@ -15,7 +15,7 @@ use common::{DAY, Mesh, T0, hlc};
 use mm_admission::cbor::Value;
 use mm_admission::ids::Oid;
 use mm_admission::mint::{self, Chain};
-use mm_admission::object::{PeerAddr, PeerRecord, SignedObject};
+use mm_admission::object::{PeerAddr, PeerRecord, Revocation, SignedObject, revoke};
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{ClockState, MAX_PENDING_PER_PEER, Source};
 use mm_node::trust::{
@@ -331,6 +331,98 @@ fn records_go_to_each_peer_at_the_pace() {
     let r = record(&m.nodes["n1"].key, &m, 9, false, T0);
     nt.insert(r.clone()).unwrap();
     assert_eq!(nt.peer_record_of(&origin), Some(r.oid()));
+}
+
+/// A clock that moved back (a node that ran a day ahead, §19.3 step 7, and
+/// was set right) neither keeps a peer cut off past 10 min of the clock
+/// now, nor stalls the pace, nor counts junk "in the future" against it.
+#[test]
+fn a_clock_that_moves_back_lengthens_no_cut_off_and_stalls_no_pace() {
+    let m = Mesh::new(35_909);
+    let (_d, nt) = open(&m);
+    let now = clock(&nt, T0 + DAY, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let n = (PEER_JUNK_BUDGET / 1000) as u32 + 2;
+    for i in 0..n {
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(p));
+    }
+    assert!(nt.cut_off(&p));
+    // Junk just within the budget, a day ahead; then the clock goes back.
+    let q = m.nodes["n2"].key.kid();
+    for i in 0..n - 4 {
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(q));
+    }
+    assert!(!nt.cut_off(&q));
+    now.store(T0, Ordering::SeqCst);
+    assert!(!nt.cut_off(&p), "a cut-off ends with the clock set back");
+    for i in 0..10 {
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(q));
+    }
+    assert!(
+        !nt.cut_off(&q),
+        "what was counted a day ahead counts no more"
+    );
+    // The pace: used up a day ahead, it holds at most a burst after.
+    let (to, origin) = (m.nodes["n3"].key.kid(), m.nodes["n4"].key.kid());
+    now.store(T0 + DAY, Ordering::SeqCst);
+    for _ in 0..PEER_RECORD_BURST {
+        assert!(nt.pace_record(to, origin, false));
+    }
+    now.store(T0, Ordering::SeqCst);
+    assert!(!nt.pace_record(to, origin, false));
+    now.store(T0 + 60_000, Ordering::SeqCst);
+    assert!(
+        nt.pace_record(to, origin, false),
+        "one interval on, one goes"
+    );
+}
+
+/// Row 35 (d): a Revocation that a better one of the same signer and
+/// subject displaces is deleted from the log too, so a restart does not
+/// bring it back, and is not passed on.
+#[test]
+fn displaced_revocations_leave_the_log() {
+    let m = Mesh::new(35_910);
+    let dir = tempfile::tempdir().unwrap();
+    let k = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
+    let mut own: Vec<SignedObject> = (0..20u64)
+        .map(|i| {
+            mint::revoke_self(
+                &k,
+                m.mesh,
+                Revocation {
+                    subject: k.kid(),
+                    subject_kind: revoke::NODE,
+                    reason: revoke::COMPROMISE,
+                    effective: T0,
+                    last_good: None,
+                    evidence: vec![],
+                },
+                hlc(T0 + i),
+            )
+            .unwrap()
+        })
+        .collect();
+    // Best last: each one displaces the one before.
+    own.sort_by_key(|r| std::cmp::Reverse(r.oid()));
+    let from = Source::Peer(m.nodes["n3"].key.kid());
+    {
+        let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+        clock(&nt, T0, ClockState::Synced);
+        for r in &own {
+            let stored = nt.insert_from(r.clone(), from).unwrap();
+            assert_eq!(stored, vec![r.oid()], "each is stored and passed on");
+        }
+        let held = own.iter().filter(|r| nt.object_type(&r.oid()).is_some());
+        assert_eq!(held.count(), 1);
+    }
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let held: Vec<Oid> = own
+        .iter()
+        .map(SignedObject::oid)
+        .filter(|o| nt.object_type(o).is_some())
+        .collect();
+    assert_eq!(held, vec![own.last().unwrap().oid()]);
 }
 
 // ---------------------------------------------------------------------------

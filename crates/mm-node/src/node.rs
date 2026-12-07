@@ -2115,6 +2115,10 @@ impl Inner {
                 for (o, origin) in &records {
                     if nt.pace_record(kid(s.peer()), *origin, slow_link(s)) {
                         send.push(*o);
+                        // Sent now: nothing of this origin is owed.
+                        if let Some(owed) = lock(&self.record_backlog).get_mut(&s.peer()) {
+                            owed.remove(origin);
+                        }
                     } else {
                         lock(&self.record_backlog)
                             .entry(s.peer())
@@ -2539,6 +2543,15 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
             }
         }
         first = false;
+        // Cut off for junk (§9.4): not dialled; the backoff grows instead.
+        if inner
+            .trust
+            .as_ref()
+            .is_some_and(|nt| nt.cut_off(&kid(peer)))
+        {
+            inner.dial_failed(peer);
+            continue;
+        }
         loop {
             let wait = lock(&inner.bucket).take(Instant::now());
             match wait {

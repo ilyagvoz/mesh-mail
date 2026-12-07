@@ -121,6 +121,13 @@ pub const PEER_RECORD_BURST: u64 = 4;
 /// 5 min. On L and W links it is `peer_record_min_interval`.
 pub const PEER_RECORD_SLOW_INTERVAL_MS: u64 = 300_000;
 
+/// Whether a cut-off until `until` holds at `tau`: one that seems to run
+/// longer than [`CUT_OFF_MS`] began at a time the clock has since gone back
+/// from, and ends.
+fn in_cut_off(tau: u64, until: u64) -> bool {
+    tau < until && until <= tau.saturating_add(CUT_OFF_MS)
+}
+
 /// A pace of `burst` at once, then one per `interval` (a GCRA, kept as the
 /// time at which the next is theoretically due).
 #[derive(Clone, Copy, Debug, Default)]
@@ -131,6 +138,10 @@ struct Pace {
 impl Pace {
     /// Takes one at `tau` if the pace allows it.
     fn take(&mut self, tau: u64, interval: u64, burst: u64) -> bool {
+        // A clock that moved back leaves `due` at most a full burst ahead.
+        self.due = self
+            .due
+            .min(tau.saturating_add(interval.saturating_mul(burst)));
         let due = self.due.max(tau);
         if due - tau > interval.saturating_mul(burst.saturating_sub(1)) {
             return false;
@@ -621,19 +632,16 @@ impl NodeTrust {
         }
         let mut j = lock(&self.shared.junk);
         let spent = j.spent.entry(peer).or_default();
+        // Within the hour before `tau`; what a clock that moved back left
+        // in the future counts no more.
+        spent.retain(|(t, _)| *t <= tau && t.saturating_add(JUNK_WINDOW_MS) > tau);
         spent.push_back((tau, bytes));
-        while spent
-            .front()
-            .is_some_and(|(t, _)| t.saturating_add(JUNK_WINDOW_MS) <= tau)
-        {
-            spent.pop_front();
-        }
         let total: u64 = spent.iter().map(|(_, b)| b).sum();
         if total <= PEER_JUNK_BUDGET {
             return false;
         }
         spent.clear();
-        let was = j.cut_off.get(&peer).is_some_and(|u| tau < *u);
+        let was = j.cut_off.get(&peer).is_some_and(|u| in_cut_off(tau, *u));
         j.cut_off.insert(peer, tau.saturating_add(CUT_OFF_MS));
         if !was {
             tracing::warn!(%peer, total, "peer past its junk budget: cut off for 10 min");
@@ -648,7 +656,7 @@ impl NodeTrust {
         lock(&self.shared.junk)
             .cut_off
             .get(peer)
-            .is_some_and(|until| tau < *until)
+            .is_some_and(|until| in_cut_off(tau, *until))
     }
 
     /// Whether the node may send a PeerRecord of `origin` to `peer` now
@@ -770,6 +778,10 @@ impl NodeTrust {
                 stored.extend(also);
                 stored.extend(retry_refused(&mut db, &mut set));
                 record(&mut db, &set, &stored)?;
+                // Row 35 (d): a Revocation displaced by a better one is
+                // deleted, and is not passed on.
+                drop_displaced(&mut db, &mut set)?;
+                stored.retain(|o| set.contains(o));
                 Ok(stored)
             }
             Inserted::Pending => {
@@ -797,8 +809,9 @@ impl NodeTrust {
                         q.query_map([], |r| r.get(0))?
                             .collect::<rusqlite::Result<_>>()?
                     };
+                    let waiting = set.pending_oids();
                     for o in rows {
-                        if !oid_from(&o).is_some_and(|o| set.is_pending(&o)) {
+                        if !oid_from(&o).is_some_and(|o| waiting.contains(&o)) {
                             db.conn.execute("DELETE FROM pending WHERE oid = ?1", [o])?;
                         }
                     }
@@ -1221,6 +1234,26 @@ fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
     Ok(())
 }
 
+/// Deletes from the log the Revocations `set` deleted as displaced (row 35
+/// (d)).
+fn drop_displaced(db: &mut Db, set: &mut TrustSet) -> Result<(), TrustError> {
+    let gone = set.take_displaced();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let tx = db
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for o in &gone {
+        tx.execute("DELETE FROM log WHERE oid = ?1", [o.0.to_vec()])?;
+    }
+    tx.commit()?;
+    for o in &gone {
+        db.logged.remove(o);
+    }
+    Ok(())
+}
+
 /// Writes what `set` holds and the log does not, in the order the set
 /// stored it (see [`NodeTrust::sweep`]). Returns the oids written.
 fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
@@ -1308,6 +1341,7 @@ fn load_rows(conn: &Connection, set: &mut TrustSet) -> Result<Vec<Vec<u8>>, Trus
     }
     // What a reload drops is no peer's junk now.
     let _ = set.take_junk();
+    let _ = set.take_displaced();
     for b in &rest {
         match SignedObject::decode(b, usize::MAX) {
             Ok(o) => tracing::warn!(oid = %o.oid(), "trust log row refused on reload"),
