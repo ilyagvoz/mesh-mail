@@ -32,7 +32,7 @@ use mm_admission::{Kid, Oid, TrustSet};
 use mm_crypto::Signer as _;
 use mm_crypto::sig::PublicKey;
 use mm_discovery::{Discovery, DiscoveryConfig, DiscoveryParams, Lan, NodeHook, Resolver};
-use mm_node::{Clock, NodeParams, NodeTrust, Spawner};
+use mm_node::{Clock, MeshTime, NodeParams, NodeTrust, Spawner};
 
 use crate::node::{Account, MeshTrust, NodeIdentity};
 use crate::proto::NodeEntry;
@@ -169,6 +169,8 @@ pub const SOFTWARE: &str = concat!("mesh-mail/", env!("CARGO_PKG_VERSION"));
 
 /// Starts a mail node that admits allied nodes and runs discovery. `me`
 /// must carry the bootstrap's identity key. Call inside a Tokio runtime.
+/// `clock` is the system clock: the node keeps mesh time over it (see
+/// [`start_allied_node_with_time`]).
 pub fn start_allied_node(
     boot: &NodeBootstrap,
     me: NodeIdentity,
@@ -176,6 +178,23 @@ pub fn start_allied_node(
     data_dir: &std::path::Path,
     socket: std::net::UdpSocket,
     clock: Arc<dyn Clock>,
+    spawn: Spawner,
+) -> Result<AlliedNode, String> {
+    let time = Arc::new(MeshTime::new(clock));
+    start_allied_node_with_time(boot, me, setup, data_dir, socket, time, spawn)
+}
+
+/// As [`start_allied_node`], with mesh time built by the caller, who may
+/// already read it: give its [`MeshTime::admission_clock`] as
+/// `setup.clock`, so admission, the trust store and discovery judge by mesh
+/// time and its state (design §13.3).
+pub fn start_allied_node_with_time(
+    boot: &NodeBootstrap,
+    me: NodeIdentity,
+    setup: AlliedSetup,
+    data_dir: &std::path::Path,
+    socket: std::net::UdpSocket,
+    time: Arc<MeshTime>,
     spawn: Spawner,
 ) -> Result<AlliedNode, String> {
     let identity = boot.identity();
@@ -228,7 +247,7 @@ pub fn start_allied_node(
     auth.set_hello(mm_discovery::hello_source(&disc));
 
     let mesh_id = me.mesh;
-    let node = wiring::start_node(
+    let node = wiring::start_node_with_time(
         me,
         NodeSetup {
             accounts: setup.accounts,
@@ -241,7 +260,7 @@ pub fn start_allied_node(
         },
         data_dir,
         socket,
-        clock,
+        time,
         spawn.clone(),
     )?;
 

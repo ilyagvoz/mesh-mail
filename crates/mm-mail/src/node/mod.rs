@@ -437,6 +437,13 @@ impl MailCore {
         *lock(&self.stats)
     }
 
+    /// The milliseconds of the last HLC the service used (design §13.1):
+    /// a node another's far-ahead clock dragged forward shows here, since
+    /// an HLC never moves back.
+    pub fn hlc_ms(&self) -> u64 {
+        lock(&self.hlc).last_ms()
+    }
+
     fn store(&self) -> MutexGuard<'_, MailStore> {
         lock(&self.store)
     }

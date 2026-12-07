@@ -2407,6 +2407,12 @@ mod tests {
         let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let attempts = Attempts::default();
+        // One queue each way: datagrams that share a delay leave in the
+        // order they came. Each on a timer of its own, several due in one
+        // millisecond left in any order, and a handshake whose packets
+        // were swapped could stall for seconds (the dial then took 8.8 s
+        // in about one run in three, not 0.8 s).
+        let (up_queue, down_queue) = (in_order(socket.clone()), in_order(socket.clone()));
         tokio::spawn({
             let attempts = attempts.clone();
             async move {
@@ -2437,15 +2443,27 @@ mod tests {
                         let _ = socket.send_to(&data, to).await;
                         continue;
                     }
-                    let socket = socket.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = socket.send_to(&data, to).await;
-                    });
+                    let queue = if to == peer { &up_queue } else { &down_queue };
+                    let _ = queue.send((tokio::time::Instant::now() + delay, data, to));
                 }
             }
         });
         (addr, attempts)
+    }
+
+    /// A queue that sends each datagram from `socket` at its time, in the
+    /// order they were queued.
+    fn in_order(
+        socket: Arc<tokio::net::UdpSocket>,
+    ) -> mpsc::UnboundedSender<(tokio::time::Instant, Vec<u8>, SocketAddr)> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>, SocketAddr)>();
+        tokio::spawn(async move {
+            while let Some((at, data, to)) = rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                let _ = socket.send_to(&data, to).await;
+            }
+        });
+        tx
     }
 
     /// Authenticates like [`crate::SharedSecretTrust`], but the dialler
