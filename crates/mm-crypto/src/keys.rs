@@ -133,21 +133,6 @@ fn open_share_bytes(
     Ok(bytes)
 }
 
-/// Opens a KeyShare of a suite-1 MEK addressed to this device.
-pub fn open_key_share(
-    device_kem: &impl KemSecret,
-    sealed: &Sealed,
-    mesh: &MeshId,
-    own_device: &Kid,
-    epoch: u64,
-) -> Result<MailboxKey, CryptoError> {
-    let bytes = open_share_bytes(device_kem, sealed, mesh, own_device, epoch)?;
-    Ok(MailboxKey {
-        epoch,
-        secret: KemSecretKey::from_bytes(*bytes),
-    })
-}
-
 /// Opens a KeyShare addressed to this device as the private key of
 /// `bundle`, the KeyBundle its KeyShare names (key 17): the key is of the
 /// bundle's suite, which must be one this build has, and its public key
@@ -223,10 +208,21 @@ mod tests {
         let mek = MailboxKey::generate(&mut rng, 7);
         let sealed =
             seal_key_share(&mut rng, &other.kem_public(), &mesh, &other.kid(), &mek).unwrap();
-        let got = open_key_share(&other.kem, &sealed, &mesh, &other.kid(), 7).unwrap();
-        assert_eq!(got.public(), mek.public());
+        let bundle = KeyBundle {
+            epoch: 7,
+            suite: 1,
+            mek_pk: mek.public().0.to_vec(),
+            not_before: 0,
+            not_after: 1,
+        };
+        let got = open_key_share_for(&other.kem, &sealed, &mesh, &other.kid(), &bundle).unwrap();
+        assert_eq!(got.public().key_bytes(), mek.public().0.as_slice());
         // Bound to the epoch and the device.
-        assert!(open_key_share(&other.kem, &sealed, &mesh, &other.kid(), 8).is_err());
-        assert!(open_key_share(&other.kem, &sealed, &mesh, &Kid([0; 32]), 7).is_err());
+        let epoch_8 = KeyBundle {
+            epoch: 8,
+            ..bundle.clone()
+        };
+        assert!(open_key_share_for(&other.kem, &sealed, &mesh, &other.kid(), &epoch_8).is_err());
+        assert!(open_key_share_for(&other.kem, &sealed, &mesh, &Kid([0; 32]), &bundle).is_err());
     }
 }

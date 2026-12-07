@@ -390,6 +390,10 @@ impl CoreCrypto {
                 .all_recipients()
                 .map(|r| (r.addr.clone(), mm_client::MailboxId(r.mailbox.0)))
                 .collect(),
+            homes: m
+                .all_recipients()
+                .map(|r| (r.addr.clone(), r.node.0))
+                .collect(),
             subject: m.subject.clone(),
             body,
             date_ms: m.date,
@@ -416,15 +420,15 @@ impl CoreCrypto {
         }
     }
 
-    /// A device key from the directory, with the record it belongs to (this
-    /// device's own key included).
-    fn device_key(&self, kid: &Kid) -> Result<(MailboxId, PublicKey), CryptoError> {
+    /// A device key from the directory, with the (home node, mailbox) of
+    /// the record it belongs to (this device's own key included).
+    fn device_key(&self, kid: &Kid) -> Result<(NodeId, MailboxId, PublicKey), CryptoError> {
         if *kid == self.s.device.kid() {
-            return Ok((self.s.mailbox, self.s.device.public_key()));
+            return Ok((self.s.home, self.s.mailbox, self.s.device.public_key()));
         }
         self.dir
             .device(kid)
-            .map(|(r, d)| (r.mailbox, d.key))
+            .map(|(r, d)| (r.home, r.mailbox, d.key))
             .ok_or_else(|| err("the signing device is not known"))
     }
 
@@ -435,10 +439,16 @@ impl CoreCrypto {
     }
 
     /// The node a mailbox lives on must be the one that signs for it.
+    /// Mailbox ids are unique only per node, so a namesake on another node
+    /// is another recipient (design v1.4 row 34 (a)): the statement stands
+    /// if a known record has this mailbox on `signer`, or none has it at
+    /// all, and it then counts for (`signer`, mailbox) alone.
     fn check_home(&self, mailbox: &MailboxId, signer: &NodeId) -> Result<(), CryptoError> {
-        match self.dir.by_mailbox(mailbox) {
-            Some(r) if r.home != *signer => Err(err("signed by a node that is not its home")),
-            _ => Ok(()),
+        let homes = self.dir.homes_of(mailbox);
+        if homes.is_empty() || homes.contains(signer) {
+            Ok(())
+        } else {
+            Err(err("signed by a node that is not its home"))
         }
     }
 
@@ -451,6 +461,36 @@ impl CoreCrypto {
             return Err(err("the Stamp is for something else"));
         }
         Ok(hlc_ms(h.hlc))
+    }
+}
+
+impl CoreCrypto {
+    /// This device's own DeliveryReceipt for `mail`, verified, and its
+    /// `oid`.
+    fn own_delivery(
+        &self,
+        mail: &mm_client::IncomingMail,
+        delivery_receipt: &[u8],
+    ) -> Result<(sig::Verified<DeliveryReceipt>, Oid), CryptoError> {
+        let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+        let delivery = sig::verify::<DeliveryReceipt>(
+            &dobj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        if delivery.body().msg_id != mail.msg_id {
+            return Err(err("the DeliveryReceipt is for another message"));
+        }
+        Ok((delivery, dobj.oid()))
+    }
+
+    /// A grant as the node sent it, if it decodes.
+    fn grant(&self, bytes: &[u8]) -> Option<Grant> {
+        mm_core::cbor::decode(bytes, self.limits().max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, self.limits()).ok())
     }
 }
 
@@ -480,8 +520,8 @@ fn user_ref(r: &Record) -> UserRef {
 
 impl CoreCrypto {
     /// Seals as [`MailCrypto::seal`] does, asking for certified read
-    /// (design §11.5): each recipient entry escrows K3 too. The client
-    /// cannot open certified mail yet, so only tests send it.
+    /// (design §11.5) whatever the message says: each recipient entry
+    /// escrows K3 too.
     #[cfg(test)]
     pub(crate) fn seal_certified(
         &self,
@@ -666,6 +706,10 @@ impl CoreCrypto {
                     .iter()
                     .map(|a| Ok((a.clone(), mm_client::MailboxId(rec(a)?.mailbox.0))))
                     .collect::<Result<_, CryptoError>>()?,
+                homes: addrs
+                    .iter()
+                    .map(|a| Ok((a.clone(), rec(a)?.home.0)))
+                    .collect::<Result<_, CryptoError>>()?,
                 submission: submission.to_bytes(),
                 blobs,
             });
@@ -681,7 +725,7 @@ impl MailCrypto for CoreCrypto {
         keys: &[DirectoryRecord],
         counter: &mut dyn DeviceCounter,
     ) -> Result<Vec<SealedVariant>, CryptoError> {
-        self.seal_with(message, keys, counter, false)
+        self.seal_with(message, keys, counter, message.certified_read)
     }
 
     fn check_incoming(
@@ -749,6 +793,154 @@ impl MailCrypto for CoreCrypto {
         let dir = self.sender_directory();
         let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
+        Ok(self.opened(
+            opened.sender.message.body(),
+            opened.message_oid(),
+            SignatureState::Verified,
+        ))
+    }
+
+    fn check_certified(
+        &self,
+        mail: &mm_client::IncomingMail,
+        grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<(), IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let (delivery, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        let Some(g) = self.grant(grant) else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                RejectCode::GrantMismatch,
+                vec![],
+                counter,
+            ));
+        };
+        open::check_grant(
+            &ctx,
+            &self.own_kems(),
+            &entry,
+            &delivery,
+            d_oid,
+            Which::K2,
+            &g,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|c| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                vec![g.release.clone()],
+                counter,
+            )
+        })
+    }
+
+    fn certified_open(
+        &self,
+        mail: &mm_client::IncomingMail,
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let (_, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        let rr = receipt::certified_open(mail.msg_id, d_oid);
+        Ok(self.sign_device(rr, counter)?.to_bytes())
+    }
+
+    fn open_certified(
+        &self,
+        mail: &mm_client::IncomingMail,
+        k2_grant: &[u8],
+        read_receipt: &[u8],
+        k3_grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let accepted = open::check_entry(&ctx, &entry, &self.s.meks)
+            .map_err(|c| err(format!("the entry no longer checks (code {})", c as u8)))?;
+        let (delivery, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        // The stored status-2 receipt: this device's, for this message and
+        // this delivery. The K3 grant's ReleaseReceipt names it.
+        let robj = SignedObject::decode(read_receipt, self.limits()).map_err(err)?;
+        let read = sig::verify::<ReadReceipt>(
+            &robj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        let r = read.body();
+        if r.status != ReadStatus::CertifiedOpen
+            || r.msg_id != mail.msg_id
+            || r.delivery != Some(d_oid)
+        {
+            return Err(err("the stored open receipt is not this delivery's").into());
+        }
+        // The K2 grant passed its check when it came: one that no longer
+        // reads is this device's fault.
+        let g2 = self
+            .grant(k2_grant)
+            .ok_or_else(|| err("the stored K2 grant no longer reads"))?;
+        let Some(g3) = self.grant(k3_grant) else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                RejectCode::GrantMismatch,
+                vec![g2.release],
+                counter,
+            ));
+        };
+        // A K3 release that answers another status-2 receipt of this
+        // device's (one signed before its store was restored, say) is not
+        // the node's fault, and a rejection could not show it: the
+        // receipt it names is not this device's to embed.
+        if g3
+            .release
+            .parse::<ReleaseReceipt>(self.limits())
+            .is_ok_and(|r| r.body.predecessor != robj.oid())
+        {
+            return Err(err("the key answers another open receipt of this device").into());
+        }
+        let releases = vec![g2.release.clone(), g3.release.clone()];
+        let own = self.own_kems();
+        let refuse = |c: RejectCode, counter: &mut dyn DeviceCounter| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                releases.clone(),
+                counter,
+            )
+        };
+        let k2 = open::check_grant(&ctx, &own, &entry, &delivery, d_oid, Which::K2, &g2, None)
+            .map_err(|c| refuse(c, counter))?;
+        // K3 is sealed to the certificate the K2 release chose (design
+        // §11.4 "Fixed once"), which this device keeps while K3 is pending.
+        let k3 = open::check_grant(
+            &ctx,
+            &own,
+            &entry,
+            &delivery,
+            robj.oid(),
+            Which::K3,
+            &g3,
+            Some(&k2.cert),
+        )
+        .map_err(|c| refuse(c, counter))?;
+        let dir = self.sender_directory();
+        let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, Some(&k3.key), &dir)
+            .map_err(|c| refuse(c, counter))?;
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),
@@ -835,10 +1027,13 @@ impl MailCrypto for CoreCrypto {
         let obj = SignedObject::decode(statement, &l).map_err(err)?;
         let h = obj.header(&l).map_err(err)?;
         let signer = h.signer;
-        let (msg_id, kind, mailbox, device) = match obj.t() {
+        // The recipient a statement is about is (home node, mailbox), never
+        // the mailbox alone (design v1.4 row 34 (a)).
+        let (msg_id, kind, mailbox, device): (_, _, Option<(NodeId, MailboxId)>, _) = match obj.t()
+        {
             ObjectType::Submit => {
-                let (mb, key) = self.device_key(&signer)?;
-                if mb != self.s.mailbox {
+                let (home, mb, key) = self.device_key(&signer)?;
+                if (home, mb) != (self.s.home, self.s.mailbox) {
                     return Err(err("a Submit from another user's device"));
                 }
                 let v = sig::verify::<Submit>(&obj, &key, &mesh, &l).map_err(err)?;
@@ -857,10 +1052,15 @@ impl MailCrypto for CoreCrypto {
                     .map_err(err)?;
                 self.check_home(&v.body().mailbox, &signer)?;
                 let b = v.body();
-                (b.msg_id, StatementKind::Accept, Some(b.mailbox), None)
+                (
+                    b.msg_id,
+                    StatementKind::Accept,
+                    Some((signer, b.mailbox)),
+                    None,
+                )
             }
             ObjectType::DeliveryReceipt => {
-                let (mb, key) = self.device_key(&signer)?;
+                let (home, mb, key) = self.device_key(&signer)?;
                 let v = sig::verify::<DeliveryReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
                 if v.body().mailbox != mb {
                     return Err(err("a DeliveryReceipt for another user's mailbox"));
@@ -868,7 +1068,7 @@ impl MailCrypto for CoreCrypto {
                 (
                     v.body().msg_id,
                     StatementKind::Delivery,
-                    Some(mb),
+                    Some((home, mb)),
                     Some(signer.0),
                 )
             }
@@ -880,22 +1080,23 @@ impl MailCrypto for CoreCrypto {
                 (
                     b.msg_id,
                     StatementKind::Release,
-                    Some(b.mailbox),
+                    Some((signer, b.mailbox)),
                     Some(b.device.0),
                 )
             }
             ObjectType::ReadReceipt => {
-                let (mb, key) = self.device_key(&signer)?;
+                let (home, mb, key) = self.device_key(&signer)?;
                 let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
                 let b = v.body();
                 let kind = match b.status {
-                    ReadStatus::Displayed | ReadStatus::CertifiedOpen => StatementKind::Read,
+                    ReadStatus::Displayed => StatementKind::Read,
+                    ReadStatus::CertifiedOpen => StatementKind::CertifiedOpen,
                     ReadStatus::Rejected => StatementKind::Rejected {
                         code: b.reason.and_then(|r| u8::try_from(r).ok()).unwrap_or(0),
                     },
                     ReadStatus::Declined => StatementKind::Declined,
                 };
-                (b.msg_id, kind, Some(mb), Some(signer.0))
+                (b.msg_id, kind, Some((home, mb)), Some(signer.0))
             }
             ObjectType::Bounce => {
                 let v = sig::verify::<Bounce>(&obj, &self.node_key(&signer)?, &mesh, &l)
@@ -906,7 +1107,8 @@ impl MailCrypto for CoreCrypto {
                     StatementKind::Bounce {
                         reason: u8::try_from(b.reason).unwrap_or(u8::MAX),
                     },
-                    b.mailbox,
+                    // A bounce naming a mailbox is its destination's.
+                    b.mailbox.map(|m| (signer, m)),
                     None,
                 )
             }
@@ -920,7 +1122,8 @@ impl MailCrypto for CoreCrypto {
             msg_id,
             kind,
             oid: mm_client::Oid(obj.oid().0),
-            mailbox: mailbox.map(|m| mm_client::MailboxId(m.0)),
+            mailbox: mailbox.map(|(_, m)| mm_client::MailboxId(m.0)),
+            home: mailbox.map(|(h, _)| h.0),
             device,
             at_ms,
         })
@@ -945,7 +1148,7 @@ impl MailCrypto for CoreCrypto {
             .map(|(obj, _)| obj)
             .ok_or_else(|| err("the capsule does not open"))?;
         let signer = obj.header(&l).map_err(err)?.signer;
-        let (mb, key) = self.device_key(&signer)?;
+        let (home, mb, key) = self.device_key(&signer)?;
         let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
         if v.body().msg_id != *msg_id || v.body().status != ReadStatus::Displayed {
             return Err(err("the capsule holds another receipt"));
@@ -956,6 +1159,7 @@ impl MailCrypto for CoreCrypto {
             kind: StatementKind::Read,
             oid: mm_client::Oid(obj.oid().0),
             mailbox: Some(mm_client::MailboxId(mb.0)),
+            home: Some(home.0),
             device: Some(signer.0),
             at_ms,
         })

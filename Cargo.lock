@@ -2288,10 +2288,12 @@ dependencies = [
  "mm-client",
  "mm-core",
  "mm-crypto",
+ "mm-discovery",
  "mm-mail",
  "mm-net",
  "mm-node",
  "mm-testkit",
+ "quinn",
  "ruzstd",
  "sha2 0.11.3",
  "tokio",
@@ -2389,6 +2391,7 @@ dependencies = [
  "mm-net",
  "mm-node",
  "mm-testkit",
+ "rusqlite",
  "socket2",
  "tempfile",
  "tokio",
@@ -2400,9 +2403,12 @@ dependencies = [
 name = "mm-mail"
 version = "0.1.0"
 dependencies = [
+ "mm-acceptance",
+ "mm-admission",
  "mm-client",
  "mm-core",
  "mm-crypto",
+ "mm-discovery",
  "mm-net",
  "mm-node",
  "mm-testkit",

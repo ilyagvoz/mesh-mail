@@ -86,6 +86,11 @@ pub struct Composed {
     pub in_reply_to: Option<Oid>,
     /// Ask recipients' devices for a read receipt.
     pub read_receipt: bool,
+    /// Certified read (design §11.5): a recipient's device cannot open the
+    /// message until it has signed, and its home node has filed, a receipt
+    /// saying that it opens it.
+    #[serde(default)]
+    pub certified_read: bool,
     /// Local time the user pressed Send, ms since the epoch.
     pub created_ms: u64,
     /// Files, sent encrypted in chunks (§11.6).
@@ -121,6 +126,8 @@ pub struct Draft {
     pub body: String,
     pub in_reply_to: Option<Oid>,
     pub read_receipt: bool,
+    /// Ask for certified read (see [`Composed::certified_read`]).
+    pub certified_read: bool,
     pub updated_ms: u64,
     pub attachments: Vec<Attachment>,
 }
@@ -216,6 +223,23 @@ pub struct MessageSummary {
     pub delivery: Option<DeliveryState>,
     /// How many files it carries (a long body sent as one is not counted).
     pub attachments: usize,
+    /// Received mail that asked for certified read: where its open stands.
+    pub certified: Option<Certified>,
+}
+
+/// Where a received certified-read message (design §11.5) stands on this
+/// device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certified {
+    /// Not opened. Opening it is the user's choice
+    /// ([`crate::Client::open_certified`]): it signs a receipt for the
+    /// sender saying that this device opens it, and needs the home node.
+    Waiting,
+    /// The user opened it and the receipt is signed; its key comes when
+    /// the home node answers.
+    Opening,
+    /// Opened.
+    Opened,
 }
 
 /// Everything the reader shows for one message.
@@ -235,6 +259,8 @@ pub struct MessageDetail {
     pub signature: SignatureState,
     /// Why a received message is not readable yet, if it is not.
     pub locked_reason: Option<String>,
+    /// Received mail that asked for certified read: where its open stands.
+    pub certified: Option<Certified>,
     /// A warning about an opened message, such as that the user's server
     /// sealed its key to an older certificate of this device after it had
     /// accepted a newer one (design §11.4).

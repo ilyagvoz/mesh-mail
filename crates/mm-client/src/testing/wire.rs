@@ -25,11 +25,21 @@ pub(crate) fn device_kid(address: &str) -> [u8; 32] {
     sha(&[b"test-device", address.as_bytes()])
 }
 
+/// A user's mailbox id, from the address's local part alone: mailbox ids
+/// are unique only per node, so two users of one local part on two nodes
+/// are namesakes, as two nodes of a real mesh may pick one id.
 pub(crate) fn mailbox_of(address: &str) -> [u8; 16] {
-    let h = sha(&[b"test-mailbox", address.as_bytes()]);
+    let local = address.split_once('@').map_or(address, |(l, _)| l);
+    let h = sha(&[b"test-mailbox", local.as_bytes()]);
     let mut out = [0u8; 16];
     out.copy_from_slice(&h[..16]);
     out
+}
+
+/// The id of a user's home node, from the address's node name.
+pub(crate) fn home_of(address: &str) -> [u8; 32] {
+    let node = address.split_once('@').map_or("", |(_, n)| n);
+    sha(&[b"test-home", node.as_bytes()])
 }
 
 /// The plaintext message.
@@ -44,6 +54,9 @@ pub(crate) struct Msg {
     pub date_ms: u64,
     pub in_reply_to: Option<[u8; 32]>,
     pub read_receipt: bool,
+    /// Certified read (design §11.5): the entry needs K3.
+    #[serde(default)]
+    pub certified: bool,
     pub salt: [u8; 16],
     /// The same in every Bcc variant of one message.
     pub uid: [u8; 16],
@@ -112,6 +125,8 @@ pub(crate) struct Statement {
     pub kind: StatementKind,
     pub msg_id: [u8; 32],
     pub mailbox: Option<[u8; 16]>,
+    /// The home node of `mailbox`.
+    pub home: Option<[u8; 32]>,
     pub device: Option<[u8; 32]>,
     pub at_ms: u64,
     pub dseq: u64,
@@ -126,6 +141,7 @@ impl Statement {
         kind: StatementKind,
         msg_id: [u8; 32],
         mailbox: Option<[u8; 16]>,
+        home: Option<[u8; 32]>,
         device: Option<[u8; 32]>,
         at_ms: u64,
         dseq: u64,
@@ -134,6 +150,7 @@ impl Statement {
             kind,
             msg_id,
             mailbox,
+            home,
             device,
             at_ms,
             dseq,
@@ -169,6 +186,13 @@ pub(crate) struct Grant {
     pub msg_id: [u8; 32],
     /// False makes the granted key not match its hash (code 4).
     pub key_ok: bool,
+    /// Which key: 2 (Release) or 3 (OpenRelease, certified read).
+    #[serde(default = "k2")]
+    pub which: u8,
+}
+
+fn k2() -> u8 {
+    2
 }
 
 /// A sent copy (kind 6).

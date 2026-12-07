@@ -24,17 +24,24 @@ required-features = ["slow-tests"]
 name = "acceptance"
 required-features = ["slow-tests"]
 
+# The joiner and rogue checks alone, against the real nodes (minutes).
+[[test]]
+name = "join_and_rogues"
+required-features = ["slow-tests"]
+
 [dependencies]
 mm-admission.workspace = true
 mm-client.workspace = true
 mm-core.workspace = true
 mm-crypto.workspace = true
+mm-discovery.workspace = true
 mm-mail.workspace = true
 mm-net.workspace = true
 mm-node.workspace = true
 sha2.workspace = true
 tracing = "0.1.44"
 mm-testkit.workspace = true
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 ruzstd = "0.9.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 zeroize = "1.9.2"

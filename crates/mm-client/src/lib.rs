@@ -12,7 +12,7 @@
 //! built and tested before the rest of the mesh exists:
 //!
 //! - [`HomeNode`]: the device-to-node operations of design §8.5 (pull with a
-//!   cursor, submit, release, send receipt, lookup, ack). `mm-net` will
+//!   cursor, submit, release, certified open, send receipt, lookup, ack). `mm-net` will
 //!   implement it over QUIC; [`testing::FakeNode`] implements it in memory.
 //! - [`MailCrypto`]: sealing, opening, signing and verifying (design §11).
 //!   `mm-crypto` will implement it; [`testing::TestCrypto`] is a
@@ -53,7 +53,8 @@ pub use node::{
 };
 pub use params::Params;
 pub use types::{
-    Attachment, AttachmentState, AttachmentSummary, Composed, DeliveryState, Draft, DraftId,
-    Folder, LocalId, MailboxId, MessageDetail, MessageSummary, Oid, OutboxState, RecipientStatus,
+    Attachment, AttachmentState, AttachmentSummary, Certified, Composed, DeliveryState, Draft,
+    DraftId, Folder, LocalId, MailboxId, MessageDetail, MessageSummary, Oid, OutboxState,
+    RecipientStatus,
 };
 pub use vault::{DbKey, FileVault, KeyVault, MemoryVault, VaultError};

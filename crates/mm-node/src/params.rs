@@ -19,6 +19,11 @@ pub struct NodeParams {
     pub server_idle_timeout: Duration,
     /// Lower bound of `auth_timeout` (§8.3).
     pub auth_timeout_min: Duration,
+    /// Refusals a minute from one host, whatever its ports, before the
+    /// whole host is ignored for a while (§8.3 `refusal_limit` by host).
+    /// Peers behind one NAT or relay share a host: set it above what they
+    /// and the attackers among them can reach together.
+    pub refusals_per_minute_per_host: usize,
     /// `backoff_base` / `backoff_cap` (§8.7).
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
@@ -82,6 +87,17 @@ pub struct NodeParams {
     /// Zero but in tests, which use it to keep one end Syncing after the
     /// other is Ready, as a slow link or a large trust log would.
     pub trust_sync_delay: Duration,
+    /// Holds each eager trust push (§9.4) back this long before it is
+    /// sent. Zero but in tests, which use it for a push that a slow or
+    /// lossy link delays past later requests on the same session.
+    pub trust_push_delay: Duration,
+    /// Sends of one eager push of trust objects (§9.4) to one peer, the
+    /// first included, while each gets no answer (row 37).
+    pub trust_push_sends: usize,
+    /// Drops the first this many sends of each eager trust push, as if
+    /// each got no answer. Zero but in tests, which use it for pushes that
+    /// a lossy link loses: the first send, or every one (`u32::MAX`).
+    pub trust_push_drops: u32,
     /// The ephemeral TLS certificate is replaced this often (§8.1).
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
@@ -108,6 +124,15 @@ pub struct NodeParams {
     /// While the peer stays silent, the wait between fresh attempts
     /// doubles after every attempt, up to this.
     pub redial_max_wait: Duration,
+    /// Whether a node that keeps mesh time samples its neighbours' clocks
+    /// (design §13.2). Off, it still answers TimeSample, but its offset
+    /// never moves.
+    pub time_sampling: bool,
+    /// Each neighbour's clock is sampled at session start and then this
+    /// often, jittered by a tenth either way (§13.2: 10 minutes).
+    pub time_sample_interval: Duration,
+    /// A sample that failed (timeout, lost link) is tried again after this.
+    pub time_sample_retry: Duration,
 }
 
 impl Default for NodeParams {
@@ -117,6 +142,7 @@ impl Default for NodeParams {
             server_initial_rtt: Duration::from_secs(1),
             server_idle_timeout: Duration::from_secs(600),
             auth_timeout_min: Duration::from_secs(10),
+            refusals_per_minute_per_host: 20,
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(15 * 60),
             stable_session: Duration::from_secs(30),
@@ -140,6 +166,9 @@ impl Default for NodeParams {
             probe_timeout: None,
             status_answer_delay: Duration::ZERO,
             trust_sync_delay: Duration::ZERO,
+            trust_push_delay: Duration::ZERO,
+            trust_push_sends: 6,
+            trust_push_drops: 0,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
             trust_check_interval: Duration::from_secs(60),
@@ -148,6 +177,9 @@ impl Default for NodeParams {
             trust_sync_max_pages: 16 * 1024,
             redial_min_wait: Duration::from_millis(500),
             redial_max_wait: Duration::from_secs(60),
+            time_sampling: true,
+            time_sample_interval: Duration::from_secs(10 * 60),
+            time_sample_retry: Duration::from_secs(30),
         }
     }
 }
@@ -189,6 +221,17 @@ impl NodeParams {
             Some(ItemKind::Receipt) => self.max_queue_bytes,
             _ => self.max_queue_bytes - self.max_queue_bytes / 16,
         }
+    }
+
+    /// How long a request that must wait for the session's trust sync (an
+    /// item op, or a hooked op such as discovery's op 13) is held at most
+    /// before the node answers 11 (BUSY): half `request_timeout`, so the
+    /// answer reaches an asker that waits as long as this node would
+    /// (design §7.3, §9.4). An asker that waits no longer than this takes
+    /// the BUSY for no answer; discovery's op-13 timeout is therefore
+    /// never below `request_timeout` (`mm-mail`'s `op13_timeout`).
+    pub fn sync_hold(&self) -> Duration {
+        self.request_timeout / 2
     }
 
     /// Time allowed for a request carrying `bytes` over a link moving

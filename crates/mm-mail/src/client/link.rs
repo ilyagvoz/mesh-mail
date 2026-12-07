@@ -712,6 +712,14 @@ impl HomeNode for QuicHomeNode {
         Ok(())
     }
 
+    fn open_release(&mut self, read_receipt: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let r = self.call(
+            op::OPEN_RELEASE,
+            Value::map([(0, Value::bytes(read_receipt.to_vec()))]),
+        )?;
+        proto::bytes_at(&r, 0, "grant").map_err(malformed)
+    }
+
     fn publish_keys(&mut self, objects: &[Vec<u8>]) -> Result<Vec<u16>, NodeError> {
         let r = self.call(
             op::PUBLISH_KEYS,
@@ -781,6 +789,10 @@ impl HomeNode for CachedNode {
     }
 
     fn release(&mut self, _: &[Vec<u8>]) -> Result<Vec<ReleaseOutcome>, NodeError> {
+        Err(not_here())
+    }
+
+    fn open_release(&mut self, _: &[u8]) -> Result<Vec<u8>, NodeError> {
         Err(not_here())
     }
 
