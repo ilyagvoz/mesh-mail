@@ -112,6 +112,8 @@ fn start(
         )),
         params: NodeParams::default(),
         seed: i as u64 + 1,
+        hooks: Vec::new(),
+        trust_store: None,
     };
     wiring::start_node(
         me,

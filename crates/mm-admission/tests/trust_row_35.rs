@@ -130,6 +130,23 @@ fn op_self_revocation(
 }
 
 /// The trust set every test starts from, at τ = T0, synced.
+/// Which of `objs` `t` keeps as links at `tau`: the answers of
+/// [`TrustSet::kept_as_link`], read from one keep plan. Each call of
+/// `kept_as_link` builds its own plan, so asking it of every object of a
+/// long list takes seconds in an unoptimised build; it is still asked of
+/// each one kept.
+fn kept_of<'o>(t: &TrustSet, objs: &'o [SignedObject], tau: u64) -> Vec<&'o SignedObject> {
+    let live: std::collections::HashSet<Oid> = t.kept_links(tau).into_iter().collect();
+    let kept: Vec<&SignedObject> = objs
+        .iter()
+        .filter(|o| t.contains(&o.oid()) && live.contains(&o.oid()))
+        .collect();
+    for o in &kept {
+        assert!(t.kept_as_link(&o.oid(), tau), "one keep plan, one answer");
+    }
+    kept
+}
+
 fn at_t0(t: &mut TrustSet) {
     t.set_now(T0, SYNCED);
 }
@@ -947,10 +964,7 @@ fn d_an_operator_keys_revocations_are_bounded() {
     for o in &all {
         let _ = t.insert_from(o.clone(), from);
     }
-    let kept: Vec<&SignedObject> = all
-        .iter()
-        .filter(|o| t.kept_as_link(&o.oid(), far))
-        .collect();
+    let kept = kept_of(&t, &all, far);
     assert!(kept.len() <= 3, "{}", kept.len());
     // Beside the three Revocations, the own one's `last_good` (n4's
     // NodeCert, past its own life at `far`) lives, with its two
@@ -962,10 +976,7 @@ fn d_an_operator_keys_revocations_are_bounded() {
     for o in all.iter().rev() {
         let _ = u.insert_from(o.clone(), from);
     }
-    let kept_u: Vec<&SignedObject> = all
-        .iter()
-        .filter(|o| u.kept_as_link(&o.oid(), far))
-        .collect();
+    let kept_u = kept_of(&u, &all, far);
     assert_eq!(
         kept.iter().map(|o| o.oid()).collect::<Vec<_>>(),
         kept_u.iter().map(|o| o.oid()).collect::<Vec<_>>()
@@ -997,10 +1008,7 @@ fn d_revocations_that_place_nothing_or_are_displaced_do_not_pile_up() {
     for r in &revs {
         let _ = t.insert_from(r.clone(), from);
     }
-    let kept = revs
-        .iter()
-        .filter(|r| t.kept_as_link(&r.oid(), far))
-        .count();
+    let kept = kept_of(&t, &revs, far).len();
     assert!(kept <= 1, "{kept}");
     assert!(t.kept_links(far).len() <= before + 1);
     // A node's own, unchained: one stays stored.

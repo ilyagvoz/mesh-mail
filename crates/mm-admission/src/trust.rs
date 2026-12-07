@@ -517,10 +517,14 @@ impl<'a> View<'a> {
 
     /// Every root public key named by a held Charter.
     fn root_key(&self, kid: &Kid) -> Option<PublicKey> {
+        // The kid first: a hash, where parsing a key costs a scalar
+        // multiplication, and this is asked of every statement.
         self.charters().into_iter().find_map(|c| match &c.body {
-            Body::Charter(ch) => PublicKey::from_bytes(&ch.root_pk)
-                .ok()
-                .filter(|pk| pk.kid() == *kid),
+            Body::Charter(ch)
+                if crate::ids::kid(crate::ids::KeyAlg::Ed25519, &ch.root_pk) == *kid =>
+            {
+                PublicKey::from_bytes(&ch.root_pk).ok()
+            }
             _ => None,
         })
     }
@@ -2022,6 +2026,7 @@ impl TrustSet {
                         key,
                         last_good: lg,
                         undecided,
+                        kind: LinkKind::Walk,
                     });
                 }
             }
@@ -2040,10 +2045,11 @@ impl TrustSet {
                     key: signer,
                     last_good: lg,
                     undecided: held_at_or_below(&view, &signer, u64::MAX),
+                    kind: LinkKind::LastGood,
                 });
             }
         }
-        out.sort_by_key(|m| (m.oid, m.key, m.last_good));
+        out.sort_by_key(|m| (m.oid, m.key, m.last_good, m.kind));
         out
     }
 
@@ -3134,6 +3140,69 @@ pub struct MissingLink {
     pub last_good: Oid,
     /// The key's held statements left undecided until it arrives.
     pub undecided: Vec<Oid>,
+    /// What names it: a walk down a revoked key's chain, or a key's
+    /// Revocation of itself that waits for it.
+    pub kind: LinkKind,
+}
+
+/// What names a [`MissingLink`], which sets the order it is asked for in
+/// ([`MissingLink::fetch_order`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkKind {
+    /// A walk down a revoked operator key's chain, from the `last_good` of
+    /// a Revocation that decides, breaks at it (row 23).
+    Walk,
+    /// It is the `last_good` that a key's Revocation of itself waits for
+    /// (row 35 (d)). Any certified key can name any bytes here, so in each
+    /// turn these are asked for after the walk links.
+    LastGood,
+}
+
+impl MissingLink {
+    /// The order to ask for `links` in, without repeats (design v1.4 row
+    /// 35 (e)): in turns, each turn the next walk link of each key, then
+    /// the next `last_good` of each key that a Revocation of the key by
+    /// itself waits for (keys in id order, a key's own links in `oid`
+    /// order). So a key takes at most one place of each kind in a turn,
+    /// however many links it names and wherever their `oid`s sort: one
+    /// key's thousands of made-up `last_good`s, or of walk links it breaks
+    /// on purpose, push no other key's first link of either kind past the
+    /// first turn. Only some 4096 keys, each with a NodeCert or an
+    /// OperatorCert, could push one past what a round asks for, and walk
+    /// links still come ahead of their `last_good`s.
+    pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {
+        let turns = |kind: LinkKind| -> Vec<std::vec::IntoIter<Oid>> {
+            let mut by_key: BTreeMap<Kid, Vec<Oid>> = BTreeMap::new();
+            for m in links.iter().filter(|m| m.kind == kind) {
+                by_key.entry(m.key).or_default().push(m.oid);
+            }
+            by_key
+                .into_values()
+                .map(|mut v| {
+                    v.sort();
+                    v.dedup();
+                    v.into_iter()
+                })
+                .collect()
+        };
+        let (mut walks, mut last_goods) = (turns(LinkKind::Walk), turns(LinkKind::LastGood));
+        let mut out = Vec::with_capacity(links.len());
+        let mut seen = HashSet::new();
+        while !walks.is_empty() || !last_goods.is_empty() {
+            for keys in [&mut walks, &mut last_goods] {
+                keys.retain_mut(|t| match t.next() {
+                    Some(o) => {
+                        if seen.insert(o) {
+                            out.push(o);
+                        }
+                        true
+                    }
+                    None => false,
+                });
+            }
+        }
+        out
+    }
 }
 
 /// A waiting revocation or vote found, while judging a mode-4 bundle, to
@@ -3518,6 +3587,10 @@ pub struct Judge<'a> {
     /// Revocation): whether that NodeCert gave the Revocation rule K's
     /// power (design v1.4 rows 22, 25 (b) and 27 (d)).
     vouching: RefCell<HashMap<(Oid, Oid), bool>>,
+    /// [`Self::deciding`] by operator key, kept for the life of the judge:
+    /// every Revocation of a revoked key asks it, and each answer reads all
+    /// the key's Revocations.
+    deciding: RefCell<HashMap<Kid, (Vec<&'a Statement>, bool)>>,
 }
 
 /// One endorsement in its signer's chain (§6.6 rule 3).
@@ -3845,6 +3918,7 @@ impl<'a> Judge<'a> {
             synced: OnceCell::new(),
             full_root: OnceCell::new(),
             vouching: RefCell::default(),
+            deciding: RefCell::default(),
         }
     }
 
@@ -4264,6 +4338,16 @@ impl<'a> Judge<'a> {
     /// key's own. With whether the root's decide. Empty when the key is
     /// not revoked.
     fn deciding(&self, op: &Kid) -> (Vec<&'a Statement>, bool) {
+        if let Some(d) = self.deciding.borrow().get(op) {
+            return d.clone();
+        }
+        let d = self.deciding_uncached(op);
+        self.deciding.borrow_mut().insert(*op, d.clone());
+        d
+    }
+
+    /// [`Self::deciding`], worked out afresh.
+    fn deciding_uncached(&self, op: &Kid) -> (Vec<&'a Statement>, bool) {
         let (root, own): (Vec<&'a Statement>, Vec<&'a Statement>) = self
             .operator_revocations(op)
             .into_iter()

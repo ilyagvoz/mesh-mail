@@ -1141,8 +1141,10 @@ impl NodeTrust {
             };
             // Links first, so Endorsement subjects (which any key with an
             // OperatorCert can name) never crowd them out; then subjects.
-            let mut order: Vec<Oid> = details.iter().map(|d| d.oid).collect();
-            order.dedup();
+            // The links go in turns, one of each key's walk links and then
+            // one of each key's `last_good`s a turn (row 35 (e)), so no
+            // key's made-up links crowd out another key's.
+            let mut order: Vec<Oid> = MissingLink::fetch_order(&details);
             let links: BTreeSet<Oid> = order.iter().copied().collect();
             order.extend(subjects.into_iter().filter(|o| !links.contains(o)));
             let mut want: BTreeSet<Oid> = order.iter().copied().collect();

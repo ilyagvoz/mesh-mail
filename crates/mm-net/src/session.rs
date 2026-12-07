@@ -250,7 +250,7 @@ struct Abuse {
     given_up: HashMap<Source, VecDeque<Instant>>,
     blocked: HashMap<Source, Instant>,
     last_prune: Option<Instant>,
-    /// Times a host (not one address) was blocked.
+    /// Times a whole host was blocked (its bound, not one address's).
     hosts_blocked: u64,
 }
 
@@ -480,11 +480,6 @@ impl Transport {
 
     pub fn settings(&self) -> &EndpointSettings {
         &self.settings
-    }
-
-    /// Times the per-host refusal bound blocked a host (design §8.3).
-    pub fn hosts_blocked(&self) -> u64 {
-        lock(&self.abuse).hosts_blocked
     }
 
     /// Replaces the ephemeral server certificate (every 24 h, design §8.1).
@@ -764,6 +759,14 @@ impl Transport {
 
     fn is_blocked(&self, addr: SocketAddr) -> bool {
         lock(&self.abuse).is_blocked(addr, Instant::now())
+    }
+
+    /// Times a per-host bound (`refusals_per_minute_per_host`, or
+    /// `given_up_per_minute_per_host`) blocked a whole host since this
+    /// endpoint started. Peers behind one NAT or relay share a host, so
+    /// each such block shuts them all out.
+    pub fn hosts_blocked(&self) -> u64 {
+        lock(&self.abuse).hosts_blocked
     }
 
     /// How much the host of `addr` has been heard to send on connections
@@ -1540,13 +1543,11 @@ mod tests {
         }
         let now = start + Duration::from_secs(7);
         assert!(abuse.is_blocked(addr, now));
+        // One address's block is not a host block.
+        assert_eq!(abuse.hosts_blocked, 0);
         // A neighbour behind the same NAT, on another port, is still served.
         let neighbour = SocketAddr::from(([198, 51, 100, 9], 4001));
         assert!(!abuse.is_blocked(neighbour, now));
-        assert_eq!(
-            abuse.hosts_blocked, 0,
-            "an address block is not a host block"
-        );
     }
 
     /// Attempts given up with 0x18 before authenticating are no refusals,
