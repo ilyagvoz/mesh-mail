@@ -2377,6 +2377,7 @@ dependencies = [
  "mm-net",
  "mm-node",
  "mm-testkit",
+ "rusqlite",
  "socket2",
  "tempfile",
  "tokio",

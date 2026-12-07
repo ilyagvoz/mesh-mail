@@ -384,7 +384,9 @@ async fn run_node(
         .key
         .clone()
         .unwrap_or_else(|| boot.kit.disc_key.clone());
-    let disc = Discovery::new(dc, key, trust.clone(), system_clock());
+    // Kept in the node's data directory, as a node keeps it (§18.1).
+    std::fs::create_dir_all(&dir).unwrap();
+    let disc = Discovery::open(dc, key, trust.clone(), system_clock(), &dir).unwrap();
     auth.set_hello(hello_source(&disc));
 
     let socket = ctx.bind_udp_std().unwrap();

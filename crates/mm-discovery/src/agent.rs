@@ -17,9 +17,10 @@
 //! passes the guard down. [`Discovery::hello`], which the authenticator
 //! calls during a handshake, takes no lock at all.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -42,6 +43,7 @@ use crate::lan::{BoxFuture, Lan};
 use crate::params::DiscoveryParams;
 use crate::schedule::BeaconSchedule;
 use crate::select::{self, Candidate};
+use crate::store::{KeyStore, Saved, StoreError};
 use crate::wire;
 
 /// How discovery reaches peers: the node it runs in.
@@ -177,8 +179,11 @@ struct State {
     allied: Vec<Allied>,
     allied_at: Option<Instant>,
     trust_len: usize,
-    /// Revocations and suspension votes held, to notice new ones.
-    revocations: usize,
+    /// The revocations and suspension votes acted on, by object id: one
+    /// in the trust set that is not here is news (stored, §18.1). Ids are
+    /// kept after the trust set prunes their objects, so an object that
+    /// comes back is not news again.
+    revocations: BTreeSet<[u8; 32]>,
     /// The trust set's size when they were last counted. Kept apart from
     /// `trust_len`, which a beacon's allied refresh may update first.
     revocations_at_len: usize,
@@ -196,6 +201,11 @@ struct State {
     /// review: the node redials it with backoff from then on.
     dialled: HashMap<NodeId, SocketAddr>,
     next_review: Instant,
+    /// Where the ring, the planned rotation and `revocations` are kept
+    /// (§18.1); none for a discovery that keeps nothing.
+    store: Option<KeyStore>,
+    /// What was last written to `store`.
+    saved: Option<Saved>,
 }
 
 /// One node's discovery.
@@ -234,6 +244,10 @@ fn peer_kid(p: PeerId) -> NodeId {
 }
 
 impl Discovery {
+    /// A discovery that keeps nothing on disk: it starts on `key` at
+    /// every start, and what it held before is no news. For tests and
+    /// tools; a node uses [`Self::open`].
+    ///
     /// `key`: the discovery key the node starts with (its kit's), if any.
     /// `trust`: the node's live trust set, shared with its authenticator.
     pub fn new(
@@ -242,21 +256,83 @@ impl Discovery {
         trust: Arc<RwLock<TrustSet>>,
         clock: Clock,
     ) -> Arc<Self> {
+        Self::build(config, key, trust, clock, None, None)
+    }
+
+    /// A node's discovery, kept in `discovery.db` in `data_dir` (§18.1,
+    /// row 36). On a first start it begins on `key` (its kit's), as
+    /// [`Self::new`]; on a later one it goes on from what it stored: its
+    /// keys, when they began, its last adoption, its planned rotation and
+    /// the revocations and suspensions it acted on, so a restart between
+    /// learning of a revocation and rotating still rotates, and a key held
+    /// above the epoch cap stays held over. `key` then replaces the stored
+    /// key only when it is greater and within the cap (an operator's newer
+    /// kit), or when none is stored. Revocations and suspensions in `trust`
+    /// that it has not acted on plan a rotation at once. Times stored by a
+    /// clock that ran ahead are brought back to now.
+    ///
+    /// A database that cannot be read (damaged, or of a newer schema) is an
+    /// error, as for the node's other stores: the node does not start on a
+    /// guess.
+    pub fn open(
+        config: DiscoveryConfig,
+        key: Option<DiscKey>,
+        trust: Arc<RwLock<TrustSet>>,
+        clock: Clock,
+        data_dir: &Path,
+    ) -> Result<Arc<Self>, StoreError> {
+        let store = KeyStore::open_in(data_dir)?;
+        let saved = store.load()?;
+        Ok(Self::build(config, key, trust, clock, Some(store), saved))
+    }
+
+    fn build(
+        config: DiscoveryConfig,
+        key: Option<DiscKey>,
+        trust: Arc<RwLock<TrustSet>>,
+        clock: Clock,
+        store: Option<KeyStore>,
+        saved: Option<Saved>,
+    ) -> Arc<Self> {
         let now = clock().0;
         let joined = !config.joining;
         let review = Instant::now() + config.params.review_interval;
+        let (ring, rotation) = match &saved {
+            Some(s) => {
+                let ring = match (s.ring.clone(), key) {
+                    (Some(mut parts), key) => {
+                        // A clock that ran ahead when these were stored:
+                        // they count from now (the plan's time is handled
+                        // by `Rotation::due`).
+                        parts.began_ms = parts.began_ms.min(now);
+                        if let Some((_, replaced)) = parts.previous.as_mut() {
+                            *replaced = (*replaced).min(now);
+                        }
+                        let mut ring = KeyRing::from_parts(parts);
+                        if let Some(k) = key {
+                            ring.take_start_key(k, now, &config.params);
+                        }
+                        Some(ring)
+                    }
+                    (None, key) => key.map(|k| KeyRing::new(k, now)),
+                };
+                (ring, Rotation::from_planned(s.rotation))
+            }
+            None => (key.map(|k| KeyRing::new(k, now)), Rotation::default()),
+        };
+        let acted_on = saved.as_ref().map(|s| s.acted.clone());
         let d = Arc::new(Self {
             trust,
             clock,
             state: Mutex::new(State {
-                ring: key.map(|k| KeyRing::new(k, now)),
-                rotation: Rotation::default(),
+                ring,
+                rotation,
                 listener: Listener::new(),
                 probes: StaleProbes::new(),
                 allied: Vec::new(),
                 allied_at: None,
                 trust_len: usize::MAX,
-                revocations: 0,
+                revocations: BTreeSet::new(),
                 revocations_at_len: 0,
                 beacon_dials: HashMap::new(),
                 probed: HashSet::new(),
@@ -266,6 +342,8 @@ impl Discovery {
                 addrs: HashMap::new(),
                 dialled: HashMap::new(),
                 next_review: review,
+                store,
+                saved: None,
             }),
             counters: Counters::default(),
             epoch_plus_one: Arc::new(AtomicU64::new(0)),
@@ -277,16 +355,66 @@ impl Discovery {
             wake: Notify::new(),
             config,
         });
-        // What is already held when the node starts is no news: only
-        // revocations learned later start a rotation.
+        // On a first start, what is already held is no news: only
+        // revocations learned later start a rotation. On a later one,
+        // those beyond the ones acted on are news (learned just before a
+        // crash, or while the node was down), and plan a rotation now.
         {
             let (trust, mut st) = d.lock_with_trust();
             d.refresh_allied(&trust, &mut st, true);
-            st.revocations = count_revocations(&trust);
+            let held = revocation_ids(&trust);
+            drop(trust);
             st.revocations_at_len = st.trust_len;
+            if let Some(acted) = &acted_on
+                && !held.is_subset(acted)
+            {
+                let st = &mut *st;
+                if let Some(r) = st.ring.as_ref() {
+                    st.rotation.trigger(r, now, &mut OsRng, &d.config.params);
+                }
+            }
+            st.revocations = acted_on.unwrap_or_default();
+            st.revocations.extend(held);
+            st.saved = saved;
+            d.persist(&mut st);
             d.note_epoch(&st);
         }
         d
+    }
+
+    /// Writes the ring, the planned rotation and the revocations acted on
+    /// when they changed since the last write (§18.1). Call under `state`
+    /// after every change to them, before a new key is handed on. Returns
+    /// false when the write failed: the caller undoes a new key rather
+    /// than hand on one that is not on disk, and the write is tried again
+    /// at the next change or tick.
+    fn persist(&self, st: &mut State) -> bool {
+        let Some(store) = st.store.as_mut() else {
+            return true;
+        };
+        let now = Saved {
+            ring: st.ring.as_ref().map(KeyRing::parts),
+            rotation: st.rotation.planned(),
+            acted: st.revocations.clone(),
+        };
+        if st.saved.as_ref() == Some(&now) {
+            return true;
+        }
+        match store.save(&now) {
+            Ok(()) => {
+                st.saved = Some(now);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(me = %self.config.me, error = %e, "could not store the discovery state");
+                false
+            }
+        }
+    }
+
+    /// The planned rotation: when, and its baseline epoch (§7.3).
+    pub fn planned_rotation(&self) -> Option<(u64, u32)> {
+        self.lock().rotation.planned()
     }
 
     /// Discovery's own state alone. Never ask for the trust set while
@@ -764,7 +892,8 @@ impl Discovery {
         // since then is spread to every live session, that one included.
         let answer = {
             let mut st = self.lock();
-            let answer = match st.ring.as_mut() {
+            let before = st.ring.clone();
+            let mut answer = match st.ring.as_mut() {
                 None => {
                     let a = keys::first_key(&offered, now, p);
                     if a == Offer::Adopted {
@@ -774,6 +903,14 @@ impl Discovery {
                 }
                 Some(r) => r.offer(offered, now, p),
             };
+            // A key that could not be stored is not taken: the sender
+            // offers it again after the wait.
+            if answer == Offer::Adopted && !self.persist(&mut st) {
+                st.ring = before;
+                answer = Offer::Later {
+                    retry_after_ms: (p.key_resend.as_millis() as u64).max(1),
+                };
+            }
             self.note_epoch(&st);
             answer
         };
@@ -811,29 +948,41 @@ impl Discovery {
             let (trust, mut st) = self.lock_with_trust();
             self.refresh_allied(&trust, &mut st, false);
             let len = trust.len();
-            let counted = (len != st.revocations_at_len).then(|| count_revocations(&trust));
+            let held = (len != st.revocations_at_len).then(|| revocation_ids(&trust));
             drop(trust);
-            if let Some(n) = counted {
+            if let Some(held) = held {
                 st.revocations_at_len = len;
-                if n > st.revocations {
+                if !held.is_subset(&st.revocations) {
                     // §7.3: a revoked node must stop recognising beacons.
                     let st = &mut *st;
                     if let Some(r) = st.ring.as_ref() {
                         st.rotation.trigger(r, now_ms, &mut OsRng, params);
                     }
                 }
-                st.revocations = n;
+                st.revocations.extend(held);
             }
             let st = &mut *st;
-            let rotate = match st.ring.as_ref() {
+            let (ring_before, plan_before) = (st.ring.clone(), st.rotation.planned());
+            let mut rotate = match st.ring.as_ref() {
                 Some(r) => st.rotation.due(r, now_ms, &mut OsRng, params),
                 None => false,
             };
             if rotate && let Some(r) = st.ring.as_mut() {
                 let k = r.rotate_within(&mut OsRng, now_ms, params);
                 tracing::info!(me = %self.config.me, epoch = k.epoch, "rotated the discovery key");
-                self.note_epoch(st);
             }
+            // Before the new key is spread: a node that crashes now finds
+            // it, and its plan, on the next start. A new key that could not
+            // be stored is undone, still planned, and made again at the
+            // next tick.
+            if !self.persist(st) && rotate {
+                let epoch = ring_before.as_ref().map_or(0, KeyRing::epoch);
+                st.ring = ring_before;
+                let baseline = plan_before.map_or(epoch, |(_, b)| b);
+                st.rotation = Rotation::from_planned(Some((now_ms, baseline)));
+                rotate = false;
+            }
+            self.note_epoch(st);
             let review = Instant::now() >= st.next_review;
             if review {
                 st.next_review = Instant::now() + jittered(params.review_interval);
@@ -999,7 +1148,8 @@ fn key_tag(k: &DiscKey) -> u64 {
 }
 
 /// Revocations and suspension votes held.
-fn count_revocations(trust: &TrustSet) -> usize {
+/// The revocations and suspension votes the trust set holds, by object id.
+fn revocation_ids(trust: &TrustSet) -> BTreeSet<[u8; 32]> {
     trust
         .objects()
         .iter()
@@ -1009,7 +1159,8 @@ fn count_revocations(trust: &TrustSet) -> usize {
                 ObjectType::Revocation | ObjectType::SuspensionVote
             )
         })
-        .count()
+        .map(|o| o.oid().0)
+        .collect()
 }
 
 fn jittered(d: Duration) -> Duration {

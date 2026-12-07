@@ -107,7 +107,39 @@ pub enum Offer {
     Refused,
 }
 
+/// What a node keeps of its key ring across restarts (§18.1 `discovery`,
+/// row 36): the newest key and when it began here, the previous key and
+/// when it was replaced (it is kept until `keep_previous` after that), and
+/// when a key from a peer was last adopted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RingParts {
+    pub current: DiscKey,
+    pub began_ms: u64,
+    pub previous: Option<(DiscKey, u64)>,
+    pub adopted_ms: Option<u64>,
+}
+
 impl KeyRing {
+    /// A ring as it was stored ([`Self::parts`]).
+    pub fn from_parts(p: RingParts) -> Self {
+        Self {
+            current: p.current,
+            began_ms: p.began_ms,
+            previous: p.previous,
+            adopted_ms: p.adopted_ms,
+        }
+    }
+
+    /// What is stored of the ring.
+    pub fn parts(&self) -> RingParts {
+        RingParts {
+            current: self.current.clone(),
+            began_ms: self.began_ms,
+            previous: self.previous.clone(),
+            adopted_ms: self.adopted_ms,
+        }
+    }
+
     pub fn new(current: DiscKey, now_ms: u64) -> Self {
         Self {
             current,
@@ -124,6 +156,20 @@ impl KeyRing {
             adopted_ms: Some(now_ms),
             ..Self::new(current, now_ms)
         }
+    }
+
+    /// The key a node is started on (its kit's), when it already holds a
+    /// stored ring: taken only when it is greater than the newest key held
+    /// and within the cap, as an operator's fresher kit would be. Not
+    /// counted as an adoption from a peer. Returns whether it was taken.
+    pub fn take_start_key(&mut self, key: DiscKey, now_ms: u64, p: &DiscoveryParams) -> bool {
+        if !self.current.is_superseded_by(&key) || key.epoch > epoch_cap(now_ms, p) {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.current, key);
+        self.previous = Some((old, now_ms));
+        self.began_ms = now_ms;
+        true
     }
 
     /// The newest key: what beacons are built with and what is handed on.
@@ -296,6 +342,16 @@ impl Rotation {
         self.pending.is_some()
     }
 
+    /// The planned rotation: its time and its baseline, as stored.
+    pub fn planned(&self) -> Option<(u64, u32)> {
+        self.pending
+    }
+
+    /// A rotation as it was stored ([`Self::planned`]).
+    pub fn from_planned(pending: Option<(u64, u32)>) -> Self {
+        Self { pending }
+    }
+
     /// Whether to rotate now. An epoch above the plan's baseline that
     /// arrived while waiting cancels the rotation; a newest epoch older
     /// than `key_rotation` plans one; a rotation that the epoch cap does
@@ -380,6 +436,27 @@ mod tests {
         assert_eq!(r.current(), &hi);
         // Both keys of the epoch are heard while the loser is kept.
         assert_eq!(r.listening(2, &p), vec![hi, lo]);
+    }
+
+    #[test]
+    fn a_ring_rebuilt_from_its_parts_is_the_same_ring() {
+        let p = DiscoveryParams::default();
+        let mut r = KeyRing::new(key(3, 1), 10);
+        assert_eq!(r.offer(key(4, 2), 100, &p), Offer::Adopted);
+        let back = KeyRing::from_parts(r.parts());
+        assert_eq!(back.parts(), r.parts());
+        assert_eq!(back.current(), &key(4, 2));
+        assert_eq!(back.began_ms(), 100);
+        assert_eq!(back.listening(200, &p), vec![key(4, 2), key(3, 1)]);
+        // The adoption gap runs on from the stored adoption.
+        let mut back = back;
+        assert!(matches!(
+            back.offer(key(5, 2), 200, &p),
+            Offer::Later { .. }
+        ));
+        let rot = Rotation::from_planned(Some((7, 4)));
+        assert_eq!(rot.planned(), Some((7, 4)));
+        assert_eq!(Rotation::from_planned(None), Rotation::default());
     }
 
     #[test]
