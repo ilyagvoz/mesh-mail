@@ -548,6 +548,79 @@ fn an_asked_for_chain_link_is_stored_though_unendorsed() {
     assert!(nt.contains(&c1.oid()));
 }
 
+/// Endorsement subjects never crowd a chain link out of the fetch: op1
+/// endorses 300 NodeCerts that no peer holds, each with an `oid` below the
+/// link's, and its Revocation of itself needs a link of its chain; the
+/// link is asked for first, and stored.
+#[test]
+fn a_chain_link_is_fetched_before_endorsement_subjects() {
+    let mut m = Mesh::new(35_913);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let k1 = SigningKey::generate(&mut m.rng);
+    let c1 = m.cert_for(&k1, "j1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let mut last = None;
+    let mut endorsed = 0;
+    for i in 0..5000u64 {
+        if endorsed == 300 {
+            break;
+        }
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&k, &m.mesh, &o.kid(), "junk", &mut m.rng);
+        let c = mint::node_cert(
+            &o,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "junk",
+            3,
+            (T0, T0 + 300 * DAY),
+            None,
+            hlc(T0) + i,
+        )
+        .unwrap();
+        if c.oid() > c1.oid() {
+            continue;
+        }
+        let e = m.endorse("op1", &c, hlc(T0) + 1 + i);
+        assert!(
+            !nt.insert_from(e.clone(), Source::Peer(p))
+                .unwrap()
+                .is_empty()
+        );
+        last = Some(e.oid());
+        endorsed += 1;
+    }
+    assert_eq!(endorsed, 300);
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let r = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: last,
+            evidence: vec![],
+        },
+        hlc(T0) + 1000,
+    )
+    .unwrap();
+    nt.insert_from(r, Source::Peer(p)).unwrap();
+    assert_eq!(nt.read().missing_subjects(T0).len(), 300);
+    let link = c1.clone();
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        let want = ids.contains(&link.oid());
+        let c = link.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&c1.oid()), "{}", stored.len());
+}
+
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
 /// one more than a rotation ahead of it is refused.
 #[test]

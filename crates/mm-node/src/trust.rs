@@ -99,6 +99,10 @@ fn class_of(t: ObjectType) -> u64 {
 /// stays far below the smallest frame).
 pub const MAX_GET_IDS: usize = 256;
 
+/// Most GetObjects one round of the link fetch sends one peer: with
+/// [`MAX_GET_IDS`] each, up to 4096 oids a peer a round.
+pub const MAX_FETCH_ASKS: usize = 16;
+
 /// Most objects one PutObjects carries.
 pub const MAX_PUT_OBJECTS: usize = 64;
 
@@ -1097,38 +1101,48 @@ impl NodeTrust {
                     set.missing_subjects(tau_ms),
                 )
             };
-            let mut want: BTreeSet<Oid> = details.iter().map(|d| d.oid).collect();
-            want.extend(subjects);
+            // Links first, so Endorsement subjects (which any key with an
+            // OperatorCert can name) never crowd them out; then subjects.
+            let mut order: Vec<Oid> = details.iter().map(|d| d.oid).collect();
+            order.dedup();
+            let links: BTreeSet<Oid> = order.iter().copied().collect();
+            order.extend(subjects.into_iter().filter(|o| !links.contains(o)));
+            let mut want: BTreeSet<Oid> = order.iter().copied().collect();
             if want.is_empty() {
                 lock(&self.shared.alerts).missing_links.clear();
                 break;
             }
             let mut got = false;
             for (kid, p) in peers {
-                if want.is_empty() {
+                // Each peer is asked for all that is still wanted, a
+                // GetObjects of at most MAX_GET_IDS at a time, up to
+                // MAX_FETCH_ASKS of them a round.
+                let still: Vec<Oid> = order.iter().copied().filter(|o| want.contains(o)).collect();
+                if still.is_empty() {
                     break;
                 }
-                let ask: Vec<Oid> = want.iter().copied().take(MAX_GET_IDS).collect();
-                let Some(objs) = get(p, ask).await else {
-                    continue;
-                };
-                for b in objs {
-                    let Ok(obj) = SignedObject::decode(&b, MAX_OBJECT_BYTES) else {
-                        // Counts against the peer that answered (§9.4).
-                        let _ = self.insert_bytes(&b, Source::Asked(*kid));
-                        continue;
+                for ask in still.chunks(MAX_GET_IDS).take(MAX_FETCH_ASKS) {
+                    let Some(objs) = get(p, ask.to_vec()).await else {
+                        break;
                     };
-                    if !want.contains(&obj.oid()) {
-                        continue;
+                    for b in objs {
+                        let Ok(obj) = SignedObject::decode(&b, MAX_OBJECT_BYTES) else {
+                            // Counts against the peer that answered (§9.4).
+                            let _ = self.insert_bytes(&b, Source::Asked(*kid));
+                            continue;
+                        };
+                        if !want.contains(&obj.oid()) {
+                            continue;
+                        }
+                        if let Ok(new) = self.insert_from(obj, Source::Asked(*kid))
+                            && !new.is_empty()
+                        {
+                            got = true;
+                            stored.extend(new);
+                        }
                     }
-                    if let Ok(new) = self.insert_from(obj, Source::Asked(*kid))
-                        && !new.is_empty()
-                    {
-                        got = true;
-                        stored.extend(new);
-                    }
+                    want.retain(|o| !self.contains(o));
                 }
-                want.retain(|o| !self.contains(o));
             }
             if !got {
                 let unheld: Vec<MissingLink> = details

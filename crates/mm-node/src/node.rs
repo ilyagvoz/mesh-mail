@@ -2120,23 +2120,33 @@ impl Inner {
             }
             for s in &targets {
                 let mut send = Vec::new();
+                let mut owed = Vec::new();
                 for (o, origin) in &records {
                     if nt.pace_record(kid(s.peer()), *origin, slow_link(s)) {
-                        send.push(*o);
-                        // Sent now: nothing of this origin is owed.
-                        if let Some(owed) = lock(&self.record_backlog).get_mut(&s.peer()) {
-                            owed.remove(origin);
-                        }
+                        // The newest held of its origin: one stored
+                        // meanwhile supersedes `o`.
+                        send.push((nt.peer_record_of(origin).unwrap_or(*o), *origin));
                     } else {
-                        lock(&self.record_backlog)
-                            .entry(s.peer())
-                            .or_default()
-                            .insert(*origin);
+                        owed.push(*origin);
                     }
                 }
-                for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
+                let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
+                for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
                     self.push_batch(std::slice::from_ref(s), &batch);
                 }
+                // What went out clears what was owed of its origin; a record
+                // superseded before it was encoded leaves it owed, so the
+                // backlog sends the newest (§7.1, row 35 (c)).
+                let mut b = lock(&self.record_backlog);
+                let backlog = b.entry(s.peer()).or_default();
+                for (o, origin) in send {
+                    if nt.contains(&o) {
+                        backlog.remove(&origin);
+                    } else {
+                        backlog.insert(origin);
+                    }
+                }
+                backlog.extend(owed);
             }
         }
         if standing {
