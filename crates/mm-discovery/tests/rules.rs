@@ -727,7 +727,7 @@ fn a_restart_between_learning_a_revocation_and_rotating_still_rotates() {
     let boot = net.boot("N1");
     let kit = boot.kit.disc_key.clone().unwrap();
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
 
     let d = start_n1(&net, dir.path(), &trust, None, &t);
@@ -772,7 +772,7 @@ fn a_revocation_not_yet_acted_on_plans_a_rotation_at_start() {
     let net = Net::new(45, LinkProfile::perfect());
     let boot = net.boot("N1");
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     d.tick();
@@ -790,7 +790,7 @@ fn a_held_over_key_stays_held_over_across_a_restart() {
     let net = Net::new(46, LinkProfile::perfect());
     let boot = net.boot("N1");
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     let top = DiscKey {
         epoch: u32::MAX,
@@ -823,7 +823,7 @@ fn an_adopted_key_and_its_adoption_gap_survive_a_restart() {
     let net = Net::new(47, LinkProfile::perfect());
     let boot = net.boot("N1");
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     let n2 = PeerId(net.id("N2").0);
     let cap = mm_discovery::keys::epoch_cap(t.load(Ordering::SeqCst), &DiscoveryParams::default());
@@ -855,7 +855,7 @@ fn an_adopted_key_and_its_adoption_gap_survive_a_restart() {
 fn a_new_revocation_is_news_even_when_an_old_one_is_gone() {
     let net = Net::new(48, LinkProfile::perfect());
     let boot = net.boot("N1");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
     let n3 = revocation(&net, "N3");
@@ -899,7 +899,7 @@ fn the_start_key_is_used_only_when_none_is_stored_or_it_is_greater() {
     let boot = net.boot("N1");
     let kit = boot.kit.disc_key.clone().unwrap();
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     // Started without a key: none stored.
     let dc = DiscoveryConfig::new(boot.identity().kid());
@@ -944,7 +944,7 @@ fn a_start_time_from_a_clock_that_ran_ahead_counts_from_now() {
     let boot = net.boot("N1");
     let kit = boot.kit.disc_key.clone().unwrap();
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let real = now_ms();
     let t = Arc::new(AtomicU64::new(real + 365 * 24 * 60 * MIN));
     let d = start_n1(&net, dir.path(), &trust, None, &t);
@@ -968,7 +968,7 @@ fn a_running_node_notices_a_new_revocation_among_as_many() {
     let boot = net.boot("N1");
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
     revoke(&net, "N3", &trust);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     d.tick();
@@ -992,7 +992,7 @@ fn a_revocation_acted_on_while_running_is_not_news_at_the_next_start() {
     let boot = net.boot("N1");
     let kit = boot.kit.disc_key.clone().unwrap();
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::tempdir();
     let t = Arc::new(AtomicU64::new(now_ms()));
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     d.tick();

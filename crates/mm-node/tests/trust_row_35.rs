@@ -7,6 +7,7 @@
 
 #[path = "../../mm-admission/tests/common/mod.rs"]
 mod common;
+mod trust_common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +35,7 @@ fn clock(nt: &NodeTrust, at: u64, state: ClockState) -> Arc<AtomicU64> {
 }
 
 fn open(m: &Mesh) -> (tempfile::TempDir, NodeTrust) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     (dir, nt)
 }
@@ -258,7 +259,7 @@ fn a_node_a_day_ahead_counts_no_honest_peer_as_junk() {
     let n1 = m.nodes["n1"].key.kid();
     let n3 = m.nodes["n3"].key.kid();
     // N3, a day ahead and loose: the others' NodeKeys and records.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let ahead = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
     clock(
         &ahead,
@@ -509,7 +510,7 @@ fn a_clock_that_moves_back_lengthens_no_cut_off_and_stalls_no_pace() {
 #[test]
 fn displaced_revocations_leave_the_log() {
     let m = Mesh::new(35_910);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let k = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
     let mut own: Vec<SignedObject> = (0..20u64)
         .map(|i| {
@@ -598,7 +599,7 @@ fn the_pruner_covers_nodekeys_and_peer_records() {
 #[test]
 fn an_endorsements_subject_is_fetched_and_stored() {
     let m = Mesh::new(35_908);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3"])).unwrap();
     clock(&nt, T0, ClockState::Synced);
     let n4 = &m.nodes["n4"];
@@ -1172,7 +1173,7 @@ fn a_key_thiefs_fake_last_goods_do_not_hide_the_keys_own_revocation() {
 #[test]
 fn a_thief_that_sends_the_honest_revocation_first_takes_no_turn_from_it() {
     let m = Mesh::new(35_920);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     clock(&nt, T0, ClockState::Synced);
     let kid = |n: &str| m.nodes[n].key.kid();
@@ -1269,7 +1270,7 @@ fn a_last_good_past_the_round_is_asked_for_within_a_few_rounds() {
 #[test]
 fn a_dropped_waiting_revocation_leaves_no_rows() {
     let m = Mesh::new(35_923);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     clock(&nt, T0, ClockState::Synced);
     let kid = |n: &str| m.nodes[n].key.kid();
