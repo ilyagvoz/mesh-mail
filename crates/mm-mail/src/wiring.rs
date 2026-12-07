@@ -9,7 +9,7 @@ use mm_client::{Client, ClientParts, KeyVault, Params};
 use mm_core::ids::MeshId;
 use mm_net::auth::Authenticator;
 use mm_net::{EndpointSettings, PeerId, Transport};
-use mm_node::{Clock, Node, NodeConfig, NodeHandle, NodeParams, Spawner};
+use mm_node::{Clock, Node, NodeConfig, NodeHandle, NodeParams, NodeTrust, SessionHook, Spawner};
 
 use crate::client::{
     CachedNode, ClientDirectory, CoreCrypto, DeviceSecrets, LinkConfig, QuicHomeNode,
@@ -33,6 +33,15 @@ pub struct NodeSetup {
     pub node_auth: Arc<dyn Authenticator>,
     pub params: NodeParams,
     pub seed: u64,
+    /// Features that serve their own operations on every neighbour
+    /// session, ahead of the mail service: discovery's op 13, say (see
+    /// [`SessionHook`]). [`crate::allied::start_allied_node`] fills it.
+    pub hooks: Vec<Arc<dyn SessionHook>>,
+    /// The node's trust store, when it admits allied nodes: its
+    /// [`NodeTrust::set`] must be the set `node_auth` judges with. With
+    /// one, every session first syncs mesh state (Charter chain,
+    /// certificates, revocations, PeerRecords) and only then moves mail.
+    pub trust_store: Option<NodeTrust>,
 }
 
 /// Starts a node with its mail service. Call inside a Tokio runtime.
@@ -61,6 +70,8 @@ pub fn start_node(
     config.mesh_id = mesh.0;
     config.params = setup.params;
     config.seed = setup.seed;
+    config.hooks = setup.hooks;
+    config.trust = setup.trust_store;
     let handle = Node::start_with(
         config,
         socket,
