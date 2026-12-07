@@ -3305,6 +3305,11 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                 let resp = me.serve_trust(peer, &req.request);
                 let _ = req.respond(&resp).await;
             } else {
+                if req.request.op == op::TIME_SAMPLE {
+                    // A time answer waiting behind chunks would widen the
+                    // asker's interval by the wait (§13.2, row 39).
+                    req.set_priority(prio::AUTH);
+                }
                 if req.request.op == op::STATUS {
                     // Status calls are small and also serve as the
                     // duplicate-session probe: answer ahead of bulk sends,
