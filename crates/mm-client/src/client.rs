@@ -308,6 +308,25 @@ impl Client {
             .collect())
     }
 
+    /// Work this device still has in hand for a sync pass: messages waiting
+    /// for recipients' keys, sealed variants not yet signed for, received
+    /// mail not yet opened (new, or waiting for its release), and receipts
+    /// not yet handed to the node. Zero when a pass would move nothing of
+    /// its own; mail the node holds and this device has not pulled yet is
+    /// not counted (a pass's report shows it).
+    pub fn backlog(&self) -> Result<usize, ClientError> {
+        let n: i64 = self.store.conn.query_row(
+            "SELECT (SELECT count(*) FROM outbox WHERE state = 'awaiting_keys')
+                  + (SELECT count(*) FROM submissions WHERE state = 'sealed')
+                  + (SELECT count(*) FROM messages
+                     WHERE folder = 'inbox' AND state IN ('new', 'awaiting_release'))
+                  + (SELECT count(*) FROM send_queue)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Counts for the folder list: unseen inbox mail, and mail waiting to go.
     pub fn counts(&self) -> Result<(usize, usize), ClientError> {
         let unseen: i64 = self.store.conn.query_row(
