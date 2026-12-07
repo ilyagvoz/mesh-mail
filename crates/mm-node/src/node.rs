@@ -35,6 +35,7 @@ use tokio::sync::Notify;
 use crate::chunks::{self, ChunkRef, MAX_CHUNK_SIZE, Root};
 use crate::hook::SessionHook;
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
+use crate::meshtime::{self, MeshTime, NONCE_LEN, TimeResponse};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
 use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
@@ -134,6 +135,15 @@ pub struct NodeConfig {
     /// node fetches missing operator chain links, alerts on what it cannot
     /// settle, and prunes what the store does not keep (rows 23 and 33).
     pub trust: Option<NodeTrust>,
+    /// The node's mesh time (design §13.2). With one, the node dates
+    /// everything by it in place of the clock it is started with, answers
+    /// TimeSample (op 1) with it, signed when it has a signer, and samples
+    /// every neighbour at session start and every
+    /// [`NodeParams::time_sample_interval`]. Build it over that clock and
+    /// give the same one to whatever else of the node needs the time; its
+    /// [`MeshTime::admission_clock`] to the authenticator and the trust
+    /// store, so certificates are judged by mesh time and its state.
+    pub mesh_time: Option<Arc<MeshTime>>,
 }
 
 impl NodeConfig {
@@ -149,6 +159,7 @@ impl NodeConfig {
             routes: Vec::new(),
             seed: Rng::from_entropy().next_u64(),
             trust: None,
+            mesh_time: None,
         }
     }
 }
@@ -448,6 +459,8 @@ struct Inner {
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+    /// Mesh time, when the node keeps it (§13.2); then also `clock`.
+    time: Option<Arc<MeshTime>>,
 }
 
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
@@ -540,6 +553,15 @@ impl Node {
         for (dest, via) in &config.routes {
             router.set_route(*dest, via.clone());
         }
+        // With mesh time, `pt` is the system clock plus the mesh offset
+        // (§13.1): the node reads that.
+        let clock = match &config.mesh_time {
+            Some(t) => {
+                t.set_name(&config.name);
+                t.clone() as Arc<dyn Clock>
+            }
+            None => clock,
+        };
         let inner = Arc::new(Inner {
             id: config.id,
             name: config.name.clone(),
@@ -562,6 +584,7 @@ impl Node {
             trust_wake: Notify::new(),
             trust_ready_changed: Notify::new(),
             record_backlog: Mutex::new(HashMap::new()),
+            time: config.mesh_time.clone(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -1102,6 +1125,7 @@ impl Inner {
         let _ = self.store().requeue_handed_to(peer);
         if self.trust.is_none() {
             self.hooks_up(&s);
+            self.time_up(&s);
         }
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
@@ -1125,6 +1149,16 @@ impl Inner {
     fn hooks_up(&self, s: &Session) {
         for h in &self.hooks {
             h.session_up(s);
+        }
+    }
+
+    /// Starts sampling the neighbour's clock (§13.2), on a Ready session
+    /// of a node that keeps mesh time.
+    fn time_up(self: &Arc<Self>, s: &Session) {
+        if let Some(t) = &self.time
+            && self.params.time_sampling
+        {
+            self.go(time_loop(self.clone(), s.clone(), t.clone()));
         }
     }
 
@@ -1677,10 +1711,7 @@ impl Inner {
 
     fn dispatch(&self, peer: NodeId, s: &Session, req: &Request) -> Response {
         let result = match req.op {
-            op::TIME_SAMPLE => Ok(Response::ok(Value::map([
-                (0, req.body.get(0).cloned().unwrap_or(Value::Null)),
-                (1, Value::Uint(self.now())),
-            ]))),
+            op::TIME_SAMPLE => self.on_time_sample(&req.body),
             op::OFFER => self.on_offer(peer, &req.body),
             op::TRANSFER => self.on_transfer(peer, &req.body),
             op::CUSTODY => self.on_custody(peer, &req.body),
@@ -1699,6 +1730,21 @@ impl Inner {
     }
 
     /// A request for an operation the node does not serve itself.
+    /// TimeSample (op 1, §13.2): `{0: nonce bstr(16)}`, answered with a
+    /// TimeResponse.
+    fn on_time_sample(&self, body: &Value) -> Result<Response, ServeError> {
+        let nonce: [u8; NONCE_LEN] = body
+            .get(0)
+            .and_then(Value::as_bytes)
+            .and_then(|b| b.try_into().ok())
+            .ok_or(ServeError::Bad)?;
+        let answer = match &self.time {
+            Some(t) => t.respond(nonce),
+            None => meshtime::plain_response(self.clock.as_ref(), nonce),
+        };
+        Ok(Response::ok(answer.to_value()))
+    }
+
     fn serve_hook(&self, peer: NodeId, req: &Request) -> Response {
         match self.hook_for(req.op) {
             Some(h) => h.serve(peer, req),
@@ -2608,6 +2654,7 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     // The hooks hear of the session before the requests held for Ready
     // (op 13 among them) are let through.
     inner.hooks_up(&s);
+    inner.time_up(&s);
     lock(&inner.trust_ready).insert(s.id(), s.clone());
     inner.trust_ready_changed.notify_waiters();
     add(&inner.stats.sessions_ready, 1);
@@ -2623,6 +2670,73 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     inner.trust_wake.notify_one();
     inner.start_flow(s);
     inner.queue_changed.notify_waiters();
+}
+
+/// Samples one neighbour's clock (§13.2) while its session lasts: at once,
+/// then every `time_sample_interval` (jittered by a tenth either way), or
+/// after `time_sample_retry` when a sample is lost (a timeout, a cut
+/// link). An answer refused or not given (unsigned, forged, malformed, an
+/// error status) waits the full interval, so a neighbour that cannot
+/// answer is not asked every half minute. A sample travels at the
+/// priority of authentication, ahead of mail and chunks, so a busy link
+/// widens its interval less.
+async fn time_loop(inner: Arc<Inner>, s: Session, time: Arc<MeshTime>) {
+    let peer = s.peer();
+    loop {
+        if s.is_closed() {
+            return;
+        }
+        let result = sample_once(&inner, &s, &time).await;
+        let wait = match result {
+            Err(Sampled::Lost(why)) => {
+                tracing::debug!(node = %inner.name, %peer, "time sample lost: {why}");
+                inner.params.time_sample_retry
+            }
+            other => {
+                if let Err(Sampled::Refused(why)) = other {
+                    tracing::info!(node = %inner.name, %peer, "time sample refused: {why}");
+                }
+                let base = inner.params.time_sample_interval;
+                lock(&inner.rng).duration_between(base * 9 / 10, base * 11 / 10)
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = s.closed() => return,
+        }
+    }
+}
+
+/// Why a time sample gave nothing.
+enum Sampled {
+    /// The request or its answer did not get through: try again soon.
+    Lost(String),
+    /// The neighbour answered, but not with a usable time.
+    Refused(String),
+}
+
+async fn sample_once(inner: &Inner, s: &Session, time: &MeshTime) -> Result<(), Sampled> {
+    let mut nonce = [0u8; NONCE_LEN];
+    lock(&inner.rng).fill(&mut nonce);
+    let req = Request::new(
+        op::TIME_SAMPLE,
+        Value::map([(0, Value::bytes(nonce.to_vec()))]),
+    );
+    let sent_ms = time.system_ms();
+    let started = Instant::now();
+    let resp = s
+        .call(&req, prio::AUTH, inner.params.request_timeout)
+        .await
+        .map_err(|e| Sampled::Lost(e.to_string()))?;
+    let rtt = started.elapsed();
+    if resp.status != status::OK {
+        return Err(Sampled::Refused(format!("status {}", resp.status)));
+    }
+    let answer = TimeResponse::from_value(&resp.body)
+        .ok_or_else(|| Sampled::Refused("malformed time answer".into()))?;
+    time.add_sample(s.peer(), &nonce, answer, sent_ms, rtt)
+        .map(|_| ())
+        .map_err(|e| Sampled::Refused(e.to_string()))
 }
 
 /// Asks Ready peers for missing chain links, refreshes the chain alerts,
