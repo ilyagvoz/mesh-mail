@@ -92,6 +92,12 @@ pub struct SealedVariant {
     pub msg_id: MessageId,
     /// The recipients this variant is sealed to.
     pub recipients: Vec<(String, MailboxId)>,
+    /// The home node of each recipient, by address. Mailbox ids are unique
+    /// only per node, so the client keys what it keeps per recipient by
+    /// (home node, mailbox), never by the mailbox alone (design v1.4 row 34
+    /// (a)).
+    #[serde(default)]
+    pub homes: Vec<(String, [u8; 32])>,
     /// The Submission (op 23 request body), exactly as it will be sent.
     pub submission: Vec<u8>,
     /// Encrypted blobs the node must hold before it accepts the
@@ -209,6 +215,11 @@ pub struct OpenedMessage {
     /// Every recipient named in `to`, `cc` and `bcc`, with the mailbox id
     /// from its UserRef (§11.1), so receipts can be matched to addresses.
     pub mailboxes: Vec<(String, MailboxId)>,
+    /// The home node of every recipient in `mailboxes`, by address, from
+    /// the same UserRef: receipts are matched by (home node, mailbox)
+    /// (design v1.4 row 34 (a)). Empty in messages stored before.
+    #[serde(default)]
+    pub homes: Vec<(String, [u8; 32])>,
     pub subject: String,
     /// The `text/plain` part.
     pub body: String,
@@ -259,6 +270,12 @@ pub struct StatementInfo {
     pub oid: Oid,
     /// The recipient mailbox it is about, where the statement names one.
     pub mailbox: Option<MailboxId>,
+    /// That mailbox's home node: the node that signed for it, or the home
+    /// of the device that did. Mailbox ids are unique only per node, so a
+    /// statement counts for the recipient with both (design v1.4 row 34
+    /// (a)).
+    #[serde(default)]
+    pub home: Option<[u8; 32]>,
     /// The signing device's key id, for device statements.
     pub device: Option<[u8; 32]>,
     /// When it was signed or stamped, ms (from the Stamp if there is one).

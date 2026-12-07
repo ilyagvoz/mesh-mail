@@ -30,7 +30,7 @@ pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
 pub use node::{
     BlobState, BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr,
-    Service, Spawner, SystemClock, tokio_spawner,
+    REFUSAL_LOG, RefusalLog, Service, Spawner, SystemClock, tokio_spawner,
 };
 pub use params::NodeParams;
 pub use store::{FiledEntry, Filing, Held, ItemView, Store};

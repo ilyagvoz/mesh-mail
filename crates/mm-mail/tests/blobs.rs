@@ -79,6 +79,8 @@ fn start(rt: &tokio::runtime::Runtime, mesh: MeshId, dir: &std::path::Path) -> M
         )),
         params: NodeParams::default(),
         seed: 1,
+        hooks: Vec::new(),
+        trust_store: None,
     };
     wiring::start_node(
         me,

@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -172,8 +172,19 @@ CREATE TABLE own_certs (
 ALTER TABLE messages ADD COLUMN first_release_ms INTEGER;
 ";
 
-/// Version 3: attachments (design §11.6).
+/// Version 3: each recipient's home node beside its mailbox. Mailbox ids
+/// are unique only per node, so a receipt counts for the recipient with
+/// both (design v1.4 row 34 (a)). Rows stored before hold none, and are
+/// matched by mailbox alone, as they were.
 const SCHEMA_V3: &str = "
+-- CBOR [(address, home node id)], one per recipient of the variant.
+ALTER TABLE submissions ADD COLUMN homes BLOB;
+-- The home node of the recipient mailbox a receipt is about.
+ALTER TABLE receipts ADD COLUMN home BLOB;
+";
+
+/// Version 4: attachments (design §11.6).
+const SCHEMA_V4: &str = "
 -- A draft's files, as CBOR.
 ALTER TABLE drafts ADD COLUMN attachments BLOB;
 
@@ -295,7 +306,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=2 => {
+            0..=3 => {
                 let tx = self.conn.transaction()?;
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
@@ -303,7 +314,10 @@ impl Store {
                 if version <= 1 {
                     tx.execute_batch(SCHEMA_V2)?;
                 }
-                tx.execute_batch(SCHEMA_V3)?;
+                if version <= 2 {
+                    tx.execute_batch(SCHEMA_V3)?;
+                }
+                tx.execute_batch(SCHEMA_V4)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -523,7 +537,7 @@ mod tests {
 
     #[test]
     fn an_older_database_gains_files_and_keeps_its_drafts() {
-        for from in [1, 2] {
+        for from in [1, 2, 3] {
             let path = temp_db();
             let key = DbKey::generate(&mut SeededRng::new(2));
             {
@@ -531,8 +545,11 @@ mod tests {
                 conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
                     .unwrap();
                 conn.execute_batch(SCHEMA_V1).unwrap();
-                if from == 2 {
+                if from >= 2 {
                     conn.execute_batch(SCHEMA_V2).unwrap();
+                }
+                if from == 3 {
+                    conn.execute_batch(SCHEMA_V3).unwrap();
                 }
                 conn.execute_batch(&format!("PRAGMA user_version = {from};"))
                     .unwrap();
@@ -569,6 +586,51 @@ mod tests {
             drop(Store::open(&path, &key).unwrap());
             remove_db(&path);
         }
+    }
+
+    /// A database of schema 2 opens, and gains each recipient's home node
+    /// beside its mailbox (design v1.4 row 34 (a)); its rows stay.
+    #[test]
+    fn a_schema_2_database_gains_the_home_columns() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(7));
+        {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "ALTER TABLE submissions DROP COLUMN homes;
+                     ALTER TABLE receipts DROP COLUMN home;
+                     DROP TABLE blob_chunks;
+                     DROP TABLE attachments;
+                     ALTER TABLE drafts DROP COLUMN attachments;
+                     INSERT INTO receipts (oid, msg_id, kind, at_ms, statement)
+                         VALUES (x'01', x'02', 'accept', 0, x'');
+                     PRAGMA user_version = 2;",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let (n, home): (i64, Option<Vec<u8>>) = store
+            .conn
+            .query_row("SELECT count(*), max(home) FROM receipts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((n, home), (1, None));
+        store
+            .conn
+            .query_row("SELECT count(homes) FROM submissions", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        drop(store);
+        remove_db(&path);
     }
 
     pub(crate) fn remove_db(path: &Path) {
