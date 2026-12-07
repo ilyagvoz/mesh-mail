@@ -795,6 +795,16 @@ impl TrustSet {
             || self.pending.iter().any(|h| h.obj.oid() == *oid)
     }
 
+    /// The oids of every object waiting here, as [`Self::is_pending`]
+    /// finds them, at once.
+    pub fn pending_oids(&self) -> HashSet<Oid> {
+        self.pending_revocations
+            .keys()
+            .copied()
+            .chain(self.pending.iter().map(|h| h.obj.oid()))
+            .collect()
+    }
+
     pub fn contains(&self, oid: &Oid) -> bool {
         self.index.stmts.contains_key(oid)
     }
