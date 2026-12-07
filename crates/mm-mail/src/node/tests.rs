@@ -236,6 +236,8 @@ fn start(
             node_auth: Arc::new(SharedSecretTrust::new(PeerId(kid.0), mesh.0, [0x42; 32])),
             params: NodeParams::default(),
             seed: 1,
+            hooks: Vec::new(),
+            trust_store: None,
         },
         &dir.join(name),
         UdpSocket::bind("127.0.0.1:0").unwrap(),
