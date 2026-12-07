@@ -27,6 +27,7 @@ use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{
     HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender, TrustSet,
+    UNVOUCHED,
 };
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
@@ -750,7 +751,8 @@ fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
 /// between them: key 50's `last_good` (250), which key 3 vouches for and
 /// key 9 too (the thief endorsed it), and key 3's walk link come in the
 /// first turn, and key 9's own walk link (240) first of its group, though
-/// its minted keys' sort lower. A link with no vouchers is its key's own.
+/// its minted keys' sort lower. A link with no vouchers is its key's own;
+/// keys that nobody with standing vouches for share one group, last.
 #[test]
 fn links_are_asked_for_one_voucher_group_in_turn() {
     use LinkKind::{LastGood, Walk};
@@ -766,10 +768,21 @@ fn links_are_asked_for_one_voucher_group_in_turn() {
         vouched(250, 50, LastGood, &[3, 9]),
         vouched(230, 3, Walk, &[3]),
         missing(100, 60, LastGood),
+        MissingLink {
+            vouchers: vec![UNVOUCHED],
+            ..missing(101, 70, LastGood)
+        },
+        MissingLink {
+            vouchers: vec![UNVOUCHED],
+            ..missing(102, 71, LastGood)
+        },
     ]);
     let order: Vec<u8> = MissingLink::fetch_order(&links)
         .iter()
         .map(|o| o.0[0])
         .collect();
-    assert_eq!(order, vec![230, 240, 250, 1, 100, 7, 2, 8, 3, 4, 5, 6]);
+    assert_eq!(
+        order,
+        vec![230, 240, 250, 1, 100, 101, 7, 2, 102, 8, 3, 4, 5, 6]
+    );
 }
