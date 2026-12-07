@@ -906,6 +906,24 @@ impl TrustSet {
         out.into_iter().map(|(_, o)| o).collect()
     }
 
+    /// Every stored object in the order this set stored it, the genesis
+    /// Charter first. Each object's signer was known from those before it
+    /// (an object stored late, when its signer arrived, comes after that
+    /// signer), so a new set that inserts them in this order stores each
+    /// at once. A node writes its local log (§9.2) in this order: a peer
+    /// that pulls it in log order, or the node that reloads it, then never
+    /// meets an object before what it rests on, such as a root key's
+    /// Revocation of an operator before the Charter that names that key,
+    /// which would be refused outright rather than held as pending.
+    pub fn stored_objects(&self) -> Vec<&SignedObject> {
+        self.index
+            .order
+            .iter()
+            .filter_map(|o| self.index.stmts.get(o))
+            .map(|s| &s.obj)
+            .collect()
+    }
+
     /// The parameters of the newest Charter held, for size limits before a
     /// time is known.
     fn params_now(&self) -> Params {

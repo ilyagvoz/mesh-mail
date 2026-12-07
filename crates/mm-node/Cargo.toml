@@ -8,6 +8,7 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+mm-admission.workspace = true
 mm-core.workspace = true
 mm-net.workspace = true
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
@@ -34,6 +35,12 @@ required-features = ["slow-tests"]
 
 [[test]]
 name = "sessions"
+required-features = ["slow-tests"]
+
+# Real nodes over QUIC with allied-node admission (a few seconds of
+# refusal waits).
+[[test]]
+name = "trust_mesh"
 required-features = ["slow-tests"]
 
 [dev-dependencies]

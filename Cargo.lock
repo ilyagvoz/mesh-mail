@@ -2405,6 +2405,7 @@ dependencies = [
 name = "mm-node"
 version = "0.1.0"
 dependencies = [
+ "mm-admission",
  "mm-core",
  "mm-net",
  "mm-testkit",
