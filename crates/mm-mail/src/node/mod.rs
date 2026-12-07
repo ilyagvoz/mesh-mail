@@ -191,6 +191,13 @@ pub struct MailCore {
     /// `ttl`: a relay sees it in clear, and it names an acceptance's
     /// message for [`MailCore::relayed_receipts`].
     envelope_msgs: Mutex<HashMap<ItemId, (MessageId, u64)>>,
+    /// Envelopes this node originated that are not settled yet: the node
+    /// could not queue them, or they are addressed here and this service
+    /// could not file them. Nobody re-offers them, and the device does not
+    /// repeat its Submit once it reads the SubmissionReceipt in its log, so
+    /// every Pull tries them again until it works (and, should the process
+    /// stop first, [`MailCore::attach`] does at the next start).
+    pending_local: Mutex<HashMap<Oid, Vec<u8>>>,
     stats: Mutex<MailStats>,
     /// Failures and interleavings that tests inject.
     #[cfg(test)]
@@ -295,6 +302,7 @@ impl MailCore {
             node_keys,
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
+            pending_local: Mutex::new(HashMap::new()),
             stats: Mutex::new(MailStats::default()),
             #[cfg(test)]
             faults: tests::Faults::default(),
@@ -353,7 +361,7 @@ impl MailCore {
         let mut first = Ok(());
         for (eid, env) in unfiled {
             tracing::info!(node = %self.me.name, "filing an Envelope the node filed alone");
-            if let Err(e) = self.try_file_envelope(&eid, &env)
+            if let Err(e) = self.file_local(&eid, &env)
                 && first.is_ok()
             {
                 first = Err(e);
@@ -363,6 +371,9 @@ impl MailCore {
             tracing::info!(node = %self.me.name, n = lost.len(), "queuing stored Envelopes again");
         }
         let queued = self.queue(&lost);
+        if queued.is_err() {
+            self.keep_pending(&lost);
+        }
         first.and(queued)
     }
 
@@ -661,7 +672,8 @@ impl MailCore {
         // addressed here takes the store again.
         let stored = self.store().submission(&submit_oid)?;
         if let Some((receipt, envelopes)) = stored {
-            self.requeue_unknown(envelopes)?;
+            self.requeue_unknown(envelopes.clone())?;
+            self.file_here(&envelopes)?;
             return Ok(Value::map([(0, Value::bytes(receipt))]));
         }
         let dev = self
@@ -742,7 +754,8 @@ impl MailCore {
             if let Some((receipt, envelopes)) = store::submission(&tx, &submit_oid)? {
                 drop(tx);
                 drop(st);
-                self.requeue_unknown(envelopes)?;
+                self.requeue_unknown(envelopes.clone())?;
+                self.file_here(&envelopes)?;
                 return Ok(Value::map([(0, Value::bytes(receipt))]));
             }
             store::put_submission(
@@ -781,10 +794,113 @@ impl MailCore {
             tx.commit()?;
         }
         lock(&self.stats).submissions += 1;
-        // A failure here fails the call, so the device submits again and
-        // the repeat queues what is missing.
-        self.queue(&env_bytes)?;
+        // The device marks its send submitted once it reads the receipt in
+        // its log, so it may not repeat this call: what cannot be queued now
+        // is kept for the next Pull.
+        if let Err(e) = self.queue(&env_bytes) {
+            self.keep_pending(&env_bytes);
+            return Err(e);
+        }
+        self.file_here(&env_bytes)?;
         Ok(Value::map([(0, Value::bytes(receipt_bytes))]))
+    }
+
+    /// Files each live Envelope among `envelopes` that is addressed here
+    /// (if it is not filed yet), and fails the call if one still cannot be
+    /// filed. The node commits its own filing before it hands the Envelope
+    /// to this service, and a failure there is only logged (see
+    /// [`Self::file_envelope`]), so this call tries once more itself. What
+    /// still fails is kept for the next Pull ([`Self::settle_pending_local`]):
+    /// the device marks its send submitted as soon as it reads the
+    /// SubmissionReceipt in its log, so it does not repeat the Submit, and
+    /// the INTERNAL answer only tells it the mail is not filed yet.
+    fn file_here(&self, envelopes: &[Vec<u8>]) -> Result<(), Refuse> {
+        let now = self.clock.now_ms();
+        let mut first = Ok(());
+        for env in envelopes {
+            let Ok(obj) = SignedObject::decode(env, &self.limits) else {
+                continue;
+            };
+            let Ok(parsed) = obj.parse::<Envelope>(&self.limits) else {
+                continue;
+            };
+            if parsed.body.dest != self.me.id() || parsed.body.ttl <= now {
+                continue;
+            }
+            // Filing is idempotent: one filed before files nothing more.
+            if self.file_local(&obj.oid(), env).is_err() && first.is_ok() {
+                first = Err(Refuse(
+                    status::INTERNAL,
+                    "mail for this node is not filed yet".into(),
+                ));
+            }
+        }
+        first
+    }
+
+    /// Files an Envelope this node originated and addressed to itself; one
+    /// that fails is kept for [`Self::settle_pending_local`].
+    fn file_local(&self, eid: &Oid, env: &[u8]) -> Result<(), Refuse> {
+        let filed = self.try_file_envelope(eid, env).map(drop);
+        if let Err(e) = &filed {
+            tracing::warn!(node = %self.me.name, "local mail not filed yet: {}", e.1);
+            self.keep_pending(&[env.to_vec()]);
+        }
+        filed
+    }
+
+    /// Keeps Envelopes of this node's own for [`Self::settle_pending_local`].
+    fn keep_pending(&self, envelopes: &[Vec<u8>]) {
+        let mut pending = lock(&self.pending_local);
+        for env in envelopes {
+            if let Ok(obj) = SignedObject::decode(env, &self.limits) {
+                pending.insert(obj.oid(), env.clone());
+            }
+        }
+    }
+
+    /// Queues or files again every Envelope kept by [`Self::keep_pending`],
+    /// and forgets those now settled. Runs on every Pull, so local mail is
+    /// filed (and other mail on its way) by the time any device syncs,
+    /// without a restart.
+    fn settle_pending_local(&self) {
+        let kept: Vec<(Oid, Vec<u8>)> = lock(&self.pending_local)
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        let _ = self.requeue_unknown(kept.iter().map(|(_, env)| env.clone()).collect());
+        for (eid, env) in kept {
+            if self.settled(&eid, &env) {
+                lock(&self.pending_local).remove(&eid);
+            }
+        }
+    }
+
+    /// Whether nothing is left to do for a kept Envelope: it has expired,
+    /// or the node holds it and, if it is addressed here, it is filed.
+    fn settled(&self, eid: &Oid, env: &[u8]) -> bool {
+        let Some(e) = SignedObject::decode(env, &self.limits)
+            .ok()
+            .and_then(|o| o.parse::<Envelope>(&self.limits).ok())
+        else {
+            return true;
+        };
+        if e.body.ttl <= self.clock.now_ms() {
+            return true;
+        }
+        let Some(node) = self.node.get() else {
+            return false;
+        };
+        match node.lookup(&ItemId(eid.0)) {
+            Ok(mm_node::Held::Unknown) | Err(_) => false,
+            Ok(_) if e.body.dest == self.me.id() => {
+                matches!(self.store().filed_envelope(eid), Ok(Some(_)))
+            }
+            Ok(_) => true,
+        }
     }
 
     /// Stores a Submission's destination list as a chunked blob, for the
@@ -911,6 +1027,14 @@ impl MailCore {
             Ok(r) => r,
             Err(Refuse(code, why)) => {
                 tracing::warn!(node = %self.me.name, code, "filing failed: {why}");
+                // No origin re-offers mail this node originated: keep it
+                // to file again on the next Pull.
+                let mine = SignedObject::decode(bytes, &self.limits)
+                    .and_then(|o| o.header(&self.limits))
+                    .is_ok_and(|h| h.signer == self.me.id());
+                if mine {
+                    self.keep_pending(&[bytes.to_vec()]);
+                }
                 None
             }
         }
@@ -1599,6 +1723,8 @@ impl MailCore {
             .store()
             .device(device)?
             .ok_or_else(|| Refuse(status::FORBIDDEN, "device not enrolled".into()))?;
+        // Local mail not yet filed is filed before any log is read.
+        self.settle_pending_local();
         let fresh: [u8; 8] = Sha256::new()
             .chain_update(b"MM1-LOG-EPOCH\0")
             .chain_update(dev.mailbox.0)
