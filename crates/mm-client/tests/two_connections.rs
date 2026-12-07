@@ -2,7 +2,7 @@
 //! the sync pass's. Both may seal an outbox item; it must still go out
 //! once. (From the Tester's review probes; run pinned to one CPU, e.g.
 //! `taskset -c 0`, to make the interleavings likely. `RACE_SENDS` sets the
-//! number of messages.)
+//! number of messages; `OUTBOX_SENDS` the size of the queued outbox.)
 
 mod common;
 
@@ -87,7 +87,18 @@ fn a_full_outbox_drains_once_after_a_long_cut() {
     let mut a = alice.open(&node);
     a.add_directory_records(&[bob]).unwrap();
     node.set_reachable(false);
-    let n = 1500;
+    // A sync pass submits every sealed item that is due, so the drain does
+    // not depend on the count: in CI 400 (four of the syncs made while cut
+    // off), in the slow suite the review probe's 1500. `OUTBOX_SENDS` sets
+    // it.
+    let n: usize = std::env::var("OUTBOX_SENDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if cfg!(feature = "slow-tests") {
+            1500
+        } else {
+            400
+        });
     for i in 0..n {
         a.send(&draft("bob@south", &format!("q{i}"), "queued"))
             .unwrap();

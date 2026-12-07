@@ -811,12 +811,11 @@ fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
 fn fake_last_goods(m: &Mesh, nt: &NodeTrust, n: &str, tag: u8, count: usize) -> usize {
     let k = &m.nodes[n].key;
     let kid = k.kid();
-    let mut waiting = 0;
-    for i in 0..count {
+    let mint_one = |i: usize| {
         let mut lg = [0u8; 32];
         lg[27] = tag;
         lg[28..].copy_from_slice(&(i as u32 + 1).to_be_bytes());
-        let rv = mint::revoke_self(
+        mint::revoke_self(
             k,
             m.mesh,
             Revocation {
@@ -829,7 +828,27 @@ fn fake_last_goods(m: &Mesh, nt: &NodeTrust, n: &str, tag: u8, count: usize) -> 
             },
             hlc(T0) + 10 + i as u64,
         )
-        .unwrap();
+        .unwrap()
+    };
+    // Signing thousands of Revocations is the test's own set-up: it is
+    // spread over the CPUs. They are sent one by one, in order.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = count.div_ceil(threads).max(1);
+    let revocations: Vec<SignedObject> = std::thread::scope(|s| {
+        let parts: Vec<_> = (0..count)
+            .step_by(per)
+            .map(|from| {
+                s.spawn(move || {
+                    (from..count.min(from + per))
+                        .map(mint_one)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let mut waiting = 0;
+    for rv in revocations {
         if matches!(nt.insert_from(rv, Source::Peer(kid)), Ok(v) if v.is_empty()) {
             waiting += 1;
         }
