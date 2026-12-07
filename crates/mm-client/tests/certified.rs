@@ -270,7 +270,11 @@ fn grants_that_do_not_match_are_refused() {
     assert_eq!(bob.message(id2).unwrap().certified, None);
     bob.open_certified(id2).unwrap();
     settle(&mut bob);
-    assert_eq!(w.signed.load(Ordering::SeqCst), 1, "signed for a refused message");
+    assert_eq!(
+        w.signed.load(Ordering::SeqCst),
+        1,
+        "signed for a refused message"
+    );
     assert_eq!(node.open_requests().len(), 1);
     settle(&mut alice);
     assert_eq!(
@@ -292,6 +296,7 @@ struct Watched {
     before_sign: Arc<Mutex<Option<Hook>>>,
     fail_sign: Arc<AtomicBool>,
     fail_open: Arc<AtomicBool>,
+    receipts: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl MailCrypto for Watched {
@@ -385,7 +390,9 @@ impl MailCrypto for Watched {
             return Err(CryptoError("the device counter could not be stored".into()));
         }
         self.signed.fetch_add(1, Ordering::SeqCst);
-        self.inner.certified_open(mail, delivery, counter)
+        let r = self.inner.certified_open(mail, delivery, counter)?;
+        self.receipts.lock().unwrap().push(r.clone());
+        Ok(r)
     }
     fn open_certified(
         &self,
@@ -411,6 +418,7 @@ struct Watch {
     before_sign: Arc<Mutex<Option<Hook>>>,
     fail_sign: Arc<AtomicBool>,
     fail_open: Arc<AtomicBool>,
+    receipts: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 fn watched(device: &Device, node: &FakeNode, seed: u64) -> (Client, Watch) {
@@ -418,6 +426,7 @@ fn watched(device: &Device, node: &FakeNode, seed: u64) -> (Client, Watch) {
     let before_sign = Arc::new(Mutex::new(None));
     let fail_sign = Arc::new(AtomicBool::new(false));
     let fail_open = Arc::new(AtomicBool::new(false));
+    let receipts = Arc::new(Mutex::new(Vec::new()));
     let parts = ClientParts {
         node: Box::new(node.link(&device.address)),
         crypto: Box::new(Watched {
@@ -430,6 +439,7 @@ fn watched(device: &Device, node: &FakeNode, seed: u64) -> (Client, Watch) {
             before_sign: before_sign.clone(),
             fail_sign: fail_sign.clone(),
             fail_open: fail_open.clone(),
+            receipts: receipts.clone(),
         }),
         clock: Box::new(device.clock.clone()),
         rng: Box::new(SeededRng::new(seed + 1)),
@@ -449,6 +459,7 @@ fn watched(device: &Device, node: &FakeNode, seed: u64) -> (Client, Watch) {
             before_sign,
             fail_sign,
             fail_open,
+            receipts,
         },
     )
 }
@@ -540,4 +551,35 @@ fn local_faults_are_tried_again_without_asking_twice() {
     settle(&mut bob);
     assert_eq!(bob.message(id).unwrap().body, "through");
     assert_eq!(node.calls(Op::OpenRelease), 1, "asked for K3 twice");
+}
+
+/// A connection held up for over a minute while it signs loses its claim,
+/// and another may sign meanwhile. The first receipt stored is the one
+/// kept and sent: the late one replaces nothing.
+#[test]
+fn a_late_signer_does_not_replace_a_stored_receipt() {
+    let (node, clock) = mesh();
+    let b = Device::new(BOB, &clock);
+    let (mut slow, ws) = watched(&b, &node, 1);
+    let (other, wo) = watched(&b, &node, 2);
+    node.deliver_certified_from(ALICE, &[BOB], "Late", "first kept");
+    settle(&mut slow);
+    let id = only(&slow);
+    let other = Arc::new(Mutex::new(other));
+    let (o, c) = (other.clone(), clock.clone());
+    *ws.before_sign.lock().unwrap() = Some(Box::new(move || {
+        c.advance_ms(61_000);
+        o.lock().unwrap().open_certified(id).unwrap();
+    }));
+    slow.open_certified(id).unwrap();
+    assert_eq!(ws.signed.load(Ordering::SeqCst), 1);
+    assert_eq!(wo.signed.load(Ordering::SeqCst), 1);
+    settle(&mut slow);
+    assert_eq!(slow.message(id).unwrap().body, "first kept");
+    let first = wo.receipts.lock().unwrap()[0].clone();
+    assert_eq!(
+        node.open_requests(),
+        vec![first],
+        "the late receipt was sent"
+    );
 }

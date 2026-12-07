@@ -1666,11 +1666,12 @@ impl MailCore {
             .ok_or_else(|| invalid("the receipt names no delivery"))?;
         let m = r.msg_id;
         let mailbox = dev.mailbox;
+        let key = (m, mailbox, *device, Which::K3 as u8);
         let cached = self
             .store()
             .release(&m, &mailbox, device, Which::K3 as u8)?;
         if let Some(g) = cached {
-            self.resend_k3_receipts(&m, &mailbox, &obj, &g.grant)?;
+            self.resend_k3_receipts(&key, &obj, &g)?;
             return Ok(Value::map([(0, Value::bytes(g.grant))]));
         }
         let k2 = self
@@ -1727,7 +1728,7 @@ impl MailCore {
             if let Some(g) = store::release(&tx, &m, &mailbox, device, Which::K3 as u8)? {
                 drop(tx);
                 drop(st);
-                self.resend_k3_receipts(&m, &mailbox, &obj, &g.grant)?;
+                self.resend_k3_receipts(&key, &obj, &g)?;
                 return Ok(Value::map([(0, Value::bytes(g.grant))]));
             }
             let hlc = self.tick()?;
@@ -1744,6 +1745,8 @@ impl MailCore {
                 release: rr,
             };
             let grant_bytes = mm_core::cbor::encode(&grant.to_value());
+            // Kept with the status-2 receipt it answers, as a K2 grant is
+            // with its DeliveryReceipt, so a held send sends that one.
             store::put_release(
                 &tx,
                 &m,
@@ -1751,14 +1754,27 @@ impl MailCore {
                 device,
                 Which::K3 as u8,
                 &grant_bytes,
-                &delivery_bytes,
+                &bytes,
             )?;
+            // Marked as unsent in the same transaction, as for K2.
+            store::put_release_send(&tx, &key)?;
             tx.commit()?;
             grant_bytes
         };
         lock(&self.stats).releases += 1;
-        self.resend_k3_receipts(&m, &mailbox, &obj, &grant_bytes)?;
-        Ok(Value::map([(0, Value::bytes(grant_bytes))]))
+        #[cfg(test)]
+        if tests::take(&self.faults.stop_after_release) {
+            return Err(Refuse(status::INTERNAL, "injected stop".into()));
+        }
+        // The grant is stored: the device gets it whatever becomes of the
+        // send, which is held for the node's retry if it fails.
+        let stored = store::StoredRelease {
+            grant: grant_bytes,
+            delivery: Some(bytes),
+        };
+        let items = self.release_items(&key, &stored)?;
+        self.send_release(&key, &row.origin, items);
+        Ok(Value::map([(0, Value::bytes(stored.grant))]))
     }
 
     /// The ReleaseReceipt body of a stored grant.
@@ -1772,35 +1788,42 @@ impl MailCore {
     }
 
     /// Sends a K3 release's status-2 ReadReceipt and ReleaseReceipt to the
-    /// origin, in clear (§11.5 step 2); the origin files each once.
+    /// origin again, in clear (§11.5 step 2), on a repeat OpenRelease; the
+    /// origin files each once. A row that does not keep the receipt its
+    /// ReleaseReceipt answers (one stored before it was kept, which holds
+    /// the DeliveryReceipt there) keeps the repeat's, when it is that one.
+    /// A failed send is held for the node's retry, and the device gets its
+    /// grant.
     fn resend_k3_receipts(
         &self,
-        m: &MessageId,
-        mailbox: &MailboxId,
+        key: &store::ReleaseKey,
         read: &SignedObject,
-        grant_bytes: &[u8],
+        stored: &store::StoredRelease,
     ) -> Result<(), Refuse> {
-        let Some(row) = self.store().escrow(m, mailbox)? else {
+        let Some(row) = self.store().escrow(&key.0, &key.1)? else {
             return Ok(());
         };
-        let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
-            .ok()
-            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
-            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
-        let answers = self.stored_release(grant_bytes)?.predecessor;
-        let item = |data: Vec<u8>| ReceiptItem {
-            msg_id: *m,
-            kind: ReceiptItemKind::Statement,
-            data,
-            stamp: None,
-            mailbox: Some(*mailbox),
-        };
-        let mut items = Vec::with_capacity(2);
-        if answers == read.oid() {
-            items.push(item(read.to_bytes()));
+        let mut stored = stored.clone();
+        if self.answered(&stored)?.is_none()
+            && Self::answered_delivery(&stored, &self.limits)? == read.oid()
+        {
+            let bytes = read.to_bytes();
+            self.store().put_release_answer(key, &bytes)?;
+            stored.delivery = Some(bytes);
         }
-        items.push(item(grant.release.to_bytes()));
-        self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
+        let items = self.release_items(key, &stored)?;
+        self.send_release(key, &row.origin, items);
+        Ok(())
+    }
+
+    /// The receipt a stored release keeps that its ReleaseReceipt answers:
+    /// `None` when the row keeps none, or another one.
+    fn answered(&self, stored: &store::StoredRelease) -> Result<Option<Vec<u8>>, Refuse> {
+        let answers = Self::answered_delivery(stored, &self.limits)?;
+        Ok(stored
+            .delivery
+            .clone()
+            .filter(|b| SignedObject::decode(b, &self.limits).is_ok_and(|o| o.oid() == answers)))
     }
 
     // ----- device certificates (design §8.5 op 28, §11.4) -----
@@ -2024,8 +2047,8 @@ impl MailCore {
         Ok(())
     }
 
-    /// The oid of the DeliveryReceipt that a stored grant's
-    /// ReleaseReceipt answers.
+    /// The oid of the receipt that a stored grant's ReleaseReceipt answers:
+    /// the DeliveryReceipt for K2, the status-2 ReadReceipt for K3.
     fn answered_delivery(stored: &store::StoredRelease, limits: &Limits) -> Result<Oid, Refuse> {
         Ok(Self::stored_grant(stored, limits)?
             .release
@@ -2042,14 +2065,16 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))
     }
 
-    /// The receipt items of a stored release: its DeliveryReceipt, when
-    /// the row keeps it, and its ReleaseReceipt.
+    /// The receipt items of a stored release: the receipt its
+    /// ReleaseReceipt answers (the DeliveryReceipt for K2, the status-2
+    /// ReadReceipt for K3), when the row keeps it, and its ReleaseReceipt.
     fn release_items(
         &self,
         key: &store::ReleaseKey,
         stored: &store::StoredRelease,
     ) -> Result<Vec<ReceiptItem>, Refuse> {
         let grant = Self::stored_grant(stored, &self.limits)?;
+        let answered = self.answered(stored)?;
         let item = |data: Vec<u8>| ReceiptItem {
             msg_id: key.0,
             kind: ReceiptItemKind::Statement,
@@ -2058,8 +2083,8 @@ impl MailCore {
             mailbox: Some(key.1),
         };
         let mut items = Vec::with_capacity(2);
-        if let Some(original) = &stored.delivery {
-            items.push(item(original.clone()));
+        if let Some(original) = answered {
+            items.push(item(original));
         }
         items.push(item(grant.release.to_bytes()));
         Ok(items)

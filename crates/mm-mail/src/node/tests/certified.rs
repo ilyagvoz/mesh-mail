@@ -23,6 +23,9 @@ struct Link {
     down: bool,
     /// The node carries out the next OpenRelease, and the answer is lost.
     lose_open_answer: bool,
+    /// Every Release answer carries a K2 grant whose ciphertext was
+    /// changed on the way (a node or a link that cheats).
+    tamper_release: bool,
     /// The receipt of every OpenRelease that reached the node.
     opens: Vec<Vec<u8>>,
 }
@@ -34,8 +37,33 @@ fn link(f: &Fixture) -> SharedLink {
         core: f.core().clone(),
         down: false,
         lose_open_answer: false,
+        tamper_release: false,
         opens: Vec::new(),
     }))
+}
+
+/// A Release answer whose grants' ciphertexts were changed on the way.
+fn tampered(body: &Value) -> Value {
+    let lim = mm_core::params::Limits::default();
+    let outcomes = proto::array_at(body, 0, "outcomes")
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let msg_id = proto::bytes_at(o, 0, "msg_id").unwrap();
+            let grant = proto::opt_bytes_at(o, 1).map(|b| {
+                let v = mm_core::cbor::decode(&b, lim.max_object_bytes).unwrap();
+                let mut g = Grant::from_value(&v, &lim).unwrap();
+                g.ct[0] ^= 1;
+                Value::bytes(mm_core::cbor::encode(&g.to_value()))
+            });
+            Value::map([
+                (0, Value::bytes(msg_id)),
+                (1, grant.unwrap_or(Value::Null)),
+                (2, Value::Uint(proto::u64_at(o, 2, "status").unwrap())),
+            ])
+        })
+        .collect();
+    Value::map([(0, Value::Array(outcomes))])
 }
 
 /// The enrolment time of `user`'s device (its first certificate on the
@@ -72,7 +100,10 @@ fn client(
             return None;
         }
         let core = l.core.clone();
-        let r: Response = core.handle_now(PeerId(kid.0), req);
+        let mut r: Response = core.handle_now(PeerId(kid.0), req);
+        if req.op == proto::op::RELEASE && l.tamper_release && r.status == status::OK {
+            r.body = tampered(&r.body);
+        }
         if req.op == proto::op::OPEN_RELEASE {
             l.opens
                 .push(proto::bytes_at(&req.body, 0, "receipt").unwrap());
@@ -144,7 +175,7 @@ fn restarted(f: &Fixture) -> Arc<MailCore> {
             release_epoch: 1,
         },
         accounts,
-        f.tmp.path(),
+        &f.tmp.path().join("n1"),
         Arc::new(StaticTrust::new(vec![entry])),
         f.clock.clone(),
         Arc::new(move |fut| {
@@ -410,6 +441,17 @@ fn an_open_survives_a_node_restart_and_a_client_restart() {
     lb.lock().unwrap().core = fresh.clone();
     let mut bob = client(&f, &f.bob, "bob.db", &clock, &vb, &lb);
     assert_eq!(bob.message(id).unwrap().certified, Some(Certified::Opening));
+    let stored = |core: &MailCore| {
+        core.store()
+            .release(&m, &f.bob.mailbox(), &f.bob.kid(), Which::K3 as u8)
+            .unwrap()
+            .map(|g| g.grant)
+    };
+    assert_eq!(
+        stored(&fresh),
+        Some(first.clone()),
+        "not the same node data"
+    );
     bob.sync_now().unwrap();
     let d = bob.open_message(id).unwrap();
     assert_eq!(d.body, "the body of restart");
@@ -486,4 +528,207 @@ fn a_certified_open_after_renewals_keeps_the_key_its_k3_needs() {
     drop(bob);
     let bob = client(&f, &f.bob, "bob.db", &clock, &vb, &lb);
     assert!(!bob.device_certs().unwrap().iter().any(|c| c.oid == first));
+}
+
+// ----- the node's send of a certified open's receipts ------------------
+
+/// Bob's certified mail, its DeliveryReceipt released (K2), and the
+/// status-2 ReadReceipt his device signs to open it.
+fn signed_open(f: &Fixture) -> (MessageId, Vec<u8>, SignedObject) {
+    let m = f.send_certified();
+    let d = f.delivery_for(&m);
+    Fixture::release(f.core(), &f.bob.kid(), &d).unwrap();
+    let dobj = SignedObject::decode(&d, &f.core().limits).unwrap();
+    let read = f.bob_signs(mm_crypto::receipt::certified_open(m, dobj.oid()));
+    (m, d, read)
+}
+
+/// The ReadReceipts filed in Alice's log, as their bytes.
+fn read_receipts_filed(f: &Fixture) -> Vec<Vec<u8>> {
+    f.log(&f.alice.mailbox(), kind::STATEMENT)
+        .iter()
+        .map(|b| proto::read_statement_body(b).unwrap().0)
+        .filter(|st| {
+            SignedObject::decode(st, &f.core().limits).unwrap().t() == ObjectType::ReadReceipt
+        })
+        .collect()
+}
+
+/// A first OpenRelease stores its K3 grant, and then the send of its
+/// receipts to the origin fails. The device still gets its grant (a
+/// refusal would have the client try again for a key already stored, or
+/// give up on the mail), and the node holds the send and retries it with
+/// the status-2 receipt the release answers, not the DeliveryReceipt.
+#[test]
+fn an_open_release_whose_send_fails_still_answers_the_grant() {
+    let f = Fixture::new();
+    let (_, d, read) = signed_open(&f);
+    let releases = f.statements(ObjectType::ReleaseReceipt);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    let g3 = Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes())
+        .expect("the stored grant, not the send's error");
+    assert_eq!(held(&f), 1);
+    assert!(read_receipts_filed(&f).is_empty());
+
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert_eq!(
+        read_receipts_filed(&f),
+        vec![read.to_bytes()],
+        "the retry did not send the receipt the release answers"
+    );
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), releases + 1);
+    assert_eq!(delivery_receipts_filed(&f), vec![d]);
+    // A repeat answers the same grant, and files nothing twice.
+    assert_eq!(
+        Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()),
+        Ok(g3)
+    );
+    assert_eq!(read_receipts_filed(&f).len(), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), releases + 1);
+}
+
+/// A repeat OpenRelease whose send fails answers its stored grant too.
+#[test]
+fn a_repeat_open_release_whose_send_fails_still_answers_the_grant() {
+    let f = Fixture::new();
+    let (_, _, read) = signed_open(&f);
+    let g3 = Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()).unwrap();
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()),
+        Ok(g3)
+    );
+    assert_eq!(held(&f), 1);
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert_eq!(read_receipts_filed(&f), vec![read.to_bytes()]);
+}
+
+/// A crash right after a K3 grant is stored: its send is held in the same
+/// transaction, so the restart sends it.
+#[test]
+fn an_open_release_stopped_before_its_send_is_sent_at_restart() {
+    let f = Fixture::new();
+    let (_, _, read) = signed_open(&f);
+    f.core()
+        .faults
+        .stop_after_release
+        .store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()),
+        Err(status::INTERNAL)
+    );
+    assert_eq!(held(&f), 1);
+    f.core().attach(f.node.handle.clone());
+    assert_eq!(held(&f), 0);
+    assert_eq!(read_receipts_filed(&f), vec![read.to_bytes()]);
+}
+
+/// A K3 row stored before the store kept the status-2 receipt holds the
+/// DeliveryReceipt where that receipt belongs, and the upgrade holds its
+/// send. The retry sends its ReleaseReceipt alone, not the DeliveryReceipt
+/// as the receipt it answers; a repeat OpenRelease carries the answered
+/// receipt, which the row then keeps and sends.
+#[test]
+fn a_k3_row_from_before_sends_the_read_receipt_it_answers() {
+    let f = Fixture::new();
+    let (m, d, read) = signed_open(&f);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    let g3 = Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()).unwrap();
+    let key = (m, f.bob.mailbox(), f.bob.kid(), Which::K3 as u8);
+    f.core().store().put_release_answer(&key, &d).unwrap();
+    let stored = f
+        .core()
+        .store()
+        .release(&m, &key.1, &key.2, key.3)
+        .unwrap()
+        .unwrap();
+    let items = f.core().release_items(&key, &stored).unwrap();
+    assert_eq!(items.len(), 1, "a DeliveryReceipt sent as the K3's answer");
+    assert_ne!(items[0].data, d);
+
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert!(read_receipts_filed(&f).is_empty());
+    assert_eq!(
+        Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()),
+        Ok(g3)
+    );
+    assert_eq!(read_receipts_filed(&f), vec![read.to_bytes()]);
+    let kept = f.core().store().release(&m, &key.1, &key.2, key.3).unwrap();
+    assert_eq!(kept.unwrap().delivery, Some(read.to_bytes()));
+}
+
+/// A K2 grant that does not open is refused with code 4 when it comes,
+/// before the user is asked to open the message: nothing is signed for it,
+/// and K3 is never asked for.
+#[test]
+fn a_k2_grant_that_does_not_open_is_refused_before_any_signing() {
+    let f = Fixture::new();
+    let clock = Arc::new(TestClock::default());
+    let (va, vb) = (MemoryVault::default(), MemoryVault::default());
+    let (la, lb) = (link(&f), link(&f));
+    let mut alice = client(&f, &f.alice, "alice.db", &clock, &va, &la);
+    let mut bob = client(&f, &f.bob, "bob.db", &clock, &vb, &lb);
+    alice.sync_now().unwrap();
+    bob.sync_now().unwrap();
+    let m = alice_sends_certified(&mut alice, "tampered");
+    lb.lock().unwrap().tamper_release = true;
+    bob.sync_now().unwrap();
+    let id = local(&bob, &m);
+    let d = bob.open_certified(id).unwrap();
+    assert_eq!(d.certified, None);
+    assert!(
+        d.locked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("reason code 4")),
+        "{:?}",
+        d.locked_reason
+    );
+    bob.sync_now().unwrap();
+    assert!(lb.lock().unwrap().opens.is_empty(), "signed for a bad K2");
+    assert!(certified_opens(&f).is_empty());
+}
+
+/// The device opens K3 only with its own status-2 receipt for this
+/// delivery, as it stored it: a stored receipt of another kind, or for
+/// another delivery, is a fault on this device, not the node's, and is
+/// not blamed on the node with code 4.
+#[test]
+fn the_stored_open_receipt_must_be_this_deliverys() {
+    let f = Fixture::new();
+    let m = f.send_certified();
+    let mail = mm_client::IncomingMail {
+        msg_id: m,
+        k3_required: true,
+        entry: mm_core::cbor::encode(&f.bob_entry(&m).to_value()),
+    };
+    let d = f.delivery_for(&m);
+    let g2 = Fixture::release(f.core(), &f.bob.kid(), &d).unwrap();
+    let d_oid = SignedObject::decode(&d, &f.core().limits).unwrap().oid();
+    let read = f.bob_signs(mm_crypto::receipt::certified_open(m, d_oid));
+    let g3 = Fixture::open_release(f.core(), &f.bob.kid(), &read.to_bytes()).unwrap();
+    let open = |receipt: &SignedObject| {
+        f.bob.crypto.open_certified(
+            &mail,
+            &g2,
+            &receipt.to_bytes(),
+            &g3,
+            &d,
+            &mut *f.bob.counter.lock().unwrap(),
+        )
+    };
+    let declined = f.bob_signs(mm_crypto::receipt::declined(m, d_oid));
+    assert!(
+        matches!(open(&declined), Err(mm_client::IncomingError::Local(_))),
+        "a receipt of another status"
+    );
+    let elsewhere = f.bob_signs(mm_crypto::receipt::certified_open(m, Oid([7; 32])));
+    assert!(
+        matches!(open(&elsewhere), Err(mm_client::IncomingError::Local(_))),
+        "a receipt for another delivery"
+    );
+    let opened = open(&read).expect("the right receipt opens");
+    assert_eq!(opened.body, "open me");
 }
