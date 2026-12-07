@@ -826,22 +826,27 @@ impl Client {
     /// recipients, so no one recipient's line can show them (design v1.4
     /// row 38).
     fn unnamed_not_counted(&self, outbox_id: i64) -> Result<Vec<String>, ClientError> {
-        let variants: Vec<(Vec<u8>, Vec<u8>)> = self
+        type Variant = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+        let variants: Vec<Variant> = self
             .store
             .conn
-            .prepare("SELECT msg_id, recipients FROM submissions WHERE outbox_id = ?1")?
-            .query_map([outbox_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare("SELECT msg_id, recipients, homes FROM submissions WHERE outbox_id = ?1")?
+            .query_map([outbox_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
-        for (msg_id, recipients) in variants {
+        for (msg_id, recipients, homes) in variants {
             let recipients: Vec<(String, MailboxId)> = from_cbor(&recipients)?;
-            for (named, line) in self.not_counted(&msg_id)? {
-                let shown = match named {
-                    Some(m) => recipients.iter().any(|(_, r)| *r == m),
-                    None => recipients.len() == 1,
-                };
-                if !shown && !out.contains(&line) {
-                    out.push(line);
+            let homes: Vec<(String, [u8; 32])> = match homes {
+                Some(h) => from_cbor(&h)?,
+                None => Vec::new(),
+            };
+            for n in self.not_counted(&msg_id)? {
+                let shown = recipients.iter().any(|(address, mailbox)| {
+                    let home = homes.iter().find(|(a, _)| a == address).map(|(_, h)| *h);
+                    n.names(mailbox, home, recipients.len() == 1)
+                });
+                if !shown && !out.contains(&n.line) {
+                    out.push(n.line);
                 }
             }
         }
@@ -881,18 +886,9 @@ impl Client {
         };
         let _ = (to, cc);
         let all = composed.all_recipients();
-        if let OutboxState::Failed(why) = outbox {
-            return Ok(all
-                .into_iter()
-                .map(|address| RecipientStatus {
-                    address,
-                    state: DeliveryState::Failed(why.clone()),
-                    not_counted: Vec::new(),
-                })
-                .collect());
-        }
-        // Variant by variant: which recipients it went to, and whether the
-        // origin signed for it.
+        // Variant by variant: which recipients it went to, whether the
+        // origin signed for it, and the receipts kept for it that do not
+        // count.
         let mut stmt = self.store.conn.prepare(
             "SELECT msg_id, recipients, state, last_error, homes FROM submissions
              WHERE outbox_id = ?1",
@@ -908,35 +904,48 @@ impl Client {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut parsed = Vec::with_capacity(variants.len());
+        for (msg_id, recipients, sub_state, last_error, homes) in variants {
+            let recipients: Vec<(String, MailboxId)> = from_cbor(&recipients)?;
+            // The recipient is (home node, mailbox); a variant stored
+            // before homes were kept has none (design v1.4 row 34 (a)).
+            let homes: Vec<(String, [u8; 32])> = match homes {
+                Some(h) => from_cbor(&h)?,
+                None => Vec::new(),
+            };
+            let not_counted = self.not_counted(&msg_id)?;
+            parsed.push((
+                msg_id,
+                recipients,
+                sub_state,
+                last_error,
+                homes,
+                not_counted,
+            ));
+        }
         let mut out = Vec::new();
         for address in all {
             let mut state = DeliveryState::Waiting;
             let mut not_counted = Vec::new();
-            for (msg_id, recipients, sub_state, last_error, homes) in &variants {
-                let recipients: Vec<(String, MailboxId)> = from_cbor(recipients)?;
+            for (msg_id, recipients, sub_state, last_error, homes, kept) in &parsed {
                 let Some((_, mailbox)) = recipients.iter().find(|(a, _)| *a == address) else {
                     continue;
                 };
+                let home = homes.iter().find(|(a, _)| *a == address).map(|(_, h)| *h);
                 // Receipts kept for this variant that do not count, and why
-                // (design v1.4 row 38): those naming this recipient's
-                // mailbox, and those that name none, when this variant has
-                // this recipient alone.
-                for (named, line) in self.not_counted(msg_id)? {
-                    let ours = match named {
-                        Some(m) => m == *mailbox,
-                        None => recipients.len() == 1,
-                    };
-                    if ours && !not_counted.contains(&line) {
-                        not_counted.push(line);
+                // (design v1.4 row 38): those naming this recipient, and
+                // those that name none, when this variant has this
+                // recipient alone.
+                for n in kept {
+                    if n.names(mailbox, home, recipients.len() == 1)
+                        && !not_counted.contains(&n.line)
+                    {
+                        not_counted.push(n.line.clone());
                     }
                 }
-                // The recipient is (home node, mailbox); a variant stored
-                // before homes were kept has none (design v1.4 row 34 (a)).
-                let homes: Vec<(String, [u8; 32])> = match homes {
-                    Some(h) => from_cbor(h)?,
-                    None => Vec::new(),
-                };
-                let home = homes.iter().find(|(a, _)| *a == address).map(|(_, h)| *h);
+                if let OutboxState::Failed(_) = outbox {
+                    continue;
+                }
                 state = if sub_state == "failed" {
                     DeliveryState::Failed(
                         last_error
@@ -946,6 +955,9 @@ impl Client {
                 } else {
                     self.state_from_receipts(msg_id, mailbox, home, sub_state == "submitted")?
                 };
+            }
+            if let OutboxState::Failed(why) = outbox {
+                state = DeliveryState::Failed(why.clone());
             }
             out.push(RecipientStatus {
                 address,
@@ -1738,14 +1750,23 @@ impl Client {
         if !self.recheck_due && self.checked_generation == Some(generation) {
             return Ok(0);
         }
-        type Held = (Vec<u8>, i64, i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        type Held = (
+            Vec<u8>,
+            i64,
+            i64,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+        );
         let mut total = 0;
         loop {
-            let held: Vec<Held> = self
-                .store
-                .conn
+            // Read and rewritten in one transaction, so that another
+            // connection's check cannot bring back a row this one counted.
+            let tx = self.store.conn.transaction()?;
+            let held: Vec<Held> = tx
                 .prepare(
-                    "SELECT log_epoch, seq, kind, body, stamp, msg_id FROM raw_entries
+                    "SELECT log_epoch, seq, kind, body, stamp, msg_id, note FROM raw_entries
                      WHERE waits = 1 AND kind IN (2, 3) ORDER BY log_epoch, seq",
                 )?
                 .query_map([], |r| {
@@ -1756,12 +1777,12 @@ impl Client {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 })?
                 .collect::<Result<_, _>>()?;
-            let tx = self.store.conn.transaction()?;
             let mut counted = 0;
-            for (epoch, seq, kind, body, stamp, msg_id) in held {
+            for (epoch, seq, kind, body, stamp, msg_id, note) in held {
                 let msg_id = msg_id
                     .and_then(|m| <[u8; 32]>::try_from(m.as_slice()).ok())
                     .map(MessageId);
@@ -1796,12 +1817,10 @@ impl Client {
                         )?;
                         counted += 1;
                     }
+                    // Still waiting, for the same reason: nothing to write.
+                    Err(not) if not.waits && note.as_deref() == Some(not.why.as_str()) => {}
                     Err(not) => {
-                        let at = (
-                            <[u8; 8]>::try_from(epoch.as_slice()).unwrap_or_default(),
-                            seq,
-                        );
-                        hold_receipt(&tx, at, kind, &body, stamp.as_deref(), &not)?;
+                        hold_receipt(&tx, (&epoch, seq), kind, &body, stamp.as_deref(), &not)?;
                     }
                 }
             }
@@ -1819,28 +1838,36 @@ impl Client {
     /// Why the receipts kept for `msg_id` do not count, as lines for the
     /// user, each with the recipient mailbox it names, if any (design v1.4
     /// row 38).
-    fn not_counted(&self, msg_id: &[u8]) -> Result<Vec<(Option<MailboxId>, String)>, ClientError> {
+    fn not_counted(&self, msg_id: &[u8]) -> Result<Vec<NotCountedLine>, ClientError> {
         type Row = (
             Option<String>,
             Option<i64>,
             Option<Vec<u8>>,
             bool,
             Option<String>,
+            Option<Vec<u8>>,
         );
         let rows: Vec<Row> = self
             .store
             .conn
             .prepare(
-                "SELECT claim, claim_code, mailbox, waits, note FROM raw_entries
+                "SELECT claim, claim_code, mailbox, waits, note, home FROM raw_entries
                  WHERE msg_id = ?1 AND kind IN (2, 3) ORDER BY log_epoch, seq",
             )?
             .query_map([msg_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<Result<_, _>>()?;
         Ok(rows
             .into_iter()
-            .map(|(claim, code, mailbox, waits, note)| {
+            .map(|(claim, code, mailbox, waits, note, home)| {
                 let what = match claim
                     .as_deref()
                     .and_then(|c| statement_kind_from_tag(c, code))
@@ -1856,6 +1883,7 @@ impl Client {
                 let mailbox = mailbox
                     .and_then(|m| <[u8; 16]>::try_from(m.as_slice()).ok())
                     .map(MailboxId);
+                let home = home.and_then(|h| <[u8; 32]>::try_from(h.as_slice()).ok());
                 let line = format!(
                     "{what} {}: {}",
                     if waits {
@@ -1865,7 +1893,11 @@ impl Client {
                     },
                     note.unwrap_or_default()
                 );
-                (mailbox, line)
+                NotCountedLine {
+                    mailbox,
+                    home,
+                    line,
+                }
             })
             .collect())
     }
@@ -2438,9 +2470,35 @@ fn count_statement(
 /// Keeps a statement (kind 2) or read capsule (kind 3) that does not count,
 /// whole, with what it claims and why, so it can be checked again if it
 /// waits and the user can be told (design v1.4 row 38).
+/// Why one receipt kept for a sent message does not count, and the
+/// recipient it names, if it names one (design v1.4 row 38).
+struct NotCountedLine {
+    mailbox: Option<MailboxId>,
+    home: Option<[u8; 32]>,
+    line: String,
+}
+
+impl NotCountedLine {
+    /// Whether it goes on the line of the recipient (`home`, `mailbox`):
+    /// it names that mailbox, on that home where both are known, or it
+    /// names none and that recipient is its variant's only one.
+    fn names(&self, mailbox: &MailboxId, home: Option<[u8; 32]>, alone: bool) -> bool {
+        match self.mailbox {
+            Some(m) => {
+                m == *mailbox
+                    && match (self.home, home) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+            }
+            None => alone,
+        }
+    }
+}
+
 fn hold_receipt(
     tx: &Transaction<'_>,
-    (epoch, seq): ([u8; 8], i64),
+    (epoch, seq): (&[u8], i64),
     kind: i64,
     body: &[u8],
     stamp: Option<&[u8]>,
@@ -2455,10 +2513,10 @@ fn hold_receipt(
     };
     tx.execute(
         "INSERT OR REPLACE INTO raw_entries (log_epoch, seq, kind, body, note, msg_id, claim,
-             claim_code, mailbox, stamp, waits)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             claim_code, mailbox, stamp, waits, home)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
-            epoch.to_vec(),
+            epoch,
             seq,
             kind,
             body,
@@ -2469,6 +2527,7 @@ fn hold_receipt(
             not.mailbox.map(|m| m.0.to_vec()),
             stamp,
             not.waits,
+            not.home.map(|h| h.to_vec()),
         ],
     )?;
     Ok(())
@@ -2499,7 +2558,7 @@ fn apply_entry(
                     count_statement(tx, &info, statement, stamp.as_deref())?;
                     return Ok(true);
                 }
-                Err(not) => hold_receipt(tx, at, 2, statement, stamp.as_deref(), &not)?,
+                Err(not) => hold_receipt(tx, (&epoch, seq), 2, statement, stamp.as_deref(), &not)?,
             }
         }
         EntryBody::ReadCapsule {
@@ -2513,7 +2572,7 @@ fn apply_entry(
             }
             Err(mut not) => {
                 not.msg_id = Some(*msg_id);
-                hold_receipt(tx, at, 3, capsule, Some(stamp), &not)?;
+                hold_receipt(tx, (&epoch, seq), 3, capsule, Some(stamp), &not)?;
             }
         },
         EntryBody::SentCopy(copy) => apply_sent_copy(tx, crypto, at, copy)?,
@@ -2892,30 +2951,60 @@ mod tests {
             .unwrap();
         let recipients: Vec<(String, MailboxId)> = from_cbor(&recipients).unwrap();
         let bob = recipients.iter().find(|(a, _)| a == "bob@south").unwrap().1;
-        for (seq, mailbox, claim, waits, note) in [
-            (900, Some(bob), "delivery", true, "for Bob"),
-            (901, None, "read", true, "for no one"),
+        let homes: Vec<u8> = a
+            .store
+            .conn
+            .query_row(
+                "SELECT homes FROM submissions WHERE msg_id = ?1",
+                [id_blob(&msg_id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let homes: Vec<(String, [u8; 32])> = from_cbor(&homes).unwrap();
+        let bob_s_home = homes.iter().find(|(a, _)| a == "bob@south").unwrap().1;
+        for (seq, mailbox, home, claim, waits, note) in [
+            (
+                900,
+                Some(bob),
+                Some(bob_s_home),
+                "delivery",
+                true,
+                "for Bob",
+            ),
+            (901, None, None, "read", true, "for no one"),
             (
                 902,
                 Some(MailboxId([9; 16])),
+                None,
                 "delivery",
                 false,
                 "for a stranger",
+            ),
+            // Bob's mailbox id on another server is another recipient
+            // (design v1.4 row 34 (a)).
+            (
+                903,
+                Some(bob),
+                Some([7; 32]),
+                "accept",
+                true,
+                "for Bob's namesake",
             ),
         ] {
             a.store
                 .conn
                 .execute(
                     "INSERT INTO raw_entries (log_epoch, seq, kind, body, note, msg_id, claim,
-                         mailbox, waits)
-                     VALUES (x'00', ?1, 2, x'00', ?2, ?3, ?4, ?5, ?6)",
+                         mailbox, waits, home)
+                     VALUES (x'00', ?1, 2, x'00', ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         seq,
                         note,
                         id_blob(&msg_id),
                         claim,
                         mailbox.map(|m| m.0.to_vec()),
-                        waits
+                        waits,
+                        home.map(|h| h.to_vec()),
                     ],
                 )
                 .unwrap();
@@ -2938,8 +3027,30 @@ mod tests {
             d.not_counted,
             vec![
                 "A read receipt does not count yet: for no one".to_owned(),
-                "A delivery receipt does not count: for a stranger".to_owned()
+                "A delivery receipt does not count: for a stranger".to_owned(),
+                "A server's receipt does not count yet: for Bob's namesake".to_owned(),
             ]
         );
+        // A send that failed shows them as well.
+        a.store
+            .conn
+            .execute(
+                "UPDATE outbox SET state = 'failed', error = 'x'
+                 WHERE id = (SELECT outbox_id FROM submissions WHERE msg_id = ?1)",
+                [id_blob(&msg_id)],
+            )
+            .unwrap();
+        let d = a.message(id).unwrap();
+        let bob = d
+            .recipients
+            .iter()
+            .find(|r| r.address == "bob@south")
+            .unwrap();
+        assert_eq!(bob.state, DeliveryState::Failed("x".into()));
+        assert_eq!(
+            bob.not_counted,
+            vec!["A delivery receipt does not count yet: for Bob".to_owned()]
+        );
+        assert_eq!(d.not_counted.len(), 3);
     }
 }

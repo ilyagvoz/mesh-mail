@@ -203,6 +203,9 @@ pub struct NotCounted {
     pub kind: Option<StatementKind>,
     /// The recipient mailbox it names, if any (not checked).
     pub mailbox: Option<MailboxId>,
+    /// That recipient's home node, when it names one or the statement it
+    /// names does (not checked).
+    pub home: Option<[u8; 32]>,
     /// It may count later: something it needs has not reached this device
     /// yet (its signer's record, or the statement it names). The client
     /// checks it again when the directory or the statements it counts
@@ -219,6 +222,7 @@ impl NotCounted {
             msg_id: None,
             kind: None,
             mailbox: None,
+            home: None,
             waits: false,
             why: why.into(),
         }

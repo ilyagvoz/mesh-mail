@@ -189,17 +189,29 @@ ALTER TABLE receipts ADD COLUMN home BLOB;
 /// once; capsules kept before lack their message id and Stamp, and stay.
 const SCHEMA_V4: &str = "
 -- The message it names, what it claims to be (a receipts.kind tag and
--- code) and the recipient mailbox it names: all unchecked.
+-- code), and the recipient it names: its mailbox and, when known, its home
+-- node. All unchecked.
 ALTER TABLE raw_entries ADD COLUMN msg_id BLOB;
 ALTER TABLE raw_entries ADD COLUMN claim TEXT;
 ALTER TABLE raw_entries ADD COLUMN claim_code INTEGER;
 ALTER TABLE raw_entries ADD COLUMN mailbox BLOB;
+ALTER TABLE raw_entries ADD COLUMN home BLOB;
 -- The Stamp that came with it.
 ALTER TABLE raw_entries ADD COLUMN stamp BLOB;
 -- 1: it may count later; checked again when the directory or the counted
 -- statements change.
 ALTER TABLE raw_entries ADD COLUMN waits INTEGER NOT NULL DEFAULT 0;
-UPDATE raw_entries SET waits = 1 WHERE kind = 2 AND note LIKE 'did not verify:%';
+-- Statements an older client refused only for what it did not know yet:
+-- whose device signed one, or whether a server was allied or a mailbox's
+-- home. They are checked once more, without the Stamp that client did not
+-- keep, so one that counts then has its signer's time, not a stamped one.
+UPDATE raw_entries SET waits = 1 WHERE kind = 2 AND (
+    note LIKE 'did not verify: the signing device is not known%'
+    OR note LIKE 'did not verify: the signing node is not allied%'
+    OR note LIKE 'did not verify: signed by a node that is not its home%'
+    OR note LIKE 'did not verify: a DeliveryReceipt for another user''s mailbox%');
+CREATE INDEX raw_entries_waiting ON raw_entries (waits) WHERE waits = 1;
+CREATE INDEX raw_entries_msg_id ON raw_entries (msg_id);
 ";
 
 /// The local database.
@@ -556,6 +568,9 @@ mod tests {
 
     /// Undoes version 4, to make a database as version 3 left it.
     const DROP_V4: &str = "
+        DROP INDEX raw_entries_waiting;
+        DROP INDEX raw_entries_msg_id;
+        ALTER TABLE raw_entries DROP COLUMN home;
         ALTER TABLE raw_entries DROP COLUMN msg_id;
         ALTER TABLE raw_entries DROP COLUMN claim;
         ALTER TABLE raw_entries DROP COLUMN claim_code;
@@ -580,7 +595,10 @@ mod tests {
                      INSERT INTO raw_entries (log_epoch, seq, kind, body, note) VALUES
                          (x'00', 1, 2, x'01', 'did not verify: the signing device is not known'),
                          (x'00', 2, 3, x'02', 'did not open: the capsule does not open'),
-                         (x'00', 3, 5, x'03', 'sync operations are not applied yet');
+                         (x'00', 3, 5, x'03', 'sync operations are not applied yet'),
+                         (x'00', 4, 2, x'04', 'did not verify: the signing node is not allied'),
+                         (x'00', 5, 2, x'05', 'did not verify: the Stamp is for something else'),
+                         (x'00', 6, 2, x'06', 'did not verify: bad signature');
                      PRAGMA user_version = 3;"
                 ))
                 .unwrap();
@@ -599,7 +617,9 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(waits, vec![(1, 1), (2, 0), (3, 0)]);
+        // Refused for what that client did not know: checked again. For a
+        // bad Stamp or signature, or a capsule it could not open: not.
+        assert_eq!(waits, vec![(1, 1), (2, 0), (3, 0), (4, 1), (5, 0), (6, 0)]);
         drop(store);
         remove_db(&path);
     }

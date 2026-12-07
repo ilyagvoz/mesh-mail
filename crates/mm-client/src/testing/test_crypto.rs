@@ -125,6 +125,7 @@ impl TestCrypto {
                 msg_id: Some(MessageId(s.msg_id)),
                 kind: Some(s.kind.clone()),
                 mailbox: s.mailbox.map(MailboxId),
+                home: s.home,
                 waits: true,
                 why: format!(
                     "the device that signed it is not one of {}'s devices that this computer \
@@ -433,6 +434,7 @@ impl MailCrypto for TestCrypto {
                 msg_id: Some(MessageId(s.msg_id)),
                 kind: Some(s.kind.clone()),
                 mailbox: s.mailbox.map(MailboxId),
+                home: s.home,
                 ..NotCounted::waiting("the statement it names has not counted on this computer yet")
             });
         }

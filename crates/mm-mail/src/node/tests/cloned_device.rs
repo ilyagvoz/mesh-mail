@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use mm_client::{CountedStatements, NotCounted};
 use mm_core::types::{
-    AcceptReceipt, NodeKeys, ReadReceipt, Stamp, StampKind, UserCert, UserCertKind,
+    AcceptReceipt, NodeKeys, ReadReceipt, ReadStatus, Stamp, StampKind, UserCert, UserCertKind,
 };
 use mm_crypto::{OsRng, receipt};
 
@@ -192,7 +192,15 @@ fn acceptance(f: &Fixture, msg_id: &MessageId) -> Vec<u8> {
 /// A ReadReceipt `device` signs, naming `delivery`.
 fn read_receipt(f: &Fixture, device: &SigningKey, msg_id: MessageId, delivery: &[u8]) -> Vec<u8> {
     let dobj = SignedObject::decode(delivery, &f.core().limits).unwrap();
-    let rr: ReadReceipt = receipt::displayed(msg_id, Oid([7; 32]), dobj.oid());
+    signed_read(
+        f,
+        device,
+        receipt::displayed(msg_id, Oid([7; 32]), dobj.oid()),
+    )
+}
+
+/// `rr` as `device` signs it.
+fn signed_read(f: &Fixture, device: &SigningKey, rr: ReadReceipt) -> Vec<u8> {
     sig::sign(
         device,
         &Statement::new(
@@ -515,6 +523,116 @@ fn bad_receipts_are_refused_for_good() {
         !not.waits && not.why.contains("another device's"),
         "{not:?}"
     );
+    // A receipt of display that names the acceptance but no delivery
+    // receipt: only a rejection before delivery may (design §11.5).
+    let accept = Some(
+        SignedObject::decode(&s.accept, &f.core().limits)
+            .unwrap()
+            .oid(),
+    );
+    let delivery = Some(
+        SignedObject::decode(&s.delivery, &f.core().limits)
+            .unwrap()
+            .oid(),
+    );
+    let bob = &f.bob.secrets.device;
+    let body = |delivery, status, accept| ReadReceipt {
+        msg_id: s.msg_id,
+        message: Some(Oid([7; 32])),
+        delivery,
+        status,
+        reason: (status == ReadStatus::Rejected).then_some(5),
+        accept,
+        releases: None,
+    };
+    let no_delivery = signed_read(&f, bob, body(None, ReadStatus::Displayed, accept));
+    let not = alice
+        .verify_statement(&no_delivery, None, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(
+        !not.waits && not.why.contains("delivery receipt"),
+        "{not:?}"
+    );
+    // A rejection after delivery whose acceptance is not its delivery
+    // receipt's.
+    let crossed = signed_read(
+        &f,
+        bob,
+        body(delivery, ReadStatus::Rejected, Some(Oid([3; 32]))),
+    );
+    let not = alice
+        .verify_statement(&crossed, None, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(
+        !not.waits && not.why.contains("another acceptance"),
+        "{not:?}"
+    );
+    // The control: a rejection before delivery counts through the
+    // acceptance it names, and one after through its delivery receipt.
+    for ok in [
+        body(None, ReadStatus::Rejected, accept),
+        body(delivery, ReadStatus::Rejected, accept),
+    ] {
+        let rr = signed_read(&f, bob, ok);
+        alice
+            .verify_statement(&rr, None, &s.counted(&f, true))
+            .unwrap();
+    }
+}
+
+/// What a server signs about a mailbox waits, rather than being refused,
+/// while the directory knows only a copy of that mailbox on another
+/// server, and says meanwhile whom it is about; it counts once Bob's own
+/// record arrives. A Stamp by a server not known as allied waits too
+/// (design v1.4 row 38).
+#[test]
+fn what_the_directory_may_settle_later_waits() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let dir = ClientDirectory::new(f.mesh);
+    dir.set_nodes(&[node_entry("n1"), node_entry("n3")]);
+    dir.add(&copied_record(&f, "n3", "aa", Theft::Everything))
+        .unwrap();
+    let me = f.alice.secrets.clone();
+    let (cert, _) = me.enrolment(&f.mesh, now_ms());
+    let alice = CoreCrypto::new(me, cert, dir.clone(), Box::new(mm_client::SystemClock));
+    let none: BTreeMap<mm_client::Oid, Vec<u8>> = BTreeMap::new();
+    let not = alice.verify_statement(&s.accept, None, &none).unwrap_err();
+    assert!(not.waits, "{not:?}");
+    assert_eq!(
+        (not.msg_id, not.kind.clone(), not.mailbox, not.home),
+        (
+            Some(s.msg_id),
+            Some(mm_client::StatementKind::Accept),
+            Some(mm_client::MailboxId(f.bob.mailbox().0)),
+            Some(identity("n1", f.mesh).signing.kid().0),
+        )
+    );
+    let bob = f
+        .core()
+        .lookup(std::slice::from_ref(&f.bob.secrets.address))
+        .pop()
+        .unwrap();
+    dir.add(&bob).unwrap();
+    alice.verify_statement(&s.accept, None, &none).unwrap();
+
+    let stamp = sign_with(
+        &identity("n9", f.mesh).signing,
+        &f.mesh,
+        now_ms() << 16,
+        Stamp {
+            digest: receipt::digest(&s.capsule),
+            msg_id: Some(s.msg_id),
+            mailbox: f.alice.secrets.mailbox,
+            kind: StampKind::Receipt,
+        },
+    )
+    .unwrap()
+    .to_bytes();
+    let not = alice
+        .open_capsule(&s.msg_id, &s.capsule, &stamp, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(not.waits && not.why.contains("not allied"), "{not:?}");
 }
 
 /// A DeliveryReceipt counts only through the acceptance it names, and only
