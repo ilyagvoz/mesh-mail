@@ -2608,6 +2608,11 @@ impl Inner {
         };
         let (want, start) = {
             let mut m = lock(&self.catch_ups);
+            // Closed: the close watcher may have forgotten this session's
+            // catch-ups already, and nothing would forget a new entry.
+            if s.is_closed() {
+                return false;
+            }
             let c = m.entry(s.id()).or_default();
             if c.running {
                 c.again = true;
@@ -3056,6 +3061,7 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
     add(&inner.stats.sessions_closed, 1);
     inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
+    lock(&inner.catch_ups).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -3063,7 +3069,6 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
         };
         p.sessions.retain(|e| e.id() != s.id());
         lock(&inner.trust_ready).remove(&s.id());
-        lock(&inner.catch_ups).remove(&s.id());
         let lived = s.established().elapsed();
         p.contacts.push_back((Instant::now(), lived));
         while p.contacts.len() > 64 {

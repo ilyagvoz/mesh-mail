@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use common::{Net, Opts, Running, TURN, ms, now_ms, secs};
@@ -65,12 +66,13 @@ async fn a_key_made_after_a_revocation_never_reaches_the_revoked_node() {
 
     let rev = revoke_n3(&net);
     let oid = rev.oid();
+    let mut keys = LeakCheck::new([&n1, &n2, &n3]);
     n1.handle.insert_trust(rev).unwrap();
     net.wait(secs(20), "N1 to rotate", || n1.disc.epoch() > old.epoch)
         .await;
     let new = n1.disc.current_key().unwrap();
     assert!(
-        n3.disc.current_key().unwrap().epoch < new.epoch,
+        keys.n3_leak(&n1, &n2, &n3).is_none(),
         "N3 had no session with N1 or N2 that could carry the new key yet"
     );
 
@@ -96,10 +98,10 @@ async fn a_key_made_after_a_revocation_never_reaches_the_revoked_node() {
             "N2 took the new key before the revocation, at {:?}",
             t0.elapsed()
         );
-        let n3_epoch = n3.disc.current_key().map_or(0, |k| k.epoch);
+        let leak = keys.n3_leak(&n1, &n2, &n3);
         assert!(
-            n3_epoch < new.epoch,
-            "the revoked N3 got a key made after its revocation (epoch {n3_epoch}) at {:?}; \
+            leak.is_none(),
+            "the revoked N3 got a key made after its revocation (epoch {leak:?}) at {:?}; \
              N2 took the key at {n2_key_at:?}, the revocation at {n2_rev_at:?}",
             t0.elapsed()
         );
@@ -112,10 +114,7 @@ async fn a_key_made_after_a_revocation_never_reaches_the_revoked_node() {
         n2_key_at.is_some() && n2_rev_at.is_some(),
         "N2 took the new key at {n2_key_at:?}, the revocation at {n2_rev_at:?}"
     );
-    assert!(
-        n3.disc.current_key().unwrap().epoch < new.epoch,
-        "N3 stays behind"
-    );
+    assert!(keys.n3_leak(&n1, &n2, &n3).is_none(), "N3 stays behind");
     net.shutdown().await;
 }
 
@@ -231,6 +230,56 @@ async fn a_key_is_offered_only_after_the_offering_side_synced() {
     net.shutdown().await;
 }
 
+/// Which discovery keys N3 must never hold once it is revoked: those
+/// that N1 or N2 held before N3 did, and that none of the three held
+/// before the revocation. N3 makes keys of its own once it learns of its
+/// own revocation (it rotates as any node does, row 36), at the same epoch
+/// as N1's new key: those leak nothing, so this compares key bytes, not
+/// epochs.
+struct LeakCheck {
+    before: HashSet<[u8; 32]>,
+    theirs: HashSet<[u8; 32]>,
+    n3_own: HashSet<[u8; 32]>,
+}
+
+impl LeakCheck {
+    /// Made just before the revocation is stored.
+    fn new(nodes: [&Running; 3]) -> Self {
+        let before = nodes
+            .iter()
+            .filter_map(|n| n.disc.current_key())
+            .map(|k| k.key)
+            .collect();
+        Self {
+            before,
+            theirs: HashSet::new(),
+            n3_own: HashSet::new(),
+        }
+    }
+
+    /// One look. N1's and N2's keys are read before N3's, so a key that
+    /// reached N3 through them is already theirs. Returns the epoch of
+    /// N3's key if it is one of theirs.
+    fn n3_leak(&mut self, n1: &Running, n2: &Running, n3: &Running) -> Option<u32> {
+        for n in [n1, n2] {
+            if let Some(k) = n.disc.current_key()
+                && !self.before.contains(&k.key)
+                && !self.n3_own.contains(&k.key)
+            {
+                self.theirs.insert(k.key);
+            }
+        }
+        let k = n3.disc.current_key()?;
+        if self.theirs.contains(&k.key) {
+            return Some(k.epoch);
+        }
+        if !self.before.contains(&k.key) {
+            self.n3_own.insert(k.key);
+        }
+        None
+    }
+}
+
 /// N3's own Revocation of itself (as a compromised node would be
 /// revoked), dated a minute ago.
 fn revoke_n3(net: &Net) -> mm_admission::object::SignedObject {
@@ -282,6 +331,7 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts, n1_n2: LinkProfile, w
     let oid = rev.oid();
     let n2_trust = n2.handle.trust().unwrap();
     let pushes = n1.handle.stats().unwrap().trust_pushes;
+    let mut keys = LeakCheck::new([&n1, &n2, &n3]);
     n1.handle.insert_trust(rev).unwrap();
     assert!(
         n1.handle.stats().unwrap().trust_pushes > pushes,
@@ -291,8 +341,11 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts, n1_n2: LinkProfile, w
     let t0 = Instant::now();
     let (mut n2_key_at, mut n2_rev_at, mut n1_rotated_at) = (None, None, None);
     while t0.elapsed() < within + secs(8) {
+        // One clock reading a look: the key and the revocation can both
+        // land within one look, and must then get the same time.
+        let now = t0.elapsed();
         if n1_rotated_at.is_none() && n1.disc.epoch() > old.epoch {
-            n1_rotated_at = Some(t0.elapsed());
+            n1_rotated_at = Some(now);
         }
         let new_epoch = n1.disc.epoch();
         // The key is read first: if N2 holds it, the revocation, read
@@ -301,25 +354,23 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts, n1_n2: LinkProfile, w
             n1_rotated_at.is_some() && n2.disc.current_key().is_some_and(|k| k.epoch >= new_epoch);
         let has_rev = n2_trust.contains(&oid);
         if has_key && n2_key_at.is_none() {
-            n2_key_at = Some(t0.elapsed());
+            n2_key_at = Some(now);
         }
         if has_rev && n2_rev_at.is_none() {
-            n2_rev_at = Some(t0.elapsed());
+            n2_rev_at = Some(now);
         }
         assert!(
             !has_key || has_rev,
-            "N2 took N1's new key before the revocation, at {:?}",
-            t0.elapsed()
+            "N2 took N1's new key before the revocation, at {now:?}"
         );
-        let n3_epoch = n3.disc.current_key().map_or(0, |k| k.epoch);
+        let leak = keys.n3_leak(&n1, &n2, &n3);
         assert!(
-            n1_rotated_at.is_none() || n3_epoch < new_epoch,
-            "the revoked N3 got a key made after its revocation (epoch {n3_epoch}) at {:?}; \
+            leak.is_none(),
+            "the revoked N3 got a key made after its revocation (epoch {leak:?}) at {now:?}; \
              N1 rotated at {n1_rotated_at:?}, N2 took the key at {n2_key_at:?}, \
-             the revocation at {n2_rev_at:?}",
-            t0.elapsed()
+             the revocation at {n2_rev_at:?}"
         );
-        if n2_key_at.is_some() && t0.elapsed() > within.max(secs(8)) {
+        if n2_key_at.is_some() && now > within.max(secs(8)) {
             break;
         }
         tokio::time::sleep(ms(2)).await;
@@ -328,10 +379,7 @@ async fn revocation_push_lost_or_late(seed: u64, n1: Opts, n1_n2: LinkProfile, w
     let took = n2_key_at.expect("N2 took N1's new key");
     let held = n2_rev_at.expect("N2 holds the revocation");
     assert!(held <= took, "{held:?} {took:?}");
-    assert!(
-        n3.disc.current_key().unwrap().epoch < n1.disc.epoch(),
-        "N3 stays behind"
-    );
+    assert!(keys.n3_leak(&n1, &n2, &n3).is_none(), "N3 stays behind");
     // A held-back push had not reached N2 yet either: the test tested a
     // Ready session's catch-up, not the push.
     assert!(
