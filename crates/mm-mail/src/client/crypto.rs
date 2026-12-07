@@ -1124,6 +1124,12 @@ impl MailCrypto for CoreCrypto {
         })
     }
 
+    fn keep_records(&self, records: &[DirectoryRecord]) {
+        for r in records {
+            self.dir.keep(&r.address, r.material.clone());
+        }
+    }
+
     fn add_own_certs(&self, certs: &[OwnCert]) {
         let mut own = self.own.write().unwrap_or_else(|e| e.into_inner());
         for c in certs {

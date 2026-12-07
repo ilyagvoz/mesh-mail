@@ -346,6 +346,14 @@ pub trait MailCrypto: Send {
         let _ = certs;
     }
 
+    /// Hands back, at start, the directory records the client stored for
+    /// the people this device has mailed. A device that keeps only the
+    /// records it needs (design §12.9) checks receipts against them, so it
+    /// still knows its recipients' devices after a restart.
+    fn keep_records(&self, records: &[DirectoryRecord]) {
+        let _ = records;
+    }
+
     /// The `oid` of the certificate this device enrolled with.
     fn enrolled_cert(&self) -> Option<Oid> {
         None

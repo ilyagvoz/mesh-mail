@@ -290,6 +290,8 @@ impl QuicHomeNode {
     fn refresh_as(&mut self, timed: bool) -> Result<Vec<DirectoryRecord>, NodeError> {
         // With no trust feed held, records cannot be checked: read all.
         let timed = timed || !self.dir.has_nodes();
+        // Records the client handed back since the last refresh.
+        self.dir.settle_kept();
         let mut wanted = self.dir.take_wanted();
         if timed {
             wanted.extend(self.dir.take_missed());
@@ -347,6 +349,9 @@ impl QuicHomeNode {
             None => {}
         }
         let records = self.records_from(&body)?;
+        // Stored records the node did not send again are unchanged: hold
+        // them now that the feed is here.
+        self.dir.settle_kept();
         self.dir.missed(
             wanted
                 .into_iter()
@@ -377,10 +382,15 @@ impl QuicHomeNode {
     /// records already held, which the node leaves out of its answer.
     fn lazy_lookup(&self, wanted: &[String]) -> Value {
         let held = self.dir.records();
+        // Records the client stored count as held: the node sends again
+        // only those that changed. Their home is not known until they are
+        // checked, so they are all named.
+        let kept = self.dir.kept();
         let mut addrs: Vec<String> = held
             .iter()
             .filter(|r| r.home != self.cfg.home)
             .map(|r| r.address.clone())
+            .chain(kept.iter().map(|(a, _)| a.clone()))
             .collect();
         for a in wanted {
             if !addrs.contains(a) {
@@ -389,8 +399,10 @@ impl QuicHomeNode {
         }
         let have: Vec<Value> = held
             .iter()
+            .map(|r| &r.material)
+            .chain(kept.iter().map(|(_, m)| m))
             .take(proto::MAX_LOOKUP_HAVE)
-            .map(|r| Value::bytes(proto::record_digest(&r.material)))
+            .map(|m| Value::bytes(proto::record_digest(m)))
             .collect();
         Value::map([
             (

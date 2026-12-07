@@ -2082,6 +2082,15 @@ type Sent = Arc<Mutex<Vec<(u64, Value, usize)>>>;
 /// Alice's link to the fixture's node over an in-process wire of `class`,
 /// refreshing on every pull, recording what it sends.
 fn alice_link(f: &Fixture, class: mm_net::link::LinkClass) -> (crate::client::QuicHomeNode, Sent) {
+    alice_link_with(f, class, ClientDirectory::new(f.mesh))
+}
+
+/// [`alice_link`] over `dir`.
+fn alice_link_with(
+    f: &Fixture,
+    class: mm_net::link::LinkClass,
+    dir: ClientDirectory,
+) -> (crate::client::QuicHomeNode, Sent) {
     let core = f.core().clone();
     let kid = f.alice.kid();
     let sent: Sent = Arc::default();
@@ -2101,7 +2110,7 @@ fn alice_link(f: &Fixture, class: mm_net::link::LinkClass) -> (crate::client::Qu
         refresh: std::time::Duration::from_millis(0),
         link: class.settings(),
     };
-    let link = crate::client::QuicHomeNode::in_process(cfg, ClientDirectory::new(f.mesh), node);
+    let link = crate::client::QuicHomeNode::in_process(cfg, dir, node);
     (link, sent)
 }
 
@@ -2237,6 +2246,41 @@ fn a_missed_address_waits_for_the_timed_refresh() {
     assert_eq!(dir.take_missed(), std::slice::from_ref(&a));
     dir.want(&a);
     assert!(dir.has_wanted());
+}
+
+/// Row 45: records the client stored and handed back count as held in
+/// the first lazy refresh: their digests ride in the Lookup, the node
+/// leaves out those unchanged, and the link holds them once the feed has
+/// checked them. One that changed comes again from the node.
+#[test]
+fn stored_records_count_as_held_in_a_lazy_refresh() {
+    let f = Fixture::new();
+    let first_dir = ClientDirectory::new(f.mesh);
+    let (mut first, _) = alice_link_with(&f, mm_net::link::LinkClass::Severe, first_dir.clone());
+    first.refresh().unwrap();
+    let bob = f.bob.secrets.address.clone();
+    let alice = f.alice.secrets.address.clone();
+    let stored = first_dir.record(&bob).unwrap().material;
+
+    let dir = ClientDirectory::new(f.mesh);
+    let (mut link, sent) = alice_link_with(&f, mm_net::link::LinkClass::Severe, dir.clone());
+    dir.keep(&bob, stored.clone());
+    // A stale record of Alice's: its digest matches nothing.
+    dir.keep(&alice, b"stale".to_vec());
+    assert!(dir.record(&bob).is_none());
+    let got = link.refresh().unwrap();
+    let calls = sent.lock().unwrap().clone();
+    let (_, ask, _) = calls.iter().find(|c| c.0 == proto::op::LOOKUP).unwrap();
+    assert!(
+        ask.get(1)
+            .and_then(Value::as_array)
+            .unwrap()
+            .contains(&Value::bytes(proto::record_digest(&stored)))
+    );
+    let names: Vec<&str> = got.iter().map(|r| r.address.as_str()).collect();
+    assert_eq!(names, [alice.as_str()], "Bob's unchanged record not sent");
+    assert_eq!(dir.record(&bob).unwrap().material, stored);
+    assert!(dir.kept().is_empty());
 }
 
 /// Row 45: against a node that does not know Lookup key 3 (it sends no

@@ -284,7 +284,39 @@ impl Client {
             certs_published: false,
         };
         client.load_own_certs()?;
+        client.load_directory()?;
         Ok(client)
+    }
+
+    /// Hands the crypto layer the directory records stored for this
+    /// device's recipients, so that their receipts verify after a restart
+    /// even where the link keeps only the records it needs (§12.9).
+    fn load_directory(&self) -> Result<(), ClientError> {
+        let mut stmt = self
+            .store
+            .conn
+            .prepare("SELECT address, mailbox, material FROM directory ORDER BY address")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (address, mailbox, material) = row?;
+            let Ok(mailbox) = <[u8; 16]>::try_from(mailbox.as_slice()) else {
+                continue;
+            };
+            records.push(DirectoryRecord {
+                address,
+                mailbox: MailboxId(mailbox),
+                material,
+            });
+        }
+        self.crypto.keep_records(&records);
+        Ok(())
     }
 
     // ----- own certificates (design §11.4) -----

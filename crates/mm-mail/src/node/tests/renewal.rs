@@ -841,6 +841,17 @@ fn bob_client_on(
     vault: &MemoryVault,
     class: mm_net::link::LinkClass,
 ) -> (Client, Arc<Mutex<LinkControl>>) {
+    let (client, control, _) = bob_client_with_dir(f, clock, vault, class);
+    (client, control)
+}
+
+/// [`bob_client_on`], with the directory its link and crypto share.
+fn bob_client_with_dir(
+    f: &Fixture,
+    clock: Arc<TestClock>,
+    vault: &MemoryVault,
+    class: mm_net::link::LinkClass,
+) -> (Client, Arc<Mutex<LinkControl>>, ClientDirectory) {
     let control = Arc::new(Mutex::new(LinkControl::default()));
     let core = f.core().clone();
     let kid = f.bob.kid();
@@ -894,7 +905,7 @@ fn bob_client_on(
         &f.bob.secrets.address,
         vault,
         ClientParts {
-            node: Box::new(QuicHomeNode::in_process(cfg, dir, node)),
+            node: Box::new(QuicHomeNode::in_process(cfg, dir.clone(), node)),
             crypto: Box::new(crypto),
             clock: Box::new(SharedClock(clock)),
             rng: Box::new(mm_client::OsRng),
@@ -902,7 +913,7 @@ fn bob_client_on(
         },
     )
     .unwrap();
-    (client, control)
+    (client, control, dir)
 }
 
 /// The message Bob's client holds for `msg_id`: "Open" or why it is
@@ -1258,4 +1269,34 @@ fn a_read_receipt_waits_for_the_senders_record() {
     client.sync_now().unwrap();
     assert!(client.message(id).unwrap().read_receipt_sent);
     assert_eq!(f.log(&f.alice.mailbox(), kind::READ_CAPSULE).len(), 1);
+}
+
+/// Row 45: a device on a slow link keeps only the records it needs, and
+/// its link starts each run with none. The records the client stored for
+/// the people it mailed are handed back at start and checked once the
+/// trust feed is here, so receipts from those people's devices still
+/// verify after a restart (a record of another node's user, which this
+/// device's own node would not send).
+#[test]
+fn a_restarted_client_still_knows_its_recipients() {
+    let f = Fixture::with_remote();
+    let clock = Arc::new(TestClock::default());
+    let vault = MemoryVault::default();
+    let (carol, mailbox, material) = f.remote.as_ref().unwrap().carol.clone();
+    let severe = mm_net::link::LinkClass::Severe;
+    {
+        let (mut client, _, _) = bob_client_with_dir(&f, clock.clone(), &vault, severe);
+        client
+            .add_directory_records(&[mm_client::DirectoryRecord {
+                address: carol.clone(),
+                mailbox: mm_client::MailboxId(mailbox.0),
+                material,
+            }])
+            .unwrap();
+    }
+    let (mut client, _, dir) = bob_client_with_dir(&f, clock, &vault, severe);
+    assert!(dir.record(&carol).is_none(), "checked only with the feed");
+    client.sync_now().unwrap();
+    let held = dir.record(&carol).expect("Carol's stored record is held");
+    assert_eq!(held.devices.len(), 1);
 }
