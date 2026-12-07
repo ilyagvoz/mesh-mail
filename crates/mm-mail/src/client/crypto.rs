@@ -404,6 +404,36 @@ impl CoreCrypto {
     }
 }
 
+impl CoreCrypto {
+    /// This device's own DeliveryReceipt for `mail`, verified, and its
+    /// `oid`.
+    fn own_delivery(
+        &self,
+        mail: &mm_client::IncomingMail,
+        delivery_receipt: &[u8],
+    ) -> Result<(sig::Verified<DeliveryReceipt>, Oid), CryptoError> {
+        let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+        let delivery = sig::verify::<DeliveryReceipt>(
+            &dobj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        if delivery.body().msg_id != mail.msg_id {
+            return Err(err("the DeliveryReceipt is for another message"));
+        }
+        Ok((delivery, dobj.oid()))
+    }
+
+    /// A grant as the node sent it, if it decodes.
+    fn grant(&self, bytes: &[u8]) -> Option<Grant> {
+        mm_core::cbor::decode(bytes, self.limits().max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, self.limits()).ok())
+    }
+}
+
 fn reject_detail(code: RejectCode) -> &'static str {
     match code {
         RejectCode::EntryInvalid => "the server's acceptance does not verify",
@@ -430,8 +460,8 @@ fn user_ref(r: &Record) -> UserRef {
 
 impl CoreCrypto {
     /// Seals as [`MailCrypto::seal`] does, asking for certified read
-    /// (design §11.5): each recipient entry escrows K3 too. The client
-    /// cannot open certified mail yet, so only tests send it.
+    /// (design §11.5) whatever the message says: each recipient entry
+    /// escrows K3 too.
     #[cfg(test)]
     pub(crate) fn seal_certified(
         &self,
@@ -589,7 +619,7 @@ impl MailCrypto for CoreCrypto {
         keys: &[DirectoryRecord],
         counter: &mut dyn DeviceCounter,
     ) -> Result<Vec<SealedVariant>, CryptoError> {
-        self.seal_with(message, keys, counter, false)
+        self.seal_with(message, keys, counter, message.certified_read)
     }
 
     fn check_incoming(
@@ -657,6 +687,154 @@ impl MailCrypto for CoreCrypto {
         let dir = self.sender_directory();
         let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
+        Ok(self.opened(
+            opened.sender.message.body(),
+            opened.message_oid(),
+            SignatureState::Verified,
+        ))
+    }
+
+    fn check_certified(
+        &self,
+        mail: &mm_client::IncomingMail,
+        grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<(), IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let (delivery, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        let Some(g) = self.grant(grant) else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                RejectCode::GrantMismatch,
+                vec![],
+                counter,
+            ));
+        };
+        open::check_grant(
+            &ctx,
+            &self.own_kems(),
+            &entry,
+            &delivery,
+            d_oid,
+            Which::K2,
+            &g,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|c| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                vec![g.release.clone()],
+                counter,
+            )
+        })
+    }
+
+    fn certified_open(
+        &self,
+        mail: &mm_client::IncomingMail,
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let (_, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        let rr = receipt::certified_open(mail.msg_id, d_oid);
+        Ok(self.sign_device(rr, counter)?.to_bytes())
+    }
+
+    fn open_certified(
+        &self,
+        mail: &mm_client::IncomingMail,
+        k2_grant: &[u8],
+        read_receipt: &[u8],
+        k3_grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry = self.entry(mail)?;
+        let ctx = self.ctx()?;
+        let accepted = open::check_entry(&ctx, &entry, &self.s.meks)
+            .map_err(|c| err(format!("the entry no longer checks (code {})", c as u8)))?;
+        let (delivery, d_oid) = self.own_delivery(mail, delivery_receipt)?;
+        // The stored status-2 receipt: this device's, for this message and
+        // this delivery. The K3 grant's ReleaseReceipt names it.
+        let robj = SignedObject::decode(read_receipt, self.limits()).map_err(err)?;
+        let read = sig::verify::<ReadReceipt>(
+            &robj,
+            &self.s.device.public_key(),
+            &self.mesh(),
+            self.limits(),
+        )
+        .map_err(err)?;
+        let r = read.body();
+        if r.status != ReadStatus::CertifiedOpen
+            || r.msg_id != mail.msg_id
+            || r.delivery != Some(d_oid)
+        {
+            return Err(err("the stored open receipt is not this delivery's").into());
+        }
+        // The K2 grant passed its check when it came: one that no longer
+        // reads is this device's fault.
+        let g2 = self
+            .grant(k2_grant)
+            .ok_or_else(|| err("the stored K2 grant no longer reads"))?;
+        let Some(g3) = self.grant(k3_grant) else {
+            return Err(self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                RejectCode::GrantMismatch,
+                vec![g2.release],
+                counter,
+            ));
+        };
+        // A K3 release that answers another status-2 receipt of this
+        // device's (one signed before its store was restored, say) is not
+        // the node's fault, and a rejection could not show it: the
+        // receipt it names is not this device's to embed.
+        if g3
+            .release
+            .parse::<ReleaseReceipt>(self.limits())
+            .is_ok_and(|r| r.body.predecessor != robj.oid())
+        {
+            return Err(err("the key answers another open receipt of this device").into());
+        }
+        let releases = vec![g2.release.clone(), g3.release.clone()];
+        let own = self.own_kems();
+        let refuse = |c: RejectCode, counter: &mut dyn DeviceCounter| {
+            self.reject(
+                mail.msg_id,
+                &entry,
+                Some(d_oid),
+                c,
+                releases.clone(),
+                counter,
+            )
+        };
+        let k2 = open::check_grant(&ctx, &own, &entry, &delivery, d_oid, Which::K2, &g2, None)
+            .map_err(|c| refuse(c, counter))?;
+        // K3 is sealed to the certificate the K2 release chose (design
+        // §11.4 "Fixed once"), which this device keeps while K3 is pending.
+        let k3 = open::check_grant(
+            &ctx,
+            &own,
+            &entry,
+            &delivery,
+            robj.oid(),
+            Which::K3,
+            &g3,
+            Some(&k2.cert),
+        )
+        .map_err(|c| refuse(c, counter))?;
+        let dir = self.sender_directory();
+        let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, Some(&k3.key), &dir)
+            .map_err(|c| refuse(c, counter))?;
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),
@@ -805,7 +983,8 @@ impl MailCrypto for CoreCrypto {
                 let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
                 let b = v.body();
                 let kind = match b.status {
-                    ReadStatus::Displayed | ReadStatus::CertifiedOpen => StatementKind::Read,
+                    ReadStatus::Displayed => StatementKind::Read,
+                    ReadStatus::CertifiedOpen => StatementKind::CertifiedOpen,
                     ReadStatus::Rejected => StatementKind::Rejected {
                         code: b.reason.and_then(|r| u8::try_from(r).ok()).unwrap_or(0),
                     },

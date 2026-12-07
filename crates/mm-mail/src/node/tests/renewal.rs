@@ -40,7 +40,7 @@ impl Fixture {
             .collect()
     }
 
-    fn open_release(core: &MailCore, device: &Kid, read: &[u8]) -> Result<Vec<u8>, u64> {
+    pub(super) fn open_release(core: &MailCore, device: &Kid, read: &[u8]) -> Result<Vec<u8>, u64> {
         core.open_release(device, &Value::map([(0, Value::bytes(read.to_vec()))]))
             .map(|v| proto::bytes_at(&v, 0, "grant").unwrap())
             .map_err(|e| e.0)
@@ -80,7 +80,7 @@ impl Fixture {
     }
 
     /// Alice's certified-read message to Bob, submitted.
-    fn send_certified(&self) -> MessageId {
+    pub(super) fn send_certified(&self) -> MessageId {
         let to = &self.bob.secrets;
         let material = self
             .core()
@@ -96,6 +96,7 @@ impl Fixture {
             body: "open me".into(),
             in_reply_to: None,
             read_receipt: true,
+            certified_read: false,
             created_ms: now_ms(),
         };
         let keys = [DirectoryRecord {
@@ -114,7 +115,7 @@ impl Fixture {
     }
 
     /// The entry filed for Bob for `msg_id`.
-    fn bob_entry(&self, msg_id: &MessageId) -> IncomingMail {
+    pub(super) fn bob_entry(&self, msg_id: &MessageId) -> IncomingMail {
         let l = self.core().limits;
         self.log(&self.bob.mailbox(), kind::INCOMING)
             .into_iter()
@@ -137,7 +138,7 @@ impl Fixture {
     }
 
     /// Bob's DeliveryReceipt for `msg_id`, whatever its entry says of K3.
-    fn delivery_for(&self, msg_id: &MessageId) -> Vec<u8> {
+    pub(super) fn delivery_for(&self, msg_id: &MessageId) -> Vec<u8> {
         let entry = self.bob_entry(msg_id);
         let mail = mm_client::IncomingMail {
             msg_id: *msg_id,
@@ -201,7 +202,7 @@ impl Fixture {
     }
 
     /// Bob's device signs a statement.
-    fn bob_signs<B: Body>(&self, body: B) -> SignedObject {
+    pub(super) fn bob_signs<B: Body>(&self, body: B) -> SignedObject {
         let device = &self.bob.secrets.device;
         let dseq = self.bob.counter.lock().unwrap().next_dseq().unwrap();
         sig::sign(

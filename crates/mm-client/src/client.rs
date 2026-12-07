@@ -21,7 +21,7 @@ use crate::params::Params;
 use crate::search::fts_query;
 use crate::store::{Store, blob_id, from_cbor, id_blob, to_cbor};
 use crate::types::{
-    Composed, DeliveryState, Draft, DraftId, Folder, LocalId, MailboxId, MessageDetail,
+    Certified, Composed, DeliveryState, Draft, DraftId, Folder, LocalId, MailboxId, MessageDetail,
     MessageSummary, Oid, OutboxState, RecipientStatus,
 };
 use crate::vault::KeyVault;
@@ -46,6 +46,29 @@ const OWN_KEY_GRACE_MS: u64 = 30 * 86_400_000;
 /// What the user is told when the home node sealed a key to an older
 /// certificate of this device after accepting a newer one (§11.4).
 const OLDER_KEY_NOTICE: &str = "your server used an older device key for this message";
+
+/// What a certified message says before the user opens it (design §11.5
+/// step 1).
+const CERTIFIED_WAITING: &str = "A certified message is waiting. Opening it sends the sender a \
+     signed receipt, and needs a connection to your server.";
+
+/// What a certified message says once the user opened it, until its key
+/// comes.
+const CERTIFIED_OPENING: &str = "You opened this certified message, and your signed receipt is \
+     kept on this computer. It opens when your server releases its key.";
+
+/// How long a connection's claim to sign a certified open holds off
+/// another's (design §11.5): signing takes milliseconds, so an older claim
+/// belongs to a connection that stopped before it stored the receipt.
+const OPEN_CLAIM_MS: u64 = 60_000;
+
+/// Statuses after which OpenRelease of the same receipt cannot succeed
+/// (the receipt is stored and never signed again).
+fn permanent_open_status(code: u16) -> bool {
+    // Not 2 (unknown operation): a node not yet updated may take op 25
+    // later, and the signed receipt waits for it.
+    matches!(code, 1 | 3 | 5 | 6 | 7 | 8 | 17 | 18 | 21)
+}
 
 /// One of this device's renewed certificates, as [`Client::device_certs`]
 /// lists it.
@@ -267,11 +290,16 @@ impl Client {
     // ----- own certificates (design §11.4) -----
 
     /// Hands the crypto layer this device's renewed certificates and their
-    /// keys, after dropping those past `not_after` + 30 d.
+    /// keys, after dropping those past `not_after` + 30 d. A key a K3 grant
+    /// will still be sealed to (a certified message whose K2 came under
+    /// it and that is not open yet, design §11.5) is kept until that
+    /// message is settled.
     fn load_own_certs(&self) -> Result<(), ClientError> {
         let now = self.clock.now_ms();
         self.store.conn.execute(
-            "DELETE FROM own_certs WHERE not_after < ?1",
+            "DELETE FROM own_certs WHERE not_after < ?1
+               AND oid NOT IN (SELECT k2_cert FROM messages
+                               WHERE k2_cert IS NOT NULL AND state IN ('certified', 'opening'))",
             [now_i(now.saturating_sub(OWN_KEY_GRACE_MS))],
         )?;
         let certs = self.own_certs()?;
@@ -608,6 +636,7 @@ impl Client {
             locked: d.locked_reason.is_some(),
             signature: d.signature,
             delivery,
+            certified: d.certified,
         })
     }
 
@@ -764,13 +793,41 @@ impl Client {
         let notice = (folder == "inbox" && state == "open")
             .then(|| note.clone())
             .flatten();
+        let (k3_required, open_signed): (bool, bool) = if folder == "inbox" {
+            let (incoming, signed): (Option<Vec<u8>>, bool) = self.store.conn.query_row(
+                "SELECT incoming, open_receipt IS NOT NULL FROM messages WHERE id = ?1",
+                [id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let k3 = incoming
+                .as_deref()
+                .and_then(|b| from_cbor::<IncomingMail>(b).ok())
+                .is_some_and(|m| m.k3_required);
+            (k3, signed)
+        } else {
+            (false, false)
+        };
+        let certified = match state.as_str() {
+            _ if !k3_required => None,
+            "open" => Some(Certified::Opened),
+            "opening" => Some(Certified::Opening),
+            "new" | "awaiting_release" | "certified" if open_signed => Some(Certified::Opening),
+            "new" | "awaiting_release" | "certified" => Some(Certified::Waiting),
+            _ => None,
+        };
         let (folder, locked_reason, recipients, outbox) = if folder == "inbox" {
-            let locked = match state.as_str() {
-                "open" => None,
-                "new" | "awaiting_release" => Some(note.unwrap_or_else(|| {
+            let with_note = |text: &str| match &note {
+                Some(n) => format!("{text} Last try: {n}"),
+                None => text.to_owned(),
+            };
+            let locked = match (state.as_str(), certified) {
+                ("open", _) => None,
+                (_, Some(Certified::Waiting)) => Some(with_note(CERTIFIED_WAITING)),
+                (_, Some(Certified::Opening)) => Some(with_note(CERTIFIED_OPENING)),
+                ("new" | "awaiting_release", _) => Some(note.unwrap_or_else(|| {
                     "waiting for your server to release this message's key".into()
                 })),
-                "rejected" => Some(format!(
+                ("rejected", _) => Some(format!(
                     "this device refused the message: {}",
                     note.unwrap_or_default()
                 )),
@@ -801,6 +858,7 @@ impl Client {
             date_ms: u64::try_from(date_ms).unwrap_or(0),
             signature,
             locked_reason,
+            certified,
             notice,
             read_receipt_requested: read_requested,
             read_receipt_sent: read_sent,
@@ -961,6 +1019,9 @@ impl Client {
                         devices.push(d);
                     }
                 }
+                // A certified open (status 2) is signed before the message
+                // is even checked, so it is no proof of reading (§11.5):
+                // the status-1 receipt on display is.
                 "read" if mine(mb) => read = true,
                 _ => {}
             }
@@ -1022,6 +1083,86 @@ impl Client {
         self.detail(id)
     }
 
+    /// The user opens a certified-read message (design §11.5 step 2): this
+    /// device signs the status-2 ReadReceipt that says it opens it, and
+    /// stores it; the next sync pass hands it to the home node
+    /// (OpenRelease), which releases the last part of the key, and opens
+    /// the message. Works offline: the open finishes when the node is
+    /// reachable, without asking the user again.
+    ///
+    /// The receipt is a signed, non-repudiable statement, so it is signed
+    /// at most once per message: only here, on the user's own action, never
+    /// by a sync pass; a second call (a double click, another window) signs
+    /// nothing; and a repeat to the node after a lost answer sends the
+    /// stored bytes. Mail that did not ask for certified read is refused.
+    pub fn open_certified(&mut self, id: LocalId) -> Result<MessageDetail, ClientError> {
+        let row: Option<(Vec<u8>, Option<Vec<u8>>)> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT incoming, delivery_receipt
+                 FROM messages WHERE id = ?1 AND folder = 'inbox' AND incoming IS NOT NULL",
+                [id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((incoming, delivery)) = row else {
+            return Err(ClientError::NotFound);
+        };
+        let incoming: IncomingMail = from_cbor(&incoming)?;
+        if !incoming.k3_required {
+            return Err(ClientError::Invalid(
+                "this message did not ask for certified read".into(),
+            ));
+        }
+        let Some(delivery) = delivery else {
+            return Err(ClientError::Invalid(
+                "this message has not been checked on this device yet: try again after the next sync"
+                    .into(),
+            ));
+        };
+        // Claim the signing: only a message this device has checked and not
+        // opened or refused, with no stored receipt, and only one connection
+        // to this mailbox at a time. A claim left by a connection that
+        // stopped before storing its receipt lapses.
+        let now = self.clock.now_ms();
+        let claimed = self.store.conn.execute(
+            "UPDATE messages SET open_claim_ms = ?2
+             WHERE id = ?1 AND open_receipt IS NULL
+               AND state IN ('awaiting_release', 'certified')
+               AND (open_claim_ms IS NULL OR open_claim_ms < ?3 OR open_claim_ms > ?2)",
+            params![id.0, now_i(now), now_i(now.saturating_sub(OPEN_CLAIM_MS))],
+        )?;
+        if claimed == 0 {
+            return self.detail(id);
+        }
+        let receipt =
+            match self
+                .crypto
+                .certified_open(&incoming, &delivery, &mut self.store.counter())
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // Only this connection's own claim.
+                    self.store.conn.execute(
+                        "UPDATE messages SET open_claim_ms = NULL
+                         WHERE id = ?1 AND open_claim_ms = ?2",
+                        params![id.0, now_i(now)],
+                    )?;
+                    return Err(e.into());
+                }
+            };
+        // `open_receipt IS NULL` again: the claim already ensures it, and
+        // a receipt once stored is never replaced.
+        self.store.conn.execute(
+            "UPDATE messages SET open_receipt = ?2, open_claim_ms = NULL, note = NULL,
+                 state = CASE state WHEN 'certified' THEN 'opening' ELSE state END
+             WHERE id = ?1 AND open_receipt IS NULL",
+            params![id.0, receipt],
+        )?;
+        self.detail(id)
+    }
+
     // ----- Drafts -------------------------------------------------------
 
     /// Saves a draft (new or existing) and returns its id.
@@ -1032,7 +1173,8 @@ impl Client {
             Some(id) => {
                 let n = self.store.conn.execute(
                     "UPDATE drafts SET to_line = ?2, cc_line = ?3, bcc_line = ?4, subject = ?5,
-                         body = ?6, in_reply_to = ?7, read_receipt = ?8, updated_ms = ?9
+                         body = ?6, in_reply_to = ?7, read_receipt = ?8, updated_ms = ?9,
+                         certified_read = ?10
                      WHERE id = ?1",
                     params![
                         id.0,
@@ -1043,7 +1185,8 @@ impl Client {
                         draft.body,
                         reply,
                         draft.read_receipt,
-                        now
+                        now,
+                        draft.certified_read
                     ],
                 )?;
                 if n == 0 {
@@ -1054,8 +1197,8 @@ impl Client {
             None => {
                 self.store.conn.execute(
                     "INSERT INTO drafts (to_line, cc_line, bcc_line, subject, body, in_reply_to,
-                         read_receipt, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                         read_receipt, updated_ms, certified_read)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         draft.to,
                         draft.cc,
@@ -1064,7 +1207,8 @@ impl Client {
                         draft.body,
                         reply,
                         draft.read_receipt,
-                        now
+                        now,
+                        draft.certified_read
                     ],
                 )?;
                 Ok(DraftId(self.store.conn.last_insert_rowid()))
@@ -1076,7 +1220,7 @@ impl Client {
     pub fn drafts(&self) -> Result<Vec<Draft>, ClientError> {
         let mut stmt = self.store.conn.prepare(
             "SELECT id, to_line, cc_line, bcc_line, subject, body, in_reply_to, read_receipt,
-                    updated_ms
+                    updated_ms, certified_read
              FROM drafts ORDER BY updated_ms DESC, id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1092,6 +1236,7 @@ impl Client {
                     .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                     .map(Oid),
                 read_receipt: r.get(7)?,
+                certified_read: r.get(9)?,
                 updated_ms: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
             })
         })?;
@@ -1141,6 +1286,7 @@ impl Client {
             body: draft.body.clone(),
             in_reply_to: draft.in_reply_to,
             read_receipt: draft.read_receipt,
+            certified_read: draft.certified_read,
             created_ms: self.clock.now_ms(),
         })
     }
@@ -1431,6 +1577,7 @@ impl Client {
         report.more = self.pull(&mut report.pulled)?;
         self.check_new_incoming()?;
         report.opened += self.release_pending()?;
+        report.opened += self.open_pending()?;
         report.receipts_sent += self.send_receipts()?;
         self.ack()?;
         Ok(())
@@ -1721,16 +1868,8 @@ impl Client {
         };
         for (id, incoming) in new {
             let incoming: IncomingMail = from_cbor(&incoming)?;
-            if incoming.k3_required {
-                self.store.conn.execute(
-                    "UPDATE messages SET state = 'unavailable', note = ?2 WHERE id = ?1",
-                    params![
-                        id,
-                        "a certified message is waiting; this version cannot open certified mail yet"
-                    ],
-                )?;
-                continue;
-            }
+            // Certified mail too (design §11.5): its DeliveryReceipt and K2
+            // come as for any mail; only K3 waits for the user.
             match self
                 .crypto
                 .check_incoming(&incoming, &mut self.store.counter())
@@ -1830,6 +1969,9 @@ impl Client {
                     continue;
                 };
                 match &outcome.result {
+                    Ok(grant) if incoming.k3_required => {
+                        self.hold_certified(*id, &incoming, grant, delivery)?;
+                    }
                     Ok(grant) => {
                         match self.crypto.open_incoming(
                             &incoming,
@@ -1880,6 +2022,145 @@ impl Client {
                         )?;
                     }
                 }
+            }
+        }
+        Ok(opened)
+    }
+
+    /// Keeps the checked K2 grant of a certified message (design §11.5),
+    /// with the certificate it was sealed to, until the user opens it; if
+    /// the user already did, the open goes on at once.
+    fn hold_certified(
+        &mut self,
+        id: i64,
+        incoming: &IncomingMail,
+        grant: &[u8],
+        delivery: &[u8],
+    ) -> Result<(), ClientError> {
+        match self
+            .crypto
+            .check_certified(incoming, grant, delivery, &mut self.store.counter())
+        {
+            Ok(()) => {
+                let cert = self.crypto.grant_cert(grant).map(|g| g.cert.0.to_vec());
+                self.store.conn.execute(
+                    "UPDATE messages SET k2_grant = ?2, k2_cert = ?3, note = NULL,
+                         state = CASE WHEN open_receipt IS NULL THEN 'certified' ELSE 'opening' END
+                     WHERE id = ?1 AND state = 'awaiting_release'",
+                    params![id, grant, cert],
+                )?;
+                Ok(())
+            }
+            Err(IncomingError::Rejected(rejection)) => {
+                self.reject(id, &incoming.msg_id, &rejection)
+            }
+            Err(IncomingError::Local(e)) => self.note_local(id, &e),
+        }
+    }
+
+    /// Finishes the certified opens the user made (design §11.5 step 2):
+    /// hands each stored status-2 receipt to the node (OpenRelease, op 25)
+    /// until a K3 grant comes, stores the grant, and opens the message. A
+    /// link that is down leaves each where it is, receipt and all, for the
+    /// next pass; nothing is signed here.
+    fn open_pending(&mut self) -> Result<usize, Halt> {
+        type Opening = (
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            Option<i64>,
+        );
+        let pending: Vec<Opening> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT id, incoming, delivery_receipt, k2_grant, open_receipt, k3_grant,
+                        first_release_ms
+                 FROM messages
+                 WHERE state = 'opening' AND open_receipt IS NOT NULL AND k2_grant IS NOT NULL
+                   AND delivery_receipt IS NOT NULL
+                 ORDER BY id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(ClientError::from)?
+        };
+        let mut opened = 0;
+        for (id, incoming, delivery, k2, receipt, k3, first_release) in pending {
+            let incoming: IncomingMail = from_cbor(&incoming)?;
+            let k3 = match k3 {
+                Some(g) => g,
+                None => match self.node.open_release(&receipt) {
+                    Ok(g) => {
+                        // Kept before it is used: a failure below needs no
+                        // second call.
+                        self.store.conn.execute(
+                            "UPDATE messages SET k3_grant = ?2 WHERE id = ?1",
+                            params![id, g],
+                        )?;
+                        g
+                    }
+                    Err(e) if halts(&e) => return Err(Halt::Node(e)),
+                    Err(e) => {
+                        let (permanent, note) = match &e {
+                            NodeError::Status { code, .. } => (
+                                permanent_open_status(*code),
+                                format!("your server could not release its key (status {code})"),
+                            ),
+                            other => (
+                                false,
+                                format!("your server could not release its key: {other}"),
+                            ),
+                        };
+                        self.store.conn.execute(
+                            "UPDATE messages SET note = ?2,
+                                 state = CASE WHEN ?3 THEN 'unavailable' ELSE state END
+                             WHERE id = ?1",
+                            params![id, note, permanent],
+                        )?;
+                        continue;
+                    }
+                },
+            };
+            match self.crypto.open_certified(
+                &incoming,
+                &k2,
+                &receipt,
+                &k3,
+                &delivery,
+                &mut self.store.counter(),
+            ) {
+                Ok(message) => {
+                    let older = match self.crypto.grant_cert(&k2) {
+                        Some(g) => self.used_older_key(first_release.map(|t| t as u64), &g)?,
+                        None => false,
+                    };
+                    let tx = self.store.conn.transaction()?;
+                    store_opened(&tx, id, &message)?;
+                    if older {
+                        tx.execute(
+                            "UPDATE messages SET note = ?2 WHERE id = ?1",
+                            params![id, OLDER_KEY_NOTICE],
+                        )?;
+                    }
+                    tx.commit()?;
+                    opened += 1;
+                }
+                Err(IncomingError::Rejected(rejection)) => {
+                    self.reject(id, &incoming.msg_id, &rejection)?
+                }
+                Err(IncomingError::Local(e)) => self.note_local(id, &e)?,
             }
         }
         Ok(opened)
@@ -2088,6 +2369,7 @@ fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
         StatementKind::Delivery => ("delivery", None),
         StatementKind::Release => ("release", None),
         StatementKind::Read => ("read", None),
+        StatementKind::CertifiedOpen => ("certified", None),
         StatementKind::Rejected { code } => ("rejected", Some(i64::from(*code))),
         StatementKind::Declined => ("declined", None),
         StatementKind::Bounce { reason } => ("bounce", Some(i64::from(*reason))),
@@ -2103,6 +2385,7 @@ fn statement_kind_from_tag(tag: &str, code: Option<i64>) -> Option<StatementKind
         "delivery" => StatementKind::Delivery,
         "release" => StatementKind::Release,
         "read" => StatementKind::Read,
+        "certified" => StatementKind::CertifiedOpen,
         "rejected" => StatementKind::Rejected { code: code()? },
         "declined" => StatementKind::Declined,
         "bounce" => StatementKind::Bounce { reason: code()? },
@@ -2327,6 +2610,7 @@ fn apply_sent_copy(
                         body: m.body.clone(),
                         in_reply_to: m.in_reply_to,
                         read_receipt: m.read_receipt_requested,
+                        certified_read: false,
                         created_ms: m.date_ms,
                     })
                 ],
