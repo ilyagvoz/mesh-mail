@@ -469,6 +469,10 @@ struct Inner {
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+    /// Revocations by keys other than root keys held back by their pace
+    /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
+    /// deciding Revocations it is still owed.
+    revocation_backlog: Mutex<HashMap<NodeId, BTreeSet<trust::RevocationGroup>>>,
     /// Mesh time, when the node keeps it (§13.2); then also `clock`.
     time: Option<Arc<MeshTime>>,
     /// The catch-up pulls of each Ready session, by id (see
@@ -672,6 +676,7 @@ impl Node {
             trust_ready_changed: Notify::new(),
             refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
+            revocation_backlog: Mutex::new(HashMap::new()),
             time: config.mesh_time.clone(),
             catch_ups: Mutex::new(HashMap::new()),
             catch_up_ended: Notify::new(),
@@ -2583,8 +2588,10 @@ impl Inner {
     /// Endorsement can give a stored Revocation rule K's power), then send
     /// them on to every Ready peer still open but the one they came from
     /// (design §9.4 "Eager push"), so a peer the batch revokes is not sent
-    /// it; and when one may change which links are missing, ask for links
-    /// (row 23: "on storing an operator Revocation").
+    /// it, PeerRecords and Revocations by keys other than root keys at
+    /// their pace (rows 35 (c) and 40 (a)); and when one may change which
+    /// links are missing, ask for links (row 23: "on storing an operator
+    /// Revocation").
     fn after_trust_store(self: &Arc<Self>, stored: Vec<Oid>, from: Option<NodeId>) {
         let Some(nt) = &self.trust else {
             return;
@@ -2612,10 +2619,56 @@ impl Inner {
                 .into_iter()
                 .filter_map(|o| Some((o, nt.signer_of(&o)?)))
                 .collect();
-            for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
-                self.push_batch(&targets, &batch, true);
+            // So do Revocations by keys other than root keys, per (signer,
+            // subject) (row 40 (a)); a group held back goes later as what
+            // decides of it then.
+            let (revs, rest) = nt.paced_revocations(&rest);
+            if revs.is_empty() {
+                for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
+                    self.push_batch(&targets, &batch, true);
+                }
             }
+            let rest_set: HashSet<Oid> = rest.iter().copied().collect();
             for s in &targets {
+                if !revs.is_empty() {
+                    // The groups are taken out of what the peer is owed
+                    // before the pace is asked, and those it holds back put
+                    // back after, so a group another store or the flush owes
+                    // meanwhile stays owed.
+                    {
+                        let mut b = lock(&self.revocation_backlog);
+                        if let Some(owed) = b.get_mut(&s.peer()) {
+                            for (_, group) in &revs {
+                                owed.remove(group);
+                            }
+                        }
+                    }
+                    let (go, rowed) = nt.revocations_to_send(kid(s.peer()), slow_link(s), &revs);
+                    if !rowed.is_empty() {
+                        lock(&self.revocation_backlog)
+                            .entry(s.peer())
+                            .or_default()
+                            .extend(rowed);
+                    }
+                    // In stored order, the rest, and each group the pace lets
+                    // go, whole, as what decides of it now, where its first
+                    // Revocation was (a Revocation may so go before its
+                    // `last_good`, which the peer then asks for); sent again
+                    // until answered, like any revocation (§9.4).
+                    let at: HashMap<Oid, Vec<Oid>> =
+                        go.into_iter().map(|(first, _, d)| (first, d)).collect();
+                    let mut oids: Vec<Oid> = Vec::new();
+                    for o in &stored {
+                        if rest_set.contains(o) {
+                            oids.push(*o);
+                        } else if let Some(d) = at.get(o) {
+                            oids.extend(d);
+                        }
+                    }
+                    for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
+                        self.push_batch(std::slice::from_ref(s), &batch, true);
+                    }
+                }
                 let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
                 for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
@@ -2712,6 +2765,58 @@ impl Inner {
                 self.push_batch(std::slice::from_ref(s), &batch, false);
             }
         }
+    }
+
+    /// Sends each Ready peer, for each (signer, subject) group of
+    /// Revocations the pace held back, the group's held Revocations that
+    /// decide, once the pace allows (row 40 (a)).
+    fn flush_revocation_backlog(self: &Arc<Self>) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let ready: HashMap<NodeId, Session> = lock(&self.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(|s| (s.peer(), s.clone()))
+            .collect();
+        let owed: Vec<(NodeId, Vec<trust::RevocationGroup>)> = {
+            let mut b = lock(&self.revocation_backlog);
+            b.retain(|p, o| ready.contains_key(p) && !o.is_empty());
+            b.iter()
+                .map(|(p, o)| (*p, o.iter().copied().collect()))
+                .collect()
+        };
+        for (peer, groups) in owed {
+            let s = &ready[&peer];
+            let mut send = Vec::new();
+            for group in groups {
+                // Taken out first, so a group a store owes meanwhile stays
+                // owed; put back if the pace holds it back.
+                let taken = lock(&self.revocation_backlog)
+                    .get_mut(&peer)
+                    .is_some_and(|o| o.remove(&group));
+                if !taken {
+                    continue;
+                }
+                let (each, open) = nt.deciding_and_open(group);
+                if each.is_empty() && open.is_empty() {
+                    continue;
+                }
+                if nt.pace_revocation(kid(peer), group, slow_link(s)) {
+                    send.extend(nt.group_turn(kid(peer), group, each, open));
+                } else {
+                    lock(&self.revocation_backlog)
+                        .entry(peer)
+                        .or_default()
+                        .insert(group);
+                }
+            }
+            for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
+                self.push_batch(std::slice::from_ref(s), &batch, true);
+            }
+        }
+        let ready: HashSet<Kid> = ready.keys().map(|p| kid(*p)).collect();
+        nt.prune_revocation_paces(|p| ready.contains(p));
     }
 
     /// Closes the session of every peer the trust set no longer finds
@@ -3184,6 +3289,7 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
             return;
         }
         inner.flush_record_backlog();
+        inner.flush_revocation_backlog();
         let now = inner.now();
         let mut changed = false;
         inner.send_unsent_acceptances(now);

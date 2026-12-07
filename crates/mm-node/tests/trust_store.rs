@@ -335,10 +335,14 @@ fn chain_alerts_are_surfaced() {
     let s = story(23_908);
     let op3 = &s.m.ops["op3"].key;
     // A thief of op3's retired key revokes it again with an early
-    // `last_good`: n3's NodeCert, op3's first statement.
+    // `last_good`: n3's NodeCert, op3's first statement. It signs beside
+    // the retirement, on a branch from the statement below it: one above
+    // the retirement, on its branch, would decide nothing (row 40 (b)).
+    let end = mm_admission::object::Statement::parse(s.end.clone(), Some(&s.m.mesh)).unwrap();
+    let at = end.header.chain.unwrap();
     let mut after = Chain {
-        next: 7,
-        head: Some(s.end.oid()),
+        next: at.cseq,
+        head: at.cprev,
         last_hlc: hlc(T0 + DAY),
         ..Chain::new()
     };
