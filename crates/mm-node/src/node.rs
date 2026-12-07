@@ -913,22 +913,27 @@ impl NodeHandle {
     pub fn blob_state(&self, root: &Root) -> Result<Option<BlobState>, NodeError> {
         let inner = self.get()?;
         let store = lock(&inner.store);
-        let Some(m) = store.manifest(root)? else {
-            return Ok(None);
-        };
-        let missing = store.missing_chunks(root)?;
-        let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
-        let held = (0..m.have)
-            .filter(|i| !missing.iter().any(|c| c.index == *i))
-            .collect();
-        Ok(Some(BlobState {
-            manifest_have: m.have,
-            manifest_complete: m.complete,
-            count: m.total,
-            chunk_size: m.chunk_size,
-            held,
-            partial,
-        }))
+        Ok(blob_state_in(&store, root)?)
+    }
+
+    /// What is held of `root`, whether `owner` pinned it, and whether
+    /// `owner` is uploading it, read at one moment: no collection of a
+    /// stale upload ([`Self::collect_stale_uploads`]) falls between the
+    /// three, so a Submit that checks its attachments never sees an object
+    /// still held but neither pinned nor uploaded by a mailbox whose upload
+    /// was collected meanwhile.
+    pub fn blob_view(
+        &self,
+        root: &Root,
+        owner: &[u8],
+    ) -> Result<(Option<BlobState>, bool, bool), NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        Ok((
+            blob_state_in(&store, root)?,
+            store.blob_pinned(root, owner)?,
+            store.uploading(root, owner)?,
+        ))
     }
 
     /// Keeps `root` for `owner` (a mailbox), whatever items reference it:
@@ -4360,6 +4365,26 @@ async fn pull_loop(inner: Arc<Inner>, s: Session) {
             }
         }
     }
+}
+
+/// What `store` holds of `root`, or `None` if nothing of it is.
+fn blob_state_in(store: &Store, root: &Root) -> Result<Option<BlobState>, StoreError> {
+    let Some(m) = store.manifest(root)? else {
+        return Ok(None);
+    };
+    let missing = store.missing_chunks(root)?;
+    let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
+    let held = (0..m.have)
+        .filter(|i| !missing.iter().any(|c| c.index == *i))
+        .collect();
+    Ok(Some(BlobState {
+        manifest_have: m.have,
+        manifest_complete: m.complete,
+        count: m.total,
+        chunk_size: m.chunk_size,
+        held,
+        partial,
+    }))
 }
 
 #[cfg(test)]

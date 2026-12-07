@@ -1035,9 +1035,10 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
         let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
         for a in attachments {
-            let held = node.blob_state(&a.root).map_err(internal)?;
-            let mine = node.blob_pinned(&a.root, &mailbox.0).map_err(internal)?;
-            let uploading = node.blob_uploading(&a.root, &mailbox.0).map_err(internal)?;
+            // One read, so a stale upload collected meanwhile is seen
+            // as gone (status 20, upload again), never as held for
+            // another mailbox (status 8, final).
+            let (held, mine, uploading) = node.blob_view(&a.root, &mailbox.0).map_err(internal)?;
             match held {
                 // This mailbox's upload, not finished yet.
                 Some(_) if uploading && !mine => {
