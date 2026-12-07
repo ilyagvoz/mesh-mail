@@ -33,6 +33,7 @@ use mm_core::types::{
     ReleaseReceipt, SentCopy, Stamp, StampKind, Submission, SubmissionDest, SubmissionDests,
     SubmissionReceipt, Submit, UserCert, UserCertKind, Which,
 };
+use mm_crypto::kem::AnyKemPublicKey;
 use mm_crypto::sig::{self, PublicKey, Signer, SigningKey, Verified};
 use mm_crypto::{KemPublicKey, KemSecretKey, node as cnode, receipt as creceipt};
 use mm_net::cbor::Value;
@@ -585,18 +586,25 @@ impl MailCore {
             return Err("address does not match its certificate".into());
         }
         let uik = PublicKey::from_bytes(&uc.body().uik_pk).map_err(|e| e.to_string())?;
+        // A KEM key that may not be published refuses the record, as a
+        // device would (design v1.4 row 34 (c)).
         for d in &m.device_certs {
             let d = SignedObject::decode(d, &self.limits).map_err(|e| e.to_string())?;
-            sig::verify::<DeviceCert>(&d, &uik, &self.me.mesh, &self.limits)
+            let d = sig::verify::<DeviceCert>(&d, &uik, &self.me.mesh, &self.limits)
                 .map_err(|e| e.to_string())?;
+            publishable_kem(d.body().suite, &d.body().kem_pk).map_err(|e| e.to_string())?;
         }
         let kb = SignedObject::decode(&m.key_bundle, &self.limits).map_err(|e| e.to_string())?;
-        sig::verify::<KeyBundle>(&kb, &uik, &self.me.mesh, &self.limits)
+        let kb = sig::verify::<KeyBundle>(&kb, &uik, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
+        publishable_kem(kb.body().suite, &kb.body().mek_pk).map_err(|e| e.to_string())?;
         let nk = SignedObject::decode(&m.node_keys, &self.limits).map_err(|e| e.to_string())?;
-        let nk = sig::verify::<NodeKeys>(&nk, &node_key, &self.me.mesh, &self.limits)
+        // A release key that may not be published (of small order, or a
+        // suite-2 key no sender can seal to) refuses the record (design
+        // v1.4 row 34 (c)).
+        let nk = mm_crypto::trust::verify_node_keys(&nk, &node_key, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
-        if let Ok(pk) = KemPublicKey::from_slice(&nk.body().release_pk) {
+        if let Some(pk) = suite_1_release_key(nk.body()) {
             let learned = keep_newest(
                 &mut self.release_keys.write().unwrap_or_else(|e| e.into_inner()),
                 signer,
@@ -1917,6 +1925,8 @@ impl MailCore {
             ObjectType::KeyBundle => {
                 let kb = sig::verify::<KeyBundle>(&obj, &uik, &self.me.mesh, &self.limits)
                     .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
+                publishable_kem(kb.body().suite, &kb.body().mek_pk)
+                    .map_err(|e| Refuse(status::UNSUPPORTED_SUITE, e.to_string()))?;
                 let new = self
                     .store()
                     .put_bundle(&account.mailbox, kb.body().epoch, bytes)?;
@@ -2431,11 +2441,34 @@ fn release_key_of(node_keys: &[u8], limits: &Limits) -> Option<(NodeId, u64, Kem
     let obj = SignedObject::decode(node_keys, limits).ok()?;
     let signer = obj.header(limits).ok()?.signer;
     let nk = obj.parse::<NodeKeys>(limits).ok()?.body;
-    Some((
-        signer,
-        nk.epoch,
-        KemPublicKey::from_slice(&nk.release_pk).ok()?,
-    ))
+    Some((signer, nk.epoch, suite_1_release_key(&nk)?))
+}
+
+/// Refuses a KEM key (a DeviceCert's or a KeyBundle's) that may not be
+/// published, in a suite this build has: in suite 1 a 32-byte X25519 key
+/// not of small order, in suite 2 an X-Wing key no sender can seal to
+/// (design v1.4 row 34 (c)). Suites this build lacks are checked as
+/// before, as `mm-crypto`'s certificate checks do.
+fn publishable_kem(suite: u64, key: &[u8]) -> Result<(), mm_crypto::CryptoError> {
+    match mm_crypto::Suite::from_code(suite) {
+        Ok(s) if s.require_usable().is_ok() => {
+            AnyKemPublicKey::from_suite_bytes(suite, key).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The release key of a NodeKeys record, if the record is of suite 1, the
+/// only suite this node's mail path seals in, and the key may be published
+/// (design v1.4 row 34 (c)): the key is read in the record's own suite, so
+/// a 32-byte key in a record of another suite is never taken for an X25519
+/// key, and a key of small order is never learned, even from a record
+/// stored before the check.
+fn suite_1_release_key(nk: &NodeKeys) -> Option<KemPublicKey> {
+    match mm_crypto::trust::node_release_key(nk) {
+        Ok(AnyKemPublicKey::One(pk)) => Some(pk),
+        _ => None,
+    }
 }
 
 fn keep_newest(
@@ -2630,6 +2663,7 @@ impl MailCore {
             return Err("device certificate outside its validity".into());
         }
         let device_pk = PublicKey::from_bytes(&dc.body().device_pk).map_err(|e| e.to_string())?;
+        publishable_kem(dc.body().suite, &dc.body().kem_pk).map_err(|e| e.to_string())?;
         Ok((account, dc, device_pk))
     }
 }
@@ -2650,6 +2684,7 @@ impl DeviceGate for MailCore {
         if let Some(kb) = key_bundle {
             let kb = sig::verify::<KeyBundle>(kb, &uik, &self.me.mesh, &self.limits)
                 .map_err(|e| e.to_string())?;
+            publishable_kem(kb.body().suite, &kb.body().mek_pk).map_err(|e| e.to_string())?;
             changed |= self
                 .store()
                 .put_bundle(&account.mailbox, kb.body().epoch, &kb.object().to_bytes())

@@ -1226,8 +1226,13 @@ impl DeviceLoop {
                     recipient: if covers_message {
                         None
                     } else {
+                        // A recipient is (home node, mailbox): mailbox ids
+                        // are unique only per node (design v1.4 row 34 (a)).
                         r.mailbox
-                            .and_then(|m| self.dir.by_mailbox(&MailboxId(m.0)))
+                            .and_then(|m| match r.home {
+                                Some(h) => self.dir.by_home_mailbox(&Kid(h), &MailboxId(m.0)),
+                                None => self.dir.by_mailbox(&MailboxId(m.0)),
+                            })
                             .map(|rec| rec.address)
                     },
                     device: match kind {
