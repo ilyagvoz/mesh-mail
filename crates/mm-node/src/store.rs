@@ -221,6 +221,12 @@ CREATE TABLE IF NOT EXISTS chunks (
     chunk_id BLOB PRIMARY KEY,
     data BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chunk_parts (
+    root BLOB NOT NULL,
+    idx INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (root, idx)
+);
 -- Partial manifests kept aside: pages fetched for items that state
 -- another count for a root than the partial manifest in `manifests`, so
 -- fetches whose items state different counts don't wipe each other's
@@ -240,12 +246,6 @@ CREATE TABLE IF NOT EXISTS parked_manifest_ids (
     idx INTEGER NOT NULL,
     chunk_id BLOB NOT NULL,
     PRIMARY KEY (root, total, idx)
-);
-CREATE TABLE IF NOT EXISTS chunk_parts (
-    root BLOB NOT NULL,
-    idx INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (root, idx)
 );
 CREATE TABLE IF NOT EXISTS mailboxes (
     mailbox BLOB PRIMARY KEY,
