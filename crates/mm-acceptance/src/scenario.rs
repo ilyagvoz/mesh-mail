@@ -423,6 +423,9 @@ const CERTIFIED_ACROSS: &str = "certified, opened after A2's renewal";
 const AFTER_RENEWAL: &str = "after A2's renewal";
 
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The origin's re-send timer at its floor (design §10.5, `e2e_timeout`:
+/// at least an hour).
+const E2E_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// The per-host refusal bound every node gets (design v1.4 §19.3 step 6):
 /// far above what five rogues and the honest nodes' retries can reach in a
 /// minute, since every peer comes through the loopback relays.
@@ -2193,7 +2196,15 @@ impl Run {
         self.mesh.set_offline(SENDER, false);
         let (one, two) = (one?, two?);
         let msgs = [one.clone(), two.clone()];
-        let bound = self.bound(heal_bound(&msgs));
+        // A lost acceptance comes back only once the origin re-sends, after
+        // its `e2e_timeout` (design §10.5), which the run's time scale may
+        // shorten as it does the Charter's timers: allow two of them.
+        let resend = if lose {
+            E2E_TIMEOUT.mul_f64(self.time_scale().min(1.0)) * 2
+        } else {
+            Duration::ZERO
+        };
+        let bound = self.bound(heal_bound(&msgs) + resend);
         let deadline = Instant::now() + bound;
         // Every relayed receipt seen while waiting, from every genesis node.
         let mut seen: Vec<(String, StoredReceipt)> = Vec::new();

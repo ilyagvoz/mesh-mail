@@ -100,7 +100,8 @@ pub mod kind {
     pub const SENT_COPY: u8 = 6;
 }
 
-/// One mailbox log entry: `{0: seq, 1: kind, 2: filed_hlc, 3: body}`.
+/// One mailbox log entry: `{0: seq, 1: kind, 2: filed_hlc, 3: body}`,
+/// and for a Sent copy `4: dests`.
 ///
 /// Bodies by kind: 1 the `mm-core` IncomingMail bytes; 2
 /// `{0: statement, 1: stamp/null}`; 3 `{0: msg_id, 1: capsule, 2: stamp}`;
@@ -111,16 +112,28 @@ pub struct WireEntry {
     pub kind: u8,
     pub filed_hlc: u64,
     pub body: Vec<u8>,
+    /// Kind 6 only: the bytes of the chunked blob the Sent copy's key 9
+    /// names (the Submission's key-4 list), when the node holds it whole
+    /// and it is at most [`MAX_INLINE_DESTS`] bytes. Nobody signs it: a
+    /// device checks it against the Submit before using it (§11.3).
+    pub dests: Option<Vec<u8>>,
 }
+
+/// The largest key-9 list a Pull carries inline with its Sent copy.
+pub const MAX_INLINE_DESTS: u64 = 64 * 1024;
 
 impl WireEntry {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut fields = vec![
             (0, Value::Uint(self.seq)),
             (1, Value::Uint(u64::from(self.kind))),
             (2, Value::Uint(self.filed_hlc)),
             (3, Value::bytes(self.body.clone())),
-        ])
+        ];
+        if let Some(d) = &self.dests {
+            fields.push((4, Value::bytes(d.clone())));
+        }
+        Value::map(fields)
     }
 
     pub fn from_value(v: &Value) -> Result<Self, WireError> {
@@ -129,6 +142,7 @@ impl WireEntry {
             kind: u8::try_from(u64_at(v, 1, "entry kind")?).map_err(|_| WireError("kind"))?,
             filed_hlc: u64_at(v, 2, "entry hlc")?,
             body: bytes_at(v, 3, "entry body")?,
+            dests: opt_bytes_at(v, 4),
         })
     }
 }

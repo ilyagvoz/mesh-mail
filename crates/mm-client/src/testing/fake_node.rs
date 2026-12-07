@@ -343,6 +343,7 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
         EntryBody::SentCopy(SentCopy {
             msg_id: MessageId(sub.msg_id),
             entry: to_cbor(&copy),
+            dests: None,
         }),
     );
     append(

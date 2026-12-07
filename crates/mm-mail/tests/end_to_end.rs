@@ -232,10 +232,22 @@ fn one_message_with_every_receipt() {
         n2.handle.local_addr().unwrap(),
         tmp.path(),
     );
+    // Alice's second device, which did not seal the message: it holds the
+    // Sent copy.
+    let (mut alice_b, alice_b_dir, alice_b_secrets) = device(
+        &rt,
+        mesh,
+        &kits,
+        &users[0],
+        "A1b",
+        n1.handle.local_addr().unwrap(),
+        tmp.path(),
+    );
 
     // Enrolment rides on the first session; each node then floods its
     // users' records to the other.
     alice.sync_now().unwrap();
+    alice_b.sync_now().unwrap();
     bob.sync_now().unwrap();
     wait_for("the directory to converge", Duration::from_secs(20), || {
         n1.core.fingerprint() == n2.core.fingerprint() && n1.core.records().len() == 2
@@ -341,6 +353,76 @@ fn one_message_with_every_receipt() {
     assert_eq!(report.envelopes.len(), 1);
     let r = report.recipient(&users[1].mailbox).unwrap();
     assert!(r.origin.passed() && r.commitment.passed() && r.reseal.passed());
+
+    // Alice's other device: its node sends the Sent copy's key-9 list with
+    // it; the copy and the list agree with the Submit, so it rebuilds the
+    // same Envelope and shows no change, and its own evidence file (key 9
+    // included) checks out too (design §11.3, v1.4 rows 5 and 21).
+    let mut copy = None;
+    wait_for(
+        "the Sent copy and its statements at A1b",
+        Duration::from_secs(30),
+        || {
+            alice_b.sync_now().unwrap();
+            let held = alice_b.receipts(&msg_id).unwrap();
+            copy = alice_b
+                .sent_variant(&msg_id)
+                .unwrap()
+                .and_then(|v| v.sent_copy)
+                .filter(|_| {
+                    [StatementKind::Submit, StatementKind::Submission]
+                        .iter()
+                        .all(|k| held.iter().any(|r| r.kind == *k))
+                });
+            copy.is_some()
+        },
+    );
+    let copy = copy.unwrap();
+    assert!(
+        copy.dests.is_some(),
+        "the node sends key 9 with the Sent copy"
+    );
+    let b_receipts = alice_b.receipts(&msg_id).unwrap();
+    let b_rebuilt = evidence::rebuild_sent_copy(&alice_b_dir, &msg_id, &copy, &b_receipts)
+        .unwrap()
+        .expect("the Sent copy's statements are held");
+    assert!(!b_rebuilt.changed, "an honest server changed nothing");
+    assert_eq!(b_rebuilt.bodies, rebuilt.bodies);
+    // It looks up Bob's records, whose certificates its file carries.
+    alice_b_dir.want("b1@n2");
+    wait_for("Bob's records at A1b", Duration::from_secs(20), || {
+        alice_b.sync_now().unwrap();
+        alice_b_dir.record("b1@n2").is_some()
+    });
+    let file = evidence::export_sent_copy(
+        &alice_b_secrets,
+        &alice_b_dir,
+        &msg_id,
+        &copy,
+        &b_receipts,
+        &users[1].mailbox,
+    )
+    .unwrap();
+    let bundle = EvidenceBundle::decode(&file, 1 << 24, &limits).unwrap();
+    assert!(bundle.list_hashes.is_some(), "key 9 checked, so carried");
+    let report =
+        mm_crypto::evidence::verify(&bundle, &mesh, &alice_b_dir.crypto_directory(), &limits)
+            .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let rb = report.recipient(&users[1].mailbox).unwrap();
+    assert!(rb.origin.passed() && rb.commitment.passed() && rb.reseal.passed());
+    // A key 9 the server altered no longer agrees with the Submit: the
+    // device shows the change, and still rebuilds the Envelopes the server
+    // signed for (here none, so its evidence names no Envelope).
+    let mut forged = copy.clone();
+    let mut list = forged.dests.take().unwrap();
+    let last = list.len() - 1;
+    list[last] ^= 1;
+    forged.dests = Some(list);
+    let changed = evidence::rebuild_sent_copy(&alice_b_dir, &msg_id, &forged, &b_receipts)
+        .unwrap()
+        .unwrap();
+    assert!(changed.changed, "an altered key 9 shows as a change");
     let d = &r.devices[0];
     assert!(d.could_open && d.delivered_at.is_some());
     assert!(matches!(

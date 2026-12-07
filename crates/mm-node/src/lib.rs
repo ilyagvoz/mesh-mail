@@ -28,6 +28,8 @@ pub mod trust;
 
 pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
+#[cfg(feature = "fault-hooks")]
+pub use node::LoseFilter;
 pub use node::{
     BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Service,
     Spawner, SystemClock, tokio_spawner,

@@ -33,13 +33,22 @@
 //! Each Bcc variant has its own `msg_id` (§11.2): the adapters report every
 //! variant under the id of the message's first, which the run knows it by.
 //!
+//! The lost acceptance: N1's `mm-node` fault loses the armed acceptance
+//! after signing custody; the relay's own report
+//! ([`NodeHandle::acceptances_resent`]) gives [`NodeView::acceptances_resent`].
+//! The origin's re-send timer (`e2e_timeout`, 1 h) is shortened by the run's
+//! time scale, as the Charter may shorten its timers (see [`Plan`]).
+//!
+//! The list swap: the origin's `mm-mail` hook swaps the list; the sender's
+//! other device checks the Sent copy and the key-9 list its node sends with
+//! it against the Submit, and exports its evidence from them
+//! (`client::evidence::rebuild_sent_copy`, `export_sent_copy`).
+//!
 //! Not built yet, so declared nowhere: attachments (a draft's attachments
 //! are left out and logged; the content checks catch it), beacons, the
 //! joiner, rogues, mesh-time sampling (clock skew), a display of mail whose
-//! sender does not verify (forged From), a second published mailbox key
-//! (mislabelled MEK), another device fetching the server's list hashes
-//! (list swap) and a relay's report of the AcceptReceipts it resent (lost
-//! acceptance).
+//! sender does not verify (forged From) and a second published mailbox key
+//! (mislabelled MEK).
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
@@ -468,6 +477,9 @@ async fn run_node(
                 // Every peer reaches a node through the harness's loopback
                 // relays, so all share one host (see NodeSpec).
                 refusals_per_minute_per_host: spec.refusal_host_limit as usize,
+                // The run compresses time; the Charter may shorten its
+                // timers by the same factor (see Plan::time_scale).
+                e2e_timeout: scaled(NodeParams::default().e2e_timeout, spec.time_scale),
                 ..NodeParams::default()
             },
             seed: ctx.seed(),
@@ -535,7 +547,23 @@ async fn run_node(
     }
 }
 
+/// `d` shortened by the run's time scale (at most 1), never below a second.
+fn scaled(d: Duration, time_scale: f64) -> Duration {
+    if !(time_scale > 0.0 && time_scale < 1.0) {
+        return d;
+    }
+    d.mul_f64(time_scale).max(Duration::from_secs(1))
+}
+
 impl MailNodes {
+    fn running(&self, spec: &NodeSpec) -> Result<Running, Error> {
+        Ok(lock(&self.state)
+            .running
+            .get(&spec.name)
+            .cloned()
+            .ok_or("the node is not running")?)
+    }
+
     /// The node id, message and mailbox a node hook is scoped to.
     fn scope(
         &self,
@@ -578,6 +606,29 @@ impl NodeImpl for MailNodes {
     fn arm_swap_k2(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
         let (node, m, mb) = self.scope(spec, msg, mailbox)?;
         cheats::arm_swap_k2(&node, &m, &mb);
+        Ok(())
+    }
+
+    fn arm_swap_list(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let (node, m, mb) = self.scope(spec, msg, mailbox)?;
+        cheats::arm_swap_list(&node, &m, &mb);
+        Ok(())
+    }
+
+    fn arm_lose_acceptance(&self, spec: &NodeSpec, msg: &MsgId) -> Result<(), Error> {
+        let r = self.running(spec)?;
+        let (core, shared, msg) = (r.core.clone(), self.shared.clone(), msg.clone());
+        // The acceptance of an Envelope of `msg` that passed this node (as
+        // origin, it signed it).
+        let pick: mm_node::LoseFilter = Arc::new(move |meta: &mm_node::ItemMeta| {
+            meta.accepts.iter().any(|e| {
+                core.message_of_envelope(e)
+                    .is_some_and(|m| shared.message_of(&m.0) == msg)
+            })
+        });
+        r.handle
+            .arm_lose_acceptance(pick)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -640,6 +691,16 @@ impl NodeImpl for MailNodes {
                         bytes,
                     })
                     .collect(),
+                acceptances_dropped: messages_of(
+                    &r.core,
+                    &shared,
+                    r.handle.acceptances_dropped().map_err(|e| e.to_string())?,
+                ),
+                acceptances_resent: messages_of(
+                    &r.core,
+                    &shared,
+                    r.handle.acceptances_resent().map_err(|e| e.to_string())?,
+                ),
                 hosts_blocked: r.handle.stats().map_err(|e| e.to_string())?.hosts_blocked,
                 busy_answers: r.handle.busy_answers().map_err(|e| e.to_string())?,
                 crash_point_reached: r.handle.crash_point_reached().map_err(|e| e.to_string())?,
@@ -662,6 +723,15 @@ impl NodeImpl for MailNodes {
             }))
         })
     }
+}
+
+/// The run's messages of Envelopes that passed a node, in order; an
+/// Envelope the node never saw is left out.
+fn messages_of(core: &MailCore, shared: &Shared, eids: Vec<mm_node::ItemId>) -> Vec<MsgId> {
+    eids.iter()
+        .filter_map(|e| core.message_of_envelope(e))
+        .map(|m| shared.message_of(&m.0))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,10 +1312,10 @@ impl DeviceLoop {
         Ok(view)
     }
 
-    /// Design §11.3, "Rebuilding the Envelopes", on the device that sealed
-    /// variant `v`, once its node has signed for it. The sender's other
-    /// devices hold no Submission (the Sent copy's lists are a chunked blob
-    /// they cannot fetch yet), so they rebuild nothing.
+    /// Design §11.3, "Rebuilding the Envelopes", once the node has signed
+    /// for variant `v`: on the device that sealed it from its Submission,
+    /// on the sender's other devices from the Sent copy and its key-9 list,
+    /// checked against the Submit first.
     fn rebuild(
         &mut self,
         v: &mm_core::MessageId,
@@ -1254,8 +1324,13 @@ impl DeviceLoop {
         if let Some(r) = self.rebuilt.get(&v.0) {
             return Some(r.clone());
         }
-        let sub = self.client.sent_variant(v).ok()??.submission?;
-        match evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held) {
+        let sv = self.client.sent_variant(v).ok()??;
+        let rebuilt = match (sv.submission, sv.sent_copy) {
+            (Some(sub), _) => evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held),
+            (None, Some(copy)) => evidence::rebuild_sent_copy(&self.dir, v, &copy, held),
+            (None, None) => Ok(None),
+        };
+        match rebuilt {
             Ok(Some(r)) => {
                 self.rebuilt.insert(v.0, r.clone());
                 Some(r)
@@ -1292,18 +1367,24 @@ impl DeviceLoop {
                 else {
                     continue;
                 };
-                let sub = sv.submission.ok_or(
-                    "this device holds only the Sent copy, whose lists it cannot fetch yet",
-                )?;
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
-                return evidence::export(
-                    &self.secrets,
-                    &self.dir,
-                    &v,
-                    &sub,
-                    &held,
-                    &MailboxId(mailbox.0),
-                );
+                let mailbox = MailboxId(mailbox.0);
+                return match (&sv.submission, &sv.sent_copy) {
+                    (Some(sub), _) => {
+                        evidence::export(&self.secrets, &self.dir, &v, sub, &held, &mailbox)
+                    }
+                    (None, Some(copy)) => evidence::export_sent_copy(
+                        &self.secrets,
+                        &self.dir,
+                        &v,
+                        copy,
+                        &held,
+                        &mailbox,
+                    ),
+                    (None, None) => {
+                        Err("this device holds neither the Submission nor the Sent copy".into())
+                    }
+                };
             }
         }
         Err(format!("no sent message to {recipient} with that id"))

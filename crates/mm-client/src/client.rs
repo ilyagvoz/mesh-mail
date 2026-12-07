@@ -107,6 +107,10 @@ pub struct SentVariant {
     pub recipients: Vec<(String, MailboxId)>,
     /// The Submission as submitted; `None` on a device that did not seal it.
     pub submission: Option<Vec<u8>>,
+    /// On a device that did not seal it: the Sent copy its node filed,
+    /// with the key-9 list if the node sent it (design §11.3, "Rebuilding
+    /// the Envelopes"). `None` on the sealing device.
+    pub sent_copy: Option<SentCopy>,
 }
 
 /// What one sync pass did.
@@ -690,9 +694,15 @@ impl Client {
         let Some((recipients, submission)) = row else {
             return Ok(None);
         };
+        let sent_copy = if submission.is_empty() {
+            self.store.meta_get(&sent_copy_key(msg_id))?
+        } else {
+            None
+        };
         Ok(Some(SentVariant {
             recipients: from_cbor(&recipients)?,
             submission: (!submission.is_empty()).then_some(submission),
+            sent_copy,
         }))
     }
 
@@ -2372,7 +2382,16 @@ fn apply_sent_copy(
          VALUES (?1, ?2, ?3, x'', ?4, 'submitted')",
         params![id, outbox_id, to_cbor(&recipients), to_cbor(&Vec::<SealedBlob>::new())],
     )?;
+    // Kept as filed, with its key-9 list: from them this device rebuilds
+    // the Envelopes and checks what its server signed for (§11.3).
+    Store::meta_set(tx, &sent_copy_key(&copy.msg_id), copy)?;
     Ok(())
+}
+
+/// The `meta` key of the Sent copy of variant `msg_id`.
+fn sent_copy_key(msg_id: &MessageId) -> String {
+    let hex: String = msg_id.0.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sent_copy/{hex}")
 }
 
 fn keep_raw(

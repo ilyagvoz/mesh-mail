@@ -96,6 +96,11 @@ pub struct SentCopy {
     #[serde(with = "crate::store::serde_msg_id")]
     pub msg_id: MessageId,
     pub entry: Vec<u8>,
+    /// The list the entry's key 9 names (the Submission's key-4 list,
+    /// design §11.3), when the node sent it with the entry. Nobody signs
+    /// it: it is checked against the Submit before use.
+    #[serde(default)]
+    pub dests: Option<Vec<u8>>,
 }
 
 /// One address's directory objects from Lookup (op 33): its UserCert chain,

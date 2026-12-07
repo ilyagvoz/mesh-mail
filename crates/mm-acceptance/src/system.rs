@@ -34,6 +34,8 @@ pub fn current() -> System {
             Part::ForeignRelease,
             Part::CrashPoint,
             Part::DiskFull,
+            Part::LoseAcceptance,
+            Part::SwapList,
         ]
         .into(),
         ..System::none()
