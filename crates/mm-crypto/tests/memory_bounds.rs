@@ -126,15 +126,14 @@ fn short_hostile_mail_cannot_make_the_recipient_allocate_much() {
     let text = |starter: u8, run: usize| {
         let per = 1 + 2 * run;
         let count = (n - 5) / per;
+        // One starter and its run, then that unit `count` times, built by
+        // `repeat`: byte by byte, an unoptimised build spends seconds here.
+        let mut unit = vec![starter];
+        unit.extend_from_slice(&acute.repeat(run));
         let mut b = Vec::with_capacity(n);
         b.push(0x7a);
         b.extend_from_slice(&((count * per) as u32).to_be_bytes());
-        for _ in 0..count {
-            b.push(starter);
-            for _ in 0..run {
-                b.extend_from_slice(&acute);
-            }
-        }
+        b.extend_from_slice(&unit.repeat(count));
         b
     };
     let one_run = (n - 6) / 2;

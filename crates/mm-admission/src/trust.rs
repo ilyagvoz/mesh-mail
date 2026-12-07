@@ -517,10 +517,14 @@ impl<'a> View<'a> {
 
     /// Every root public key named by a held Charter.
     fn root_key(&self, kid: &Kid) -> Option<PublicKey> {
+        // The kid first: a hash, where parsing a key costs a scalar
+        // multiplication, and this is asked of every statement.
         self.charters().into_iter().find_map(|c| match &c.body {
-            Body::Charter(ch) => PublicKey::from_bytes(&ch.root_pk)
-                .ok()
-                .filter(|pk| pk.kid() == *kid),
+            Body::Charter(ch)
+                if crate::ids::kid(crate::ids::KeyAlg::Ed25519, &ch.root_pk) == *kid =>
+            {
+                PublicKey::from_bytes(&ch.root_pk).ok()
+            }
             _ => None,
         })
     }
@@ -3583,6 +3587,10 @@ pub struct Judge<'a> {
     /// Revocation): whether that NodeCert gave the Revocation rule K's
     /// power (design v1.4 rows 22, 25 (b) and 27 (d)).
     vouching: RefCell<HashMap<(Oid, Oid), bool>>,
+    /// [`Self::deciding`] by operator key, kept for the life of the judge:
+    /// every Revocation of a revoked key asks it, and each answer reads all
+    /// the key's Revocations.
+    deciding: RefCell<HashMap<Kid, (Vec<&'a Statement>, bool)>>,
 }
 
 /// One endorsement in its signer's chain (§6.6 rule 3).
@@ -3910,6 +3918,7 @@ impl<'a> Judge<'a> {
             synced: OnceCell::new(),
             full_root: OnceCell::new(),
             vouching: RefCell::default(),
+            deciding: RefCell::default(),
         }
     }
 
@@ -4329,6 +4338,16 @@ impl<'a> Judge<'a> {
     /// key's own. With whether the root's decide. Empty when the key is
     /// not revoked.
     fn deciding(&self, op: &Kid) -> (Vec<&'a Statement>, bool) {
+        if let Some(d) = self.deciding.borrow().get(op) {
+            return d.clone();
+        }
+        let d = self.deciding_uncached(op);
+        self.deciding.borrow_mut().insert(*op, d.clone());
+        d
+    }
+
+    /// [`Self::deciding`], worked out afresh.
+    fn deciding_uncached(&self, op: &Kid) -> (Vec<&'a Statement>, bool) {
         let (root, own): (Vec<&'a Statement>, Vec<&'a Statement>) = self
             .operator_revocations(op)
             .into_iter()
