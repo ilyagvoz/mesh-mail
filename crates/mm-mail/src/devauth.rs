@@ -143,14 +143,45 @@ impl Authenticator for DeviceAuth {
 
 /// What a node checks of an enrolling device.
 pub trait DeviceGate: Send + Sync + 'static {
-    /// Checks the DeviceCert (and KeyBundle, if sent) against an account
-    /// this node hosts, stores them, and returns the device's key. Any
-    /// error refuses the session.
+    /// Checks a DeviceCert against an account this node hosts, and returns
+    /// the device's key. Writes nothing: the device has not yet proved
+    /// that it holds the key. Any error refuses the session.
+    fn device_key(&self, device_cert: &SignedObject) -> Result<PublicKey, String>;
+
+    /// Checks the DeviceCert (and KeyBundle, if sent) as
+    /// [`device_key`](Self::device_key) does, stores them, and returns the
+    /// device's key. Called only once the device has proved its key over
+    /// this connection. Any error refuses the session.
     fn admit_device(
         &self,
         device_cert: &SignedObject,
         key_bundle: Option<&SignedObject>,
     ) -> Result<PublicKey, String>;
+}
+
+/// Admits a device whose AuthDevice carried `cert`, `bundle` and `sig`
+/// over exporter `e` for node `node`: the certificate is checked, then the
+/// proof, and only then does the gate store anything. A peer that replays
+/// someone else's certificate without its key changes nothing here.
+fn admit(
+    gate: &dyn DeviceGate,
+    cert: &SignedObject,
+    bundle: Option<&SignedObject>,
+    sig: &[u8; 64],
+    e: &[u8; 32],
+    node: &Kid,
+) -> Result<PublicKey, AuthError> {
+    let device_pk = gate.device_key(cert).map_err(|why| refused(&why))?;
+    device_pk
+        .verify(&concat(&[DEVICE_LABEL, e, &node.0]), sig)
+        .map_err(|_| refused("device proof does not verify"))?;
+    let admitted = gate
+        .admit_device(cert, bundle)
+        .map_err(|why| refused(&why))?;
+    if admitted.kid() != device_pk.kid() {
+        return Err(refused("the device key changed during admission"));
+    }
+    Ok(device_pk)
 }
 
 /// The node's authenticator: neighbour nodes through `nodes`, devices
@@ -204,15 +235,15 @@ impl DualAuth {
             None => None,
         };
         let sig: [u8; 64] = fixed_at(&hello, 3, "sig").map_err(bad)?;
-        let device_pk = self
-            .gate
-            .admit_device(&cert, bundle.as_ref())
-            .map_err(|why| refused(&why))?;
+        let device_pk = admit(
+            self.gate.as_ref(),
+            &cert,
+            bundle.as_ref(),
+            &sig,
+            &e,
+            &self.identity.kid(),
+        )?;
         let device_id: Kid = device_pk.kid();
-        let me = self.identity.kid();
-        device_pk
-            .verify(&concat(&[DEVICE_LABEL, &e, &me.0]), &sig)
-            .map_err(|_| refused("device proof does not verify"))?;
         let node_sig = self
             .identity
             .sign_bytes(&concat(&[NODE_LABEL, &e, &device_id.0]));
@@ -259,4 +290,83 @@ impl Authenticator for DualAuth {
 pub fn device_key(cert: &SignedObject, limits: &Limits) -> Option<PublicKey> {
     let st = cert.parse::<DeviceCert>(limits).ok()?;
     PublicKey::from_bytes(&st.body.device_pk).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use mm_core::ids::MailboxId;
+    use mm_core::object::{Seq, Statement};
+    use mm_crypto::sig;
+
+    use super::*;
+
+    /// A gate that admits any DeviceCert and records what it stored.
+    #[derive(Default)]
+    struct Recording {
+        stored: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl DeviceGate for Recording {
+        fn device_key(&self, cert: &SignedObject) -> Result<PublicKey, String> {
+            device_key(cert, &Limits::default()).ok_or_else(|| "no key".into())
+        }
+
+        fn admit_device(
+            &self,
+            cert: &SignedObject,
+            _bundle: Option<&SignedObject>,
+        ) -> Result<PublicKey, String> {
+            self.stored.lock().unwrap().push(cert.to_bytes());
+            self.device_key(cert)
+        }
+    }
+
+    fn cert(mesh: &MeshId, device: &SigningKey) -> SignedObject {
+        let uik = SigningKey::from_seed(&[7; 32]);
+        let body = DeviceCert {
+            device_pk: device.public_key().to_bytes(),
+            kem_pk: vec![9; 32],
+            name: "laptop".into(),
+            primary: true,
+            not_before: 0,
+            not_after: u64::MAX / 2,
+            mailbox: MailboxId([3; 16]),
+            suite: 1,
+        };
+        sig::sign(
+            &uik,
+            &Statement::new(*mesh, uik.kid(), 1 << 16, Seq::None, body),
+        )
+        .unwrap()
+    }
+
+    /// Finding 2 of the review of #26: a peer that presents a device's
+    /// certificate without its key is refused before anything is stored.
+    #[test]
+    fn a_failed_proof_stores_nothing() {
+        let mesh = MeshId([1; 32]);
+        let device = SigningKey::from_seed(&[2; 32]);
+        let node = Kid([4; 32]);
+        let e = [5u8; 32];
+        let cert = cert(&mesh, &device);
+        let gate = Recording::default();
+
+        let forger = SigningKey::from_seed(&[6; 32]);
+        let forged: [u8; 64] = forger.sign_bytes(&concat(&[DEVICE_LABEL, &e, &node.0]));
+        assert!(admit(&gate, &cert, None, &forged, &e, &node).is_err());
+        // Signed over another connection's exporter: a replay.
+        let replayed: [u8; 64] = device.sign_bytes(&concat(&[DEVICE_LABEL, &[0; 32], &node.0]));
+        assert!(admit(&gate, &cert, None, &replayed, &e, &node).is_err());
+        assert!(
+            gate.stored.lock().unwrap().is_empty(),
+            "stored before the proof"
+        );
+
+        let good: [u8; 64] = device.sign_bytes(&concat(&[DEVICE_LABEL, &e, &node.0]));
+        let pk = admit(&gate, &cert, None, &good, &e, &node).unwrap();
+        assert_eq!(pk.kid(), device.kid());
+        assert_eq!(*gate.stored.lock().unwrap(), vec![cert.to_bytes()]);
+    }
 }
