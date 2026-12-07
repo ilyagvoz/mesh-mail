@@ -3497,6 +3497,80 @@ mod tests {
         assert!(check_clocks(&views(good_n1, wrong), now).is_err());
     }
 
+    /// The scenario's Bcc message: B2 sends to a2 on N1 with c2 on N3 in
+    /// Bcc. N3 files, and C2 shows, c2's own variant under its own
+    /// `msg_id` (design §11.2); the views name it by the message's id, as
+    /// the adapter's shared aliases give it, and the check counts it once.
+    #[test]
+    fn a_bcc_variant_on_another_node_counts_for_its_message() {
+        let main = MsgId(vec![1; 32]);
+        let variant = vec![2; 32];
+        let rcpt = |user: &str, home: &str, device: &str| ExpRcpt {
+            user: user.into(),
+            addr: format!("{user}@{}", home.to_lowercase()),
+            home: home.into(),
+            devices: vec![device.into()],
+            junk: false,
+        };
+        let msg = ExpMsg {
+            label: "bcc".into(),
+            id: main.clone(),
+            sender_device: "B2".into(),
+            sender_addr: "b2@n2".into(),
+            draft: Draft {
+                to: vec!["a2@n1".into()],
+                bcc: vec!["c2@n3".into()],
+                ..Draft::default()
+            },
+            want_subject: String::new(),
+            markers: vec![],
+            rcpts: vec![rcpt("a2", "N1", "A2"), rcpt("c2", "N3", "C2")],
+        };
+        let views = |aliases: &crate::mail::MsgAliases| {
+            let node = |filed| NodeView {
+                filed: aliases.filings(filed),
+                ..NodeView::default()
+            };
+            let client = |id: &[u8], to: &str| ClientView {
+                inbox: vec![Received {
+                    msg: aliases.message_of(id),
+                    visible_recipients: vec![to.into()],
+                    ..Received::default()
+                }],
+                ..ClientView::default()
+            };
+            let nodes = BTreeMap::from([
+                (
+                    "N1".to_string(),
+                    node(vec![(mm_core::MessageId([1; 32]), "a2@n1".into())]),
+                ),
+                (
+                    "N3".to_string(),
+                    node(vec![(mm_core::MessageId([2; 32]), "c2@n3".into())]),
+                ),
+            ]);
+            let clients = BTreeMap::from([
+                ("A2".to_string(), client(&main.0, "a2@n1")),
+                ("C2".to_string(), client(&variant, "a2@n1")),
+            ]);
+            (nodes, clients)
+        };
+        // Without the sender's record of its variants, c2's copy is lost.
+        let (nodes, clients) = views(&crate::mail::MsgAliases::default());
+        let err = check_delivered(std::slice::from_ref(&msg), &nodes, &clients, None).unwrap_err();
+        assert!(err.contains("filed 0 times for c2"), "{err}");
+        assert!(err.contains("shown 0 times on C2"), "{err}");
+        // With it, both copies count once each.
+        let aliases = crate::mail::MsgAliases::default();
+        aliases.record("B2", 1, &main.0, [main.0.clone(), variant.clone()]);
+        let (nodes, clients) = views(&aliases);
+        assert_eq!(
+            check_delivered(std::slice::from_ref(&msg), &nodes, &clients, None),
+            Ok(())
+        );
+        assert!(first_copy(&clients, "C2", &main).is_some());
+    }
+
     #[test]
     fn heal_bound_grows_with_bytes() {
         let small = heal_bound(&[]);
