@@ -574,7 +574,7 @@ fn bcc_reaches_a_mailbox_on_another_node() {
     // the message at send: c2's filing and C1's copy count for it.
     let aliases = mm_acceptance::mail::MsgAliases::default();
     let run_id = aliases
-        .record_sent(&devices[0], sent_id)
+        .record_sent(&devices[0], "A1", sent_id)
         .unwrap()
         .expect("sealed");
     assert_eq!(run_id.0, main.0);

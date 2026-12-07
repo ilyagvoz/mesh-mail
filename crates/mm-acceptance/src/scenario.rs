@@ -3534,7 +3534,7 @@ mod tests {
         assert!(err.contains("shown 0 times on C2"), "{err}");
         // With it, both copies count once each.
         let aliases = crate::mail::MsgAliases::default();
-        aliases.record(&main, [main.0.clone(), variant.clone()]);
+        aliases.record("B2", 1, &main.0, [main.0.clone(), variant.clone()]);
         let (nodes, clients) = views(&aliases);
         assert_eq!(
             check_delivered(std::slice::from_ref(&msg), &nodes, &clients, None),

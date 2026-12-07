@@ -101,48 +101,89 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// variants under it. Nothing crosses the mesh: only the sender knows
 /// which variants belong together.
 #[derive(Clone, Default)]
-pub struct MsgAliases(Arc<Mutex<HashMap<Vec<u8>, MsgId>>>);
+pub struct MsgAliases(Arc<Mutex<Aliases>>);
+
+#[derive(Default)]
+struct Aliases {
+    /// Variant `msg_id` → the run's id for its message. Set once: a later
+    /// reading never moves a variant to another message.
+    variants: HashMap<Vec<u8>, MsgId>,
+    /// (device, its local id of a sent message) → the run's id for it,
+    /// kept across the device's restarts.
+    sent: HashMap<(String, i64), MsgId>,
+}
 
 impl std::fmt::Debug for MsgAliases {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("MsgAliases")
-            .field(&lock(&self.0).len())
+            .field(&lock(&self.0).variants.len())
             .finish()
     }
 }
 
 impl MsgAliases {
-    /// Records the variants of the message `id` that `client` sent, once
-    /// sealed, and returns the run's id for it: the message's own `msg_id`.
-    /// `None` while it waits to be sealed.
+    /// Records the variants of the message `id` that `device`'s `client`
+    /// holds as sent, once sealed, and returns the run's id for it: the
+    /// message's own `msg_id` when first read. `None` while it waits to be
+    /// sealed.
+    ///
+    /// The variants are stored in the same transaction as that id. A
+    /// variant sealed again after a status-9 refusal gets a new id (and so
+    /// may the message, if none had gone out), so this is read again each
+    /// time the sender's view is. A Sent copy synced from another of the
+    /// sender's devices lists the variants it applied, under the id of the
+    /// first to arrive: those the sealing device recorded keep its id.
     pub fn record_sent(
         &self,
         client: &Client,
+        device: &str,
         id: mm_client::LocalId,
     ) -> Result<Option<MsgId>, String> {
-        let Some(msg) = client.message(id).map_err(|e| e.to_string())?.msg_id else {
+        let Some(current) = client.message(id).map_err(|e| e.to_string())?.msg_id else {
             return Ok(None);
         };
-        // The variants are stored in the same transaction as that id; one
-        // sealed again after a status-9 refusal gets a new id, so this is
-        // read again each time the sender's view is.
         let variants = client.variants(id).map_err(|e| e.to_string())?;
-        let msg = MsgId(msg.0.to_vec());
-        self.record(&msg, variants.into_iter().map(|v| v.0.to_vec()));
-        Ok(Some(msg))
+        Ok(Some(self.record(
+            device,
+            id.0,
+            &current.0,
+            variants.into_iter().map(|v| v.0.to_vec()),
+        )))
     }
 
-    /// Records that each of `variants` belongs to the message `msg`.
-    pub(crate) fn record(&self, msg: &MsgId, variants: impl IntoIterator<Item = Vec<u8>>) {
-        let mut map = lock(&self.0);
+    /// [`Self::record_sent`] over what the client reported: `current`, the
+    /// message's `msg_id` now, and its `variants`.
+    pub(crate) fn record(
+        &self,
+        device: &str,
+        local: i64,
+        current: &[u8],
+        variants: impl IntoIterator<Item = Vec<u8>>,
+    ) -> MsgId {
+        let mut a = lock(&self.0);
+        let key = (device.to_owned(), local);
+        let msg = match a.sent.get(&key) {
+            Some(m) => m.clone(),
+            None => a
+                .variants
+                .get(current)
+                .cloned()
+                .unwrap_or_else(|| MsgId(current.to_vec())),
+        };
+        a.sent.insert(key, msg.clone());
+        a.variants
+            .entry(current.to_vec())
+            .or_insert_with(|| msg.clone());
         for v in variants {
-            map.insert(v, msg.clone());
+            a.variants.entry(v).or_insert_with(|| msg.clone());
         }
+        msg
     }
 
     /// The run's id for a variant's `msg_id`: its message's, else itself.
     pub fn message_of(&self, variant: &[u8]) -> MsgId {
         lock(&self.0)
+            .variants
             .get(variant)
             .cloned()
             .unwrap_or_else(|| MsgId(variant.to_vec()))
@@ -624,6 +665,43 @@ fn read_refusals(seen: &mut (Vec<u64>, u64), log: &mm_node::RefusalLog) {
     seen.0.extend(std::iter::repeat_n(0, lost as usize));
     seen.0.extend(new.into_iter().map(u64::from));
     seen.1 = log.total();
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    fn id(b: u8) -> Vec<u8> {
+        vec![b; 32]
+    }
+
+    /// The sealing device names the message by the id `send` returned;
+    /// nothing read later moves a variant to another id.
+    #[test]
+    fn a_messages_variants_keep_the_id_send_returned() {
+        let a = MsgAliases::default();
+        let (main, bcc) = (id(1), id(2));
+        let run = a.record("B2", 7, &main, [main.clone(), bcc.clone()]);
+        assert_eq!(run, MsgId(main.clone()));
+        assert_eq!(a.message_of(&bcc), run);
+        // Not a variant of any message sent: itself.
+        assert_eq!(a.message_of(&id(9)), MsgId(id(9)));
+
+        // Another device of the sender holds the Sent copies under the
+        // Bcc variant's id, which arrived there first.
+        let other = a.record("B2b", 3, &bcc, [bcc.clone(), main.clone()]);
+        assert_eq!(other, run);
+        assert_eq!(a.message_of(&main), run);
+        assert_eq!(a.message_of(&bcc), run);
+
+        // Status 9 before anything went out: every variant is sealed
+        // again, and the message's own id changes with them.
+        let (main2, bcc2) = (id(3), id(4));
+        let again = a.record("B2", 7, &main2, [main2.clone(), bcc2.clone()]);
+        assert_eq!(again, run);
+        assert_eq!(a.message_of(&main2), run);
+        assert_eq!(a.message_of(&bcc2), run);
+    }
 }
 
 #[cfg(test)]
@@ -1152,7 +1230,10 @@ impl DeviceLoop {
         // give the link a few seconds to fetch them.
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            if let Some(msg) = self.aliases.record_sent(&self.client, id)? {
+            if let Some(msg) =
+                self.aliases
+                    .record_sent(&self.client, &self.secrets.device_name, id)?
+            {
                 return Ok(msg);
             }
             if Instant::now() > deadline {
@@ -1239,14 +1320,12 @@ impl DeviceLoop {
                 .map_err(|e| e.to_string())?,
         );
         for s in sent {
-            let Some(own) = s.msg_id else {
+            let Some(msg) =
+                self.aliases
+                    .record_sent(&self.client, &self.secrets.device_name, s.id)?
+            else {
                 continue;
             };
-            // This device's own variants (a Sent copy from another device
-            // has none here), and the run's id, which a Sent copy holds
-            // under whichever variant reached this device first.
-            self.aliases.record_sent(&self.client, s.id)?;
-            let msg = self.aliases.message_of(&own.0);
             let mut receipts = Vec::new();
             for v in self.client.variants(s.id).map_err(|e| e.to_string())? {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
