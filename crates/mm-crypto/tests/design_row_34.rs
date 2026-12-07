@@ -11,7 +11,7 @@
 mod common;
 
 use common::*;
-use mm_core::types::{DeviceCert, KeyBundle};
+use mm_core::types::{DeviceCert, KeyBundle, NodeKeys};
 use mm_crypto::kem::{AnyKemPublicKey, KemPublic};
 use mm_crypto::sig::{Signer as _, SigningKey};
 use mm_crypto::{CryptoError, KemPublicKey, trust};
@@ -159,4 +159,59 @@ fn a_suite_1_device_cert_of_small_order_is_refused() {
     let honest = mm_crypto::KemSecretKey::generate(&mut w.rng).public_key();
     let c = cert(&mut w, &honest.0);
     assert!(trust::verify_device_cert(&c, &user, &w.mesh, &w.limits).is_ok());
+}
+
+/// Row 34 (c) for a NodeKeys record: a release key of small order is
+/// refused when the record is verified, and the key is read in the
+/// record's own suite. A suite this build lacks is checked as before, and
+/// its key is never read as an X25519 key.
+#[test]
+fn a_suite_1_release_key_of_small_order_is_refused() {
+    let mut w = World::new(0x34e, 1, 1);
+    let node = SigningKey::generate(&mut w.rng);
+    let record = |w: &World, suite: u64, key: &[u8]| {
+        w.sign_plain(
+            &node,
+            NodeKeys {
+                epoch: 1,
+                suite,
+                handshake_pk: node.public_key().to_bytes().to_vec(),
+                release_pk: key.to_vec(),
+                not_before: T0_MS,
+                not_after: T0_MS + DAY_MS,
+                bundle_pk: key.to_vec(),
+            },
+        )
+    };
+    let verify = |obj| trust::verify_node_keys(&obj, &node.public_key(), &w.mesh, &w.limits);
+    for point in small_order_points() {
+        assert_eq!(
+            verify(record(&w, 1, &point)).unwrap_err(),
+            CryptoError::BadPublicKey,
+            "{}",
+            hex::encode(point)
+        );
+    }
+    let honest = mm_crypto::KemSecretKey::generate(&mut w.rng).public_key();
+    let nk = verify(record(&w, 1, &honest.0)).unwrap();
+    assert_eq!(
+        trust::node_release_key(nk.body()).unwrap(),
+        AnyKemPublicKey::One(honest)
+    );
+    let unknown = verify(record(&w, 3, &honest.0)).unwrap();
+    assert_eq!(
+        trust::node_release_key(unknown.body()).unwrap_err(),
+        CryptoError::SuiteUnsupported(3)
+    );
+    // Signed by another key: refused as before.
+    let other = SigningKey::generate(&mut w.rng);
+    assert!(
+        trust::verify_node_keys(
+            &record(&w, 1, &honest.0),
+            &other.public_key(),
+            &w.mesh,
+            &w.limits
+        )
+        .is_err()
+    );
 }

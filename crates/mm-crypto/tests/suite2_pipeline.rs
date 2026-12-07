@@ -1970,11 +1970,21 @@ fn a_suite_2_mek_is_never_sealed_to_a_suite_1_device() {
     assert!(refused.to_string().contains("never sealed"));
     // Allowed: the same suite, or a stronger device key.
     assert!(keys::seal_key_share(&mut rng, &two.kem_public(), &mesh, &two.kid(), &mek2).is_ok());
+    let kb1 = KeyBundle {
+        epoch: 9,
+        suite: 1,
+        mek_pk: mek1.public().0.to_vec(),
+        not_before: T0_MS,
+        not_after: T0_MS + DAY_MS,
+    };
     for to in [&one, &two] {
         let sealed =
             keys::seal_key_share(&mut rng, &to.kem_public(), &mesh, &to.kid(), &mek1).unwrap();
-        let got = keys::open_key_share(&to.kem, &sealed, &mesh, &to.kid(), 9);
-        assert_eq!(got.unwrap().public(), mek1.public());
+        let got = keys::open_key_share_for(&to.kem, &sealed, &mesh, &to.kid(), &kb1);
+        assert_eq!(
+            got.unwrap().public().key_bytes(),
+            mek1.public().0.as_slice()
+        );
     }
 
     // Opening: a share of a suite-2 bundle addressed to a suite-1 device,
