@@ -1337,27 +1337,33 @@ impl Run {
                         if since.elapsed() >= q && two_passes && read {
                             // The views above predate the backlog reading:
                             // check once more, so a copy that landed between
-                            // the two counts.
-                            if let (Ok(n), Ok(c)) = (
+                            // the two counts. A failed read confirms nothing:
+                            // the quiet starts over.
+                            let again = match (
                                 self.inspect_nodes(&GENESIS).await,
                                 self.inspect_clients().await,
                             ) {
-                                let again = cond(&n, &c);
-                                if again.is_ok() {
-                                    self.wait_ended(format!(
-                                        "{what}: met after {}s of up to {bound}s",
-                                        started.elapsed().as_secs()
-                                    ));
-                                    return again;
+                                (Ok(n), Ok(c)) => cond(&n, &c),
+                                _ => {
+                                    quiet = None;
+                                    sleep(Duration::from_secs(1)).await;
+                                    continue;
                                 }
+                            };
+                            let waited = started.elapsed().as_secs();
+                            if again.is_ok() {
+                                self.wait_ended(format!(
+                                    "{what}: met after {waited}s of up to {bound}s"
+                                ));
+                            } else {
+                                self.wait_ended(format!(
+                                    "{what}: quiet for {}s (nothing queued or moving \
+                                     anywhere; most in hand at one poll: {peak}), ended \
+                                     after {waited}s of up to {bound}s",
+                                    since.elapsed().as_secs()
+                                ));
                             }
-                            self.wait_ended(format!(
-                                "{what}: quiet for {}s (nothing queued or moving anywhere; \
-                                 most in hand at one poll: {peak}), ended after {waited}s \
-                                 of up to {bound}s",
-                                since.elapsed().as_secs()
-                            ));
-                            return r;
+                            return again;
                         }
                     }
                     Some((moving, _)) => {
