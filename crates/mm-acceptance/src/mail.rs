@@ -17,23 +17,39 @@
 //!   session, so it finds the mesh by beacon.
 //! - [`MailClients`] runs a device: `mm-client` over `mm-mail`'s
 //!   `CoreCrypto` and `QuicHomeNode`, on a thread of its own, syncing every
-//!   half second and taking commands from the run.
+//!   half second and taking commands from the run. A sender's device exports
+//!   a message's evidence with `mm-mail`'s `client::evidence`, rebuilding
+//!   its Envelopes from the Submission it kept.
+//! - [`MailEvidence`] reads an exported file with `mm-crypto`'s evidence
+//!   verifier and reports its verdict in the run's terms.
+//!
+//! The cheating cases (design §19.3 step 7) and the faults (a crash between
+//! commit and receipt, a full disk) are planted through `mm-mail`'s
+//! `cheats` and `mm-node`'s fault hooks, which only this crate compiles in
+//! (the `fault-hooks` features), each armed for one device, or one node,
+//! message and mailbox.
 //!
 //! What the test mesh derives rather than being handed (the founding kit
 //! carries no such keys): each node's release key from its identity seed,
 //! and each user's mailbox key (MEK, epoch 1) from the identity seed its
 //! devices share. A real enrolment hands the MEK between devices (§12.5).
 //!
-//! Not built yet, so declared nowhere: Bcc variants under one id (each
-//! Bcc variant has its own `msg_id`, §11.2), evidence and the fault hooks.
-//! The rogues are in [`crate::rogue`].
+//! Each Bcc variant has its own `msg_id` (§11.2): the adapters report every
+//! variant under the id of the message's first, which the run knows it by.
+//!
+//! Not built yet, so declared nowhere: mesh-time sampling (clock skew), a
+//! display of mail whose sender does not verify (forged From), a second
+//! published mailbox key (mislabelled MEK), another device fetching the
+//! server's list hashes (list swap) and a relay's report of the
+//! AcceptReceipts it resent (lost acceptance). The rogues are in
+//! [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
 //! 31), and so is certified read (a draft's `certified_read`, and the
 //! certified open at display, design §11.5), but
 //! [`crate::sut::Part::DeviceRenewal`] is not declared: its check also
-//! needs the evidence export and verifier with `grant_certs`.
+//! needs the verifier's `grant_certs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -50,13 +66,19 @@ use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
 use mm_core::types::{
-    AcceptReceipt, Bounce, DeliveryReceipt, ReadReceipt, ReleaseReceipt, SubmissionReceipt,
+    AcceptReceipt, Bounce, DeliveryReceipt, EvidenceBundle, ReadReceipt, ReleaseReceipt,
+    SubmissionReceipt, Submit, Which,
+};
+use mm_crypto::evidence::{
+    Blame, Check, DeviceReport, ReadTime, RecipientReport, Rejection, Report,
+    Verdict as ReportVerdict,
 };
 use mm_crypto::keys::MailboxKey;
-use mm_crypto::{KemSecretKey, Signer as _, SigningKey, receipt};
+use mm_crypto::{KemSecretKey, Signer as _, SigningKey, StaticDirectory, receipt};
 use mm_discovery::{DiscoveryParams, Lan, Resolver};
 use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node};
-use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig};
+use mm_mail::cheats;
+use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, evidence};
 use mm_mail::node::{Account, MeshTrust, NodeIdentity};
 use mm_mail::wiring;
 use mm_net::PeerId;
@@ -69,9 +91,10 @@ use sha2::{Digest, Sha256};
 use crate::admission::{AdmissionAdmin, DeviceKit};
 use crate::lan::PortLan;
 use crate::sut::{
-    Admin, Backlog, BoxFut, ClientImpl, ClientSpec, ClientView, Contact, ContactSource, Draft,
-    Error, Filing, Founding, MsgId, NodeImpl, NodeSpec, NodeView, Plan, Receipt, ReceiptKind,
-    Received, Refusal, Sent, StoredReceipt,
+    Admin, Backlog, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, Contact,
+    ContactSource, CrashPoint, Draft, Error, EvidenceVerifier, Filing, Founding, GrantCert, MsgId,
+    NodeImpl, NodeSpec, NodeView, Party, Plan, Receipt, ReceiptKind, Received, Refusal, Sent,
+    StoredReceipt, Verdict,
 };
 
 fn now_ms() -> u64 {
@@ -182,16 +205,95 @@ impl NodeKit {
     }
 }
 
+/// What the adapters of one run share.
+#[derive(Default)]
+pub struct Shared {
+    /// What the founding fixed, for the evidence verifier.
+    facts: Mutex<Option<Facts>>,
+    /// Each sealed variant's `msg_id` → the id the run knows its message by:
+    /// the first variant's, which [`ClientImpl::send`] returns. Each Bcc
+    /// recipient's variant has its own `msg_id` (design §11.2), while the
+    /// run counts one message; the views report every variant under the
+    /// message's id.
+    aliases: Mutex<HashMap<[u8; 32], [u8; 32]>>,
+    /// Each account's address → its mailbox id, for the node hooks.
+    mailboxes: Mutex<HashMap<String, [u8; 16]>>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    /// The id the run knows the message of variant `id` by.
+    fn message_of(&self, id: &[u8; 32]) -> MsgId {
+        MsgId(lock(&self.aliases).get(id).unwrap_or(id).to_vec())
+    }
+
+    fn mailbox(&self, address: &str) -> Result<MailboxId, Error> {
+        lock(&self.mailboxes)
+            .iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(address))
+            .map(|(_, m)| MailboxId(*m))
+            .ok_or_else(|| format!("no account {address}").into())
+    }
+}
+
+fn message_id(msg: &MsgId) -> Result<mm_core::MessageId, Error> {
+    Ok(mm_core::MessageId(
+        msg.0
+            .as_slice()
+            .try_into()
+            .map_err(|_| "not a message id")?,
+    ))
+}
+
+/// The mesh as the founding made it: the allied nodes with their names,
+/// and each account's identity key, as a third party who checks evidence
+/// knows them from the Charter and the directory.
+#[derive(Clone)]
+struct Facts {
+    mesh: MeshId,
+    dir: StaticDirectory,
+}
+
 /// [`AdmissionAdmin`], plus each node's hosted accounts.
 #[derive(Debug, Default)]
-pub struct MailAdmin;
+pub struct MailAdmin {
+    shared: Arc<Shared>,
+}
+
+impl MailAdmin {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+}
 
 impl Admin for MailAdmin {
     fn found(&self, plan: &Plan) -> Result<Founding, Error> {
         let mut founding = AdmissionAdmin.found(plan)?;
         let mut hosted: BTreeMap<String, Vec<Hosted>> = BTreeMap::new();
+        let mut dir = StaticDirectory::new();
+        let mut mesh = None;
+        for kit in founding.nodes.values() {
+            let boot = NodeBootstrap::decode(kit).map_err(|e| format!("bootstrap: {e}"))?;
+            let key = SigningKey::from_seed(&boot.identity_seed);
+            dir.ally(key.public_key(), 0, u64::MAX);
+            dir.name_node(key.kid(), &boot.name, 0, u64::MAX);
+        }
         for kit in founding.devices.values() {
             let k = DeviceKit::decode(kit)?;
+            mesh = Some(MeshId(k.mesh.0));
+            lock(&self.shared.mailboxes).insert(k.address.clone(), k.mailbox_id);
+            dir.set_uik(
+                Kid(k.home_node.0),
+                MailboxId(k.mailbox_id),
+                SigningKey::from_seed(&k.uik_seed).kid(),
+                0,
+                u64::MAX,
+            );
             // What the run looks for in relays' stores (design v1.4 §19.3
             // step 4), as it goes on the wire.
             founding
@@ -222,6 +324,9 @@ impl Admin for MailAdmin {
                 stale_contacts,
             }
             .encode();
+        }
+        if let Some(mesh) = mesh {
+            *lock(&self.shared.facts) = Some(Facts { mesh, dir });
         }
         Ok(founding)
     }
@@ -278,6 +383,16 @@ pub(crate) struct NodesState {
 #[derive(Default)]
 pub struct MailNodes {
     state: Arc<Mutex<NodesState>>,
+    shared: Arc<Shared>,
+}
+
+impl MailNodes {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            ..Self::default()
+        }
+    }
 }
 
 impl std::fmt::Debug for MailNodes {
@@ -456,6 +571,12 @@ async fn run_node(
         Arc::new(OffsetClock(offset)),
         spawn,
     )?;
+    if spec.crash_at == Some(CrashPoint::AfterCommitBeforeReceipt) {
+        node.mail
+            .handle
+            .arm_crash_after_commit()
+            .map_err(|e| format!("arming the crash point: {e}"))?;
+    }
     let handle = node.mail.handle.clone();
     let run = {
         let mut st = lock(&state);
@@ -511,6 +632,23 @@ async fn run_node(
             routed = allied;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+impl MailNodes {
+    /// The node id, message and mailbox a node hook is scoped to.
+    fn scope(
+        &self,
+        spec: &NodeSpec,
+        msg: &MsgId,
+        mailbox: &str,
+    ) -> Result<(Kid, mm_core::MessageId, MailboxId), Error> {
+        let node = lock(&self.state)
+            .ids
+            .get(&spec.name)
+            .copied()
+            .ok_or("the node has not run yet")?;
+        Ok((Kid(node), message_id(msg)?, self.shared.mailbox(mailbox)?))
     }
 }
 
@@ -590,6 +728,38 @@ mod refusal_tests {
 }
 
 impl NodeImpl for MailNodes {
+    fn set_disk_full(&self, spec: &NodeSpec, full: bool) -> Result<(), Error> {
+        let r = lock(&self.state)
+            .running
+            .get(&spec.name)
+            .cloned()
+            .ok_or("the node is not running")?;
+        r.node
+            .mail
+            .handle
+            .set_disk_full(full)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn arm_wrong_release(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let (node, m, mb) = self.scope(spec, msg, mailbox)?;
+        cheats::arm_release(&node, &m, &mb, cheats::ReleaseCheat::WrongK2);
+        Ok(())
+    }
+
+    fn arm_two_releases(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let (node, m, mb) = self.scope(spec, msg, mailbox)?;
+        cheats::arm_release(&node, &m, &mb, cheats::ReleaseCheat::TwoReleases);
+        Ok(())
+    }
+
+    fn arm_swap_k2(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let (node, m, mb) = self.scope(spec, msg, mailbox)?;
+        cheats::arm_swap_k2(&node, &m, &mb);
+        Ok(())
+    }
+
     fn run(&self, ctx: NodeCtx, spec: NodeSpec) -> BoxFut<'static, ()> {
         let state = self.state.clone();
         Box::pin(async move {
@@ -609,6 +779,7 @@ impl NodeImpl for MailNodes {
                 s.others.clone(),
             )
         };
+        let shared = self.shared.clone();
         let state = self.state.clone();
         let name = spec.name.clone();
         Box::pin(async move {
@@ -653,7 +824,7 @@ impl NodeImpl for MailNodes {
                     .filings()
                     .into_iter()
                     .map(|(msg, mailbox)| Filing {
-                        msg: MsgId(msg.0.to_vec()),
+                        msg: shared.message_of(&msg.0),
                         mailbox,
                     })
                     .collect(),
@@ -667,10 +838,12 @@ impl NodeImpl for MailNodes {
                     .relayed_receipts(handle.held_receipts().map_err(|e| e.to_string())?)
                     .into_iter()
                     .map(|(msg, bytes)| StoredReceipt {
-                        msg: msg.map(|m| MsgId(m.0.to_vec())),
+                        msg: msg.map(|m| shared.message_of(&m.0)),
                         bytes,
                     })
                     .collect(),
+                busy_answers: handle.busy_answers().map_err(|e| e.to_string())?,
+                crash_point_reached: handle.crash_point_reached().map_err(|e| e.to_string())?,
                 ..NodeView::default()
             })
         })
@@ -707,6 +880,19 @@ enum Cmd {
     Display(MsgId, Reply<()>),
     Inspect(Reply<ClientView>),
     Renew(Reply<()>),
+    Export(MsgId, String, Reply<Vec<u8>>),
+    Lie(MsgId, LieKind, Reply<()>),
+}
+
+/// What a lying device says about a message it opened (design §19.3 step
+/// 7).
+enum LieKind {
+    /// Code 5, embedding its own ReleaseReceipt.
+    FalseRejection,
+    /// Code 4, embedding its own, correct ReleaseReceipt.
+    FalseCode4,
+    /// Code 4, embedding the ReleaseReceipt of the other message's delivery.
+    ForeignRelease(MsgId),
 }
 
 struct Worker {
@@ -730,6 +916,16 @@ struct DeviceReading {
 #[derive(Default)]
 pub struct MailClients {
     workers: Arc<Mutex<HashMap<String, Worker>>>,
+    shared: Arc<Shared>,
+}
+
+impl MailClients {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            ..Self::default()
+        }
+    }
 }
 
 impl std::fmt::Debug for MailClients {
@@ -780,6 +976,7 @@ fn secrets_of(kit: &DeviceKit) -> DeviceSecrets {
 
 async fn run_client(
     workers: Arc<Mutex<HashMap<String, Worker>>>,
+    shared: Arc<Shared>,
     ctx: NodeCtx,
     spec: ClientSpec,
 ) -> Result<(), Error> {
@@ -847,6 +1044,9 @@ async fn run_client(
                     last_error: last_error.clone(),
                     backlog,
                 };
+                // Its releases are kept from the first, so a lie can embed
+                // one of an earlier delivery.
+                cheats::watch_releases(&secrets.device.kid());
                 let sync_stop = stop.clone();
                 let sync_thread = std::thread::spawn(move || syncer.run(&sync_stop));
                 DeviceLoop {
@@ -856,6 +1056,8 @@ async fn run_client(
                     last_error,
                     held,
                     workers,
+                    shared,
+                    rebuilt: HashMap::new(),
                     warm: false,
                 }
                 .run(&rx, &stop);
@@ -942,6 +1144,10 @@ struct DeviceLoop {
     last_error: Arc<Mutex<Option<String>>>,
     held: Arc<Mutex<HashSet<String>>>,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
+    shared: Arc<Shared>,
+    /// Each sent variant's rebuild, once its SubmissionReceipt is held: it
+    /// never changes after.
+    rebuilt: HashMap<[u8; 32], evidence::Rebuild>,
     /// Ready once; it stays so, offline or not.
     warm: bool,
 }
@@ -1010,6 +1216,12 @@ impl DeviceLoop {
                 let r = self.ready().and_then(|()| self.view());
                 let _ = reply.send(r);
             }
+            Cmd::Export(m, recipient, reply) => {
+                let _ = reply.send(self.export(&m, &recipient));
+            }
+            Cmd::Lie(m, kind, reply) => {
+                let _ = reply.send(self.lie(&m, &kind));
+            }
             Cmd::Renew(reply) => {
                 let _ = reply.send(self.renew());
             }
@@ -1039,7 +1251,78 @@ impl DeviceLoop {
         }
     }
 
+    /// The Inbox entry of the run's message `msg`, with the id of the
+    /// variant this device received.
+    fn inbox_entry(&self, msg: &MsgId) -> Result<(mm_client::LocalId, [u8; 32]), String> {
+        self.client
+            .list(Folder::Inbox)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find_map(|m| {
+                let x = m.msg_id?;
+                (self.shared.message_of(&x.0) == *msg).then_some((m.id, x.0))
+            })
+            .ok_or_else(|| "no such message in the inbox".to_string())
+    }
+
+    /// Signs a status-3 rejection of `msg`, which this device opened, in
+    /// place of a read receipt, and queues it for its node, which stamps it
+    /// and sends it on.
+    fn lie(&mut self, msg: &MsgId, kind: &LieKind) -> Result<(), String> {
+        use mm_core::types::RejectCode;
+        let (id, own) = self.inbox_entry(msg)?;
+        let (code, release_of) = match kind {
+            LieKind::FalseRejection => (RejectCode::KwDoesNotOpen, own),
+            LieKind::FalseCode4 => (RejectCode::GrantMismatch, own),
+            LieKind::ForeignRelease(other) => {
+                (RejectCode::GrantMismatch, self.inbox_entry(other)?.1)
+            }
+        };
+        if release_of == own && matches!(kind, LieKind::ForeignRelease(_)) {
+            return Err("the foreign release is of the same message".into());
+        }
+        let (kid, msg_id) = (self.secrets.device.kid(), mm_core::MessageId(own));
+        cheats::arm_lie(
+            &kid,
+            &msg_id,
+            cheats::Lie {
+                code,
+                release_of: mm_core::MessageId(release_of),
+            },
+        )?;
+        let told = self.client.force_read_receipt(id);
+        // Told, it is gone; not told, it must not wait for a later receipt.
+        cheats::disarm_lie(&kid, &msg_id);
+        told.map_err(|e| e.to_string())
+    }
+
     fn send(&mut self, d: &Draft) -> Result<MsgId, String> {
+        // The cheating sender's cases (design §19.3 step 7): armed until the
+        // message is sealed, whichever of the device's seals it takes.
+        let entries: Vec<(String, cheats::EntryCheat)> = [
+            (&d.junk_wrap_for, cheats::EntryCheat::JunkWrap),
+            (&d.junk_k2_for, cheats::EntryCheat::JunkK2),
+            (
+                &d.junk_k2_uncommitted_for,
+                cheats::EntryCheat::JunkK2Uncommitted,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(a, c)| a.clone().map(|a| (a, c)))
+        .collect();
+        let kid = self.secrets.device.kid();
+        let armed = !entries.is_empty();
+        if armed {
+            cheats::arm_seal(&kid, cheats::SealCheats { entries });
+        }
+        let sent = self.send_draft(d);
+        if armed {
+            cheats::disarm_seal(&kid);
+        }
+        sent
+    }
+
+    fn send_draft(&mut self, d: &Draft) -> Result<MsgId, String> {
         let id = self
             .client
             .send(&mm_client::Draft {
@@ -1070,6 +1353,12 @@ impl DeviceLoop {
         loop {
             let detail = self.client.message(id).map_err(|e| e.to_string())?;
             if let Some(m) = detail.msg_id {
+                // Every variant, Bcc ones included, under the message's id.
+                let variants = self.client.variants(id).map_err(|e| e.to_string())?;
+                let mut aliases = lock(&self.shared.aliases);
+                for v in variants {
+                    aliases.insert(v.0, m.0);
+                }
                 return Ok(MsgId(m.0.to_vec()));
             }
             if Instant::now() > deadline {
@@ -1084,14 +1373,7 @@ impl DeviceLoop {
     }
 
     fn display(&mut self, msg: &MsgId) -> Result<(), String> {
-        let id = self
-            .client
-            .list(Folder::Inbox)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|m| m.msg_id.is_some_and(|x| x.0.as_slice() == msg.0.as_slice()))
-            .map(|m| m.id)
-            .ok_or("no such message in the inbox")?;
+        let (id, _) = self.inbox_entry(msg)?;
         let mut last = String::new();
         for _ in 0..10 {
             // A certified message is opened first (design §11.5 step 2):
@@ -1129,7 +1411,7 @@ impl DeviceLoop {
             let opened = d.locked_reason.is_none();
             let verified = d.signature == SignatureState::Verified;
             view.inbox.push(Received {
-                msg: MsgId(msg.0.to_vec()),
+                msg: self.shared.message_of(&msg.0),
                 from: d.from,
                 visible_recipients: d.to.into_iter().chain(d.cc).collect(),
                 subject: d.subject,
@@ -1161,22 +1443,100 @@ impl DeviceLoop {
             let Some(msg) = s.msg_id else {
                 continue;
             };
+            let msg = self.shared.message_of(&msg.0);
             let mut receipts = Vec::new();
+            let (mut rebuilt, mut changed) = (0, false);
             for v in self.client.variants(s.id).map_err(|e| e.to_string())? {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 receipts.extend(self.receipts(&v, &held));
+                if let Some(r) = self.rebuild(&v, &held) {
+                    rebuilt += r.bodies.len() as u32;
+                    changed |= r.changed;
+                }
             }
-            view.sent.push(Sent {
-                msg: MsgId(msg.0.to_vec()),
-                receipts,
-                // mm-client does not rebuild Envelopes from the Submission
-                // yet (design v1.4 §11.3), so it neither counts them nor
-                // can see a server change.
-                rebuilt_envelopes: 0,
-                server_changed: false,
-            });
+            // A Sent copy per variant on another device: one message.
+            match view.sent.iter_mut().find(|x| x.msg == msg) {
+                Some(x) => {
+                    x.receipts.extend(receipts);
+                    x.rebuilt_envelopes += rebuilt;
+                    x.server_changed |= changed;
+                }
+                None => view.sent.push(Sent {
+                    msg,
+                    receipts,
+                    rebuilt_envelopes: rebuilt,
+                    server_changed: changed,
+                }),
+            }
         }
         Ok(view)
+    }
+
+    /// Design §11.3, "Rebuilding the Envelopes", on the device that sealed
+    /// variant `v`, once its node has signed for it. The sender's other
+    /// devices hold no Submission (the Sent copy's lists are a chunked blob
+    /// they cannot fetch yet), so they rebuild nothing.
+    fn rebuild(
+        &mut self,
+        v: &mm_core::MessageId,
+        held: &[mm_client::StoredReceipt],
+    ) -> Option<evidence::Rebuild> {
+        if let Some(r) = self.rebuilt.get(&v.0) {
+            return Some(r.clone());
+        }
+        let sub = self.client.sent_variant(v).ok()??.submission?;
+        match evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held) {
+            Ok(Some(r)) => {
+                self.rebuilt.insert(v.0, r.clone());
+                Some(r)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(device = %self.secrets.device_name, "rebuilding the Envelopes: {e}");
+                None
+            }
+        }
+    }
+
+    /// The evidence file of message `msg` for `recipient` (an address), from
+    /// the variant sealed to that recipient.
+    fn export(&mut self, msg: &MsgId, recipient: &str) -> Result<Vec<u8>, String> {
+        let mut sent = self.client.list(Folder::Sent).map_err(|e| e.to_string())?;
+        sent.extend(
+            self.client
+                .list(Folder::Outbox)
+                .map_err(|e| e.to_string())?,
+        );
+        for s in sent {
+            for v in self.client.variants(s.id).map_err(|e| e.to_string())? {
+                if self.shared.message_of(&v.0) != *msg {
+                    continue;
+                }
+                let Some(sv) = self.client.sent_variant(&v).map_err(|e| e.to_string())? else {
+                    continue;
+                };
+                let Some((_, mailbox)) = sv
+                    .recipients
+                    .iter()
+                    .find(|(a, _)| a.eq_ignore_ascii_case(recipient))
+                else {
+                    continue;
+                };
+                let sub = sv.submission.ok_or(
+                    "this device holds only the Sent copy, whose lists it cannot fetch yet",
+                )?;
+                let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
+                return evidence::export(
+                    &self.secrets,
+                    &self.dir,
+                    &v,
+                    &sub,
+                    &held,
+                    &MailboxId(mailbox.0),
+                );
+            }
+        }
+        Err(format!("no sent message to {recipient} with that id"))
     }
 
     /// The run's view of one variant's receipts, each checked for its link
@@ -1370,9 +1730,10 @@ impl MailClients {
 impl ClientImpl for MailClients {
     fn run(&self, ctx: NodeCtx, spec: ClientSpec) -> BoxFut<'static, ()> {
         let workers = self.workers.clone();
+        let shared = self.shared.clone();
         Box::pin(async move {
             let name = spec.name.clone();
-            if let Err(e) = run_client(workers, ctx, spec).await {
+            if let Err(e) = run_client(workers, shared, ctx, spec).await {
                 tracing::error!(device = %name, "device failed to start: {e}");
             }
         })
@@ -1420,12 +1781,175 @@ impl ClientImpl for MailClients {
 
     fn export_evidence(
         &self,
-        _spec: &ClientSpec,
-        _msg: &MsgId,
-        _recipient: &str,
+        spec: &ClientSpec,
+        msg: &MsgId,
+        recipient: &str,
     ) -> BoxFut<'_, Result<Vec<u8>, Error>> {
-        Box::pin(std::future::ready(Err::<Vec<u8>, Error>(
-            "evidence export not built".into(),
-        )))
+        let (msg, recipient) = (msg.clone(), recipient.to_owned());
+        self.call(spec, |r| Cmd::Export(msg, recipient, r))
+    }
+
+    fn send_false_rejection(
+        &self,
+        spec: &ClientSpec,
+        msg: &MsgId,
+    ) -> BoxFut<'_, Result<(), Error>> {
+        let msg = msg.clone();
+        self.call(spec, |r| Cmd::Lie(msg, LieKind::FalseRejection, r))
+    }
+
+    fn send_false_code4(&self, spec: &ClientSpec, msg: &MsgId) -> BoxFut<'_, Result<(), Error>> {
+        let msg = msg.clone();
+        self.call(spec, |r| Cmd::Lie(msg, LieKind::FalseCode4, r))
+    }
+
+    fn send_foreign_release(
+        &self,
+        spec: &ClientSpec,
+        msg: &MsgId,
+        other: &MsgId,
+    ) -> BoxFut<'_, Result<(), Error>> {
+        let (msg, other) = (msg.clone(), other.clone());
+        self.call(spec, |r| Cmd::Lie(msg, LieKind::ForeignRelease(other), r))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Evidence
+
+/// The largest evidence file the verifier reads.
+const MAX_EVIDENCE: usize = 64 * 1024 * 1024;
+
+/// Problems the verifier lists that point to a party's misbehaviour (a node
+/// that signed conflicting statements, an origin that changed a list)
+/// rather than to a file that does not check out. A key 9 that does not
+/// give the Submit's lists is the file's own fault, so it is not here.
+const MISBEHAVIOUR: [&str; 6] = [
+    "different ReleaseReceipts",
+    "contradicts its own acceptance or release",
+    "two different AcceptReceipts",
+    "did not commit to",
+    "never committed to",
+    "did not submit",
+];
+
+/// The evidence verifier of design §11.7 (`mm-crypto`'s), as a third party
+/// runs it: it knows the mesh from the founding (the allied nodes and their
+/// names, each account's identity key) and nothing of the run.
+#[derive(Debug, Default)]
+pub struct MailEvidence {
+    shared: Arc<Shared>,
+}
+
+impl MailEvidence {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+}
+
+impl EvidenceVerifier for MailEvidence {
+    fn verify(&self, bytes: &[u8]) -> Result<Verdict, Error> {
+        let facts = lock(&self.shared.facts)
+            .clone()
+            .ok_or("the mesh was not founded through this adapter")?;
+        let limits = Limits::default();
+        let bundle = EvidenceBundle::decode(bytes, MAX_EVIDENCE, &limits)
+            .map_err(|e| format!("evidence file: {e}"))?;
+        let mailbox = bundle
+            .wraps
+            .first()
+            .ok_or("the file discloses no recipient's wrap")?
+            .mailbox;
+        let report = mm_crypto::evidence::verify(&bundle, &facts.mesh, &facts.dir, &limits)
+            .map_err(|e| format!("verifier: {e}"))?;
+        Ok(verdict_of(&report, &bundle, &mailbox, &limits))
+    }
+}
+
+fn check_result(c: &Check) -> CheckResult {
+    match c {
+        Check::Passed => CheckResult::Passed,
+        Check::Failed(_) => CheckResult::Failed,
+        Check::NotChecked(_) => CheckResult::NotMade,
+    }
+}
+
+/// The run's view of the verifier's report on one recipient.
+fn verdict_of(
+    report: &Report,
+    bundle: &EvidenceBundle,
+    mailbox: &MailboxId,
+    limits: &Limits,
+) -> Verdict {
+    let rcpts: Vec<&RecipientReport> = report.recipients_for(mailbox).collect();
+    let first = rcpts.first();
+    let devices: Vec<&DeviceReport> = rcpts.iter().flat_map(|r| &r.devices).collect();
+    let rejections: Vec<&Rejection> = rcpts.iter().flat_map(|r| &r.rejections).collect();
+    let counted: Vec<&&Rejection> = rejections
+        .iter()
+        .filter(|x| x.stamped_at.is_some() && !matches!(x.verdict, ReportVerdict::Malformed(_)))
+        .collect();
+    let rejected = !counted.is_empty();
+    let lists = bundle
+        .statements
+        .iter()
+        .filter_map(|o| o.parse::<Submit>(limits).ok())
+        .find(|s| s.body.msg_id == report.msg_id)
+        .map(|s| s.body.lists);
+    Verdict {
+        valid: report.sender.as_ref().is_some_and(|s| s.signer_valid)
+            && first.is_some()
+            && report
+                .problems
+                .iter()
+                .all(|p| MISBEHAVIOUR.iter().any(|m| p.what.contains(m))),
+        delivered: devices
+            .iter()
+            .any(|d| d.signer_valid && d.delivered_at.is_some()),
+        could_open: rcpts
+            .iter()
+            .any(|r| !r.node_conflict && r.devices.iter().any(|d| d.could_open)),
+        displayed: devices.iter().any(|d| d.read.is_some()),
+        read_time_attested: devices
+            .iter()
+            .any(|d| matches!(d.read, Some(ReadTime::Attested { .. }))),
+        rejected,
+        refuted: rejected && counted.iter().all(|x| x.verdict == ReportVerdict::Refuted),
+        blames: counted.iter().find_map(|x| match x.verdict {
+            ReportVerdict::Stands(b) => Some(match b {
+                Blame::Sender => Party::Sender,
+                Blame::SenderServer => Party::SenderServer,
+                Blame::HomeNode => Party::HomeNode,
+                Blame::Dispute => Party::Dispute,
+            }),
+            ReportVerdict::Unsettled(_) => Some(Party::Dispute),
+            _ => None,
+        }),
+        envelopes: report.envelopes.len() as u32,
+        list_hashes: match (&bundle.list_hashes, lists) {
+            (Some(k9), Some(lists)) => mm_crypto::wrap::lists_hash(k9) == lists,
+            _ => false,
+        },
+        committed_wraps: first.is_some_and(|r| !matches!(r.commitment, Check::NotChecked(_))),
+        origin_check: first.map_or(CheckResult::NotMade, |r| check_result(&r.origin)),
+        commitment_check: first.map_or(CheckResult::NotMade, |r| check_result(&r.commitment)),
+        two_releases: report
+            .problems
+            .iter()
+            .any(|p| p.what.contains("different ReleaseReceipts")),
+        malformed_rejection: rejections
+            .iter()
+            .any(|x| x.stamped_at.is_some() && matches!(x.verdict, ReportVerdict::Malformed(_))),
+        grant_certs: devices
+            .iter()
+            .flat_map(|d| &d.grant_certs)
+            .map(|g| GrantCert {
+                which: match g.which {
+                    Which::K2 => 2,
+                    Which::K3 => 3,
+                },
+                cert: g.cert.0.to_vec(),
+            })
+            .collect(),
     }
 }

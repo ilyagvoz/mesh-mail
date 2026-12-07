@@ -1836,6 +1836,61 @@ fn mail_for_another_node_is_kept_until_queued() {
     assert!(super::lock(&core.pending_local).is_empty());
 }
 
+/// The core over this fixture's store again, as a restart opens it, with
+/// release key `release` at `epoch`.
+fn reopen(f: &Fixture, release: &str, epoch: u64) -> Arc<MailCore> {
+    let mut me = identity("n1", f.mesh);
+    me.release = KemSecretKey::from_bytes(seed(release));
+    me.release_epoch = epoch;
+    let accounts = ["alice", "bob"]
+        .map(|local| {
+            let (mailbox, uik) = user_keys(local);
+            Account {
+                local: local.into(),
+                mailbox,
+                uik_pk: uik.public_key().to_bytes(),
+            }
+        })
+        .to_vec();
+    let h = f._rt.handle().clone();
+    MailCore::open(
+        me,
+        accounts,
+        &f.tmp.path().join("n1"),
+        Arc::new(StaticTrust::new(vec![node_entry("n1")])),
+        f.clock.clone(),
+        Arc::new(move |fut| {
+            h.spawn(fut);
+        }),
+    )
+    .unwrap()
+}
+
+/// A restart keeps the node's records byte for byte at the same version:
+/// its peers replace a record only by a higher version, so a record that
+/// changed at the same version would never converge (design §9). New
+/// release keys raise the version, so peers take them.
+#[test]
+fn a_restart_keeps_the_records_and_new_keys_raise_their_version() {
+    let f = Fixture::new();
+    // This node's own records: alice's and bob's.
+    let own = |core: &MailCore| -> Vec<(String, u64, Vec<u8>)> {
+        let mut r = core.records();
+        r.retain(|(a, _, _)| a.ends_with("@n1"));
+        r
+    };
+    let before = own(f.core());
+    assert_eq!(before.len(), 2, "alice's and bob's");
+    assert_eq!(own(&reopen(&f, "release n1", 1)), before);
+    let rotated = own(&reopen(&f, "release n1 2", 2));
+    for (old, new) in before.iter().zip(&rotated) {
+        assert_eq!(old.0, new.0);
+        assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
+        assert_ne!(new.2, old.2, "{}: carries the new keys", new.0);
+    }
+    assert_eq!(own(&reopen(&f, "release n1 2", 2)), rotated);
+}
+
 /// One device request, as the node's service takes it.
 fn ask(f: &Fixture, device: &Kid, op: u64, body: Value) -> Result<Value, u64> {
     f.core()

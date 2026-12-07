@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS submissions(submit_oid BLOB PRIMARY KEY, msg_id BLOB 
 CREATE TABLE IF NOT EXISTS origin_msgs(msg_id BLOB PRIMARY KEY, mailbox BLOB NOT NULL,
     device BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS filed_envelopes(eid BLOB PRIMARY KEY, receipt BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS ttl_bounces(eid BLOB PRIMARY KEY, bounce BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS escrow(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
     eid BLOB NOT NULL, accept_oid BLOB NOT NULL, wrap_hash BLOB NOT NULL, k2 BLOB NOT NULL,
     k3 BLOB, origin BLOB NOT NULL, PRIMARY KEY(msg_id, mailbox));
@@ -412,6 +413,31 @@ impl MailStore {
 
     pub fn origin_of(&self, msg_id: &MessageId) -> Result<Option<(MailboxId, Kid)>> {
         origin_of(&self.conn, msg_id)
+    }
+
+    /// The TTL Bounce this node signed for its own Envelope `eid`, kept
+    /// first so the sender gets that one Bounce however often it is asked.
+    /// Returns the Bounce kept (an earlier one wins).
+    pub fn keep_ttl_bounce(&mut self, eid: &Oid, bounce: &[u8]) -> Result<Vec<u8>> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ttl_bounces(eid, bounce) VALUES (?1, ?2)",
+            params![&eid.0[..], bounce],
+        )?;
+        self.conn.query_row(
+            "SELECT bounce FROM ttl_bounces WHERE eid = ?1",
+            [&eid.0[..]],
+            |r| r.get(0),
+        )
+    }
+
+    pub fn ttl_bounce(&self, eid: &Oid) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT bounce FROM ttl_bounces WHERE eid = ?1",
+                [&eid.0[..]],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     pub fn filed_envelope(&self, eid: &Oid) -> Result<Option<Vec<u8>>> {

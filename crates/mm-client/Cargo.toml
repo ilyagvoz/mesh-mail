@@ -19,11 +19,15 @@ getrandom.workspace = true
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
-[lints]
-workspace = true
-
 [features]
+# The acceptance run's lying-device case (`Client::force_read_receipt`),
+# only for it.
+fault-hooks = []
+
 # Larger sizes for some tests, on request only, never in CI (see
 # CLAUDE.md):
 #   cargo test --workspace --locked --features slow-tests
 slow-tests = []
+
+[lints]
+workspace = true
