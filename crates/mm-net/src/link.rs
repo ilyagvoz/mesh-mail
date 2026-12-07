@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::{IdleTimeout, TransportConfig, VarInt};
+use quinn::{AckFrequencyConfig, IdleTimeout, TransportConfig, VarInt};
 
 /// How good a link is, from measured or remembered round-trip time,
 /// bandwidth and loss.
@@ -55,6 +55,10 @@ impl LinkClass {
 
     /// The design's defaults for this class.
     pub fn settings(self) -> LinkSettings {
+        // How long a peer on a slow link may hold an ACK back. At 9.6
+        // kbit/s a full packet takes a second to arrive, so a shorter wait
+        // would ACK every packet alone; QUIC caps it at the round trip.
+        const SLOW_ACK_DELAY: Duration = Duration::from_millis(1000);
         const KIB: u64 = 1024;
         const MIB: u64 = 1024 * KIB;
         match self {
@@ -69,6 +73,8 @@ impl LinkClass {
                 max_frame: MIB as usize,
                 batch_window: Duration::ZERO,
                 offer_batch: 64,
+                ack_threshold: None,
+                ack_delay: Duration::from_millis(25),
             },
             Self::Wan => LinkSettings {
                 class: self,
@@ -81,6 +87,8 @@ impl LinkClass {
                 max_frame: MIB as usize,
                 batch_window: Duration::from_millis(50),
                 offer_batch: 64,
+                ack_threshold: None,
+                ack_delay: Duration::from_millis(25),
             },
             Self::Constrained => LinkSettings {
                 class: self,
@@ -93,6 +101,8 @@ impl LinkClass {
                 max_frame: 64 * KIB as usize,
                 batch_window: Duration::from_millis(500),
                 offer_batch: 16,
+                ack_threshold: Some(4),
+                ack_delay: SLOW_ACK_DELAY,
             },
             Self::Severe => LinkSettings {
                 class: self,
@@ -105,6 +115,8 @@ impl LinkClass {
                 max_frame: 16 * KIB as usize,
                 batch_window: Duration::from_secs(2),
                 offer_batch: 4,
+                ack_threshold: Some(8),
+                ack_delay: SLOW_ACK_DELAY,
             },
         }
     }
@@ -129,6 +141,14 @@ pub struct LinkSettings {
     pub batch_window: Duration,
     /// Items per Offer.
     pub offer_batch: usize,
+    /// ACK frequency asked of the peer (design §14.1): it may hold back
+    /// its ACK until more than this many ack-eliciting packets arrived or
+    /// `ack_delay` passed. `None` keeps QUIC's default (an ACK for every
+    /// second packet, within 25 ms).
+    pub ack_threshold: Option<u32>,
+    /// The longest the peer may hold an ACK back, with `ack_threshold`.
+    /// QUIC caps it at the round-trip time.
+    pub ack_delay: Duration,
 }
 
 /// Node-local overrides of the per-class settings: `None` keeps the
@@ -176,6 +196,12 @@ impl LinkSettings {
             .send_window(self.send_window)
             .max_concurrent_bidi_streams(VarInt::from_u32(max_bidi_streams))
             .max_concurrent_uni_streams(VarInt::from_u32(0));
+        if let Some(threshold) = self.ack_threshold {
+            let mut ack = AckFrequencyConfig::default();
+            ack.ack_eliciting_threshold(VarInt::from_u32(threshold))
+                .max_ack_delay(Some(self.ack_delay));
+            t.ack_frequency_config(Some(ack));
+        }
         Arc::new(t)
     }
 }

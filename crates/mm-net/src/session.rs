@@ -429,6 +429,67 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Length of this endpoint's connection IDs: 4 bytes where QUIC's usual
+/// are 8. Every packet carries its receiver's ID, so on a 9.6 kbit/s link
+/// the bytes saved on each of a mail's hundred or so packets add up
+/// (design §14.1).
+const CID_LEN: usize = 4;
+
+/// Connection IDs of [`CID_LEN`] bytes: three random ones, which tell 16
+/// million live IDs apart, and a keyed check byte, so most stray packets
+/// are dropped unread, as quinn's own hashed IDs are.
+struct ShortCids {
+    random: quinn_proto::RandomConnectionIdGenerator,
+    key: [u8; 16],
+}
+
+impl ShortCids {
+    fn new() -> Self {
+        let mut key = [0; 16];
+        let mut random = quinn_proto::RandomConnectionIdGenerator::new(key.len());
+        key.copy_from_slice(&quinn_proto::ConnectionIdGenerator::generate_cid(
+            &mut random,
+        ));
+        Self {
+            random: quinn_proto::RandomConnectionIdGenerator::new(CID_LEN - 1),
+            key,
+        }
+    }
+
+    fn check(&self, nonce: &[u8]) -> u8 {
+        use sha2::{Digest, Sha256};
+        Sha256::new()
+            .chain_update(self.key)
+            .chain_update(nonce)
+            .finalize()[0]
+    }
+}
+
+impl quinn_proto::ConnectionIdGenerator for ShortCids {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let nonce = self.random.generate_cid();
+        let mut id = [0; CID_LEN];
+        id[..CID_LEN - 1].copy_from_slice(&nonce);
+        id[CID_LEN - 1] = self.check(&nonce);
+        quinn::ConnectionId::new(&id)
+    }
+
+    fn validate(&self, cid: &quinn::ConnectionId) -> Result<(), quinn_proto::InvalidCid> {
+        match cid.split_last() {
+            Some((check, nonce)) if cid.len() == CID_LEN && *check == self.check(nonce) => Ok(()),
+            _ => Err(quinn_proto::InvalidCid),
+        }
+    }
+
+    fn cid_len(&self) -> usize {
+        CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
 impl Transport {
     /// Starts an endpoint on `socket` (bind it first; in tests the harness
     /// hands one out). Needs a Tokio runtime.
@@ -439,13 +500,11 @@ impl Transport {
         seed: u64,
     ) -> Result<Self, TransportError> {
         let server = Self::server_config(&settings)?;
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server),
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(TransportError::Io)?;
+        let mut config = quinn::EndpointConfig::default();
+        config.cid_generator(|| Box::new(ShortCids::new()));
+        let endpoint =
+            quinn::Endpoint::new(config, Some(server), socket, Arc::new(quinn::TokioRuntime))
+                .map_err(TransportError::Io)?;
         let client_crypto = tls::client_crypto(&settings.alpn)?;
         Ok(Self {
             endpoint,
@@ -1395,7 +1454,9 @@ impl Session {
                 return Ok(());
             };
             if !on_frame(Response::from_value(v)?)? {
-                let _ = recv.stop(VarInt::from_u32(0));
+                if !end_arrived(&mut recv).await {
+                    let _ = recv.stop(VarInt::from_u32(0));
+                }
                 return Ok(());
             }
             wait = idle_timeout;
@@ -1408,6 +1469,17 @@ impl Session {
         let (send, recv) = self.inner.conn.accept_bi().await?;
         Ok(RequestStream { send, recv })
     }
+}
+
+/// Whether the stream's end has already arrived, with no data before it:
+/// read without waiting. Once it has, dropping the stream sends nothing;
+/// otherwise QUIC sends STOP_SENDING, a packet and an acknowledgement
+/// that slow links pay for on every call (design §14.1).
+async fn end_arrived(recv: &mut RecvStream) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::ZERO, recv.read_chunk(1, true)).await,
+        Ok(Ok(None))
+    )
 }
 
 /// A request stream the peer opened, not yet read.
@@ -1425,6 +1497,10 @@ impl RequestStream {
             .map_err(|_| CallError::Timeout)??
             .ok_or(CallError::NoResponse)?;
         let request = Request::from_value(v)?;
+        // The caller ends its side with the request. Taking that end now
+        // means dropping the stream sends no STOP_SENDING, which would cost
+        // a packet and its acknowledgement on every call.
+        end_arrived(&mut self.recv).await;
         Ok(IncomingRequest {
             request,
             send: self.send,
@@ -1921,6 +1997,80 @@ mod tests {
         assert!(p >= ms(480) && p < ms(1200), "peer: {p:?}");
     }
 
+    /// Row 45: neither end of a call sends STOP_SENDING. Each reads the
+    /// other's end of stream before it lets the stream go; quinn sends
+    /// one for a stream dropped unfinished, a packet and an
+    /// acknowledgement a slow link pays for on every call. Connection IDs
+    /// are [`CID_LEN`] bytes, and the check byte turns stray ones away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_leaves_no_stream_to_stop() {
+        use crate::SharedSecretTrust;
+        use quinn_proto::ConnectionIdGenerator as _;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let (dialler, peer) = (transport(a, 1), Arc::new(transport(b, 2)));
+        let to = peer.local_addr().unwrap();
+        let admitted = tokio::spawn({
+            let peer = peer.clone();
+            async move { peer.admit(peer.incoming().await.unwrap()).await }
+        });
+        let dialled = dialler
+            .dial(to, b, LinkClass::Lan.settings())
+            .await
+            .unwrap();
+        let admitted = admitted.await.unwrap().unwrap();
+        // Authentication's own streams are not what this test is about.
+        tokio::time::sleep(ms(300)).await;
+        let stops = |s: &Session| {
+            let f = s.inner.conn.stats().frame_tx;
+            (f.stop_sending, f.reset_stream)
+        };
+        let before = (stops(&dialled), stops(&admitted));
+        let server = tokio::spawn({
+            let admitted = admitted.clone();
+            async move {
+                for _ in 0..3 {
+                    let stream = admitted.accept_stream().await.unwrap();
+                    let req = stream.read(Duration::from_secs(5)).await.unwrap();
+                    req.respond(&Response::ok(Value::Uint(7))).await.unwrap();
+                }
+            }
+        });
+        for _ in 0..3 {
+            let r = dialled
+                .call(&Request::new(1, Value::Uint(1)), 0, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(r.body, Value::Uint(7));
+        }
+        server.await.unwrap();
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(
+            (stops(&dialled), stops(&admitted)),
+            before,
+            "a stream was stopped or reset"
+        );
+
+        let mut cids = ShortCids::new();
+        let cid = cids.generate_cid();
+        assert_eq!(cid.len(), CID_LEN);
+        assert!(cids.validate(&cid).is_ok());
+        let mut bad = [0; CID_LEN];
+        bad.copy_from_slice(&cid);
+        bad[CID_LEN - 1] ^= 1;
+        assert!(cids.validate(&quinn::ConnectionId::new(&bad)).is_err());
+        assert!(cids.validate(&quinn::ConnectionId::new(&[0; 8])).is_err());
+    }
+
     /// A handshake whose packets had to be resent says so: its time holds
     /// the wait for the resending. Here the peer's first answer is lost;
     /// the same handshake with nothing lost says it lost nothing.
@@ -2407,6 +2557,12 @@ mod tests {
         let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let attempts = Attempts::default();
+        // One queue each way: datagrams that share a delay leave in the
+        // order they came. Each on a timer of its own, several due in one
+        // millisecond left in any order, and a handshake whose packets
+        // were swapped could stall for seconds (the dial then took 8.8 s
+        // in about one run in three, not 0.8 s).
+        let (up_queue, down_queue) = (in_order(socket.clone()), in_order(socket.clone()));
         tokio::spawn({
             let attempts = attempts.clone();
             async move {
@@ -2437,15 +2593,27 @@ mod tests {
                         let _ = socket.send_to(&data, to).await;
                         continue;
                     }
-                    let socket = socket.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = socket.send_to(&data, to).await;
-                    });
+                    let queue = if to == peer { &up_queue } else { &down_queue };
+                    let _ = queue.send((tokio::time::Instant::now() + delay, data, to));
                 }
             }
         });
         (addr, attempts)
+    }
+
+    /// A queue that sends each datagram from `socket` at its time, in the
+    /// order they were queued.
+    fn in_order(
+        socket: Arc<tokio::net::UdpSocket>,
+    ) -> mpsc::UnboundedSender<(tokio::time::Instant, Vec<u8>, SocketAddr)> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>, SocketAddr)>();
+        tokio::spawn(async move {
+            while let Some((at, data, to)) = rx.recv().await {
+                tokio::time::sleep_until(at).await;
+                let _ = socket.send_to(&data, to).await;
+            }
+        });
+        tx
     }
 
     /// Authenticates like [`crate::SharedSecretTrust`], but the dialler

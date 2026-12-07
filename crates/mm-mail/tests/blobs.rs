@@ -269,7 +269,11 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
         bcc: Vec::new(),
         subject: "the plan".into(),
         // Over the inline limit: it goes as a file of its own.
-        body: "a long plan, line after line.\n".repeat(700),
+        // Incompressible, so it stays over the limit after compression.
+        body: noise(12_000, 7)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
         in_reply_to: None,
         read_receipt: false,
         certified_read: false,
@@ -343,6 +347,50 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
             .unwrap();
     }
     assert_eq!(status(a.node.submit(&ov.submission)), 8);
+    n1.handle.shutdown();
+}
+
+/// A long text that compresses under the inline limit goes inline: the
+/// sender compresses before it pads and seals (design §11.3 steps 2 to 4),
+/// and the size that decides inline or a file of its own is the sealed,
+/// compressed body's (§11.6 item 7). So it needs no upload, and the node
+/// takes the submission at once.
+#[test]
+fn a_long_text_that_compresses_under_the_limit_goes_inline() {
+    let rt = runtime();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh blobs inline"));
+    let n1 = start(&rt, mesh, tmp.path());
+    let mut a = device(&rt, mesh, &n1, "a1");
+    let mut z = device(&rt, mesh, &n1, "z1");
+    let (_, z_record) = records_of_both(&mut a, &mut z);
+    let limits = mm_core::params::Limits::default();
+    let body = "a long plan, line after line.\n".repeat(700);
+    assert!(
+        body.len() > 2 * limits.inline_body_max,
+        "long before compression"
+    );
+    let composed = Composed {
+        from: "a1@n1".into(),
+        to: vec!["z1@n1".into()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "the plan".into(),
+        body,
+        in_reply_to: None,
+        read_receipt: false,
+        certified_read: false,
+        created_ms: now_ms(),
+        attachments: Vec::new(),
+    };
+    let variants = a
+        .crypto
+        .seal(&composed, &z_record, &mut Counter(0))
+        .unwrap();
+    assert_eq!(variants.len(), 1);
+    let v = &variants[0];
+    assert!(v.blobs.is_empty(), "no file for a body that fits inline");
+    assert!(!a.node.submit(&v.submission).unwrap().is_empty());
     n1.handle.shutdown();
 }
 

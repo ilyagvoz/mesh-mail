@@ -50,7 +50,7 @@ fn kit_withholding_n3(m: &Mesh) -> TrustSet {
 fn key9_hold_survives_a_restart_from_the_store() {
     let m = Mesh::new(23_901);
     let n3 = m.nodes["n3"].key.kid();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), kit_withholding_n3(&m)).unwrap();
     assert_eq!(nt.withheld(), vec![n3]);
     assert!(held_back(&nt.read().judge(T0, SYNCED).node(&n3)));
@@ -86,7 +86,7 @@ fn key9_hold_ends_only_after_a_sync_that_brought_the_revocation() {
     let mut m = Mesh::new(23_903);
     let n3 = m.nodes["n3"].key.kid();
     let rev = revoke_n3(&mut m);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), kit_withholding_n3(&m)).unwrap();
     // A sync that brought nothing of n3's.
     assert!(!nt.end_hold_after_sync(&[]).unwrap());
@@ -120,7 +120,7 @@ fn key9_hold_ends_per_subject() {
     let rev = revoke_n3(&mut m);
     let mut kit = m.kit_for("n4", &["n1", "n2", "n3"]);
     kit.withheld = vec![n2, n3];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), kit.trust_set().unwrap()).unwrap();
     let stored = nt.insert(rev).unwrap();
     assert!(nt.end_hold_after_sync(&stored).unwrap());
@@ -142,7 +142,7 @@ fn kit_export_fills_key7_and_names_the_makers_own_hold_in_key9() {
     let mut m = Mesh::new(23_905);
     let n3 = m.nodes["n3"].key.kid();
     let rev = revoke_n3(&mut m);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     // The maker: a genesis node that holds n3's revocation and still
     // holds back n2 under its own kit's key 9.
     let n2 = m.nodes["n2"].key.kid();
@@ -169,7 +169,7 @@ fn kit_export_surfaces_kit_too_large() {
     let mut m = Mesh::new(23_913);
     let op2 = m.ops["op2"].key.kid();
     let n2_cert = m.nodes["n2"].cert.oid();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     // op2 retires its key; a thief of it then signs 900 Revocations of it,
     // each on op2's chain with the most `evidence` allowed (16 oids, row
@@ -269,7 +269,7 @@ async fn missing_links_are_fetched_one_after_the_other() {
     // An unasked object rides along: never stored by a fetch.
     let stray = revoke_n3(&mut s.m);
     empty.extra = vec![stray.clone()];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), store(&s, &[&s.vote, &s.rev])).unwrap();
     assert_eq!(nt.read().missing_links(TAU), vec![s.vote.oid()]);
     let peers = [(kid_of("n2", &s.m), &empty), (kid_of("n1", &s.m), &full)];
@@ -299,7 +299,7 @@ async fn a_link_no_peer_holds_raises_an_alert_with_its_evidence() {
     let s = story(23_907);
     let full = Peer::new(store(&s, &[]));
     let lacking = Peer::new(store(&s, &[&s.vote]));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), store(&s, &[&s.vote])).unwrap();
     let n4 = s.n4.kid();
     assert!(held_back(&nt.read().judge(TAU, SYNCED).node(&n4)));
@@ -357,7 +357,7 @@ fn chain_alerts_are_surfaced() {
         hlc(T0 + 2 * DAY),
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), store(&s, &[])).unwrap();
     nt.refresh_chain_alerts(TAU);
     assert!(nt.alerts().chain_alerts.is_empty());
@@ -391,7 +391,7 @@ fn trust_oids(t: &TrustSet, genesis: &Oid) -> BTreeSet<Oid> {
 fn the_pruner_keeps_what_kept_links_names_and_deletes_the_rest() {
     let s = story(23_909);
     let genesis = s.m.genesis.oid();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let mut start = store(&s, &[]);
     start.hold_withheld(&[s.m.nodes["n2"].key.kid()]);
     let nt = NodeTrust::open(dir.path(), start).unwrap();
@@ -437,7 +437,7 @@ fn the_pruner_keeps_what_kept_links_names_and_deletes_the_rest() {
 #[test]
 fn state_delta_pages_the_log_in_order_by_class() {
     let s = story(23_910);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), store(&s, &[])).unwrap();
     let all: Vec<Vec<u8>> = nt.read().objects().iter().map(|o| o.encode()).collect();
     // Small pages, all classes: every object exactly once.
@@ -480,7 +480,7 @@ fn state_delta_pages_the_log_in_order_by_class() {
 fn get_and_put_objects_answer_on_the_wire() {
     let mut s = story(23_911);
     let peer = kid_of("n1", &s.m);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), store(&s, &[&s.vote])).unwrap();
     // GetObjects: what is held, in the order asked; salted ids refused.
     let r = nt
@@ -557,7 +557,7 @@ fn a_waiting_revocation_survives_a_restart() {
     // A trust set without the OperatorCerts: op3's signature cannot be
     // checked yet.
     let t = TrustSet::new(m.genesis.clone()).unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), t).unwrap();
     assert!(nt.insert(rev.clone()).unwrap().is_empty());
     assert!(!nt.contains(&rev.oid()));
@@ -604,7 +604,7 @@ fn position(rows: &[(Oid, i64, u16)], oid: &Oid) -> usize {
 #[test]
 fn a_restart_keeps_the_new_roots_revocation_and_v_out() {
     let r = rotated_root(31_101);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), r.set).unwrap();
     assert!(
         !nt.read()
@@ -631,7 +631,7 @@ fn the_first_prune_keeps_the_new_roots_revocation() {
     let mut r = rotated_root(31_102);
     let junk = expired_junk(&mut r.m);
     assert!(r.set.insert(junk.clone()).unwrap().is_stored());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), r.set).unwrap();
     assert!(nt.prune(AFTER_ROTATION).unwrap() > 0);
     assert!(!nt.contains(&junk.oid()));
@@ -660,7 +660,7 @@ fn the_first_prune_keeps_the_new_roots_revocation() {
 #[test]
 fn the_log_serves_each_object_after_what_it_rests_on() {
     let r = rotated_root(31_103);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), r.set).unwrap();
     let stored: Vec<Vec<u8>> = nt
         .read()
@@ -693,7 +693,7 @@ fn the_log_serves_each_object_after_what_it_rests_on() {
 #[test]
 fn a_log_out_of_order_still_loads_and_is_written_back_in_order() {
     let r = rotated_root(31_104);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     drop(NodeTrust::open(dir.path(), r.set).unwrap());
     // Move the Charter's row to the end, behind the Revocation.
     {
@@ -741,7 +741,7 @@ fn a_log_out_of_order_still_loads_and_is_written_back_in_order() {
 #[test]
 fn a_row_refused_on_reload_is_stored_once_what_it_rests_on_arrives() {
     let r = rotated_root(31_105);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     drop(NodeTrust::open(dir.path(), r.set).unwrap());
     {
         let conn = rusqlite::Connection::open(dir.path().join("trust.db")).unwrap();
@@ -795,7 +795,7 @@ fn record(seq: u64) -> mm_admission::object::PeerRecord {
 #[test]
 fn a_superseded_peer_record_leaves_the_log() {
     let m = Mesh::new(31_106);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     let peer_rows = |dir: &std::path::Path| {
         log_rows(dir)
@@ -860,7 +860,7 @@ fn the_bound_on_a_peers_waiting_revocations_survives_a_restart_and_a_prune() {
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
     let junk = expired_junk(&mut m);
     assert!(t.insert(junk).unwrap().is_stored());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), t).unwrap();
     for _ in 0..MAX_PENDING_REVOCATIONS_PER_PEER {
         let o = waiting(&mut m);
@@ -892,7 +892,7 @@ fn key9_hold_ends_only_on_a_revocation_the_sync_served() {
     let mut m = Mesh::new(31_108);
     let n3 = m.nodes["n3"].key.kid();
     let rev = revoke_n3(&mut m);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), kit_withholding_n3(&m)).unwrap();
     for c in m.op_certs() {
         let _ = nt.insert(c);
@@ -936,7 +936,7 @@ fn key9_hold_ends_only_on_a_revocation_the_sync_served() {
 fn sessions_are_judged_with_the_authenticators_clock_state() {
     let m = Mesh::new(31_109);
     let n1 = m.nodes["n1"].key.kid();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     let late = T0 + 400 * DAY;
     assert_eq!(nt.clock_state(), SYNCED);
@@ -964,7 +964,7 @@ fn the_holds_end_reaches_the_disk_only_with_what_resolved_it() {
     let (moved, e1, e2) = (s.all[0].clone(), s.all[1].clone(), s.all[2].clone());
     let mut t = s.m.trust(&["n1", "n2", "n3", "n4"]);
     t.hold_withheld(&[n4]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), t).unwrap();
     let from = Source::Peer(kid_of("n2", &s.m));
     assert!(nt.insert_from(s.rev.clone(), from).unwrap().is_empty());
@@ -992,7 +992,7 @@ fn a_prune_keeps_what_the_authenticator_stored() {
     let (moved, e1, e2) = (s.all[0].clone(), s.all[1].clone(), s.all[2].clone());
     let mut t = s.m.trust(&["n1", "n2", "n3", "n4"]);
     assert!(t.insert(junk).unwrap().is_stored());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), t).unwrap();
     assert!(nt.insert(s.rev.clone()).unwrap().is_empty());
     let absorbed = nt
