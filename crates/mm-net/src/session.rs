@@ -14,17 +14,17 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use quinn::{Connection, ConnectionError, RecvStream, SendStream, StoppedError, VarInt};
 use tokio::sync::mpsc;
 
 use crate::PeerId;
-use crate::auth::{AuthError, Authenticated, Authenticator, auth_timeout};
+use crate::auth::{AuthError, Authenticated, Authenticator, Responded, auth_timeout};
 use crate::cbor::{CborError, Value};
 use crate::frame::{self, ABSOLUTE_MAX_FRAME, FrameError};
 use crate::link::{LinkClass, LinkEstimate, LinkSettings};
@@ -784,6 +784,8 @@ impl Transport {
                 }
                 Event::Authed(Ok(a), conn, took) => {
                     dial.abandon_connecting();
+                    // The peer sent its last authentication frame before
+                    // this side's could check: it has finished its side.
                     return Ok(Session::new(
                         self.next_id.fetch_add(1, Ordering::Relaxed),
                         conn,
@@ -791,6 +793,7 @@ impl Transport {
                         true,
                         link,
                         took,
+                        None,
                     ));
                 }
                 Event::Authed(Err(e), conn, _) if auth_stuck(&e, &conn) => {
@@ -938,13 +941,14 @@ impl Transport {
             .unwrap_or(Err(AuthError::Timeout));
         drop(admitting);
         match result {
-            Ok(a) => Ok(Session::new(
+            Ok(Responded { peer, last }) => Ok(Session::new(
                 self.next_id.fetch_add(1, Ordering::Relaxed),
                 conn,
-                a.peer,
+                peer,
                 false,
                 link,
                 took,
+                last,
             )),
             // Not a refusal: the peer's dial gave this attempt up (an
             // honest node on a flapping link does that often). Still
@@ -1282,6 +1286,74 @@ struct SessionInner {
     handshake: Duration,
     handshake_lost: bool,
     link: Mutex<LinkSettings>,
+    confirmed: Confirmed,
+}
+
+/// The stopped future of a finished send stream (see
+/// [`SendStream::stopped`]).
+type Stopped = Pin<Box<dyn Future<Output = Result<Option<VarInt>, StoppedError>> + Send + Sync>>;
+
+/// Whether the peer is known to have finished signing in on a session,
+/// for [`Session::peer_confirmed`].
+struct Confirmed {
+    yes: AtomicBool,
+    /// While unknown: the stream of this side's last authentication frame,
+    /// and its stopped future. `None` once known, either way.
+    watch: Mutex<Option<(SendStream, Stopped)>>,
+}
+
+impl Confirmed {
+    fn new(last: Option<SendStream>) -> Self {
+        Self {
+            yes: AtomicBool::new(last.is_none()),
+            watch: Mutex::new(last.map(|s| {
+                let stopped: Stopped = Box::pin(s.stopped());
+                (s, stopped)
+            })),
+        }
+    }
+
+    fn get(&self) -> bool {
+        if self.yes.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut watch = lock(&self.watch);
+        let Some((_, stopped)) = watch.as_mut() else {
+            return false;
+        };
+        // Polled only when asked: nothing waits on it in between. A noop
+        // waker is enough, as each look polls it again.
+        match stopped
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Pending => false,
+            // Finished, and every byte acknowledged.
+            Poll::Ready(Ok(None)) => {
+                self.yes.store(true, Ordering::Release);
+                *watch = None;
+                true
+            }
+            // The peer stopped the stream before acknowledging all of it.
+            // An initiator of this build reads its stream to the end
+            // (`auth::read_to_fin`); an older one drops it after the frame,
+            // and its STOP_SENDING can overtake the acknowledgement. Not
+            // known yet, then: watch on with a fresh stopped future, which
+            // gives `Ok(None)` once the rest is acknowledged and the stream
+            // freed. This side never resets the stream while it watches.
+            Poll::Ready(Ok(Some(_))) => {
+                if let Some((send, stopped)) = watch.as_mut() {
+                    *stopped = Box::pin(send.stopped());
+                }
+                false
+            }
+            // The connection is gone: never confirmed.
+            Poll::Ready(Err(_)) => {
+                *watch = None;
+                false
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Session {
@@ -1302,6 +1374,7 @@ impl Session {
         initiated_by_us: bool,
         link: LinkSettings,
         handshake: Duration,
+        last: Option<SendStream>,
     ) -> Self {
         // Only now are the handshake's lost packets known for lost: a
         // later packet had to be acknowledged.
@@ -1316,6 +1389,7 @@ impl Session {
                 handshake,
                 handshake_lost,
                 link: Mutex::new(link),
+                confirmed: Confirmed::new(last),
             }),
         }
     }
@@ -1351,6 +1425,18 @@ impl Session {
     /// their resending, not only the link's delay.
     pub fn handshake_lost(&self) -> bool {
         self.inner.handshake_lost
+    }
+
+    /// Whether the peer is known to have finished signing in on this
+    /// session. Always for one this side dialled: the peer sent its last
+    /// authentication frame before this side's sign-in could end. For one
+    /// the peer dialled, once the peer has acknowledged all of this side's
+    /// last authentication frame (see [`Responded`]); until then, as on a
+    /// link that dropped just after this side sent it, the peer's sign-in
+    /// may still time out and give the session up. False for good if the
+    /// peer stopped that stream first or the connection closed before.
+    pub fn peer_confirmed(&self) -> bool {
+        self.inner.confirmed.get()
     }
 
     pub fn remote_address(&self) -> SocketAddr {
@@ -1698,7 +1784,7 @@ mod tests {
         fn respond<'a>(
             &'a self,
             _conn: &'a Connection,
-        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
             Box::pin(async { Err(AuthError::Refused("gave up".into())) })
         }
     }
@@ -1888,7 +1974,7 @@ mod tests {
         fn respond<'a>(
             &'a self,
             conn: &'a Connection,
-        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
             Box::pin(async move {
                 tokio::time::sleep(self.1).await;
                 self.0.respond(conn).await
@@ -2069,6 +2155,107 @@ mod tests {
         bad[CID_LEN - 1] ^= 1;
         assert!(cids.validate(&quinn::ConnectionId::new(&bad)).is_err());
         assert!(cids.validate(&quinn::ConnectionId::new(&[0; 8])).is_err());
+    }
+
+    /// A session the peer dialled is confirmed only once the peer has this
+    /// side's AuthAccept: until then the peer's sign-in may still time out
+    /// and give it up. Through a relay that holds this side's datagrams
+    /// back 0.6 s, the AuthAccept is on its way for that long after the
+    /// session is up here. The dialler's end is confirmed at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_the_peer_dialled_is_confirmed_once_the_peer_has_the_accept() {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let (dialler, peer) = (transport(a, 1), Arc::new(transport(b, 2)));
+        let via = relay(peer.local_addr().unwrap(), ms(0), ms(600)).await;
+        let dial = tokio::spawn(async move {
+            let s = dialler.dial(via, b, LinkClass::Lan.settings()).await;
+            (s, dialler)
+        });
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(10),
+            peer.admit(peer.incoming().await.unwrap()),
+        )
+        .await
+        .expect("admit returns")
+        .expect("admitted");
+        assert!(
+            !admitted.peer_confirmed(),
+            "the AuthAccept is still on its way"
+        );
+        let (dialled, _dialler) = dial.await.unwrap();
+        let dialled = dialled.expect("dial succeeds");
+        assert!(dialled.peer_confirmed());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !admitted.peer_confirmed() {
+            assert!(Instant::now() < deadline, "never confirmed");
+            tokio::time::sleep(ms(20)).await;
+        }
+        assert!(!admitted.is_closed());
+    }
+
+    /// Honest sign-ins, one after another as fast as they go: every
+    /// admitted session is confirmed soon after it is up. An initiator
+    /// that dropped its sign-in stream after the AuthAccept frame sent
+    /// STOP_SENDING, which now and then overtook the acknowledgement, and
+    /// the session stayed unconfirmed while it was open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_honest_sign_in_is_confirmed() {
+        use crate::SharedSecretTrust;
+        // Without the fix, 4 to 15 of 300 stayed unconfirmed here.
+        let pairs: u64 = 300;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let mut never = Vec::new();
+        for i in 0..pairs {
+            let (dialler, peer) = (transport(a, 100 + i), Arc::new(transport(b, 7 + i)));
+            let to = peer.local_addr().unwrap();
+            let dial = tokio::spawn(async move {
+                let s = dialler.dial(to, b, LinkClass::Lan.settings()).await;
+                (s, dialler)
+            });
+            let admitted = tokio::time::timeout(
+                Duration::from_secs(10),
+                peer.admit(peer.incoming().await.unwrap()),
+            )
+            .await
+            .expect("admit returns")
+            .expect("admitted");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !admitted.peer_confirmed() && Instant::now() < deadline {
+                tokio::time::sleep(ms(1)).await;
+            }
+            let (dialled, _dialler) = dial.await.unwrap();
+            let _dialled = dialled.expect("dial succeeds");
+            assert!(!admitted.is_closed());
+            if !admitted.peer_confirmed() {
+                never.push(i);
+            }
+        }
+        assert!(
+            never.is_empty(),
+            "{} of {pairs} honest sessions never confirmed: {never:?}",
+            never.len()
+        );
     }
 
     /// A handshake whose packets had to be resent says so: its time holds
@@ -2642,7 +2829,7 @@ mod tests {
         fn respond<'a>(
             &'a self,
             conn: &'a Connection,
-        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
             self.0.respond(conn)
         }
     }
