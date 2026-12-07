@@ -130,7 +130,7 @@ impl Authenticator for DeviceAuth {
             }
             pk.verify(&concat(&[NODE_LABEL, &e, &me.0]), &sig)
                 .map_err(|_| refused("node proof does not verify"))?;
-            Ok(Authenticated { peer: expected })
+            Ok(Authenticated::new(expected))
         })
     }
 
@@ -256,6 +256,7 @@ impl DualAuth {
         Ok(Responded {
             peer: PeerId(device_id.0),
             last: Some(send),
+            stated_kbps: None,
         })
     }
 }

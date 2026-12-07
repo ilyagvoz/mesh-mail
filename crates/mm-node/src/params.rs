@@ -141,6 +141,17 @@ pub struct NodeParams {
     pub time_sample_interval: Duration,
     /// A sample that failed (timeout, lost link) is tried again after this.
     pub time_sample_retry: Duration,
+    /// `link_est_life` (§16.2, row 44): how long a peer's rate estimate,
+    /// and the rate it last stated, stand without a newer one.
+    pub link_est_life: Duration,
+    /// `probe_answer_gap`: at most one LinkProbe (op 15) answered per
+    /// session in this time.
+    pub probe_answer_gap: Duration,
+    /// `probe_retry`: the least wait between two LinkProbes to one peer,
+    /// at first. It doubles after each probe up to `probe_retry_max`
+    /// (24 h), and returns to this once an estimate has stood that long.
+    pub probe_retry: Duration,
+    pub probe_retry_max: Duration,
 }
 
 impl Default for NodeParams {
@@ -191,6 +202,10 @@ impl Default for NodeParams {
             time_sampling: true,
             time_sample_interval: Duration::from_secs(10 * 60),
             time_sample_retry: Duration::from_secs(30),
+            link_est_life: Duration::from_secs(7 * 24 * 3600),
+            probe_answer_gap: Duration::from_secs(10 * 60),
+            probe_retry: Duration::from_secs(10 * 60),
+            probe_retry_max: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -220,6 +235,10 @@ impl NodeParams {
             dup_window: Duration::from_secs(3),
             trust_check_interval: Duration::from_secs(2),
             trust_prune_interval: Duration::from_secs(5),
+            // A probe-only session's sample waits for a second; with these
+            // a test link gets its estimate within a minute.
+            probe_answer_gap: Duration::from_secs(5),
+            probe_retry: Duration::from_secs(5),
             ..Self::default()
         }
     }
@@ -244,6 +263,15 @@ impl NodeParams {
     /// never below `request_timeout` (`mm-mail`'s `op13_timeout`).
     pub fn sync_hold(&self) -> Duration {
         self.request_timeout / 2
+    }
+
+    /// The timers of the link rate estimate (§14.6).
+    pub fn rate_timers(&self) -> crate::rate::RateTimers {
+        crate::rate::RateTimers {
+            life: self.link_est_life,
+            probe_retry: self.probe_retry,
+            probe_retry_max: self.probe_retry_max,
+        }
     }
 
     /// Time allowed for a request carrying `bytes` over a link moving
