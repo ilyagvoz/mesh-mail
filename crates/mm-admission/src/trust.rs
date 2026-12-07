@@ -359,6 +359,47 @@ struct Index {
     /// Kit key 9 (design v1.4 row 33 (c)): subjects whose Revocations the
     /// kit left out, held back until the first trust sync.
     withheld: BTreeSet<Kid>,
+    /// Row 40 (d): of the held Revocations of an operator key by itself,
+    /// what this set has seen of their own branch ([`branch_of`]): whole,
+    /// with none of the key's others below, or holding one of them below.
+    /// Each is a fact of their content, so it is recorded once seen and
+    /// kept while they are held, whatever link comes or goes later.
+    branch: HashMap<Oid, Branch>,
+    /// Row 40 (d): where chained Revocations by operator keys that this set
+    /// deleted or refused sat in their key's chain ([`Ghost`]), at most
+    /// [`MAX_GHOSTS`], the oldest forgotten first (`ghost_order`): a walk
+    /// down a key's branch goes on through them, as through a held link.
+    ghosts: HashMap<Oid, Ghost>,
+    ghost_order: VecDeque<Oid>,
+}
+
+/// Row 40 (d): of a chained Revocation by an operator key that a node
+/// deleted or refused, what a walk down its key's branch needs.
+#[derive(Clone, Copy, Debug)]
+struct Ghost {
+    signer: Kid,
+    cseq: u64,
+    cprev: Option<Oid>,
+    /// A Revocation of its key by itself.
+    own: bool,
+}
+
+/// Row 40 (d): how many deleted or refused chained Revocations a node
+/// remembers the place of, so one above them on their branch is still
+/// seen whole or above another; past that, such a one stays open.
+pub const MAX_GHOSTS: usize = 4096;
+
+/// Row 40 (d): what a node has seen of the branch below a Revocation of an
+/// operator key by itself, down its own `cprev` links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Branch {
+    /// Held whole, to where no later link moves it, with none of the key's
+    /// other Revocations of itself on it: no server, whatever it holds,
+    /// finds it above another (row 40 (b)), so it may take another's place.
+    Whole,
+    /// Another of the key's Revocations of itself lies below it: an honest
+    /// tool signs one, so it is a thief's, and decides nothing (row 40 (b)).
+    Above,
 }
 
 impl Index {
@@ -395,6 +436,29 @@ impl Index {
         oid
     }
 
+    /// Row 40 (d): remembers where `s`, a chained Revocation by an operator
+    /// key that this set deleted or refused, sat ([`Index::ghosts`]).
+    fn note_ghost(&mut self, s: &Statement) {
+        let (Some(pos), Body::Revocation(r)) = (s.header.chain, &s.body) else {
+            return;
+        };
+        let oid = s.oid();
+        let g = Ghost {
+            signer: s.header.signer,
+            cseq: pos.cseq,
+            cprev: pos.cprev,
+            own: r.subject_kind == revoke::OPERATOR && r.subject == s.header.signer,
+        };
+        if self.ghosts.insert(oid, g).is_none() {
+            self.ghost_order.push_back(oid);
+            if self.ghost_order.len() > MAX_GHOSTS
+                && let Some(old) = self.ghost_order.pop_front()
+            {
+                self.ghosts.remove(&old);
+            }
+        }
+    }
+
     /// Deletes a Revocation that row 35 (d) displaced: one outside any
     /// chain, or, since row 40 (c), a chain statement that nothing kept
     /// rests on ([`free_revocations`]).
@@ -416,7 +480,10 @@ impl Index {
                 self.revocations.remove(&r.subject);
             }
         }
-        self.stmts.remove(oid);
+        self.branch.remove(oid);
+        if let Some(s) = self.stmts.remove(oid) {
+            self.note_ghost(&s);
+        }
         self.order.retain(|o| o != oid);
     }
 }
@@ -473,6 +540,17 @@ impl<'a> View<'a> {
 
     fn chain(&self, signer: &Kid) -> Vec<&'a Statement> {
         self.list(|l| l.chains.get(signer))
+    }
+
+    /// What [`Index::branch`] records of `oid` in a layer.
+    fn branch(&self, oid: &Oid) -> Option<Branch> {
+        self.layers().find_map(|l| l.branch.get(oid).copied())
+    }
+
+    /// Where a layer remembers `oid` sat, deleted or refused
+    /// ([`Index::ghosts`]).
+    fn ghost(&self, oid: &Oid) -> Option<Ghost> {
+        self.layers().find_map(|l| l.ghosts.get(oid).copied())
     }
 
     fn revocations(&self, subject: &Kid) -> Vec<&'a Statement> {
@@ -999,18 +1077,6 @@ impl TrustSet {
         std::mem::take(&mut self.displaced)
     }
 
-    /// Row 35 (d): after storing Revocation `oid` from a peer, deletes the
-    /// Revocations that no longer decide and (row 40 (c)) that nothing kept
-    /// rests on ([`Self::sweep`]).
-    fn displace(&mut self, oid: &Oid) {
-        if matches!(
-            self.index.stmts.get(oid).map(|s| &s.body),
-            Some(Body::Revocation(_))
-        ) {
-            self.sweep();
-        }
-    }
-
     /// Row 40 (c): deletes every held Revocation by a key other than a root
     /// key that the keep rule frees ([`free_revocations`]), as the keep
     /// plan judges them, so no free one stays held to keep what it names.
@@ -1027,6 +1093,27 @@ impl TrustSet {
             self.index.remove_revocation(&o);
             self.displaced.push(o);
         }
+    }
+
+    /// Row 40 (d): records, for each held Revocation of operator key `key`
+    /// by itself not recorded yet, what this set now sees of its own branch
+    /// ([`branch_of`]); whether any was new.
+    fn note_branches(&mut self, key: &Kid) -> bool {
+        let view = self.view();
+        let new: Vec<(Oid, Branch)> = view
+            .revocations(key)
+            .into_iter()
+            .filter(|r| {
+                r.header.signer == *key
+                    && r.header.chain.is_some()
+                    && !self.index.branch.contains_key(&r.oid())
+                    && matches!(&r.body, Body::Revocation(rv) if rv.subject_kind == revoke::OPERATOR)
+            })
+            .filter_map(|r| branch_of(&view, r).map(|b| (r.oid(), b)))
+            .collect();
+        let grew = !new.is_empty();
+        self.index.branch.extend(new);
+        grew
     }
 
     /// Row 40 (c): how far down a key's own walk a kept Revocation keeps
@@ -1165,14 +1252,27 @@ impl TrustSet {
             Some(key) => {
                 s.obj.verify(&key)?;
                 self.note_endorsement(&s, from);
-                if let Some((signer, wait)) = self.intake(&s, from, &params)? {
+                let verdict = self.intake(&s, from, &params);
+                // A chained Revocation that intake refuses still sits where
+                // it sits in its key's chain: a walk down a branch above it
+                // goes on through it (row 40 (d)).
+                if verdict.is_err() && self.view().root_key(&s.header.signer).is_none() {
+                    self.index.note_ghost(&s);
+                }
+                if let Some((signer, wait)) = verdict? {
                     return Ok(Admit::Unresolved(signer, wait));
                 }
                 let t = s.obj.object_type();
+                let chained = s.header.chain.is_some().then_some(s.header.signer);
                 let oid = self.index.add(s);
-                // What the node itself or a kit brings is stored as it is.
-                if t == ObjectType::Revocation && from.peer().is_some() {
-                    self.displace(&oid);
+                let grew = chained.is_some_and(|k| self.note_branches(&k));
+                // Row 35 (d): after a Revocation from a peer, or a link that
+                // lets one take another's place (row 40 (d)), the
+                // Revocations that no longer decide and (row 40 (c)) that
+                // nothing kept rests on go. What the node itself or a kit
+                // brings is stored as it is.
+                if from.peer().is_some() && (t == ObjectType::Revocation || grew) {
+                    self.sweep();
                 }
                 Ok(Admit::Done(Inserted::Stored {
                     oid,
@@ -3473,6 +3573,16 @@ fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, Ha
         // elsewhere never takes an honest one's place.
         let mut placed: Vec<(u64, Oid, bool, Oid)> = Vec::new();
         let mut foreign: Option<Oid> = None;
+        // What is recorded of each one's branch; a newcomer not held yet,
+        // as it stands.
+        let branch = |s: &Statement| {
+            view.branch(&s.oid()).or_else(|| {
+                view.get(&s.oid())
+                    .is_none()
+                    .then(|| branch_of(view, s))
+                    .flatten()
+            })
+        };
         for s in group {
             let Body::Revocation(r) = &s.body else {
                 continue;
@@ -3494,6 +3604,21 @@ fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, Ha
                 // free links, be kept again, its join not known, have them
                 // fetched, and be cut again, without end.
                 Some((c, _)) if s.header.chain.is_some_and(|p| p.cseq <= c) => {}
+                // One seen above another of the key's on its own branch is
+                // a thief's (b): it decides nothing, once seen, whatever
+                // link goes later.
+                Some(_) if branch(s) == Some(Branch::Above) => {}
+                // Only one whose own branch this set has held whole, with
+                // none of the key's below it, takes part in choosing which
+                // are kept: no server refuses it for lying above another
+                // (b), so no server is left behind one that refused it
+                // with an honest one deleted on its strength. Any other is
+                // kept, uncut, and open, and cuts nothing: whether a server
+                // refuses it turns on what that server holds.
+                Some(_) if branch(s) != Some(Branch::Whole) => {
+                    keep.insert(s.oid());
+                    open.insert(s.oid());
+                }
                 Some((c, lg)) => {
                     let off = s.header.chain.and_then(|p| p.cprev) != Some(lg);
                     placed.push((c, lg, off, s.oid()));
@@ -3637,9 +3762,13 @@ const SURVIVOR_WALK_STEPS: u64 = 4096;
 /// a link of another key, a jump in `cseq`, past 4096 steps) is taken, so
 /// an honest one that comes before its links is never refused for a
 /// thief's lower one on another branch. It is judged only at intake, on
-/// the newcomer: once held, a Revocation is judged by content alone (row
-/// 35 (d)), so a link that comes later, or one that goes, never takes it
-/// out of those that decide, nor puts back what it had put out.
+/// the newcomer, and turns on what this set holds: another server, holding
+/// other links, may take what this one refuses. So no server relies on it
+/// to delete another: of an operator key's Revocations of itself, only one
+/// whose branch is whole ([`branch_of`]) cuts or displaces another, and of
+/// any other group, once held, a Revocation is judged by content alone
+/// (row 35 (d)), so a link that comes later, or one that goes, never takes
+/// it out of those that decide, nor puts back what it had put out.
 fn lies_above_another(view: &View<'_>, s: &Statement) -> bool {
     let Body::Revocation(r) = &s.body else {
         return false;
@@ -3706,6 +3835,55 @@ fn above_on_branch(view: &View<'_>, s: &Statement, members: &HashSet<Oid>, floor
     false
 }
 
+/// Row 40 (d): what this set holds of the branch below Revocation `s`, of
+/// an operator key by itself, down its own `cprev` links ([`walk`]), going
+/// on through the links it deleted or refused where it remembers them
+/// ([`Ghost`]): another of the key's Revocations of itself on it, held or
+/// remembered, makes it [`Branch::Above`]; else, if the walk ends where no
+/// later link moves it (the start of the chain, a link of another key, a
+/// jump in `cseq`), [`Branch::Whole`]: then no server, whatever it holds,
+/// finds `s` above another (b), so a node may cut or delete another on its
+/// strength. Else nothing is known yet.
+fn branch_of(view: &View<'_>, s: &Statement) -> Option<Branch> {
+    let key = s.header.signer;
+    let pos = s.header.chain?;
+    let is_own = |b: &Body| matches!(b, Body::Revocation(r) if r.subject_kind == revoke::OPERATOR && r.subject == key);
+    // From `s`'s own link down, so that a newcomer not held yet is judged
+    // as it will be once held; through a link this set deleted or refused
+    // as through a held one ([`Index::ghosts`]).
+    let mut seen = HashSet::new();
+    let mut next = pos.cprev;
+    let mut want = pos.cseq.saturating_sub(1);
+    let settled = loop {
+        let Some(o) = next else { break true };
+        if !seen.insert(o) {
+            break true;
+        }
+        let (signer, cseq, cprev, own) = match view.get(&o) {
+            Some(p) => match p.header.chain {
+                Some(c) => (p.header.signer, c.cseq, c.cprev, is_own(&p.body)),
+                // A link of another kind ends the walk as another key's.
+                None => break true,
+            },
+            None => match view.ghost(&o) {
+                Some(g) => (g.signer, g.cseq, g.cprev, g.own),
+                None => break false,
+            },
+        };
+        // A link of another key, or a jump in `cseq`, ends it where no
+        // later link moves it.
+        if signer != key || cseq != want {
+            break true;
+        }
+        if own {
+            return Some(Branch::Above);
+        }
+        next = cprev;
+        want = cseq.saturating_sub(1);
+    };
+    settled.then_some(Branch::Whole)
+}
+
 /// Row 40 (d): the `cseq` at which walk `w` joins walk `low` (its highest
 /// statement on `low`'s run), if `w` shows it.
 fn joins_at(view: &View<'_>, w: &Walk, low: &Walk) -> Option<u64> {
@@ -3748,8 +3926,9 @@ fn own_heads_full(view: &View<'_>, op: &Kid, own: &[&Statement]) -> bool {
 }
 
 /// Row 40 (c): the held Revocations by keys other than root keys that row
-/// 35 (d) keeps in no group (`deciding`) and that nothing kept rests on. A Revocation rests on what
-/// it names as `last_good` and, if it revokes an operator key, on the walk
+/// 35 (d) keeps in no group (`deciding`) and that nothing kept rests on. A
+/// Revocation rests on what it names as `last_good` and, if it revokes an
+/// operator key, on the walk
 /// down from there (rows 23 and 26): a root key's on all of that walk, one
 /// of the key's own on its first `max_run` statements (at most
 /// [`MAX_CHAIN_RUN_BYTES`]), as far as a node fetches (row 35 (e)). So one
@@ -3761,8 +3940,8 @@ fn own_heads_full(view: &View<'_>, op: &Kid, own: &[&Statement]) -> bool {
 /// place unknown) and have it fetched, and deleted, without end. Intake
 /// refuses, from what a peer sends of its own accord, a `last_good` that
 /// is a key's Revocation of itself, so such a chain runs on only through
-/// links (row 35 (a)) and what a node's own tools or a kit bring. A statement that names one as `cprev` keeps
-/// none, so a thief's Revocations that each rest on the one before cannot
+/// links (row 35 (a)) and what a node's own tools or a kit bring. A
+/// statement that names one as `cprev` keeps none, so a thief's Revocations that each rest on the one before cannot
 /// keep each other. A node deletes the rest, and the keep rule keeps them
 /// at no position: not in a run (row 23), not pinned (row 27 (a)), not as
 /// fork evidence (row 27 (f)).

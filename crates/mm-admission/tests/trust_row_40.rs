@@ -145,16 +145,13 @@ fn b_c_a_thiefs_ever_better_node_revocations_are_not_kept() {
 /// op4 whose `last_good` is it, again and again on one branch (the probe:
 /// 400 of 400 kept for ever under row 35). Each pair is stored and sent
 /// on, but a Revocation of op4 that lies above the one before on its
-/// branch is refused (b), so the next one's walk breaks at it: where that
-/// one's walk joins the lowest one's is not known, so it is kept, open,
-/// outside the cap (d). That is what still grows with what the thief
-/// signs, one open head for each two pairs that reach a node, at the pace
-/// (row 40 (f)); the rest stays bounded: the lowest pair, at most
-/// `MAX_OWN_REVOCATION_HEADS` heads whose join is known, each with its
-/// `last_good`, the node group's second, the newest node Revocation while
-/// the one naming it waits, and one left over until the next sweep. Once
-/// the links held back come, every head's join is known, and the cap
-/// holds again.
+/// branch is refused (b). The node remembers where the refused one sat, so
+/// the next one's walk meets it: that one lies above another of the key's
+/// and decides nothing (d), so none is ever open and nothing grows with
+/// what the thief signs: the lowest pair, at most `MAX_OWN_REVOCATION_HEADS`
+/// heads, each with its `last_good`, the node group's second, the newest
+/// node Revocation while the one naming it waits, and one left over until
+/// the next sweep. Once the links held back come, at most the cap decides.
 #[test]
 fn b_c_d_a_thiefs_climbing_revocations_stay_bounded() {
     let m = Mesh::new(40_002);
@@ -176,10 +173,8 @@ fn b_c_d_a_thiefs_climbing_revocations_stay_bounded() {
         all.push(x);
         all.push(r);
         let (_, open) = t.deciding_and_open(&op4, &op4);
-        assert!(open.len() as u64 <= i.div_ceil(2), "{i}: {}", open.len());
-        // Each open one with its `last_good`.
-        let rest = held(&t, &all) - 2 * open.len();
-        assert!(rest <= bound, "{i}: {rest}");
+        assert!(open.is_empty(), "{i}: {open:?}");
+        assert!(held(&t, &all) <= bound, "{i}: {}", held(&t, &all));
     }
     assert!(t.contains(&all[0].oid()) && t.contains(&all[1].oid()));
     // The links held back come, as a node asks for them.
@@ -986,14 +981,12 @@ fn b_one_above_the_retirement_plays_no_part() {
     let alerts = t.chain_alerts(T0 + 3 * DAY);
     assert!(alerts.iter().all(|a| a.key != op1), "{alerts:?}");
     assert!(t.kept_as_link(&p2.oid(), T0 + 3 * DAY));
+    // Held without intake, it lies above the retirement all the same, and
+    // decides nothing (d).
     assert!(t.insert(thief.clone()).unwrap().is_stored());
+    assert!(!t.deciding_revocations(&op1, &op1).contains(&thief.oid()));
     let alerts = t.chain_alerts(T0 + 3 * DAY);
-    assert!(
-        alerts
-            .iter()
-            .any(|a| a.key == op1 && a.undecided.contains(&p2.oid())),
-        "{alerts:?}"
-    );
+    assert!(alerts.iter().all(|a| a.key != op1), "{alerts:?}");
 }
 
 /// Row 40 (c): only a kept Revocation keeps what it names, and a key's
@@ -1393,11 +1386,10 @@ fn counts(t: &TrustSet, s: &SignedObject, tau: u64) -> bool {
 /// sends R_t alone: R_t's walk broke at R0, so R_t took part, took the
 /// honest one's place (one `last_good`, the lowest `oid`), and the honest
 /// one was deleted and refused when it came again; once R0 came, R_t lay
-/// above it and decided nothing, and T' counted. Of those that name one
+/// above it and decided nothing, and T' counted. R_t's branch stops at
+/// R0, so it is open and cuts nothing (d); and of those that name one
 /// `last_good`, the one that sits on it, as an honest tool's does, is kept
-/// (d), so R_t decides nothing and is refused; and once held, none is
-/// taken out by a link that comes later (b). The honest one stays, and T'
-/// never counts.
+/// first. The honest one stays, and T' never counts.
 #[test]
 fn b_d_a_link_held_back_never_deletes_the_honest_revocation() {
     let m = Mesh::new(40_025);
@@ -1410,7 +1402,13 @@ fn b_d_a_link_held_back_never_deletes_the_honest_revocation() {
     let (r_t, _) = grind_rev(&key, &after_r0, &m, ps[3].oid(), &mut at, |r| r.oid() < rh);
     let tau = T0 + DAY;
     t.set_now(tau, SYNCED);
-    let _ = t.insert_from(r_t.clone(), peer(&m, "n3"));
+    assert!(
+        t.insert_from(r_t.clone(), peer(&m, "n3"))
+            .unwrap()
+            .is_stored()
+    );
+    let (_, open) = t.deciding_and_open(&key.kid(), &key.kid());
+    assert!(open.contains(&r_t.oid()), "R_t's branch stops at R0");
     assert!(t.contains(&r_h.oid()), "the honest one stays");
     for o in [&t_prime, &r0] {
         let _ = t.insert_from(o.clone(), peer(&m, "n3"));
@@ -1421,17 +1419,17 @@ fn b_d_a_link_held_back_never_deletes_the_honest_revocation() {
     assert!(counts(&t, &ps[3], tau), "P4 counts");
 }
 
-/// Row 40 (b) is judged only at intake, on the newcomer: once held, a
-/// Revocation stays among those that decide whatever link comes later. The
-/// thief of op1's key signs X2 on P1 and L on X2 naming it, the lowest;
-/// Q5 on P4, R0 on Q5 naming X3 (another statement on X2), and R_t on R0
-/// naming Q5. It sends L, Q5 and R_t, holding R0 back: R_t's walk breaks,
-/// so R_t takes part, and the honest one, whose `last_good` lies on R_t's
-/// walk, goes, R_t placing all it placed. Then X3 and R0 come. Under (b)
-/// as first built, R_t then lay above R0 and decided nothing, and X2, on
-/// the walks of L and R0, counted. R_t still decides, so X2 stays in
-/// dispute; and so R_t never decides again only to have R0 fetched and be
-/// taken out once more, the loop the second look found.
+/// A link that comes later never takes out a Revocation that an honest
+/// one was deleted for. The thief of op1's key signs X2 on P1 and L on X2
+/// naming it, the lowest; Q5 on P4, R0 on Q5 naming X3 (another statement
+/// on X2), and R_t on R0 naming Q5. It sends L, Q5 and R_t, holding R0
+/// back. Under (b) as first built, R_t's walk broke, so R_t took part, the
+/// honest one, whose `last_good` lies on R_t's walk, went; once X3 and R0
+/// came, R_t lay above R0 and decided nothing, and X2, on the walks of L
+/// and R0, counted. R_t's branch is not whole, so it is open and cuts
+/// nothing (d): the honest one stays. Once R0 comes, R_t is seen above it
+/// for good and decides nothing, X2 stays in dispute, and nothing has R0
+/// or R_t fetched again, the loop the second look found.
 #[test]
 fn b_a_link_that_comes_later_takes_no_revocation_out() {
     let m = Mesh::new(40_026);
@@ -1454,11 +1452,9 @@ fn b_a_link_that_comes_later_takes_no_revocation_out() {
                 .is_stored()
         );
     }
-    assert!(
-        !t.contains(&r_h.oid()),
-        "its `last_good` lies on R_t's walk"
-    );
-    assert!(t.deciding_revocations(&op1, &op1).contains(&r_t.oid()));
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    let (_, open) = t.deciding_and_open(&op1, &op1);
+    assert!(open.contains(&r_t.oid()), "R_t's branch is not whole");
     assert!(!counts(&t, &x2, tau));
     for o in [&x3, &r0] {
         assert!(
@@ -1466,13 +1462,26 @@ fn b_a_link_that_comes_later_takes_no_revocation_out() {
                 .unwrap()
                 .is_stored()
         );
-        assert!(
-            t.deciding_revocations(&op1, &op1).contains(&r_t.oid()),
-            "R_t stays"
-        );
+        assert!(t.contains(&r_h.oid()), "the honest one stays");
         assert!(!counts(&t, &x2, tau), "X2 does not count");
     }
-    assert!(!t.missing_links(tau).contains(&r0.oid()));
+    assert!(
+        !t.deciding_revocations(&op1, &op1).contains(&r_t.oid()),
+        "R_t lies above R0"
+    );
+    assert!(t.deciding_revocations(&op1, &op1).contains(&r_h.oid()));
+    for _ in 0..3 {
+        let want = t.missing_links(tau);
+        assert!(
+            [&r0, &r_t, &x3].iter().all(|o| !want.contains(&o.oid())),
+            "{want:?}"
+        );
+        assert!(
+            t.insert_from(r_t.clone(), peer(&m, "n3")).is_err(),
+            "R_t lies above R0 (b)"
+        );
+    }
+    assert!(!counts(&t, &x2, tau), "X2 does not count");
 }
 
 /// The first build of row 40 dropped from the heads a Revocation that lay
@@ -1561,10 +1570,12 @@ fn d_a_head_whose_join_is_not_known_cuts_no_other() {
         heads.push(h);
     }
     assert!(t.contains(&r_h.oid()), "the honest one stays");
-    // The honest one too: L's walk stops at A3.
-    let (_, open) = t.deciding_and_open(&op1, &op1);
+    // L's branch, and each head's, stops at A3, so they are open; of
+    // those whose branch is whole, the honest one is the lowest.
+    let (each, open) = t.deciding_and_open(&op1, &op1);
     assert_eq!(open.len(), 4, "{open:?}");
-    assert!(open.contains(&r_h.oid()));
+    assert!(open.contains(&l.oid()));
+    assert!(each.contains(&r_h.oid()));
     assert!(
         t.insert_from(a3.clone(), peer(&m, "n3"))
             .unwrap()
@@ -1577,4 +1588,183 @@ fn d_a_head_whose_join_is_not_known_cuts_no_other() {
         assert!(!counts(&t, s, tau), "does not count");
     }
     assert!(counts(&t, &ps[0], tau), "P1 counts");
+}
+
+/// A head whose branch is whole can still have a walk that does not show
+/// yet where it joins the lowest one's: the join rule of (d), not the
+/// branch rule, keeps it from cutting another. The thief of op1's key
+/// signs A2 on P1, A3 on A2, which it holds back, A4 on A3, and J, a jump
+/// to `cseq` 9 on P1; on J, the lowest, L, naming A4, and three heads, each
+/// naming a statement B4 on A3. Every branch is whole (each ends at the
+/// jump), but L's walk stops at A3, so where the three heads, and the
+/// honest one, join it is not known: all four are kept, open, and once A3
+/// comes, the honest one, which joins lowest, stays and A2 and A3 never
+/// count.
+#[test]
+fn d_a_whole_head_whose_join_is_not_known_cuts_no_other() {
+    let m = Mesh::new(40_031);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let op1 = key.kid();
+    let (mut t, ps, states, r_h) = honest_op1(&m, &key);
+    let mut at = T0 + 100;
+    let p4 = ps[3].oid();
+    let (a2, s_a2) = grind_pending(&key, &states[1], &m, &mut at, |_| true);
+    let (a3, s_a3) = grind_pending(&key, &s_a2, &m, &mut at, |_| true);
+    let (a4, _) = grind_pending(&key, &s_a3, &m, &mut at, |p| p.oid() < p4);
+    let a4o = a4.oid();
+    let jump = Chain {
+        next: 9,
+        ..states[1].clone()
+    };
+    let (j, s_j) = grind_pending(&key, &jump, &m, &mut at, |_| true);
+    let (l, _) = grind_rev(&key, &s_j, &m, a4o, &mut at, |_| true);
+    let tau = T0 + DAY;
+    t.set_now(tau, SYNCED);
+    for o in [&a2, &a4, &j, &l] {
+        assert!(
+            t.insert_from(o.clone(), peer(&m, "n3"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    let mut heads = Vec::new();
+    for _ in 0..3 {
+        let (b4, _) = grind_pending(&key, &s_a3, &m, &mut at, |p| p.oid() > a4o && p.oid() < p4);
+        let (h, _) = grind_rev(&key, &s_j, &m, b4.oid(), &mut at, |_| true);
+        for o in [&b4, &h] {
+            assert!(
+                t.insert_from(o.clone(), peer(&m, "n3"))
+                    .unwrap()
+                    .is_stored()
+            );
+        }
+        heads.push(h);
+    }
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    let (each, open) = t.deciding_and_open(&op1, &op1);
+    assert!(each.contains(&l.oid()), "L is placed: its branch is whole");
+    assert_eq!(open.len(), 4, "{open:?}");
+    assert!(open.contains(&r_h.oid()));
+    for h in &heads {
+        assert!(open.contains(&h.oid()));
+    }
+    assert!(
+        t.insert_from(a3.clone(), peer(&m, "n3"))
+            .unwrap()
+            .is_stored()
+    );
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    let (each, open) = t.deciding_and_open(&op1, &op1);
+    assert!(open.is_empty(), "every join is known now: {open:?}");
+    assert!(each.contains(&r_h.oid()), "it joins lowest");
+    for s in [&a2, &a3] {
+        assert!(!counts(&t, s, tau), "does not count");
+    }
+    assert!(counts(&t, &ps[0], tau), "P1 counts");
+}
+
+/// What one server refuses for lying above another (b) turns on what it
+/// holds, so no server may delete an honest Revocation on the strength of
+/// one another server refuses. The thief of op1's key signs X2 on P1 and
+/// L on X2 naming it; X3 on X2; Q5 on P4, R0 on Q5 naming X3, and R_t on
+/// R0 naming Q5. Server A has the honest one and takes X2, L, Q5 and R_t,
+/// R0 held back from it; server B takes X2, L, Q5, X3 and R0. Under the
+/// first build of the mend, A deleted the honest one, whose `last_good`
+/// lies on R_t's walk; B refused R_t when A sent it, as it lies above R0;
+/// so B never had either, and X2, on the walks of L and R0, counted there.
+/// A's branch of R_t is not whole, so R_t cuts nothing: A keeps the honest
+/// one and sends it on, B keeps it, and X2 counts at neither.
+#[test]
+fn b_d_a_server_behind_one_that_took_a_thiefs_first_keeps_the_honest_one() {
+    let m = Mesh::new(40_029);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let op1 = key.kid();
+    let (mut a, ps, states, r_h) = honest_op1(&m, &key);
+    let mut b = start(&m);
+    for p in &ps {
+        assert!(b.insert(p.clone()).unwrap().is_stored());
+    }
+    let mut at = T0 + 100;
+    let (x2, after_x2) = grind_pending(&key, &states[1], &m, &mut at, |_| true);
+    let (l, _) = grind_rev(&key, &after_x2, &m, x2.oid(), &mut at, |_| true);
+    let (x3, _) = grind_pending(&key, &after_x2, &m, &mut at, |_| true);
+    let (q5, after_q5) = grind_pending(&key, &states[4], &m, &mut at, |_| true);
+    let (r0, after_r0) = grind_rev(&key, &after_q5, &m, x3.oid(), &mut at, |_| true);
+    let (r_t, _) = grind_rev(&key, &after_r0, &m, q5.oid(), &mut at, |_| true);
+    let tau = T0 + DAY;
+    a.set_now(tau, SYNCED);
+    b.set_now(tau, SYNCED);
+    for o in [&x2, &l, &q5, &r_t] {
+        assert!(
+            a.insert_from(o.clone(), peer(&m, "n3"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    for o in [&x2, &l, &q5, &x3, &r0] {
+        assert!(
+            b.insert_from(o.clone(), peer(&m, "n3"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    assert!(a.contains(&r_h.oid()), "A keeps the honest one");
+    // A sends B what decides at A, B refusing what it refuses.
+    let sent = a.deciding_revocations(&op1, &op1);
+    assert!(sent.contains(&r_h.oid()), "A sends the honest one on");
+    for o in &sent {
+        let obj = a.get(o).unwrap().obj.clone();
+        let _ = b.insert_from(obj, peer(&m, "n2"));
+    }
+    assert!(
+        b.insert_from(r_t.clone(), peer(&m, "n2")).is_err(),
+        "R_t lies above R0 at B"
+    );
+    assert!(b.contains(&r_h.oid()), "B keeps the honest one");
+    assert!(b.deciding_revocations(&op1, &op1).contains(&r_h.oid()));
+    assert!(!counts(&b, &x2, tau), "X2 does not count at B");
+    // R0 and X3 reach A later: nothing changes there either.
+    for o in [&x3, &r0] {
+        let _ = a.insert_from(o.clone(), peer(&m, "n3"));
+    }
+    assert!(a.deciding_revocations(&op1, &op1).contains(&r_h.oid()));
+    for t in [&a, &b] {
+        assert!(!counts(t, &x2, tau), "X2 does not count");
+        assert!(counts(t, &ps[0], tau), "P1 counts");
+    }
+}
+
+/// Of Revocations whose branch is whole and that name one `last_good`, all
+/// place the key alike, and one is kept: one that sits on it, as an honest
+/// tool's does, before any other (d). The thief of op1's key signs Q5 on
+/// P4 and, on Q5, a Revocation naming P4 with a lower `oid` than the
+/// honest one's: whole, it takes no honest one's place, and decides
+/// nothing.
+#[test]
+fn d_of_one_last_good_the_one_that_sits_on_it_is_kept() {
+    let m = Mesh::new(40_030);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let op1 = key.kid();
+    let (mut t, ps, states, r_h) = honest_op1(&m, &key);
+    let mut at = T0 + 100;
+    let (q5, after_q5) = grind_pending(&key, &states[4], &m, &mut at, |_| true);
+    let rh = r_h.oid();
+    let (x, _) = grind_rev(&key, &after_q5, &m, ps[3].oid(), &mut at, |r| r.oid() < rh);
+    let tau = T0 + DAY;
+    t.set_now(tau, SYNCED);
+    assert!(
+        t.insert_from(q5.clone(), peer(&m, "n3"))
+            .unwrap()
+            .is_stored()
+    );
+    assert!(
+        t.insert_from(x.clone(), peer(&m, "n3")).is_err(),
+        "it decides nothing the honest one does not"
+    );
+    assert!(t.insert(x.clone()).unwrap().is_stored());
+    let (each, open) = t.deciding_and_open(&op1, &op1);
+    assert!(open.is_empty(), "{open:?}");
+    assert_eq!(each, vec![r_h.oid()]);
+    assert!(counts(&t, &ps[3], tau), "P4 counts");
+    assert!(!counts(&t, &q5, tau), "Q5 does not");
 }

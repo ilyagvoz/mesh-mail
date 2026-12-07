@@ -1817,9 +1817,22 @@ fn the_roots_revocation_releases_what_its_walk_excludes() {
     )
     .unwrap();
     insert(&mut t, &on_walk);
+    let mut fork = m.ops["op3"].chain.clone();
     let own = retire(&mut m, "op3", on_walk.oid(), T0 + DAY);
     insert(&mut t, &own);
     let mut thief = bloat(&mut m, "op3", 3, T0 + 2 * DAY);
+    // One of the thief's beside `own`, not above it, naming the lowest.
+    let o3 = m.ops.get_mut("op3").unwrap();
+    thief.push(
+        mint::revoke_chained(
+            &o3.key,
+            &mut fork,
+            mesh,
+            op_revocation(op3, n3_cert, revoke::COMPROMISE, T0),
+            hlc(T0 + 2 * DAY) + 2000,
+        )
+        .unwrap(),
+    );
     // And a node Revocation of n3 above the root's `last_good`.
     let o3 = m.ops.get_mut("op3").unwrap();
     thief.push(
@@ -1840,12 +1853,12 @@ fn the_roots_revocation_releases_what_its_walk_excludes() {
         assert!(t.kept_as_link(&o.oid(), tau), "{o:?}");
     }
     // Row 35 (d): of op3's own Revocations of itself only those that decide
-    // live (`own`, whose `last_good` is highest, and one naming n3's
-    // NodeCert, the lowest), and of its node Revocations of n3 only
-    // `on_walk` (lowest in the chain and earliest in effect); above the
-    // highest `last_good`, no run keeps the rest. Row 40 (b) refuses, from
-    // a peer, one that lies above another on its branch; these come
-    // without intake, so they are judged by content alone, as once held.
+    // live (`own`, whose `last_good` is highest, and the one beside it
+    // naming n3's NodeCert, the lowest), and of its node Revocations of n3
+    // only `on_walk` (lowest in the chain and earliest in effect); above
+    // the highest `last_good`, no run keeps the rest. The rest of op3's lie
+    // above `own` on its branch, so they decide nothing (row 40 (b, d)),
+    // held from a peer or not.
     let kept = thief
         .iter()
         .filter(|o| t.kept_as_link(&o.oid(), tau))
