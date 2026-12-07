@@ -934,7 +934,17 @@ fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
 /// `last_good` an honest node's Revocation of itself waits for (row 35
 /// (e)): each key takes one place in each turn, so the honest one is asked
 /// for in the first round, though its `oid` sorts after all 8192.
+///
+/// Slow (8192 Revocations signed and checked): run with `--features
+/// slow-tests`. In CI the turns are the unit test
+/// `links_are_asked_for_one_key_in_turn_walk_links_first` (mm-admission's
+/// chain_links), and that the node asks in that order past one peer's
+/// 4096 is `fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link`.
 #[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: run with --features slow-tests"
+)]
 fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
     let m = Mesh::new(35_918);
     let (_d, nt) = open(&m);
