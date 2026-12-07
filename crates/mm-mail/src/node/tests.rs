@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto};
 use mm_core::MessageId;
-use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
+use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{ObjectType, Seq, SignedObject, Statement};
 use mm_core::types::DeliveryReceipt;
 use mm_crypto::KemSecretKey;
@@ -51,6 +51,12 @@ pub(super) struct Faults {
     pub(super) receipt_entries: AtomicU32,
     /// Queuing a non-empty list of items fails this many more times.
     pub(super) queue: AtomicU32,
+    /// Sending receipts to an origin fails this many more times, as it
+    /// does when the origin's release key is not known here (status 5).
+    pub(super) send_receipts: AtomicU32,
+    /// A Release stops right after it stores its grant, before it sends
+    /// the receipts (a stand-in for a crash there) this many more times.
+    pub(super) stop_after_release: AtomicU32,
 }
 
 /// Uses up one injected failure, if any is left.
@@ -885,14 +891,13 @@ fn a_racing_release_sends_what_the_winner_could_not() {
     }
     let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
     let other = other.lock().unwrap().take().expect("the racing call ran");
-    assert_eq!(
-        other,
-        Err(status::INTERNAL),
-        "the winner's send should fail"
-    );
+    // The winner's send failed after its grant was stored: it still
+    // answers with the grant.
+    assert_eq!(other, Ok(grant.clone()));
     assert!(!grant.is_empty());
     assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(held(&f), 0, "sent, so nothing is held");
 }
 
 /// The same for a read receipt's Stamp.
@@ -1483,17 +1488,14 @@ fn a_repeat_release_sends_the_stored_delivery_receipt() {
     let msg_id = f.send();
     let first = f.delivery_receipt(&msg_id);
     f.core().faults.receipt_entries.store(1, Ordering::SeqCst);
-    assert_eq!(
-        Fixture::release(f.core(), &f.bob.kid(), &first),
-        Err(status::INTERNAL),
-        "the first send should fail"
-    );
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &first).unwrap();
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
 
     let again = f.delivery_receipt(&msg_id);
     assert_ne!(first, again);
-    Fixture::release(f.core(), &f.bob.kid(), &again).unwrap();
+    assert_eq!(Fixture::release(f.core(), &f.bob.kid(), &again), Ok(grant));
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(held(&f), 0);
     assert_eq!(
         delivery_receipts_filed(&f),
         vec![first],
@@ -1525,6 +1527,16 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
         .unwrap();
     }
     let mut st = MailStore::open(&path).unwrap();
+    // Its release may have failed to send, unseen: it is held, once.
+    let held_now = |st: &MailStore| -> Vec<_> {
+        st.release_sends()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert_eq!(held_now(&st), vec![(m, mailbox, device, 2)]);
+    st.release_sent(&(m, mailbox, device, 2)).unwrap();
     assert_eq!(
         st.release(&m, &mailbox, &device, 2).unwrap(),
         Some(StoredRelease {
@@ -1537,6 +1549,7 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
     tx.commit().unwrap();
     drop(st);
     let st = MailStore::open(&path).unwrap();
+    assert!(held_now(&st).is_empty(), "held again on a later open");
     assert_eq!(
         st.release(&m, &mailbox, &device, 3).unwrap(),
         Some(StoredRelease {
@@ -1544,6 +1557,232 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
             delivery: Some(b"its receipt".to_vec()),
         })
     );
+}
+
+/// The releases whose receipts wait for a retry.
+fn held(f: &Fixture) -> usize {
+    f.core().store().release_sends().unwrap().len()
+}
+
+/// A first Release stores its grant, and then the send of its receipts
+/// to the origin fails with status 5 (the origin's release key is not
+/// known here). The device still gets its grant: the key is stored, so
+/// the mail is the device's to open, and a refusal would make the client
+/// give up on it. The node keeps the send and retries it.
+#[test]
+fn a_first_release_whose_send_fails_still_answers_the_grant() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery)
+        .expect("the stored grant, not the send's error");
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
+    assert_eq!(held(&f), 1);
+
+    f.core().retry_release_sends();
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(delivery_receipts_filed(&f), vec![delivery.clone()]);
+    assert_eq!(held(&f), 0);
+    // A repeat answers the same grant, and files nothing twice.
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Ok(grant)
+    );
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A repeat Release whose send fails answers its stored grant too.
+#[test]
+fn a_repeat_release_whose_send_fails_still_answers_the_grant() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Ok(grant)
+    );
+    assert_eq!(held(&f), 1);
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A crash or a failure after the grant was stored leaves the send held,
+/// in the store: attaching the node again (what a restart does) sends it.
+#[test]
+fn a_held_release_is_sent_when_the_node_attaches() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    assert_eq!(held(&f), 1);
+    f.core().attach(f.node.handle.clone());
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A crash right after a first release is stored: its send is held in
+/// the same transaction, so the restart sends it.
+#[test]
+fn a_release_stopped_before_its_send_is_sent_at_restart() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core()
+        .faults
+        .stop_after_release
+        .store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Err(status::INTERNAL)
+    );
+    assert_eq!(held(&f), 1);
+    f.core().attach(f.node.handle.clone());
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A release stored before the store kept the DeliveryReceipt, whose
+/// send fails on a repeat: the repeat's receipt is the one answered, so
+/// the row keeps it, and the retry sends it with the ReleaseReceipt.
+#[test]
+fn a_held_release_from_before_sends_the_answered_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(2, Ordering::SeqCst);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    let key = (msg_id, f.bob.mailbox(), f.bob.kid(), 2);
+    f.core().store().forget_release_delivery(&key);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Ok(grant)
+    );
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(
+        delivery_receipts_filed(&f),
+        vec![delivery],
+        "the origin lacks the DeliveryReceipt its ReleaseReceipt answers"
+    );
+}
+
+/// The same row from before, whose repeat sends at once: the repeat's
+/// receipt, the one answered, goes with the ReleaseReceipt.
+#[test]
+fn a_repeat_on_a_row_from_before_sends_the_answered_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    let key = (msg_id, f.bob.mailbox(), f.bob.kid(), 2);
+    f.core().store().forget_release_delivery(&key);
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    assert_eq!(held(&f), 0);
+    assert_eq!(delivery_receipts_filed(&f), vec![delivery]);
+}
+
+/// Mail from another node whose release key this node does not hold: the
+/// release's send fails with status 5 for real. The device gets its grant,
+/// the send is held through retries that still lack the key, and it goes
+/// as soon as a directory record brings the key.
+#[test]
+fn held_release_receipts_go_once_the_origin_key_arrives() {
+    let f = Fixture::with_remote();
+    let n2: NodeId = Kid(node_entry("n2").id);
+    let records = vec![(1, f.remote.as_ref().unwrap().carol.2.clone())];
+
+    // Bob's mail, as if it had come from n2.
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core()
+        .store()
+        .set_escrow_origin(&msg_id, &f.bob.mailbox(), &n2);
+    assert!(!f.core().release_keys.read().unwrap().contains_key(&n2));
+    let queued = |f: &Fixture| f.node.handle.queue_size().unwrap().0;
+    let before = queued(&f);
+
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).expect("the stored grant, not status 5");
+    assert_eq!(held(&f), 1);
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 1, "n2's key is still unknown");
+    assert_eq!(queued(&f), before);
+
+    // n2's directory record arrives from a neighbour.
+    f.core()
+        .node_request(&MailCore::delta_request(&records))
+        .unwrap();
+    assert!(f.core().release_keys.read().unwrap().contains_key(&n2));
+    assert_eq!(held(&f), 0, "the record's key should prompt the retry");
+    assert_eq!(queued(&f), before + 1, "one ReceiptEnvelope to n2");
+}
+
+/// The real client, over loopback, against a node whose first send of a
+/// release's receipts fails with status 5: the client opens the mail (it
+/// does not mark it unavailable), and its next sync, by its Pull, gets
+/// the receipts to the sender's server.
+#[test]
+fn the_real_client_opens_mail_whose_first_receipt_send_failed() {
+    use crate::client::LinkConfig;
+    let f = Fixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let home_addr = f.node.handle.local_addr().unwrap();
+    let parts = {
+        let _g = f._rt.enter();
+        wiring::device_parts(
+            f._rt.handle().clone(),
+            f.mesh,
+            f.bob.secrets.clone(),
+            now_ms(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            LinkConfig {
+                home: f.core().id(),
+                address: Arc::new(move || Some(home_addr)),
+                dial_timeout: std::time::Duration::from_secs(5),
+                call_timeout: std::time::Duration::from_secs(10),
+                refresh: std::time::Duration::from_millis(500),
+                link: mm_net::link::LinkClass::Lan.settings(),
+            },
+            7,
+        )
+        .unwrap()
+    };
+    let mut bob = wiring::open_client(
+        &tmp.path().join("bob.db"),
+        &f.bob.secrets.address,
+        &mm_client::MemoryVault::default(),
+        parts,
+    )
+    .unwrap()
+    .0;
+    f.send();
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    let report = bob.sync_now().unwrap();
+    assert_eq!(report.error, None);
+    let inbox = bob.list(mm_client::Folder::Inbox).unwrap();
+    assert_eq!(inbox.len(), 1);
+    let detail = bob.message(inbox[0].id).unwrap();
+    assert!(
+        !inbox[0].locked,
+        "the client did not open the mail: {:?}",
+        detail.locked_reason
+    );
+    assert_eq!(report.opened, 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
+    assert_eq!(held(&f), 1);
+
+    bob.sync_now().unwrap();
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
 }
 
 /// Mail for another node that Submit could not queue is kept until a Pull
