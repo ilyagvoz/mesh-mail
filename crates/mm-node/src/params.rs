@@ -83,6 +83,10 @@ pub struct NodeParams {
     /// Holds every Status answer this long. Zero but in tests, which use
     /// it to make a probe from one end slower than the other's.
     pub status_answer_delay: Duration,
+    /// Holds each session's trust sync back this long before it starts.
+    /// Zero but in tests, which use it to keep one end Syncing after the
+    /// other is Ready, as a slow link or a large trust log would.
+    pub trust_sync_delay: Duration,
     /// The ephemeral TLS certificate is replaced this often (§8.1).
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
@@ -102,6 +106,13 @@ pub struct NodeParams {
     /// bookmark keeps what was pulled, so an honest log larger than this
     /// finishes over the next sessions.
     pub trust_sync_max_pages: usize,
+    /// A dial starts fresh attempts while it makes no progress (see
+    /// `mm_net::Transport::dial_with`), but never sooner than this after
+    /// the last.
+    pub redial_min_wait: Duration,
+    /// While the peer stays silent, the wait between fresh attempts
+    /// doubles after every attempt, up to this.
+    pub redial_max_wait: Duration,
 }
 
 impl Default for NodeParams {
@@ -134,12 +145,15 @@ impl Default for NodeParams {
             dup_window: Duration::from_secs(10),
             probe_timeout: None,
             status_answer_delay: Duration::ZERO,
+            trust_sync_delay: Duration::ZERO,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
             trust_check_interval: Duration::from_secs(60),
             trust_prune_interval: Duration::from_secs(60 * 60),
             trust_page_bytes: 12 * 1024,
             trust_sync_max_pages: 16 * 1024,
+            redial_min_wait: Duration::from_millis(500),
+            redial_max_wait: Duration::from_secs(60),
         }
     }
 }

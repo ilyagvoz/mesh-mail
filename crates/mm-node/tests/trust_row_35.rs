@@ -333,6 +333,71 @@ fn records_go_to_each_peer_at_the_pace() {
     assert_eq!(nt.peer_record_of(&origin), Some(r.oid()));
 }
 
+/// Two PeerRecords of one origin arriving at once (row 35 (c), "always the
+/// newest it holds"): a send picked for the first after the second was
+/// stored goes as the second, and clears what was owed of that origin.
+#[test]
+fn a_record_superseded_before_the_send_goes_as_the_newest() {
+    let m = Mesh::new(35_915);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let to = m.nodes["n2"].key.kid();
+    let origin = m.nodes["n1"].key.kid();
+    let k = &m.nodes["n1"].key;
+    let r1 = record(k, &m, 101, false, T0);
+    let r2 = record(k, &m, 102, false, T0 + 1);
+    assert_eq!(
+        nt.insert_from(r1.clone(), Source::Peer(to)).unwrap(),
+        vec![r1.oid()]
+    );
+    // The batch to send is built with r1; r2 is stored before it goes.
+    let records = vec![(r1.oid(), origin)];
+    nt.insert_from(r2.clone(), Source::Peer(m.nodes["n3"].key.kid()))
+        .unwrap();
+    assert!(!nt.contains(&r1.oid()));
+    let (send, owed) = nt.records_to_send(to, false, &records);
+    assert_eq!(send, vec![(r2.oid(), origin)]);
+    assert!(owed.is_empty());
+    let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
+    assert_eq!(nt.encoded(&oids), vec![r2.encode()]);
+    let mut backlog = std::collections::BTreeSet::from([origin]);
+    nt.settle_owed(&send, owed, &mut backlog);
+    assert!(backlog.is_empty(), "the newest went out: nothing owed");
+}
+
+/// A record superseded after its send was picked, before it was encoded,
+/// leaves its origin owed, so the backlog sends the newest (row 35 (c));
+/// what the pace held back is owed too.
+#[test]
+fn a_record_superseded_after_the_send_was_picked_stays_owed() {
+    let m = Mesh::new(35_916);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let to = m.nodes["n2"].key.kid();
+    let origin = m.nodes["n1"].key.kid();
+    let other = m.nodes["n3"].key.kid();
+    let k = &m.nodes["n1"].key;
+    let r1 = record(k, &m, 101, false, T0);
+    let r2 = record(k, &m, 102, false, T0 + 1);
+    let o1 = record(&m.nodes["n3"].key, &m, 101, false, T0);
+    nt.insert_from(r1.clone(), Source::Peer(to)).unwrap();
+    nt.insert_from(o1.clone(), Source::Peer(to)).unwrap();
+    for _ in 0..PEER_RECORD_BURST {
+        assert!(nt.pace_record(to, other, false));
+    }
+    let (send, owed) = nt.records_to_send(to, false, &[(r1.oid(), origin), (o1.oid(), other)]);
+    assert_eq!(send, vec![(r1.oid(), origin)]);
+    assert_eq!(owed, vec![other], "the pace held n3's back");
+    nt.insert_from(r2.clone(), Source::Peer(to)).unwrap();
+    let mut backlog = std::collections::BTreeSet::new();
+    nt.settle_owed(&send, owed, &mut backlog);
+    assert_eq!(
+        backlog,
+        std::collections::BTreeSet::from([origin, other]),
+        "r1 went out superseded: n1 is still owed its newest"
+    );
+}
+
 /// A clock that moved back (a node that ran a day ahead, §19.3 step 7, and
 /// was set right) neither keeps a peer cut off past 10 min of the clock
 /// now, nor stalls the pace, nor counts junk "in the future" against it.
@@ -613,12 +678,71 @@ fn a_chain_link_is_fetched_before_endorsement_subjects() {
     nt.insert_from(r, Source::Peer(p)).unwrap();
     assert_eq!(nt.read().missing_subjects(T0).len(), 300);
     let link = c1.clone();
+    let asks = std::sync::Mutex::new(Vec::<Vec<Oid>>::new());
     let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        asks.lock().unwrap().push(ids.clone());
         let want = ids.contains(&link.oid());
         let c = link.clone();
         async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
     }));
     assert!(stored.contains(&c1.oid()), "{}", stored.len());
+    // Asked first, ahead of the 300 subjects whose `oid`s sort below it:
+    // sorted with them, it would be 301st.
+    let asks = asks.into_inner().unwrap();
+    assert_eq!(asks[0].first(), Some(&c1.oid()), "{} asks", asks.len());
+}
+
+/// An Endorsement subject past the first GetObjects is still asked for in
+/// the same round (row 35 (a)): op1 endorses 300 NodeCerts that no peer
+/// holds and one, with the highest `oid`, that the peer holds. Asked only
+/// 256 at a time with one GetObjects a peer a round, that round would
+/// bring nothing, end the fetch, and never ask for the one held.
+#[test]
+fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
+    let mut m = Mesh::new(35_914);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let mut certs: Vec<SignedObject> = (0..301u64)
+        .map(|i| {
+            let o = SigningKey::generate(&mut m.rng);
+            let k = SigningKey::generate(&mut m.rng);
+            let req = mint::join_request(&k, &m.mesh, &o.kid(), "j", &mut m.rng);
+            mint::node_cert(
+                &o,
+                &mut Chain::new(),
+                m.mesh,
+                &req,
+                "j",
+                3,
+                (T0, T0 + 300 * DAY),
+                None,
+                hlc(T0) + i,
+            )
+            .unwrap()
+        })
+        .collect();
+    certs.sort_by_key(SignedObject::oid);
+    for (i, c) in certs.iter().enumerate() {
+        let e = m.endorse("op1", c, hlc(T0) + 1 + i as u64);
+        assert!(!nt.insert_from(e, Source::Peer(p)).unwrap().is_empty());
+    }
+    let held = certs.last().unwrap().clone();
+    assert_eq!(nt.read().missing_subjects(T0).len(), 301);
+    let asked = std::sync::Mutex::new(std::collections::BTreeSet::<Oid>::new());
+    let gets = std::sync::atomic::AtomicUsize::new(0);
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        gets.fetch_add(1, Ordering::SeqCst);
+        asked.lock().unwrap().extend(ids.iter().copied());
+        let want = ids.contains(&held.oid());
+        let c = held.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&held.oid()), "{}", stored.len());
+    assert!(nt.contains(&held.oid()));
+    assert_eq!(asked.into_inner().unwrap().len(), 301);
+    // Round one: 256 and 45; round two: the 300 still missing, 256 and 44.
+    assert_eq!(gets.load(Ordering::SeqCst), 4);
 }
 
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
