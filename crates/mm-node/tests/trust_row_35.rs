@@ -18,7 +18,8 @@ use mm_admission::mint::{self, Chain};
 use mm_admission::object::{PeerAddr, PeerRecord, Revocation, SignedObject, revoke};
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{
-    ClockState, LinkKind, MAX_PENDING_PER_PEER, MAX_PENDING_REVOCATIONS_PER_PEER, Source,
+    ClockState, LinkKind, MAX_PENDING_PER_PEER, MAX_PENDING_REVOCATIONS_PER_PEER, MissingLink,
+    Sender, Source,
 };
 use mm_node::trust::{
     CUT_OFF_MS, NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS,
@@ -1039,6 +1040,385 @@ fn two_keys_made_up_last_goods_are_asked_in_turns() {
     let at = first.iter().position(|o| *o == good.oid()).unwrap();
     assert!(at < 3, "honest last_good asked at {at} of {}", first.len());
     assert!(nt.contains(&good.oid()));
+}
+
+/// Revocations of `signer`'s node key by itself, each naming a made-up
+/// `last_good` with a low `oid` that no peer holds, signed with the
+/// (stolen) key and sent from `sender`, as far as its per-peer bound lets
+/// it. Returns how many wait.
+fn stolen_key_fakes(
+    m: &Mesh,
+    nt: &NodeTrust,
+    signer: &SigningKey,
+    sender: Source,
+    tag: u8,
+    count: usize,
+) -> usize {
+    let mut waiting = 0;
+    for i in 0..count {
+        let mut lg = [0u8; 32];
+        lg[27] = tag;
+        lg[28..].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+        let rv = mint::revoke_self(
+            signer,
+            m.mesh,
+            Revocation {
+                subject: signer.kid(),
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(Oid(lg)),
+                evidence: vec![],
+            },
+            hlc(T0) + 100 + i as u64,
+        )
+        .unwrap();
+        if matches!(nt.insert_from(rv, sender), Ok(v) if v.is_empty()) {
+            waiting += 1;
+        }
+    }
+    waiting
+}
+
+/// n1's honest Revocation of itself, naming a real `last_good` (one of its
+/// PeerRecords) that this node does not hold.
+fn honest_self_revocation(m: &Mesh) -> (SignedObject, SignedObject) {
+    let n1 = &m.nodes["n1"].key;
+    let good = record(n1, m, 7, false, T0);
+    let rv = mint::revoke_self(
+        n1,
+        m.mesh,
+        Revocation {
+            subject: n1.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    (good, rv)
+}
+
+/// Fetches the missing links from `peers`, of which only `holder` holds
+/// `good`; whether `good` was ever asked for.
+fn fetch_from(nt: &NodeTrust, peers: &[Kid], holder: Kid, good: &SignedObject) -> bool {
+    let peers: Vec<_> = peers.iter().map(|p| (*p, *p == holder)).collect();
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |holds, ids| {
+        let want = ids.contains(&good.oid());
+        asked.fetch_or(want, Ordering::SeqCst);
+        let c = good.clone();
+        let give = *holds && want;
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    asked.load(Ordering::SeqCst)
+}
+
+/// A thief of n1's node key cannot keep n1's honest Revocation of itself
+/// waiting (row 35 (e)): it signs 4096 Revocations of n1 with the stolen
+/// key, each naming a made-up `last_good` that sorts below the real one,
+/// and sends them from n1 itself, and 64 more from each of two more
+/// allied peers it controls. Within one key the `last_good`s were asked
+/// for in `oid` order, so the real one came after all 4224 and was never
+/// asked for; in turns by sender it is asked for in the first round, at
+/// the latest fourth of n1's, and the Revocation is stored.
+#[test]
+fn a_key_thiefs_fake_last_goods_do_not_hide_the_keys_own_revocation() {
+    let m = Mesh::new(35_919);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let (good, rv) = honest_self_revocation(&m);
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(kid("n2")))
+            .unwrap()
+            .is_empty()
+    );
+    let stolen = &m.nodes["n1"].key;
+    let n = MAX_PENDING_REVOCATIONS_PER_PEER;
+    for (p, tag, count, waiting) in [("n1", 1, n + 10, n), ("n3", 2, 64, 64), ("n4", 3, 64, 64)] {
+        let from = Source::Peer(kid(p));
+        assert_eq!(stolen_key_fakes(&m, &nt, stolen, from, tag, count), waiting);
+    }
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(details.len(), n + 2 * 64 + 1);
+    let order = MissingLink::fetch_order(&details);
+    let at = order.iter().position(|o| *o == good.oid()).unwrap();
+    assert!(at < 4, "{at}");
+    // Asked of the thief's peers alone, nothing comes: the alert shows the
+    // links without their senders, which are no evidence.
+    let thieves = [kid("n1"), kid("n3"), kid("n4")];
+    assert!(fetch_from(&nt, &thieves, kid("n2"), &good));
+    let alerts = nt.alerts().missing_links;
+    assert_eq!(alerts.len(), details.len());
+    assert!(alerts.iter().all(|a| a.senders.is_empty()));
+    let peers = [kid("n1"), kid("n3"), kid("n4"), kid("n2")];
+    assert!(fetch_from(&nt, &peers, kid("n2"), &good), "never asked");
+    assert!(nt.contains(&good.oid()));
+    assert!(
+        nt.contains(&rv.oid()),
+        "the honest Revocation was not stored"
+    );
+}
+
+/// A thief that sends the key's honest Revocation of itself first, from
+/// its own peer, ahead of made-up ones, takes no turn from the honest
+/// peer that sends it after (row 35 (e)): the Revocation counts both
+/// senders, and so does the store after a restart. With the first sender
+/// alone, the real `last_good` sorted last among the thief's.
+#[test]
+fn a_thief_that_sends_the_honest_revocation_first_takes_no_turn_from_it() {
+    let m = Mesh::new(35_920);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let (good, rv) = honest_self_revocation(&m);
+    let thief = Source::Peer(kid("n4"));
+    assert!(nt.insert_from(rv.clone(), thief).unwrap().is_empty());
+    let stolen = &m.nodes["n1"].key;
+    assert_eq!(stolen_key_fakes(&m, &nt, stolen, thief, 1, 64), 64);
+    // The honest peer's copy: no new object, one more sender.
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(kid("n2")))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        nt.read().waiting_senders(&rv.oid()),
+        vec![thief, Source::Peer(kid("n2"))]
+    );
+    // A third copy from either adds nothing.
+    nt.insert_from(rv.clone(), Source::Asked(kid("n2")))
+        .unwrap();
+    nt.insert_from(rv.clone(), thief).unwrap();
+    assert_eq!(nt.read().waiting_senders(&rv.oid()).len(), 2);
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    clock(&nt, T0, ClockState::Synced);
+    assert_eq!(
+        nt.read().waiting_senders(&rv.oid()),
+        vec![thief, Source::Peer(kid("n2"))]
+    );
+    // The honest peer's turn: first or second of the key's, not 65th.
+    let order = MissingLink::fetch_order(&nt.read().missing_link_details(T0));
+    let at = order.iter().position(|o| *o == good.oid()).unwrap();
+    assert!(at < 2, "{at}");
+    let peers = [kid("n4"), kid("n2")];
+    assert!(fetch_from(&nt, &peers, kid("n2"), &good), "never asked");
+    assert!(
+        nt.contains(&rv.oid()),
+        "the honest Revocation was not stored"
+    );
+    // Its later sender's row went with it.
+    assert_eq!(rows(dir.path(), "pending_senders"), 0);
+}
+
+/// The rows of a table in the trust store at `dir`.
+fn rows(dir: &std::path::Path, table: &str) -> i64 {
+    rusqlite::Connection::open(dir.join("trust.db"))
+        .unwrap()
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+/// When the honest Revocation comes only from the key's own node, it
+/// shares that sender's turns with the thief's made-up ones, and other
+/// peers the thief runs come before it in each turn: here 2100 from each
+/// of n3 and n4, and 2100 from n1 itself, with the honest one last of
+/// n1's, past what a round asks a peer for. Half of each round then goes
+/// to a window over the rest that moves on each round, so it is asked for
+/// within a few rounds (row 35 (e)); without it, never.
+#[test]
+fn a_last_good_past_the_round_is_asked_for_within_a_few_rounds() {
+    let m = Mesh::new(35_922);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let (good, rv) = honest_self_revocation(&m);
+    let stolen = &m.nodes["n1"].key;
+    for (p, tag) in [("n3", 1), ("n4", 2), ("n1", 3)] {
+        let from = Source::Peer(kid(p));
+        assert_eq!(stolen_key_fakes(&m, &nt, stolen, from, tag, 2100), 2100);
+    }
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(kid("n1")))
+            .unwrap()
+            .is_empty()
+    );
+    let order = MissingLink::fetch_order(&nt.read().missing_link_details(T0));
+    let at = order.iter().position(|o| *o == good.oid()).unwrap();
+    assert!(at > 4096, "{at}");
+    // n1's own node answers with the honest `last_good`.
+    let peers = [kid("n3"), kid("n4"), kid("n1")];
+    let mut calls = 0;
+    while !nt.contains(&good.oid()) {
+        calls += 1;
+        assert!(calls <= 4, "not asked for in {} calls", calls - 1);
+        fetch_from(&nt, &peers, kid("n1"), &good);
+    }
+    assert!(nt.contains(&rv.oid()));
+}
+
+/// A waiting Revocation dropped behind the store's back (here: its
+/// `last_good` came, signed by another key) leaves no row, nor rows of its
+/// later senders, so a restart does not hold it again, charged to them.
+#[test]
+fn a_dropped_waiting_revocation_leaves_no_rows() {
+    let m = Mesh::new(35_923);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let n1 = &m.nodes["n1"].key;
+    let other = record(&m.nodes["n2"].key, &m, 9, false, T0);
+    let rv = mint::revoke_self(
+        n1,
+        m.mesh,
+        Revocation {
+            subject: n1.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(other.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    for p in ["n3", "n4"] {
+        nt.insert_from(rv.clone(), Source::Peer(kid(p))).unwrap();
+    }
+    assert_eq!(nt.read().waiting_senders(&rv.oid()).len(), 2);
+    assert_eq!(rows(dir.path(), "pending_senders"), 1);
+    nt.insert_from(other.clone(), Source::Peer(kid("n2")))
+        .unwrap();
+    assert!(nt.read().waiting_senders(&rv.oid()).is_empty());
+    nt.sweep().unwrap();
+    assert_eq!(rows(dir.path(), "pending"), 0);
+    assert_eq!(rows(dir.path(), "pending_senders"), 0);
+}
+
+/// A thief that sends a Revocation first does not put it through the
+/// intake rules that a join kit's later copy is exempt from (row 35): when
+/// its signer's NodeCert comes, it is admitted as the kit's, and stored,
+/// not held again for its `last_good` as the thief's would be.
+#[test]
+fn a_waiting_revocation_is_admitted_as_its_kits_copy() {
+    let mut m = Mesh::new(35_924);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |m: &Mesh, n: &str| m.nodes[n].key.kid();
+    let (thief, honest) = (Source::Peer(kid(&m, "n4")), Source::Peer(kid(&m, "n2")));
+    let k = SigningKey::generate(&mut m.rng);
+    let c = m.cert_for(&k, "x1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let e = m.endorse("op1", &c, hlc(T0) + 1);
+    let rv = mint::revoke_self(
+        &k,
+        m.mesh,
+        Revocation {
+            subject: k.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(Oid([0; 32])),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    assert!(nt.insert_from(rv.clone(), thief).unwrap().is_empty());
+    assert!(nt.insert_from(rv.clone(), Source::Kit).unwrap().is_empty());
+    assert_eq!(
+        nt.read().waiting_senders(&rv.oid()),
+        vec![thief, Source::Kit]
+    );
+    nt.insert_from(e, honest).unwrap();
+    nt.insert_from(c.clone(), honest).unwrap();
+    assert!(nt.contains(&c.oid()));
+    assert!(nt.contains(&rv.oid()), "admitted as the thief's");
+}
+
+/// A thief of an operator key can mint nodes, but they come after every
+/// other peer in each of the key's turns (row 35 (e)): a node with a
+/// NodeCert the stolen key signed, whose id sorts before the honest
+/// peer's, sends Revocations of the key by itself with made-up
+/// `last_good`s, and the honest Revocation's `last_good` still comes
+/// first of the key's.
+#[test]
+fn nodes_a_stolen_operator_key_minted_come_after_other_peers() {
+    let mut m = Mesh::new(35_921);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n2"].key.kid();
+    // The honest `last_good`: an Endorsement by op1 this node lacks.
+    let k2 = SigningKey::generate(&mut m.rng);
+    let c2 = m.cert_for(&k2, "j2", "op2", (T0, T0 + 300 * DAY), hlc(T0));
+    let e = m.endorse("op1", &c2, hlc(T0) + 1);
+    let op1 = m.ops["op1"].key.kid();
+    let revoke_op1 = |m: &mut Mesh, lg: Oid, at: u64| {
+        let o = m.ops.get_mut("op1").unwrap();
+        mint::revoke_chained(
+            &o.key,
+            &mut o.chain,
+            m.mesh,
+            Revocation {
+                subject: op1,
+                subject_kind: revoke::OPERATOR,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(lg),
+                evidence: vec![],
+            },
+            at,
+        )
+        .unwrap()
+    };
+    let rv = revoke_op1(&mut m, e.oid(), hlc(T0) + 2);
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(honest))
+            .unwrap()
+            .is_empty()
+    );
+    // The thief mints a node under op1 whose id sorts first, endorses it
+    // with the stolen key, and sends from it.
+    let minted = loop {
+        let k = SigningKey::generate(&mut m.rng);
+        if k.kid() < honest {
+            break k;
+        }
+    };
+    let c = m.cert_for(&minted, "x1", "op1", (T0, T0 + 300 * DAY), hlc(T0) + 3);
+    let ec = m.endorse("op1", &c, hlc(T0) + 4);
+    let rogue = m.nodes["n4"].key.kid();
+    nt.insert_from(ec, Source::Peer(rogue)).unwrap();
+    nt.insert_from(c, Source::Peer(rogue)).unwrap();
+    let from = Source::Peer(minted.kid());
+    for i in 0..64u32 {
+        let mut lg = [0u8; 32];
+        lg[28..].copy_from_slice(&(i + 1).to_be_bytes());
+        let fake = revoke_op1(&mut m, Oid(lg), hlc(T0) + 10 + u64::from(i));
+        assert!(nt.insert_from(fake, from).unwrap().is_empty());
+    }
+    let details = nt.read().missing_link_details(T0);
+    let senders = |oid: Oid| {
+        details
+            .iter()
+            .find(|d| d.oid == oid && d.kind == LinkKind::LastGood)
+            .map(|d| d.senders.clone())
+    };
+    assert_eq!(senders(e.oid()), Some(vec![Sender::Other(honest)]));
+    let mut lg = [0u8; 32];
+    lg[31] = 1;
+    assert_eq!(senders(Oid(lg)), Some(vec![Sender::Under(minted.kid())]));
+    let op1_last_goods: Vec<Oid> = MissingLink::fetch_order(&details)
+        .into_iter()
+        .filter(|o| details.iter().any(|d| d.oid == *o && d.key == op1))
+        .collect();
+    assert_eq!(op1_last_goods.first(), Some(&e.oid()));
 }
 
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
