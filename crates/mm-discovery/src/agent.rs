@@ -433,11 +433,13 @@ impl Discovery {
         self.lock().ring.as_ref().map(|r| r.current().clone())
     }
 
-    /// This node's Hello entries (§8.4): key 7, its newest epoch. Give it
-    /// to the authenticator ([`crate::glue::hello_source`]). Takes no
-    /// lock, so the authenticator may call it in any state.
+    /// This node's Hello entries (§8.4): key 7, its newest epoch, absent
+    /// while it holds no key or one above its epoch cap (§7.3, row 36: a
+    /// held-over key counts as none, so peers send theirs). Give it to the
+    /// authenticator ([`crate::glue::hello_source`]). Takes no lock, so the
+    /// authenticator may call it in any state.
     pub fn hello(&self) -> mm_admission::cbor::Value {
-        match self.held_epoch() {
+        match keys::stated_epoch(self.held_epoch(), self.now_ms(), &self.config.params) {
             Some(e) => mm_admission::cbor::Value::map([wire::hello_entry(e)]),
             None => mm_admission::cbor::Value::Map(Vec::new()),
         }
@@ -654,9 +656,11 @@ impl Discovery {
 
     /// An authenticated session with a neighbour came up. `peer_epoch` is
     /// what its Hello stated (§8.4 key 7). Sends the newest key when this
-    /// node's epoch is not older (§7.3; see [`KeyRing::should_send`]).
+    /// node's epoch is not older and its key is not held over (§7.3; see
+    /// [`KeyRing::hands_on`]).
     pub fn on_session(&self, s: &Session, peer_epoch: Option<u64>) {
         let peer = peer_kid(s.peer());
+        let now = self.now_ms();
         let key = {
             let mut st = self.lock();
             st.live.retain(|l| !l.is_closed());
@@ -681,7 +685,7 @@ impl Discovery {
             st.next_review = Instant::now();
             st.ring
                 .as_ref()
-                .filter(|r| r.should_send(peer_epoch))
+                .filter(|r| r.hands_on(peer_epoch, now, &self.config.params))
                 .map(|r| r.current().clone())
         };
         self.wake.notify_one();
@@ -826,7 +830,7 @@ impl Discovery {
                 None => false,
             };
             if rotate && let Some(r) = st.ring.as_mut() {
-                let k = r.rotate(&mut OsRng, now_ms);
+                let k = r.rotate_within(&mut OsRng, now_ms, params);
                 tracing::info!(me = %self.config.me, epoch = k.epoch, "rotated the discovery key");
                 self.note_epoch(st);
             }

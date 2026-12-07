@@ -19,7 +19,9 @@
 //! revocation can always take a greater epoch. A rotation waits until
 //! epoch + 2 is within the cap (at most two minutes when an insider pushed
 //! the mesh to the cap). A key held above the cap (from a kit, or from a
-//! clock that ran ahead) counts as no key. And a node adopts a key from its
+//! clock that ran ahead) counts as no key: the node states no epoch in its
+//! Hello and hands the key on to nobody, so its peers send theirs, and a
+//! planned rotation makes a fresh key just under the cap. And a node adopts a key from its
 //! peers at most once per `adopt_gap` (60 s), whether its epoch or only its
 //! hash is greater, so an allied node cannot make the mesh spread a stream
 //! of keys. No step bound: two halves of a mesh that were apart for long
@@ -58,6 +60,13 @@ pub fn cap_reaches(epoch: u32, p: &DiscoveryParams) -> Option<u64> {
     let step = (p.epoch_cap_step.as_millis() as u64).max(1);
     let over = u64::from(epoch.saturating_sub(p.epoch_cap_base));
     over.checked_mul(step)?.checked_add(p.epoch_cap_origin_ms)
+}
+
+/// The epoch a node holding `held` states in its Hello (§8.4 key 7):
+/// none when it holds no key, or holds one above its cap (a held-over key
+/// counts as none, so its peers send theirs).
+pub fn stated_epoch(held: Option<u32>, now_ms: u64, p: &DiscoveryParams) -> Option<u32> {
+    held.filter(|&e| e <= epoch_cap(now_ms, p))
 }
 
 /// Whether a node with no key yet takes `offered`: only within the cap.
@@ -151,6 +160,24 @@ impl KeyRing {
         v
     }
 
+    /// Whether the newest key is above the cap (a kit's, or kept while
+    /// the clock ran ahead): it counts as no key (§7.3, row 36).
+    pub fn held_over(&self, now_ms: u64, p: &DiscoveryParams) -> bool {
+        self.current.epoch > epoch_cap(now_ms, p)
+    }
+
+    /// The epoch to state in the Hello: none while the key is held over.
+    pub fn stated_epoch(&self, now_ms: u64, p: &DiscoveryParams) -> Option<u32> {
+        stated_epoch(Some(self.current.epoch), now_ms, p)
+    }
+
+    /// Whether to hand the newest key to a peer whose Hello stated
+    /// `peer_epoch` when a session comes up: never a held-over key, else
+    /// as [`Self::should_send`].
+    pub fn hands_on(&self, peer_epoch: Option<u64>, now_ms: u64, p: &DiscoveryParams) -> bool {
+        !self.held_over(now_ms, p) && self.should_send(peer_epoch)
+    }
+
     /// A key offered by an allied peer (op 13): adopted when its
     /// (epoch, SHA-256(key)) is greater than the newest held, or the newest
     /// held is above the cap; its epoch is within the cap; and `adopt_gap`
@@ -158,8 +185,7 @@ impl KeyRing {
     pub fn offer(&mut self, offered: DiscKey, now_ms: u64, p: &DiscoveryParams) -> Offer {
         // A key held above the cap (a kit's, or kept while the clock ran
         // ahead) counts as none: any key within the cap replaces it.
-        let held_over = self.current.epoch > epoch_cap(now_ms, p);
-        if !held_over && !self.current.is_superseded_by(&offered) {
+        if !self.held_over(now_ms, p) && !self.current.is_superseded_by(&offered) {
             return Offer::Kept;
         }
         if let Some(answer) = over_cap(offered.epoch, now_ms, p) {
@@ -191,9 +217,30 @@ impl KeyRing {
     }
 
     /// Makes epoch + 1 (a rotation) and returns it. The caller checks
-    /// [`Self::may_rotate`] first.
+    /// [`Self::may_rotate`] first; a node uses [`Self::rotate_within`].
     pub fn rotate(&mut self, rng: &mut dyn Rng, now_ms: u64) -> DiscKey {
-        let next = DiscKey::generate(self.current.epoch.saturating_add(1), rng);
+        self.replace_with(self.current.epoch.saturating_add(1), rng, now_ms)
+    }
+
+    /// A planned rotation, once [`Rotation::due`]: epoch + 1, or, for a
+    /// key held over, a fresh key at cap − `rotate_margin`, so that peers
+    /// whose clocks run up to that many minutes behind take it (row 36).
+    pub fn rotate_within(
+        &mut self,
+        rng: &mut dyn Rng,
+        now_ms: u64,
+        p: &DiscoveryParams,
+    ) -> DiscKey {
+        if self.held_over(now_ms, p) {
+            let epoch = epoch_cap(now_ms, p).saturating_sub(p.rotate_margin);
+            self.replace_with(epoch, rng, now_ms)
+        } else {
+            self.rotate(rng, now_ms)
+        }
+    }
+
+    fn replace_with(&mut self, epoch: u32, rng: &mut dyn Rng, now_ms: u64) -> DiscKey {
+        let next = DiscKey::generate(epoch, rng);
         let old = std::mem::replace(&mut self.current, next.clone());
         self.previous = Some((old, now_ms));
         self.began_ms = now_ms;
@@ -252,7 +299,10 @@ impl Rotation {
     /// Whether to rotate now. An epoch above the plan's baseline that
     /// arrived while waiting cancels the rotation; a newest epoch older
     /// than `key_rotation` plans one; a rotation that the epoch cap does
-    /// not yet allow stays planned.
+    /// not yet allow stays planned; a clock that went back since it was
+    /// planned does not hold it. A key held over plans one too, due
+    /// without waiting for the cap: [`KeyRing::rotate_within`] then makes
+    /// a fresh key under the cap.
     pub fn due(
         &mut self,
         ring: &KeyRing,
@@ -260,8 +310,19 @@ impl Rotation {
         rng: &mut dyn Rng,
         p: &DiscoveryParams,
     ) -> bool {
-        if now_ms.saturating_sub(ring.began_ms()) >= p.key_rotation.as_millis() as u64 {
+        // A key held over counts as none: it plans a rotation too.
+        if now_ms.saturating_sub(ring.began_ms()) >= p.key_rotation.as_millis() as u64
+            || (ring.held_over(now_ms, p) && self.pending.is_none())
+        {
             self.trigger(ring, now_ms, rng, p);
+        }
+        // A planned time further off than the longest wait means the clock
+        // went back since it was planned: the wait counts as passed.
+        let jitter = p.rotation_jitter.as_millis() as u64;
+        if let Some((at, planned)) = self.pending
+            && at > now_ms.saturating_add(jitter)
+        {
+            self.pending = Some((now_ms, planned));
         }
         match self.pending {
             Some((_, planned)) if ring.epoch() > planned => {
@@ -269,7 +330,9 @@ impl Rotation {
                 false
             }
             // A rotation waits, still planned, until the cap leaves room.
-            Some((at, _)) if now_ms >= at && ring.may_rotate(now_ms, p) => {
+            Some((at, _))
+                if now_ms >= at && (ring.may_rotate(now_ms, p) || ring.held_over(now_ms, p)) =>
+            {
                 self.pending = None;
                 true
             }
@@ -511,8 +574,66 @@ mod tests {
     #[test]
     fn a_key_held_above_the_cap_counts_as_none() {
         // A kit made before the cap, or a key kept while the clock ran
-        // ahead: any key within the cap replaces it, also a lower one, and
-        // it is never rotated.
+        // ahead: any key within the cap replaces it, also a lower one.
+        let p = DiscoveryParams::default();
+        let cap = (1 << 24) + 1000;
+        let t = when_cap_is(cap, &p);
+        let mut r = KeyRing::new(key(u32::MAX, 0x42), t);
+        assert!(r.held_over(t, &p));
+        assert_eq!(r.offer(key(u32::MAX - 5, 1), t, &p), Offer::Refused);
+        assert_eq!(r.offer(key(9, 1), t, &p), Offer::Adopted);
+        assert_eq!(r.current(), &key(9, 1));
+        assert!(!r.held_over(t, &p));
+        // From then on the usual order holds.
+        assert_eq!(r.offer(key(8, 1), t + DAY, &p), Offer::Kept);
+    }
+
+    #[test]
+    fn a_held_over_key_is_stated_as_none_and_handed_on_to_nobody() {
+        // Else its peers, seeing a newer epoch in its Hello, never send
+        // theirs, and the node keeps the key until its cap catches up.
+        let p = DiscoveryParams::default();
+        let cap = (1 << 24) + 1000;
+        let t = when_cap_is(cap, &p);
+        let r = KeyRing::new(key(cap + 1, 0x42), t);
+        assert_eq!(r.stated_epoch(t, &p), None);
+        assert_eq!(stated_epoch(Some(cap + 1), t, &p), None);
+        assert!(!r.hands_on(Some(5), t, &p));
+        assert!(!r.hands_on(None, t, &p));
+        // A peer that hears no epoch sends its key, and it is taken.
+        let peer = KeyRing::new(key(cap - 10, 1), t);
+        assert!(peer.hands_on(r.stated_epoch(t, &p).map(u64::from), t, &p));
+        let mut r2 = r.clone();
+        assert_eq!(r2.offer(peer.current().clone(), t, &p), Offer::Adopted);
+        // A minute on, the cap reaches it: stated and handed on again.
+        assert_eq!(r.stated_epoch(t + 60_000, &p), Some(cap + 1));
+        assert!(r.hands_on(Some(5), t + 60_000, &p));
+        assert!(!r.hands_on(Some(u64::from(cap) + 2), t + 60_000, &p));
+        assert_eq!(stated_epoch(None, t, &p), None);
+    }
+
+    #[test]
+    fn a_clock_that_went_back_does_not_hold_a_planned_rotation() {
+        // Planned while the clock ran a day ahead, then the clock steps
+        // back: the rotation is made at once, not a day later.
+        let p = DiscoveryParams::default();
+        let mut rng = SeededRng::new(8);
+        let ring = KeyRing::new(key(5, 1), 0);
+        let mut rot = Rotation::default();
+        rot.trigger(&ring, 10 * DAY, &mut rng, &p);
+        assert!(rot.due(&ring, 9 * DAY, &mut rng, &p));
+        // Within the longest wait, the plan's own time holds.
+        let mut rot = Rotation::default();
+        rot.trigger(&ring, 10 * DAY, &mut rng, &p);
+        let wait = rot.pending.unwrap().0 - 10 * DAY;
+        if wait > 0 {
+            assert!(!rot.due(&ring, 10 * DAY, &mut rng, &p));
+        }
+        assert!(rot.due(&ring, 10 * DAY + wait, &mut rng, &p));
+    }
+
+    #[test]
+    fn a_planned_rotation_on_a_held_over_key_makes_a_fresh_one_under_the_cap() {
         let p = DiscoveryParams {
             rotation_jitter: std::time::Duration::ZERO,
             ..DiscoveryParams::default()
@@ -523,12 +644,30 @@ mod tests {
         let mut r = KeyRing::new(key(u32::MAX, 0x42), t);
         let mut rot = Rotation::default();
         rot.trigger(&r, t, &mut rng, &p);
-        assert!(!rot.due(&r, t + DAY, &mut rng, &p));
-        assert_eq!(r.offer(key(u32::MAX - 5, 1), t, &p), Offer::Refused);
-        assert_eq!(r.offer(key(9, 1), t, &p), Offer::Adopted);
-        assert_eq!(r.current(), &key(9, 1));
-        // From then on the usual order holds.
-        assert_eq!(r.offer(key(8, 1), t + DAY, &p), Offer::Kept);
+        assert!(rot.due(&r, t, &mut rng, &p));
+        let k = r.rotate_within(&mut rng, t, &p);
+        assert_eq!(k.epoch, cap - p.rotate_margin);
+        assert_eq!(r.current(), &k);
+        assert!(!r.held_over(t, &p));
+        assert_eq!(r.stated_epoch(t, &p), Some(cap - p.rotate_margin));
+        // Within the cap, `rotate_within` is the usual epoch + 1.
+        assert_eq!(r.rotate_within(&mut rng, t, &p).epoch, k.epoch + 1);
+        // Unplanned, a held-over key plans a rotation of its own, after
+        // the usual random wait.
+        let p = DiscoveryParams::default();
+        let mut r = KeyRing::new(key(u32::MAX, 0x42), t);
+        let mut idle = Rotation::default();
+        let mut fired = None;
+        for s in (t..=t + 600_000).step_by(1000) {
+            if idle.due(&r, s, &mut rng, &p) {
+                fired = Some(s);
+                break;
+            }
+        }
+        let s = fired.expect("a held-over key is rotated within the jitter");
+        assert_eq!(r.rotate_within(&mut rng, s, &p).epoch, epoch_cap(s, &p) - 1);
+        assert!(!r.held_over(s, &p));
+        assert!(!idle.is_pending());
     }
 
     #[test]

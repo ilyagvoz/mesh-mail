@@ -621,3 +621,35 @@ async fn a_node_without_a_key_takes_its_first_within_the_cap() {
     let r = disc.serve(PeerId(n2.0), &wire::key_request(&next));
     assert_eq!(r.status, status::RATE_LIMITED);
 }
+
+/// Row 36: a node that starts on a key above its epoch cap (a kit made
+/// before the cap) states no epoch in its Hello, and its own rotation
+/// makes a fresh key just under its cap, not the top epoch again.
+#[tokio::test]
+async fn a_node_on_a_key_above_its_cap_rotates_to_a_fresh_key_under_it() {
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let s = setup(false, Some(top.clone()), fast_params());
+    let p = DiscoveryParams::default();
+    assert_eq!(
+        wire::hello_epoch(&s.disc.hello()),
+        None,
+        "no epoch stated while held over"
+    );
+    let t0 = std::time::Instant::now();
+    while s.disc.stats().rotations == 0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let k = s.disc.current_key().unwrap();
+    assert_eq!(s.disc.stats().rotations, 1);
+    assert_ne!(k, top);
+    let cap = mm_discovery::keys::epoch_cap(now_ms(), &p);
+    assert!(
+        k.epoch < cap && k.epoch + 3 >= cap,
+        "epoch {} cap {cap}",
+        k.epoch
+    );
+    assert_eq!(wire::hello_epoch(&s.disc.hello()), Some(u64::from(k.epoch)));
+}
