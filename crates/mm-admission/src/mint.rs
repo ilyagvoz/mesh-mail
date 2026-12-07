@@ -367,16 +367,30 @@ pub fn node_keys(
 }
 
 /// A node's signed PeerRecord (§7.1).
+/// A node's PeerRecord (§7.1). Origination trims it to what every node
+/// stores (design v1.4 row 35 (c)): the first 16 addresses and 32 links,
+/// and `sw` to 64 bytes (at a character boundary).
 pub fn peer_record(
     node: &dyn Signer,
     mesh: MeshId,
-    record: PeerRecord,
+    mut record: PeerRecord,
     hlc: u64,
 ) -> Result<SignedObject> {
+    record.addrs.truncate(object::PEER_RECORD_MAX_ADDRS);
+    record.links.truncate(object::PEER_RECORD_MAX_LINKS);
+    if record.sw.len() > object::PEER_RECORD_MAX_SW {
+        let mut end = object::PEER_RECORD_MAX_SW;
+        while !record.sw.is_char_boundary(end) {
+            end -= 1;
+        }
+        record.sw.truncate(end);
+    }
     sign_plain(node, mesh, hlc, Body::PeerRecord(record))
 }
 
-/// A revocation signed by a chain key (root or operator).
+/// A revocation signed by a chain key (root or operator). Refuses `evidence`
+/// of more than [`object::MAX_EVIDENCE`] oids, which every node refuses as
+/// malformed (design v1.4 row 35 (d)), before it takes a chain position.
 pub fn revoke_chained(
     by: &dyn Signer,
     chain: &mut Chain,
@@ -384,17 +398,29 @@ pub fn revoke_chained(
     r: Revocation,
     hlc: u64,
 ) -> Result<SignedObject> {
+    check_evidence(&r)?;
     sign_chained(by, chain, mesh, hlc, Body::Revocation(r))
 }
 
-/// A node revoking its own key (no chain fields).
+/// A node revoking its own key (no chain fields). Refuses what
+/// [`revoke_chained`] refuses.
 pub fn revoke_self(
     node: &dyn Signer,
     mesh: MeshId,
     r: Revocation,
     hlc: u64,
 ) -> Result<SignedObject> {
+    check_evidence(&r)?;
     sign_plain(node, mesh, hlc, Body::Revocation(r))
+}
+
+fn check_evidence(r: &Revocation) -> Result<()> {
+    if r.evidence.len() > object::MAX_EVIDENCE {
+        return Err(crate::error::Error::Malformed(
+            "revocation evidence of more than 16 oids",
+        ));
+    }
+    Ok(())
 }
 
 pub fn suspension_vote(

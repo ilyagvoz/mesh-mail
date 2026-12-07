@@ -850,6 +850,174 @@ async fn a_sync_that_does_not_end_is_refused() {
     n1.stop();
 }
 
+/// Row 35 (f): a peer whose StateDelta pages carry more junk than
+/// `peer_junk_budget` (bytes that decode to no object) has its sync ended
+/// and its session closed, never Ready; it is refused for 10 min and named
+/// in the alerts, while another peer still gets Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_past_its_junk_budget_never_becomes_ready_and_is_refused() {
+    let m = Mesh::new(35_951);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let n1 = start_with(
+        &m,
+        "n1",
+        nt.clone(),
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+    );
+    let addr = n1.handle.local_addr().unwrap();
+    let (tr, s) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    let server = fake(&s, |req| async move {
+        if req.op != mm_node::trust::op::STATE_DELTA {
+            return Response::error(status::INTERNAL);
+        }
+        // Ten pages of ten 1000-byte runs of junk, each moving on.
+        let at = req
+            .body
+            .get(0)
+            .and_then(|v| v.get(1))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let junk = (0..10).map(|i| vec![0xff ^ (at as u8 + i); 1000]).collect();
+        page(junk, ([9; 8], at + 1), at + 1 < 10)
+    });
+    assert_eq!(
+        close_code(&s).await,
+        Some(mm_net::rpc::close::PROTOCOL_VIOLATION)
+    );
+    server.abort();
+    tr.shutdown();
+    let p2 = m.nodes["n2"].key.kid();
+    assert!(nt.cut_off(&p2));
+    assert_eq!(nt.alerts().cut_off, vec![p2]);
+    assert_eq!(n1.handle.stats().unwrap().sessions_ready, 0);
+    // Refused while cut off.
+    if let Some((tr, s)) = dial(&m, "n2", "n1", addr).await {
+        assert_eq!(close_code(&s).await, Some(mm_net::rpc::close::REFUSED));
+        tr.shutdown();
+    }
+    assert_eq!(n1.handle.stats().unwrap().sessions_ready, 0);
+    // n3, honest, gets Ready.
+    let (tr, s) = dial(&m, "n3", "n1", addr).await.expect("n3 is allied");
+    let server = fake(&s, |_| async { page(vec![], ([3; 8], 0), false) });
+    wait_for("n3 ready", || {
+        n1.handle.stats().unwrap().sessions_ready == 1
+    })
+    .await;
+    assert!(!nt.cut_off(&m.nodes["n3"].key.kid()));
+    server.abort();
+    tr.shutdown();
+    n1.stop();
+}
+
+/// Row 35 (c): n3 pushes ten PeerRecords of its own, one after another;
+/// n1 stores each and sends n2 only what `peer_record_pace` allows (four
+/// at once), the rest held back: one interval on it gets the newest held,
+/// and only it. n3 is not cut off for six small records beyond the pace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_records_go_on_at_the_pace() {
+    // `peer_record_min_interval` of 1.5 s, so the held-back record goes
+    // within the test.
+    let m = Mesh::new_with(35_952, vec![(39, mm_admission::cbor::Value::Uint(1_500))]);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = open(
+        &m,
+        "n1",
+        &dir.path().join("n1"),
+        m.trust(&["n1", "n2", "n3", "n4"]),
+    );
+    let n1 = start_with(
+        &m,
+        "n1",
+        nt.clone(),
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+    );
+    let addr = n1.handle.local_addr().unwrap();
+    let records_seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (tr2, s2) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    let server2 = fake(&s2, {
+        let seen = records_seen.clone();
+        move |req| {
+            let seen = seen.clone();
+            async move {
+                if req.op == mm_node::trust::op::PUT_OBJECTS {
+                    let n = req
+                        .body
+                        .get(0)
+                        .and_then(Value::as_array)
+                        .map_or(0, |a| a.len() as u64);
+                    seen.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    return Response::ok(Value::map([(0, Value::Array(vec![]))]));
+                }
+                page(vec![], ([2; 8], 0), false)
+            }
+        }
+    });
+    let (tr3, s3) = dial(&m, "n3", "n1", addr).await.expect("n3 is allied");
+    let server3 = fake(&s3, |_| async { page(vec![], ([3; 8], 0), false) });
+    wait_for("both ready", || {
+        n1.handle.stats().unwrap().sessions_ready == 2
+    })
+    .await;
+    let k3 = &m.nodes["n3"].key;
+    let records: Vec<Vec<u8>> = (0..10u64)
+        .map(|i| {
+            mint::peer_record(
+                k3,
+                m.mesh,
+                mm_admission::object::PeerRecord {
+                    seq: 1_000 + i,
+                    addrs: vec![],
+                    links: vec![],
+                    queue: None,
+                    time: None,
+                    disc_epoch: 1,
+                    sw: "t".into(),
+                    elog: None,
+                },
+                hlc(T0) + i,
+            )
+            .unwrap()
+            .encode()
+        })
+        .collect();
+    // One at a time, each the newest when it arrives.
+    for r in &records {
+        let resp = s3
+            .call(
+                &mm_node::trust::put_request(std::slice::from_ref(r)),
+                prio::AUTH,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(resp.is_ok());
+    }
+    wait_for("four records pushed", || {
+        records_seen.load(std::sync::atomic::Ordering::SeqCst) >= 4
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(records_seen.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert!(!nt.cut_off(&k3.kid()));
+    // An interval on, the newest held goes, and only it.
+    wait_for("the newest record pushed", || {
+        records_seen.load(std::sync::atomic::Ordering::SeqCst) == 5
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(records_seen.load(std::sync::atomic::Ordering::SeqCst), 5);
+    server2.abort();
+    server3.abort();
+    tr2.shutdown();
+    tr3.shutdown();
+    n1.stop();
+}
+
 /// n1's own store fails (a write to its waiting rows is refused) while
 /// n2's page brings a Revocation that waits for its signer: the bookmark
 /// stays before the page, the page is pulled again once the store works,

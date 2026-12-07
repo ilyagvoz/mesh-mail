@@ -295,7 +295,7 @@ impl AlliedAuthenticator {
                     // so they cost the next attempt nothing.
                     let mut trust = self.trust.write().unwrap_or_else(PoisonError::into_inner);
                     trust.discard_waiting(&r.discard);
-                    trust.absorb(r.store);
+                    trust.absorb_resolved(r.store);
                 }
                 if r.code == u64::from(mm_net::rpc::close::REFUSED) {
                     Err(refused(r.reason))

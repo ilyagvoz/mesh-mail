@@ -666,7 +666,14 @@ fn m_a_certificate_resolves_only_what_waits_for_it() {
         }
     }
     assert_eq!(t.pending_len(), waiting);
+    // Row 35 (a): op4's key gets standing from n4's NodeCert only once an
+    // Endorsement anchors it, and that Endorsement resolves the Revocation.
+    // One endorsement: still no quorum vouches for the NodeCert here.
     match t.insert(m.nodes["n4"].cert.clone()).unwrap() {
+        Inserted::Stored { also, .. } => assert!(also.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    match t.insert(m.nodes["n4"].endorsements[0].clone()).unwrap() {
         Inserted::Stored { also, .. } => assert_eq!(also, vec![rev.oid()]),
         other => panic!("{other:?}"),
     }
@@ -1398,4 +1405,47 @@ fn l_mode_4_stores_the_first_cert_when_another_admitted_the_node() {
     let init = initiator(&m, &z, Creds::Cert(new.oid()), m.raw_target("n1"));
     let resp = responder(&m, "n1", &t, T0, SYNCED);
     handshake(&init, &resp, &mut rng).expect("the next dial, in mode 1, is accepted");
+}
+
+// Design v1.4 row 35 (a), from the Cryptographer's look at pull request
+// #41: a thief of z's key, z admitted on a NodeCert held here, starts its
+// bundle with a NodeCert of z under a fresh operator key that nobody
+// endorsed, or one that claims to renew the held one. Neither is stored:
+// the join is refused. A renewal by the held NodeCert's own operator still
+// is (row 25 (f), above).
+#[test]
+fn l_mode_4_refuses_a_first_cert_without_an_endorsement() {
+    let mut m = Mesh::new(829);
+    let mut rng = SeededRng::new(8290);
+    let (z, old, oe, _new, _ne) = renewal_before_expiry(&mut m);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    for o in std::iter::once(&old).chain(&oe) {
+        assert!(t.insert(o.clone()).unwrap().is_stored());
+    }
+    for renews in [None, Some(old.oid())] {
+        let rogue = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&z, &m.mesh, &rogue.kid(), "z", &mut m.rng);
+        let fake = mint::node_cert(
+            &rogue,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "rogue",
+            3,
+            (T0 - DAY, T0 + 300 * DAY),
+            renews,
+            hlc(T0 - DAY) + 500,
+        )
+        .unwrap();
+        let init = initiator(
+            &m,
+            &z,
+            Creds::Bundle(vec![fake.clone()]),
+            m.raw_target("n1"),
+        );
+        let resp = responder(&m, "n1", &t, T0, SYNCED);
+        let r = handshake(&init, &resp, &mut rng);
+        assert!(r.is_err(), "renews {renews:?}: admitted");
+        assert!(!t.contains(&fake.oid()));
+    }
 }
