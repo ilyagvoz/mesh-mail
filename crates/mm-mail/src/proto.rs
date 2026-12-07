@@ -147,6 +147,23 @@ impl WireEntry {
     }
 }
 
+/// The entries of a Pull page, cut to `max_bytes`: each entry counts its
+/// body and its inline key-9 list, and the page ends before the first that
+/// would pass the bound, keeping at least one. Also whether it cut any.
+pub fn within_page(mut entries: Vec<WireEntry>, max_bytes: u32) -> (Vec<WireEntry>, bool) {
+    let mut bytes = 0u64;
+    let keep = entries
+        .iter()
+        .position(|e| {
+            bytes += (e.body.len() + e.dests.as_ref().map_or(0, Vec::len)) as u64;
+            bytes > u64::from(max_bytes)
+        })
+        .map_or(entries.len(), |i| i.max(1));
+    let cut = keep < entries.len();
+    entries.truncate(keep);
+    (entries, cut)
+}
+
 /// A kind-2 body.
 pub fn statement_body(statement: &[u8], stamp: Option<&[u8]>) -> Vec<u8> {
     Value::map([
@@ -278,5 +295,40 @@ impl NodeEntry {
                 .ok_or(WireError("node name"))?
                 .to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn entry(seq: u64, body: usize, dests: Option<usize>) -> WireEntry {
+        WireEntry {
+            seq,
+            kind: kind::SENT_COPY,
+            filed_hlc: 0,
+            body: vec![0; body],
+            dests: dests.map(|n| vec![0; n]),
+        }
+    }
+
+    #[test]
+    fn an_inline_list_counts_against_the_page() {
+        let es = vec![
+            entry(1, 10, Some(50)),
+            entry(2, 10, Some(50)),
+            entry(3, 10, None),
+        ];
+        let (page, cut) = within_page(es.clone(), 100);
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), [1]);
+        assert!(cut);
+        let (page, cut) = within_page(es.clone(), 130);
+        assert_eq!(page.len(), 3);
+        assert!(!cut);
+        // One entry larger than the bound still goes, alone.
+        let (page, cut) = within_page(es, 5);
+        assert_eq!(page.len(), 1);
+        assert!(cut);
+        assert_eq!(within_page(vec![], 5), (vec![], false));
     }
 }

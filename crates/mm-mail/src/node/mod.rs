@@ -2564,23 +2564,12 @@ impl MailCore {
         // The node's own store is taken below (lock order: node store, then
         // this one).
         drop(store);
-        // A Sent copy's inline key-9 list counts against `max_bytes` too:
-        // the page ends before an entry that would pass it, keeping one.
-        let mut last = after;
-        let mut bytes = 0u64;
-        let mut entries = Vec::with_capacity(rows.len());
-        for (seq, kind, filed_hlc, body) in rows {
-            let dests = (kind == proto::kind::SENT_COPY)
-                .then(|| self.sent_copy_dests(&body))
-                .flatten();
-            let size = (body.len() + dests.as_ref().map_or(0, Vec::len)) as u64;
-            if !entries.is_empty() && bytes + size > u64::from(max_bytes) {
-                more = true;
-                break;
-            }
-            bytes += size;
-            last = seq;
-            entries.push(
+        let entries: Vec<WireEntry> = rows
+            .into_iter()
+            .map(|(seq, kind, filed_hlc, body)| {
+                let dests = (kind == proto::kind::SENT_COPY)
+                    .then(|| self.sent_copy_dests(&body))
+                    .flatten();
                 WireEntry {
                     seq,
                     kind,
@@ -2588,9 +2577,13 @@ impl MailCore {
                     body,
                     dests,
                 }
-                .to_value(),
-            );
-        }
+            })
+            .collect();
+        // A Sent copy's inline key-9 list counts against `max_bytes` too.
+        let (entries, cut) = proto::within_page(entries, max_bytes);
+        more |= cut;
+        let last = entries.last().map_or(after, |e| e.seq);
+        let entries = entries.iter().map(WireEntry::to_value).collect();
         Ok(Value::map([
             (0, Value::Array(entries)),
             (1, Value::bytes(epoch)),
