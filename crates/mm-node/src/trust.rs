@@ -683,6 +683,44 @@ impl NodeTrust {
             .take(tau, interval, PEER_RECORD_BURST)
     }
 
+    /// Which of `records`, PeerRecords just stored with their origins, to
+    /// send `peer` now, at [`Self::pace_record`] (§7.1, row 35 (c)). Each
+    /// goes as the newest held of its origin, as one stored meanwhile (two
+    /// arriving at once) supersedes it; the origins the pace holds back are
+    /// returned as owed.
+    pub fn records_to_send(
+        &self,
+        peer: Kid,
+        slow: bool,
+        records: &[(Oid, Kid)],
+    ) -> (Vec<(Oid, Kid)>, Vec<Kid>) {
+        let mut send = Vec::new();
+        let mut owed = Vec::new();
+        for (o, origin) in records {
+            if self.pace_record(peer, *origin, slow) {
+                send.push((self.peer_record_of(origin).unwrap_or(*o), *origin));
+            } else {
+                owed.push(*origin);
+            }
+        }
+        (send, owed)
+    }
+
+    /// Settles what a peer is owed once `sent` ([`Self::records_to_send`])
+    /// went out: what went out clears what was owed of its origin; a record
+    /// superseded before it was encoded leaves its origin owed, so the
+    /// backlog sends the newest (§7.1, row 35 (c)). `owed` is added.
+    pub fn settle_owed(&self, sent: &[(Oid, Kid)], owed: Vec<Kid>, backlog: &mut BTreeSet<Kid>) {
+        for (o, origin) in sent {
+            if self.contains(o) {
+                backlog.remove(origin);
+            } else {
+                backlog.insert(*origin);
+            }
+        }
+        backlog.extend(owed);
+    }
+
     /// The signer of a stored object.
     pub fn signer_of(&self, oid: &Oid) -> Option<Kid> {
         self.read().get(oid).map(|s| s.header.signer)
