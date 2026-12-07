@@ -58,6 +58,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use mm_admission::ids::{Kid, NodeId, Oid};
@@ -181,6 +182,11 @@ CREATE TABLE IF NOT EXISTS pending (
     bytes BLOB NOT NULL,
     sender BLOB
 );
+CREATE TABLE IF NOT EXISTS pending_senders (
+    oid BLOB NOT NULL,
+    sender BLOB NOT NULL,
+    PRIMARY KEY (oid, sender)
+);
 CREATE TABLE IF NOT EXISTS bookmarks (
     peer BLOB PRIMARY KEY,
     epoch BLOB NOT NULL,
@@ -198,6 +204,13 @@ fn sender_to_sql(from: Source) -> Option<Vec<u8>> {
         Source::Peer(p) => Some(p.0.to_vec()),
         Source::Asked(p) => Some([&[1u8][..], &p.0].concat()),
     }
+}
+
+/// A later sender of a waiting revocation, as the `pending_senders` table
+/// keeps it: as [`sender_to_sql`], but the node itself as a byte 0, which
+/// [`sender_from_sql`] reads back as the node itself.
+fn also_sender_to_sql(from: Source) -> Vec<u8> {
+    sender_to_sql(from).unwrap_or_else(|| vec![0])
 }
 
 fn sender_from_sql(b: Option<Vec<u8>>) -> Source {
@@ -303,6 +316,10 @@ struct Shared {
     /// same clock state as the handshake did (§13.3).
     clock: RwLock<Option<Clock>>,
     junk: Mutex<Junk>,
+    /// Where the moving half of the link fetch starts in the links past
+    /// the first half of a round (row 35 (e)); moves on by that half
+    /// each round.
+    link_window: AtomicUsize,
 }
 
 struct Db {
@@ -522,6 +539,7 @@ impl NodeTrust {
                 dir: data_dir.to_path_buf(),
                 clock: RwLock::new(None),
                 junk: Mutex::new(Junk::default()),
+                link_window: AtomicUsize::new(0),
             }),
         })
     }
@@ -828,6 +846,15 @@ impl NodeTrust {
             }
             Inserted::Pending => {
                 let removes = removes_trust(obj.object_type());
+                // A waiting revocation's later senders (row 35 (e)), each
+                // once, so a restart takes the same turns by sender.
+                let senders = set.waiting_senders(&obj.oid());
+                if senders.len() > 1 && senders[1..].contains(&from) {
+                    db.conn.execute(
+                        "INSERT OR IGNORE INTO pending_senders (oid, sender) VALUES (?1, ?2)",
+                        params![obj.oid().0.to_vec(), also_sender_to_sql(from)],
+                    )?;
+                }
                 // The first sender is the one the set counts (a second
                 // copy of a waiting object adds nothing), so the row keeps
                 // the first too.
@@ -1142,9 +1169,26 @@ impl NodeTrust {
             // Links first, so Endorsement subjects (which any key with an
             // OperatorCert can name) never crowd them out; then subjects.
             // The links go in turns, one of each key's walk links and then
-            // one of each key's `last_good`s a turn (row 35 (e)), so no
-            // key's made-up links crowd out another key's.
+            // one of each key's `last_good`s a turn, a key's `last_good`s
+            // in turns by sender (row 35 (e)), so no key's made-up links
+            // crowd out another key's, and no sender's another sender's.
             let mut order: Vec<Oid> = MissingLink::fetch_order(&details);
+            // Past what a round asks a peer for, half the round goes in
+            // order and half to a window over the rest that moves on each
+            // round, so every link is asked for within a bounded number
+            // of rounds, also one that shares its sender's turns with a
+            // thief's thousands (row 35 (e)).
+            const ROUND: usize = MAX_GET_IDS * MAX_FETCH_ASKS;
+            if order.len() > ROUND {
+                let rest = order.split_off(ROUND / 2);
+                let at = self
+                    .shared
+                    .link_window
+                    .fetch_add(ROUND / 2, Ordering::Relaxed)
+                    % rest.len();
+                order.extend_from_slice(&rest[at..]);
+                order.extend_from_slice(&rest[..at]);
+            }
             let links: BTreeSet<Oid> = order.iter().copied().collect();
             order.extend(subjects.into_iter().filter(|o| !links.contains(o)));
             let mut want: BTreeSet<Oid> = order.iter().copied().collect();
@@ -1185,9 +1229,15 @@ impl NodeTrust {
                 }
             }
             if !got {
+                // Who sent a waiting Revocation is no evidence, and a new
+                // sender raises no new alert.
                 let unheld: Vec<MissingLink> = details
                     .into_iter()
                     .filter(|d| want.contains(&d.oid))
+                    .map(|mut d| {
+                        d.senders.clear();
+                        d
+                    })
                     .collect();
                 let mut a = lock(&self.shared.alerts);
                 if a.missing_links != unheld {
@@ -1266,6 +1316,10 @@ fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
             params![oid.0.to_vec(), t.code(), s.obj.encode()],
         )?;
         tx.execute("DELETE FROM pending WHERE oid = ?1", [oid.0.to_vec()])?;
+        tx.execute(
+            "DELETE FROM pending_senders WHERE oid = ?1",
+            [oid.0.to_vec()],
+        )?;
         written.push(*oid);
         if t == ObjectType::PeerRecord {
             let node = s.header.signer;
@@ -1311,6 +1365,7 @@ fn drop_displaced(db: &mut Db, set: &mut TrustSet) -> Result<(), TrustError> {
 /// Writes what `set` holds and the log does not, in the order the set
 /// stored it (see [`NodeTrust::sweep`]). Returns the oids written.
 fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
+    drop_stale_waiting(db, set)?;
     let new: Vec<Oid> = set
         .stored_objects()
         .into_iter()
@@ -1321,6 +1376,45 @@ fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
         record(db, set, &new)?;
     }
     Ok(new)
+}
+
+/// Deletes the rows of waiting revocations and votes that the set neither
+/// holds as waiting any more nor stores (dropped behind this store's back:
+/// a waiting entry that can never verify, one whose `last_good` turned out
+/// to be another key's, one refused when its signer came), and their later
+/// senders, so a restart or the pruner does not hold them again, charged
+/// to every sender (row 35 (f)). Scans only when the rows outnumber what
+/// waits.
+fn drop_stale_waiting(db: &mut Db, set: &TrustSet) -> Result<(), TrustError> {
+    let rows: i64 = db.conn.query_row(
+        "SELECT COUNT(*) FROM pending WHERE removes_trust = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if rows as usize > set.waiting_len() {
+        let oids: Vec<Vec<u8>> = {
+            let mut q = db
+                .conn
+                .prepare_cached("SELECT oid FROM pending WHERE removes_trust = 1")?;
+            q.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let waiting = set.pending_oids();
+        let tx = db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for o in oids {
+            if !oid_from(&o).is_some_and(|o| waiting.contains(&o) || set.contains(&o)) {
+                tx.execute("DELETE FROM pending WHERE oid = ?1", [&o])?;
+            }
+        }
+        tx.commit()?;
+    }
+    db.conn.execute(
+        "DELETE FROM pending_senders WHERE oid NOT IN (SELECT oid FROM pending)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Tries again the log rows a reload refused, after something new was
@@ -1383,8 +1477,20 @@ fn load_rows(conn: &Connection, set: &mut TrustSet) -> Result<Vec<Vec<u8>>, Trus
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    // Then the later senders of waiting revocations (row 35 (e)).
+    let also: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut q = conn.prepare(
+            "SELECT p.bytes, s.sender FROM pending_senders s JOIN pending p ON p.oid = s.oid
+             ORDER BY s.rowid",
+        )?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
     let mut unlocked = false;
-    for (b, sender) in waiting {
+    for (b, sender) in waiting
+        .into_iter()
+        .chain(also.into_iter().map(|(b, s)| (b, Some(s))))
+    {
         // What no longer verifies (it should all) is simply not held.
         unlocked |= set
             .insert_bytes(&b, sender_from_sql(sender))
