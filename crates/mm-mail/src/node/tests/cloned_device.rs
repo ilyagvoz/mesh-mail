@@ -1,13 +1,23 @@
-//! A device key that a second user's record also claims.
+//! A device key that a second user's record also claims (design v1.4 row
+//! 38).
 //!
 //! A DeviceCert proves no possession of its key: any allied node can
 //! publish a user of its own whose certificate carries another user's
 //! device key, and can even copy that user's mailbox id, identity key and
-//! certificates whole. Here a rogue allied node, n3, publishes `aa@n3`
-//! (which sorts before `bob@n1`) with Bob's device key. Alice sends to Bob;
-//! the receipts Bob's device signs must never be credited to `aa@n3`.
+//! certificates whole under its own name. Here a rogue allied node, n3,
+//! publishes such a copy of Bob. Alice sends to Bob; the receipts Bob's
+//! device signs must count for Bob alone, never for the copy, and the copy
+//! must not stop them counting. A receipt names its recipient through the
+//! statement it names (a DeliveryReceipt its AcceptReceipt, signed by Bob's
+//! home node; a ReadReceipt its DeliveryReceipt), and counts only if that
+//! recipient's own record lists its key.
 
-use mm_core::types::{NodeKeys, ReadReceipt, Stamp, StampKind, UserCert, UserCertKind};
+use std::collections::BTreeMap;
+
+use mm_client::{CountedStatements, NotCounted};
+use mm_core::types::{
+    AcceptReceipt, NodeKeys, ReadReceipt, Stamp, StampKind, UserCert, UserCertKind,
+};
 use mm_crypto::{OsRng, receipt};
 
 use super::super::sign_with;
@@ -28,37 +38,59 @@ enum Theft {
 /// record as `copy` says.
 fn copied_record(f: &Fixture, node: &str, local: &str, copy: Theft) -> Vec<u8> {
     let bob = &f.bob.secrets;
+    let (mailbox, uik_pk) = match copy {
+        Theft::Everything => (bob.mailbox, bob.uik.public_key().to_bytes()),
+        Theft::DeviceKey => {
+            let own = device_secrets(local, node, identity(node, f.mesh).signing.kid());
+            (own.mailbox, own.uik.public_key().to_bytes())
+        }
+    };
+    let devices = match copy {
+        Theft::Everything => None,
+        // n3's own user, enrolled with Bob's device key.
+        Theft::DeviceKey => Some(SigningKey::from_seed(&seed("device bob"))),
+    };
+    rogue_record(f, node, local, mailbox, uik_pk, devices)
+}
+
+/// A record node `node` signs for `local`, with Bob's record's node keys
+/// re-signed by `node`. With `device`, the user's identity key is
+/// `local`'s own and its one DeviceCert carries `device`; without, the
+/// record keeps Bob's DeviceCerts and KeyBundle.
+fn rogue_record(
+    f: &Fixture,
+    node: &str,
+    local: &str,
+    mailbox: MailboxId,
+    uik_pk: [u8; 32],
+    device: Option<SigningKey>,
+) -> Vec<u8> {
     let original = f
         .core()
-        .lookup(std::slice::from_ref(&bob.address))
+        .lookup(std::slice::from_ref(&f.bob.secrets.address))
         .pop()
         .expect("n1 publishes Bob's record");
     let mut m = proto::Material::decode(&original).unwrap();
     let signer = identity(node, f.mesh);
     let now = now_ms();
-    let (mailbox, uik_pk) = match copy {
-        Theft::Everything => (bob.mailbox, bob.uik.public_key().to_bytes()),
-        Theft::DeviceKey => {
-            // n3's own user, enrolled with Bob's device key.
-            let own = device_secrets(local, node, signer.signing.kid());
-            let thief = DeviceSecrets {
-                address: own.address.clone(),
-                mailbox: own.mailbox,
-                home: own.home,
-                uik: user_keys(local).1,
-                device: SigningKey::from_seed(&seed("device bob")),
-                device_kem: own.device_kem.clone(),
-                device_name: own.device_name.clone(),
-                primary: true,
-                meks: own.meks.clone(),
-            };
-            assert_eq!(thief.device.kid(), f.bob.kid());
-            let (cert, bundle) = thief.enrolment(&f.mesh, now);
-            m.device_certs = vec![cert.to_bytes()];
-            m.key_bundle = bundle.to_bytes();
-            (own.mailbox, own.uik.public_key().to_bytes())
-        }
-    };
+    if let Some(device) = device {
+        let own = device_secrets(local, node, signer.signing.kid());
+        let thief = DeviceSecrets {
+            address: own.address.clone(),
+            mailbox,
+            home: own.home,
+            uik: user_keys(local).1,
+            device,
+            device_kem: own.device_kem.clone(),
+            device_name: own.device_name.clone(),
+            primary: true,
+            meks: own.meks.clone(),
+        };
+        assert_eq!(thief.uik.public_key().to_bytes(), uik_pk);
+        let (cert, bundle) = thief.enrolment(&f.mesh, now);
+        m.device_certs = vec![cert.to_bytes()];
+        m.key_bundle = bundle.to_bytes();
+    }
     m.address = format!("{local}@{node}");
     m.mailbox = mailbox;
     m.user_cert = sign_with(
@@ -101,7 +133,7 @@ fn alice_with(f: &Fixture, extra: &[Vec<u8>]) -> (CoreCrypto, ClientDirectory) {
     dir.add(&bob).unwrap();
     for m in extra {
         dir.add(m)
-            .expect("the copied record checks like any other: that is the fault");
+            .expect("the copied record checks like any other: a DeviceCert proves no possession");
     }
     let s = f.alice.secrets.clone();
     let (cert, _) = s.enrolment(&f.mesh, now_ms());
@@ -109,34 +141,77 @@ fn alice_with(f: &Fixture, extra: &[Vec<u8>]) -> (CoreCrypto, ClientDirectory) {
     (crypto, dir)
 }
 
+fn oid_of(f: &Fixture, statement: &[u8]) -> mm_client::Oid {
+    mm_client::Oid(
+        SignedObject::decode(statement, &f.core().limits)
+            .unwrap()
+            .oid()
+            .0,
+    )
+}
+
 /// What Bob's device signs for one message of Alice's: its DeliveryReceipt
 /// (through the real check of the mail), a clear ReadReceipt, and the same
-/// ReadReceipt sealed to Alice in a capsule with n1's Stamp.
+/// ReadReceipt sealed to Alice in a capsule with n1's Stamp; and n1's
+/// AcceptReceipt, from Alice's log.
 struct Signed {
     msg_id: MessageId,
+    accept: Vec<u8>,
     delivery: Vec<u8>,
     read: Vec<u8>,
     capsule: Vec<u8>,
     stamp: Vec<u8>,
 }
 
-fn bob_signs(f: &Fixture) -> Signed {
-    let msg_id = f.send();
-    let delivery = f.delivery_receipt(&msg_id);
-    let dobj = SignedObject::decode(&delivery, &f.core().limits).unwrap();
-    let bob = &f.bob.secrets;
+impl Signed {
+    /// The statements Alice's device counts once it counted the acceptance
+    /// and, with `delivery`, the DeliveryReceipt.
+    fn counted(&self, f: &Fixture, delivery: bool) -> BTreeMap<mm_client::Oid, Vec<u8>> {
+        let mut c = BTreeMap::new();
+        c.insert(oid_of(f, &self.accept), self.accept.clone());
+        if delivery {
+            c.insert(oid_of(f, &self.delivery), self.delivery.clone());
+        }
+        c
+    }
+}
+
+/// n1's AcceptReceipt of `msg_id`, as filed in Alice's log.
+fn acceptance(f: &Fixture, msg_id: &MessageId) -> Vec<u8> {
+    filed_statements(f, &f.alice.mailbox())
+        .into_values()
+        .find(|st| {
+            SignedObject::decode(st, &f.core().limits)
+                .unwrap()
+                .parse::<AcceptReceipt>(&f.core().limits)
+                .is_ok_and(|a| a.body.msg_id == *msg_id)
+        })
+        .expect("n1 filed its acceptance in Alice's log")
+}
+
+/// A ReadReceipt `device` signs, naming `delivery`.
+fn read_receipt(f: &Fixture, device: &SigningKey, msg_id: MessageId, delivery: &[u8]) -> Vec<u8> {
+    let dobj = SignedObject::decode(delivery, &f.core().limits).unwrap();
     let rr: ReadReceipt = receipt::displayed(msg_id, Oid([7; 32]), dobj.oid());
-    let read = sig::sign(
-        &bob.device,
+    sig::sign(
+        device,
         &Statement::new(
             f.mesh,
-            bob.device.kid(),
+            device.kid(),
             now_ms() << 16,
             Seq::Device { dseq: 99 },
             rr,
         ),
     )
-    .unwrap();
+    .unwrap()
+    .to_bytes()
+}
+
+fn bob_signs(f: &Fixture) -> Signed {
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    let bob = &f.bob.secrets;
+    let read = read_receipt(f, &bob.device, msg_id, &delivery);
     let alice = &f.alice.secrets;
     let capsule = receipt::seal_capsule(
         &mut OsRng,
@@ -144,7 +219,7 @@ fn bob_signs(f: &Fixture) -> Signed {
         &f.mesh,
         &alice.mailbox,
         &msg_id,
-        &read,
+        &SignedObject::decode(&read, &f.core().limits).unwrap(),
     )
     .unwrap();
     let stamp = sign_with(
@@ -162,60 +237,67 @@ fn bob_signs(f: &Fixture) -> Signed {
     .to_bytes();
     Signed {
         msg_id,
+        accept: acceptance(f, &msg_id),
         delivery,
-        read: read.to_bytes(),
+        read,
         capsule,
         stamp,
     }
 }
 
-/// Every way Alice's device credits Bob's receipts, each with what it is
-/// credited to (a recipient mailbox, or the address the device's name is
-/// shown under), or why it is refused.
+/// Every way Alice's device credits Bob's receipts, each with the
+/// recipient (home node, mailbox) it is credited to, or the address the
+/// device's name is shown under, or why it does not count.
 fn credited(
     crypto: &CoreCrypto,
     dir: &ClientDirectory,
     f: &Fixture,
     s: &Signed,
 ) -> Vec<(&'static str, Result<String, String>)> {
-    let shown = |r: Result<mm_client::StatementInfo, mm_client::CryptoError>| {
+    let shown = |r: Result<mm_client::StatementInfo, NotCounted>| {
         r.map(|i| {
             assert_eq!(i.device, Some(f.bob.kid().0));
-            format!("{:?}", i.mailbox)
+            format!("{:?} {:?}", i.home, i.mailbox)
         })
         .map_err(|e| format!("{e:?}"))
+    };
+    let capsule = crypto.open_capsule(&s.msg_id, &s.capsule, &s.stamp, &s.counted(f, true));
+    let name = match &capsule {
+        Ok(i) => {
+            crate::client::device_name(dir, &i.home.unwrap(), &i.mailbox.unwrap(), &f.bob.kid().0)
+                .map(|(address, _)| address)
+                .ok_or_else(|| "no device".to_owned())
+        }
+        Err(e) => Err(format!("no counted read receipt: {e}")),
     };
     vec![
         (
             "delivery",
-            shown(crypto.verify_statement(&s.delivery, None)),
-        ),
-        ("read", shown(crypto.verify_statement(&s.read, None))),
-        (
-            "capsule",
-            shown(crypto.open_capsule(&s.msg_id, &s.capsule, &s.stamp)),
+            shown(crypto.verify_statement(&s.delivery, None, &s.counted(f, false))),
         ),
         (
-            "device name",
-            crate::client::device_name(dir, &f.bob.kid().0)
-                .map(|(address, _)| address)
-                .ok_or_else(|| "no device".to_owned()),
+            "read",
+            shown(crypto.verify_statement(&s.read, None, &s.counted(f, true))),
         ),
+        ("capsule", shown(capsule)),
+        ("device name", name),
     ]
 }
 
-/// What Bob's receipts are credited to when only Bob's record claims his
-/// device key.
+/// What Bob's receipts are credited to: Bob, on n1.
 fn bob_s(f: &Fixture, what: &str) -> String {
     if what == "device name" {
         f.bob.secrets.address.clone()
     } else {
-        format!("{:?}", Some(mm_client::MailboxId(f.bob.mailbox().0)))
+        format!(
+            "{:?} {:?}",
+            Some(f.core().id().0),
+            Some(mm_client::MailboxId(f.bob.mailbox().0))
+        )
     }
 }
 
-/// With Bob's record alone, every receipt is Bob's: the check below is
-/// not one that refuses everything.
+/// With Bob's record alone, every receipt is Bob's.
 #[test]
 fn bob_s_receipts_are_bob_s_without_a_copy() {
     let f = Fixture::new();
@@ -226,33 +308,28 @@ fn bob_s_receipts_are_bob_s_without_a_copy() {
     }
 }
 
-/// A rogue allied node's copy of Bob's device key: no receipt Bob's device
-/// signed is credited to the rogue's user, nor to anyone the sender cannot
-/// tell from it.
+/// A rogue allied node's copy of Bob's device key, or of Bob whole, whether
+/// its name sorts before or after Bob's and whichever record arrived
+/// first: every receipt Bob's device signed still counts for Bob, on n1,
+/// and none for the copy.
 #[test]
-fn a_device_key_two_users_claim_counts_for_neither() {
+fn a_copied_device_key_neither_steals_nor_blocks_bob_s_receipts() {
     let mut wrong = Vec::new();
+    let f = Fixture::new();
+    let s = bob_signs(&f);
     for copy in [Theft::DeviceKey, Theft::Everything] {
-        let f = Fixture::new();
-        let s = bob_signs(&f);
-        let rogue = copied_record(&f, "n3", "aa", copy);
-        let (alice, dir) = alice_with(&f, &[rogue]);
-        assert_eq!(
-            dir.records()[0].address,
-            "aa@n3",
-            "the copy is the first record in address order"
-        );
-        for (what, got) in credited(&alice, &dir, &f, &s) {
-            if got.is_ok() {
-                wrong.push(format!("{copy:?}: Bob's {what} credited to {got:?}"));
-            }
-        }
-        // The same holds whichever record arrived first.
-        let (alice, dir) = alice_with(&f, &[]);
-        dir.add(&copied_record(&f, "n3", "aa", copy)).unwrap();
-        for (what, got) in credited(&alice, &dir, &f, &s) {
-            if got.is_ok() {
-                wrong.push(format!("{copy:?}, copy added last: {what} {got:?}"));
+        for local in ["aa", "zz"] {
+            let rogue = copied_record(&f, "n3", local, copy);
+            let (alice, dir) = alice_with(&f, std::slice::from_ref(&rogue));
+            assert_eq!(dir.records().len(), 2, "the copy is in Alice's directory");
+            let (late, late_dir) = alice_with(&f, &[]);
+            late_dir.add(&rogue).unwrap();
+            for (order, crypto, dir) in [("first", &alice, &dir), ("last", &late, &late_dir)] {
+                for (what, got) in credited(crypto, dir, &f, &s) {
+                    if got != Ok(bob_s(&f, what)) {
+                        wrong.push(format!("{copy:?} {local}@n3 added {order}: {what} {got:?}"));
+                    }
+                }
             }
         }
     }
@@ -260,7 +337,7 @@ fn a_device_key_two_users_claim_counts_for_neither() {
 }
 
 /// Two records of one user (the same home node and mailbox, under two
-/// names) are one claim: Bob's receipts are still Bob's.
+/// names) are one user: Bob's receipts are still Bob's.
 #[test]
 fn two_records_of_one_user_are_one_claim() {
     let f = Fixture::new();
@@ -277,4 +354,353 @@ fn two_records_of_one_user_are_one_claim() {
             assert_eq!(got, Ok(bob_s(&f, what)), "{what}");
         }
     }
+}
+
+/// A rogue node's own device, enrolled under a copy of Bob's mailbox id,
+/// signs receipts that name Bob's mailbox and n1's acceptance: none counts,
+/// for Bob or for the copy, since Bob's own record does not list that key.
+/// They wait, in case Bob's record later does.
+#[test]
+fn a_rogue_device_s_receipt_never_counts_for_bob() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let thief = SigningKey::from_seed(&seed("device thief"));
+    let rogue = rogue_record(
+        &f,
+        "n3",
+        "aa",
+        f.bob.mailbox(),
+        user_keys("aa").1.public_key().to_bytes(),
+        Some(SigningKey::from_seed(&seed("device thief"))),
+    );
+    let (alice, _) = alice_with(&f, &[rogue]);
+    let accept = SignedObject::decode(&s.accept, &f.core().limits).unwrap();
+    let a = accept
+        .parse::<AcceptReceipt>(&f.core().limits)
+        .unwrap()
+        .body;
+    let forged = sig::sign(
+        &thief,
+        &Statement::new(
+            f.mesh,
+            thief.kid(),
+            now_ms() << 16,
+            Seq::Device { dseq: 1 },
+            DeliveryReceipt {
+                msg_id: s.msg_id,
+                accept: accept.oid(),
+                mailbox: a.mailbox,
+                wrap_hash: a.wrap_hash,
+                nonce: [9; 16],
+            },
+        ),
+    )
+    .unwrap()
+    .to_bytes();
+    let not = alice
+        .verify_statement(&forged, None, &s.counted(&f, false))
+        .unwrap_err();
+    assert!(not.waits, "{not:?}");
+    assert_eq!(
+        not.why,
+        "the device that signed it is not one of bob@n1's devices that this computer knows"
+    );
+    assert_eq!(not.msg_id, Some(s.msg_id));
+    assert_eq!(not.mailbox, Some(mm_client::MailboxId(f.bob.mailbox().0)));
+    // Its read receipt waits for that delivery receipt, which never counts.
+    let read = read_receipt(&f, &thief, s.msg_id, &forged);
+    let not = alice
+        .verify_statement(&read, None, &s.counted(&f, false))
+        .unwrap_err();
+    assert!(not.waits && not.why.contains("delivery receipt"), "{not:?}");
+}
+
+/// A receipt waits for the statement it names: a DeliveryReceipt for its
+/// acceptance, a ReadReceipt for its DeliveryReceipt. Once those count, it
+/// counts.
+#[test]
+fn a_receipt_waits_for_the_statement_it_names() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let (alice, _) = alice_with(&f, &[]);
+    let none: BTreeMap<mm_client::Oid, Vec<u8>> = BTreeMap::new();
+    let not = alice
+        .verify_statement(&s.delivery, None, &none)
+        .unwrap_err();
+    assert!(not.waits && not.why.contains("acceptance"), "{not:?}");
+    assert_eq!(
+        (not.msg_id, not.kind.clone(), not.mailbox),
+        (
+            Some(s.msg_id),
+            Some(mm_client::StatementKind::Delivery),
+            Some(mm_client::MailboxId(f.bob.mailbox().0))
+        )
+    );
+    assert!(
+        alice
+            .verify_statement(&s.delivery, None, &s.counted(&f, false))
+            .is_ok()
+    );
+    for read in [
+        alice.verify_statement(&s.read, None, &s.counted(&f, false)),
+        alice.open_capsule(&s.msg_id, &s.capsule, &s.stamp, &s.counted(&f, false)),
+    ] {
+        let not = read.unwrap_err();
+        assert!(not.waits && not.why.contains("delivery receipt"), "{not:?}");
+        assert_eq!(not.msg_id, Some(s.msg_id));
+    }
+    assert!(
+        alice
+            .verify_statement(&s.read, None, &s.counted(&f, true))
+            .is_ok()
+    );
+}
+
+/// A receipt from a device of Bob's that Alice's directory does not list
+/// yet waits, and counts once Bob's newer record arrives; the directory's
+/// generation says it changed.
+#[test]
+fn a_new_device_s_receipt_counts_once_its_record_arrives() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let (alice, dir) = alice_with(&f, &[]);
+    let phone = bob_s_second_device(&f);
+    let delivery = device_delivery(&f, &phone.device, &s);
+    let not = alice
+        .verify_statement(&delivery, None, &s.counted(&f, false))
+        .unwrap_err();
+    assert!(not.waits && not.why.contains("bob@n1"), "{not:?}");
+    let before = dir.generation();
+    let newer = f
+        .core()
+        .lookup(std::slice::from_ref(&f.bob.secrets.address))
+        .pop()
+        .unwrap();
+    dir.add(&newer).unwrap();
+    assert!(dir.generation() > before);
+    let info = alice
+        .verify_statement(&delivery, None, &s.counted(&f, false))
+        .unwrap();
+    assert_eq!(info.device, Some(phone.device.kid().0));
+    assert_eq!(info.mailbox, Some(mm_client::MailboxId(f.bob.mailbox().0)));
+    // The same record again changes nothing.
+    let now = dir.generation();
+    dir.add(&newer).unwrap();
+    assert_eq!(dir.generation(), now);
+}
+
+/// What never counts is refused for good, not kept waiting: a bad
+/// signature, and a ReadReceipt that names another device's
+/// DeliveryReceipt.
+#[test]
+fn bad_receipts_are_refused_for_good() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let (alice, _) = alice_with(&f, &[]);
+    let mut bad = s.delivery.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let not = alice
+        .verify_statement(&bad, None, &s.counted(&f, false))
+        .unwrap_err();
+    assert!(!not.waits, "{not:?}");
+    // Bob's phone names his laptop's DeliveryReceipt.
+    let phone = bob_s_second_device(&f);
+    let (alice, _) = alice_with(&f, &[]);
+    let read = read_receipt(&f, &phone.device, s.msg_id, &s.delivery);
+    let not = alice
+        .verify_statement(&read, None, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(
+        !not.waits && not.why.contains("another device's"),
+        "{not:?}"
+    );
+}
+
+/// Bob's second device, "bob's phone", admitted to n1.
+fn bob_s_second_device(f: &Fixture) -> DeviceSecrets {
+    let bob = &f.bob.secrets;
+    let phone = DeviceSecrets {
+        address: bob.address.clone(),
+        mailbox: bob.mailbox,
+        home: bob.home,
+        uik: SigningKey::from_seed(&bob.uik.to_seed()),
+        device: SigningKey::from_seed(&seed("device bob phone")),
+        device_kem: KemSecretKey::from_bytes(seed("device kem bob phone")),
+        device_name: "bob's phone".into(),
+        primary: false,
+        meks: bob.meks.clone(),
+    };
+    let (cert, _) = phone.enrolment(&f.mesh, now_ms());
+    f.core().admit_device(&cert, None).unwrap();
+    phone
+}
+
+/// A DeliveryReceipt `device` signs for the message `s` is about.
+fn device_delivery(f: &Fixture, device: &SigningKey, s: &Signed) -> Vec<u8> {
+    let accept = SignedObject::decode(&s.accept, &f.core().limits).unwrap();
+    let a = accept
+        .parse::<AcceptReceipt>(&f.core().limits)
+        .unwrap()
+        .body;
+    sig::sign(
+        device,
+        &Statement::new(
+            f.mesh,
+            device.kid(),
+            now_ms() << 16,
+            Seq::Device { dseq: 1 },
+            DeliveryReceipt {
+                msg_id: s.msg_id,
+                accept: accept.oid(),
+                mailbox: a.mailbox,
+                wrap_hash: a.wrap_hash,
+                nonce: [5; 16],
+            },
+        ),
+    )
+    .unwrap()
+    .to_bytes()
+}
+
+/// Counted statements are looked up by `oid` alone: a map holding the
+/// wrong bytes under an `oid` settles nothing.
+#[test]
+fn a_named_statement_must_be_the_one_its_oid_names() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let (alice, _) = alice_with(&f, &[]);
+    let mut lying = BTreeMap::new();
+    lying.insert(oid_of(&f, &s.accept), s.delivery.clone());
+    assert!(lying.statement(&oid_of(&f, &s.accept)).is_some());
+    let not = alice
+        .verify_statement(&s.delivery, None, &lying)
+        .unwrap_err();
+    assert!(!not.waits, "{not:?}");
+}
+
+/// Bob's device checks, opens and reads the message `msg_id` filed for him,
+/// as the app does: its DeliveryReceipt goes out with its Release, its read
+/// receipt sealed to Alice with SendReceipt. Both reach Alice's log.
+fn bob_reads(f: &Fixture, msg_id: MessageId) {
+    let entry = f
+        .log(&f.bob.mailbox(), kind::INCOMING)
+        .pop()
+        .expect("mail filed for Bob");
+    let mail = mm_client::IncomingMail {
+        msg_id,
+        k3_required: false,
+        entry,
+    };
+    let mut counter = f.bob.counter.lock().unwrap();
+    let delivery = f.bob.crypto.check_incoming(&mail, &mut *counter).unwrap();
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    let opened = f
+        .bob
+        .crypto
+        .open_incoming(&mail, &grant, &delivery, &mut *counter)
+        .unwrap();
+    let receipt = f
+        .bob
+        .crypto
+        .read_receipt(&mail, &opened, &delivery, &mut *counter)
+        .unwrap();
+    let capsule = receipt.capsule.expect("a sealed read receipt");
+    Fixture::send_receipt(f.core(), &f.bob.kid(), &msg_id, &capsule).unwrap();
+}
+
+fn draft_to(address: &str) -> mm_client::Draft {
+    mm_client::Draft {
+        to: address.to_owned(),
+        subject: "hello".into(),
+        body: "one message".into(),
+        read_receipt: true,
+        ..mm_client::Draft::default()
+    }
+}
+
+/// Through the real app: Bob's node takes in a rogue allied node's user
+/// that carries Bob's device key, and serves it to Alice's app with Bob's.
+/// Bob's delivery and read receipts still count for Bob: the app shows his
+/// mail read, with nothing it does not count.
+#[test]
+fn the_real_app_counts_bob_s_receipts_beside_a_copy_of_his_key() {
+    let f = Fixture::with_remote();
+    let rogue = copied_record(&f, "n2", "aa", Theft::DeviceKey);
+    assert_eq!(
+        f.core().absorb(&[(1, rogue)]).len(),
+        1,
+        "n1 takes the copy in"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut alice, dir) = real_client_with(&f, tmp.path(), std::time::Duration::from_secs(3600));
+    alice.sync_now().unwrap();
+    assert!(dir.record("aa@n2").is_some(), "Alice's app holds the copy");
+    let id = alice.send(&draft_to(&f.bob.secrets.address)).unwrap();
+    alice.sync_now().unwrap();
+    let msg_id = alice.variants(id).unwrap()[0];
+    bob_reads(&f, msg_id);
+    alice.sync_now().unwrap();
+    let detail = alice.message(id).unwrap();
+    let bob = &detail.recipients[0];
+    assert_eq!(bob.state, mm_client::DeliveryState::Read, "{bob:?}");
+    assert!(bob.not_counted.is_empty(), "{bob:?}");
+    assert!(detail.not_counted.is_empty(), "{:?}", detail.not_counted);
+}
+
+/// Through the real app: a DeliveryReceipt from a device of Bob's that
+/// Alice's app does not know yet waits, and the app says why on Bob's
+/// line. Once its directory changes, the app checks it again and it
+/// counts.
+#[test]
+fn the_real_app_counts_a_waiting_receipt_once_its_directory_changes() {
+    let f = Fixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut alice, dir) = real_client_with(&f, tmp.path(), std::time::Duration::from_secs(3600));
+    alice.sync_now().unwrap();
+    let id = alice.send(&draft_to(&f.bob.secrets.address)).unwrap();
+    alice.sync_now().unwrap();
+    let msg_id = alice.variants(id).unwrap()[0];
+    // Bob links his phone after Alice's app last read his record.
+    let phone = Arc::new(bob_s_second_device(&f));
+    let phone_dir = ClientDirectory::new(f.mesh);
+    phone_dir.set_nodes(&[node_entry("n1")]);
+    for m in f.core().lookup(&[]) {
+        phone_dir.add(&m).unwrap();
+    }
+    let phone_crypto = CoreCrypto::new(
+        phone.clone(),
+        phone.enrolment(&f.mesh, now_ms()).0,
+        phone_dir,
+        Box::new(mm_client::SystemClock),
+    );
+    let mail = mm_client::IncomingMail {
+        msg_id,
+        k3_required: false,
+        entry: f
+            .log(&f.bob.mailbox(), kind::INCOMING)
+            .pop()
+            .expect("mail filed for Bob"),
+    };
+    let delivery = phone_crypto
+        .check_incoming(&mail, &mut Counter::default())
+        .unwrap();
+    Fixture::release(f.core(), &phone.device.kid(), &delivery).unwrap();
+    alice.sync_now().unwrap();
+    let bob = alice.message(id).unwrap().recipients.remove(0);
+    assert_eq!(bob.state, mm_client::DeliveryState::Accepted, "{bob:?}");
+    assert_eq!(
+        bob.not_counted,
+        vec![
+            "A delivery receipt does not count yet: the device that signed it is not one of \
+             bob@n1's devices that this computer knows"
+                .to_owned()
+        ]
+    );
+    // The link reads the directory again (as it does every `refresh`).
+    dir.want(&f.bob.secrets.address);
+    alice.sync_now().unwrap();
+    let bob = alice.message(id).unwrap().recipients.remove(0);
+    assert_eq!(bob.state, mm_client::DeliveryState::Delivered(1), "{bob:?}");
+    assert!(bob.not_counted.is_empty(), "{bob:?}");
 }

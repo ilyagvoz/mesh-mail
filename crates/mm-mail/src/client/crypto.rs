@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mm_client::{
-    Composed, CryptoError, DeviceCounter, DirectoryRecord, GrantCert, IncomingError, MailCrypto,
-    OpenedMessage, OutgoingReceipt, OwnCert, Rejection, SealedVariant, SignatureState,
-    StatementInfo, StatementKind,
+    Composed, CountedStatements, CryptoError, DeviceCounter, DirectoryRecord, GrantCert,
+    IncomingError, MailCrypto, NotCounted, OpenedMessage, OutgoingReceipt, OwnCert, Rejection,
+    SealedVariant, SignatureState, StatementInfo, StatementKind,
 };
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
@@ -27,7 +27,7 @@ use mm_crypto::trust::{self, Directory, hlc_ms};
 use mm_crypto::{KemSecretKey, OsRng, SecureRng, StaticDirectory, body, receipt};
 use unicode_normalization::UnicodeNormalization;
 
-use super::directory::{ClientDirectory, Record};
+use super::directory::{ClientDirectory, NoDevice, Record};
 
 const DAY_MS: u64 = 86_400_000;
 /// `cert_skew_tolerance` (design §16): how far before its signing time a
@@ -360,16 +360,134 @@ impl CoreCrypto {
         }
     }
 
-    /// A device key from the directory, with the (home node, mailbox) of
-    /// the record it belongs to (this device's own key included).
-    fn device_key(&self, kid: &Kid) -> Result<(NodeId, MailboxId, PublicKey), CryptoError> {
-        if *kid == self.s.device.kid() {
-            return Ok((self.s.home, self.s.mailbox, self.s.device.public_key()));
+    /// The key of device `kid` of the user (`home`, `mailbox`): this
+    /// device's own, or one that user's own record lists (design v1.4 row
+    /// 38). What other users' records list is never asked.
+    fn user_device_key(
+        &self,
+        home: &NodeId,
+        mailbox: &MailboxId,
+        kid: &Kid,
+    ) -> Result<PublicKey, NotCounted> {
+        if (*home, *mailbox, *kid) == (self.s.home, self.s.mailbox, self.s.device.kid()) {
+            return Ok(self.s.device.public_key());
         }
-        self.dir
-            .device(kid)
-            .map(|(r, d)| (r.home, r.mailbox, d.key))
-            .ok_or_else(|| err("the signing device is not known"))
+        match self.dir.user_device(home, mailbox, kid) {
+            Ok((_, d)) => Ok(d.key),
+            Err(NoDevice::NoRecord) => Err(NotCounted::waiting(
+                "this computer does not have that person's keys yet",
+            )),
+            Err(NoDevice::NotListed { address }) => Err(NotCounted::waiting(format!(
+                "the device that signed it is not one of {address}'s devices that this \
+                 computer knows"
+            ))),
+        }
+    }
+
+    /// The recipient an AcceptReceipt this device counts is about: its
+    /// signer, the recipient's home node, and its mailbox. A device's
+    /// receipt that names it is about that recipient (design v1.4 row 38).
+    fn counted_accept(
+        &self,
+        counted: &dyn CountedStatements,
+        accept: &Oid,
+        msg_id: &MessageId,
+    ) -> Result<(NodeId, MailboxId), NotCounted> {
+        let l = self.limits();
+        let bytes = counted
+            .statement(&mm_client::Oid(accept.0))
+            .ok_or_else(|| {
+                NotCounted::waiting(
+                    "the acceptance by their server that it names has not reached this \
+                     computer yet",
+                )
+            })?;
+        let obj = SignedObject::decode(&bytes, l)
+            .ok()
+            .filter(|o| o.oid() == *accept)
+            .and_then(|o| Some((o.header(l).ok()?.signer, o.parse::<AcceptReceipt>(l).ok()?)))
+            .filter(|(_, a)| a.body.msg_id == *msg_id);
+        match obj {
+            Some((home, a)) => Ok((home, a.body.mailbox)),
+            None => Err(NotCounted::refused(
+                "it names something other than their server's acceptance of this message",
+            )),
+        }
+    }
+
+    /// The recipient a DeliveryReceipt this device counts is about, through
+    /// its AcceptReceipt, and the device that signed it.
+    fn counted_delivery(
+        &self,
+        counted: &dyn CountedStatements,
+        delivery: &Oid,
+        msg_id: &MessageId,
+    ) -> Result<(NodeId, MailboxId, Kid), NotCounted> {
+        let l = self.limits();
+        let bytes = counted
+            .statement(&mm_client::Oid(delivery.0))
+            .ok_or_else(|| {
+                NotCounted::waiting(
+                    "the delivery receipt it names has not counted on this computer yet",
+                )
+            })?;
+        let named = SignedObject::decode(&bytes, l)
+            .ok()
+            .filter(|o| o.oid() == *delivery)
+            .and_then(|o| {
+                Some((
+                    o.header(l).ok()?.signer,
+                    o.parse::<DeliveryReceipt>(l).ok()?,
+                ))
+            })
+            .filter(|(_, d)| d.body.msg_id == *msg_id);
+        let Some((device, d)) = named else {
+            return Err(NotCounted::refused(
+                "it names something other than a delivery receipt for this message",
+            ));
+        };
+        let (home, mailbox) = self.counted_accept(counted, &d.body.accept, msg_id)?;
+        Ok((home, mailbox, device))
+    }
+
+    /// Settles a device's ReadReceipt by what it names: its own
+    /// DeliveryReceipt, or for a rejection before delivery the AcceptReceipt
+    /// (design v1.4 row 38). Returns its recipient and its signer's key.
+    fn settle_read(
+        &self,
+        counted: &dyn CountedStatements,
+        b: &ReadReceipt,
+        signer: &Kid,
+    ) -> Result<(NodeId, MailboxId, PublicKey), NotCounted> {
+        let (home, mailbox) = match (b.delivery, b.accept) {
+            (Some(d), _) => {
+                let (home, mailbox, device) = self.counted_delivery(counted, &d, &b.msg_id)?;
+                if device != *signer {
+                    return Err(NotCounted::refused(
+                        "it names another device's delivery receipt",
+                    ));
+                }
+                (home, mailbox)
+            }
+            (None, Some(a)) => self.counted_accept(counted, &a, &b.msg_id)?,
+            (None, None) => {
+                return Err(NotCounted::refused(
+                    "it names neither a delivery receipt nor an acceptance",
+                ));
+            }
+        };
+        let key = self.user_device_key(&home, &mailbox, signer)?;
+        Ok((home, mailbox, key))
+    }
+
+    /// A node's key for a statement it signed: one this device does not
+    /// know as allied yet may count once the trust feed says so.
+    fn allied_key(&self, id: &NodeId) -> Result<PublicKey, NotCounted> {
+        self.dir.node_key(id).ok_or_else(|| {
+            NotCounted::waiting(
+                "the server that signed it is not allied, as far as this computer knows",
+            )
+        })
     }
 
     fn node_key(&self, id: &NodeId) -> Result<PublicKey, CryptoError> {
@@ -737,34 +855,41 @@ impl MailCrypto for CoreCrypto {
         &self,
         statement: &[u8],
         stamp: Option<&[u8]>,
-    ) -> Result<StatementInfo, CryptoError> {
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
         let l = *self.limits();
         let mesh = self.mesh();
         let obj = SignedObject::decode(statement, &l).map_err(err)?;
         let h = obj.header(&l).map_err(err)?;
         let signer = h.signer;
         // The recipient a statement is about is (home node, mailbox), never
-        // the mailbox alone (design v1.4 row 34 (a)).
+        // the mailbox alone (design v1.4 row 34 (a)). A device's statement
+        // is about the recipient it names through the statement it names,
+        // and counts only if that recipient's own record lists its key
+        // (row 38).
         let (msg_id, kind, mailbox, device): (_, _, Option<(NodeId, MailboxId)>, _) = match obj.t()
         {
             ObjectType::Submit => {
-                let (home, mb, key) = self.device_key(&signer)?;
-                if (home, mb) != (self.s.home, self.s.mailbox) {
-                    return Err(err("a Submit from another user's device"));
-                }
-                let v = sig::verify::<Submit>(&obj, &key, &mesh, &l).map_err(err)?;
+                let claim = obj.parse::<Submit>(&l).map_err(err)?.body.msg_id;
+                let not = |e| claimed(e, claim, StatementKind::Submit, None);
+                let key = self
+                    .user_device_key(&self.s.home, &self.s.mailbox, &signer)
+                    .map_err(not)?;
+                let v =
+                    sig::verify::<Submit>(&obj, &key, &mesh, &l).map_err(|e| not(err(e).into()))?;
                 (v.body().msg_id, StatementKind::Submit, None, Some(signer.0))
             }
             ObjectType::SubmissionReceipt => {
                 if signer != self.s.home {
-                    return Err(err("a SubmissionReceipt not from the home node"));
+                    return Err(err("a SubmissionReceipt not from the home node").into());
                 }
-                let v = sig::verify::<SubmissionReceipt>(&obj, &self.node_key(&signer)?, &mesh, &l)
-                    .map_err(err)?;
+                let v =
+                    sig::verify::<SubmissionReceipt>(&obj, &self.allied_key(&signer)?, &mesh, &l)
+                        .map_err(err)?;
                 (v.body().msg_id, StatementKind::Submission, None, None)
             }
             ObjectType::AcceptReceipt => {
-                let v = sig::verify::<AcceptReceipt>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                let v = sig::verify::<AcceptReceipt>(&obj, &self.allied_key(&signer)?, &mesh, &l)
                     .map_err(err)?;
                 self.check_home(&v.body().mailbox, &signer)?;
                 let b = v.body();
@@ -776,11 +901,28 @@ impl MailCrypto for CoreCrypto {
                 )
             }
             ObjectType::DeliveryReceipt => {
-                let (home, mb, key) = self.device_key(&signer)?;
-                let v = sig::verify::<DeliveryReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
-                if v.body().mailbox != mb {
-                    return Err(err("a DeliveryReceipt for another user's mailbox"));
+                // What it claims, before its key is known: the mailbox and
+                // the AcceptReceipt it names.
+                let claim = obj.parse::<DeliveryReceipt>(&l).map_err(err)?.body;
+                let not = |e| {
+                    claimed(
+                        e,
+                        claim.msg_id,
+                        StatementKind::Delivery,
+                        Some(claim.mailbox),
+                    )
+                };
+                let (home, mb) = self
+                    .counted_accept(counted, &claim.accept, &claim.msg_id)
+                    .map_err(not)?;
+                if mb != claim.mailbox {
+                    return Err(not(NotCounted::refused(
+                        "it names another mailbox than their server's acceptance does",
+                    )));
                 }
+                let key = self.user_device_key(&home, &mb, &signer).map_err(not)?;
+                let v = sig::verify::<DeliveryReceipt>(&obj, &key, &mesh, &l)
+                    .map_err(|e| not(err(e).into()))?;
                 (
                     v.body().msg_id,
                     StatementKind::Delivery,
@@ -789,7 +931,7 @@ impl MailCrypto for CoreCrypto {
                 )
             }
             ObjectType::ReleaseReceipt => {
-                let v = sig::verify::<ReleaseReceipt>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                let v = sig::verify::<ReleaseReceipt>(&obj, &self.allied_key(&signer)?, &mesh, &l)
                     .map_err(err)?;
                 self.check_home(&v.body().mailbox, &signer)?;
                 let b = v.body();
@@ -801,20 +943,22 @@ impl MailCrypto for CoreCrypto {
                 )
             }
             ObjectType::ReadReceipt => {
-                let (home, mb, key) = self.device_key(&signer)?;
-                let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
-                let b = v.body();
-                let kind = match b.status {
+                let claim = obj.parse::<ReadReceipt>(&l).map_err(err)?.body;
+                let kind = match claim.status {
                     ReadStatus::Displayed | ReadStatus::CertifiedOpen => StatementKind::Read,
                     ReadStatus::Rejected => StatementKind::Rejected {
-                        code: b.reason.and_then(|r| u8::try_from(r).ok()).unwrap_or(0),
+                        code: claim.reason.and_then(|r| u8::try_from(r).ok()).unwrap_or(0),
                     },
                     ReadStatus::Declined => StatementKind::Declined,
                 };
-                (b.msg_id, kind, Some((home, mb)), Some(signer.0))
+                let not = |e| claimed(e, claim.msg_id, kind.clone(), None);
+                let (home, mb, key) = self.settle_read(counted, &claim, &signer).map_err(not)?;
+                let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l)
+                    .map_err(|e| not(err(e).into()))?;
+                (v.body().msg_id, kind, Some((home, mb)), Some(signer.0))
             }
             ObjectType::Bounce => {
-                let v = sig::verify::<Bounce>(&obj, &self.node_key(&signer)?, &mesh, &l)
+                let v = sig::verify::<Bounce>(&obj, &self.allied_key(&signer)?, &mesh, &l)
                     .map_err(err)?;
                 let b = v.body();
                 (
@@ -827,7 +971,7 @@ impl MailCrypto for CoreCrypto {
                     None,
                 )
             }
-            t => return Err(err(format!("not a statement about mail: {t:?}"))),
+            t => return Err(err(format!("not a statement about mail: {t:?}")).into()),
         };
         let at_ms = match stamp {
             Some(s) => self.check_stamp(s, statement)?,
@@ -849,9 +993,11 @@ impl MailCrypto for CoreCrypto {
         msg_id: &MessageId,
         capsule: &[u8],
         stamp: &[u8],
-    ) -> Result<StatementInfo, CryptoError> {
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
         let l = *self.limits();
         let mesh = self.mesh();
+        let not = |e| claimed(e, *msg_id, StatementKind::Read, None);
         let obj = self
             .s
             .meks
@@ -861,14 +1007,22 @@ impl MailCrypto for CoreCrypto {
                 receipt::open_capsule(&m.secret, &mesh, &self.s.mailbox, msg_id, capsule, &l).ok()
             })
             .map(|(obj, _)| obj)
-            .ok_or_else(|| err("the capsule does not open"))?;
-        let signer = obj.header(&l).map_err(err)?.signer;
-        let (home, mb, key) = self.device_key(&signer)?;
-        let v = sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(err)?;
-        if v.body().msg_id != *msg_id || v.body().status != ReadStatus::Displayed {
-            return Err(err("the capsule holds another receipt"));
+            .ok_or_else(|| not(NotCounted::refused("the capsule does not open")))?;
+        let signer = obj.header(&l).map_err(|e| not(err(e).into()))?.signer;
+        let claim = obj
+            .parse::<ReadReceipt>(&l)
+            .map_err(|e| not(err(e).into()))?
+            .body;
+        if claim.msg_id != *msg_id || claim.status != ReadStatus::Displayed {
+            return Err(not(NotCounted::refused(
+                "the capsule holds another receipt",
+            )));
         }
-        let at_ms = self.check_stamp(stamp, capsule)?;
+        let (home, mb, key) = self.settle_read(counted, &claim, &signer).map_err(not)?;
+        sig::verify::<ReadReceipt>(&obj, &key, &mesh, &l).map_err(|e| not(err(e).into()))?;
+        let at_ms = self
+            .check_stamp(stamp, capsule)
+            .map_err(|e| not(e.into()))?;
         Ok(StatementInfo {
             msg_id: *msg_id,
             kind: StatementKind::Read,
@@ -878,6 +1032,10 @@ impl MailCrypto for CoreCrypto {
             device: Some(signer.0),
             at_ms,
         })
+    }
+
+    fn directory_generation(&self) -> u64 {
+        self.dir.generation()
     }
 
     fn device_ack(
@@ -976,8 +1134,32 @@ impl MailCrypto for CoreCrypto {
     }
 }
 
-/// The user a received read receipt's device belongs to, by key id.
-pub fn device_name(dir: &ClientDirectory, kid: &[u8; 32]) -> Option<(String, String)> {
-    dir.device(&Kid(*kid))
+/// What a statement that does not count claims to be about, for the
+/// user (unchecked): fills in what `e` does not say yet.
+fn claimed(
+    mut e: NotCounted,
+    msg_id: MessageId,
+    kind: StatementKind,
+    mailbox: Option<MailboxId>,
+) -> NotCounted {
+    e.msg_id.get_or_insert(msg_id);
+    e.kind.get_or_insert(kind);
+    if e.mailbox.is_none() {
+        e.mailbox = mailbox.map(|m| mm_client::MailboxId(m.0));
+    }
+    e
+}
+
+/// The address and name of the device `kid` of the recipient (`home`,
+/// `mailbox`) that a counted receipt names (design v1.4 row 38): never a
+/// device of another record that carries the same key.
+pub fn device_name(
+    dir: &ClientDirectory,
+    home: &[u8; 32],
+    mailbox: &mm_client::MailboxId,
+    kid: &[u8; 32],
+) -> Option<(String, String)> {
+    dir.user_device(&Kid(*home), &MailboxId(mailbox.0), &Kid(*kid))
+        .ok()
         .map(|(r, d)| (r.address, d.cert.body().name.clone()))
 }

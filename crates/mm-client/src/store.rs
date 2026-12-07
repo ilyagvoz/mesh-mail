@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -183,6 +183,25 @@ ALTER TABLE submissions ADD COLUMN homes BLOB;
 ALTER TABLE receipts ADD COLUMN home BLOB;
 ";
 
+/// Version 4: a receipt that does not count is kept whole, with what it
+/// claims, so it can be checked again and the user told why (design v1.4
+/// row 38). Statements kept before with "did not verify" are checked again
+/// once; capsules kept before lack their message id and Stamp, and stay.
+const SCHEMA_V4: &str = "
+-- The message it names, what it claims to be (a receipts.kind tag and
+-- code) and the recipient mailbox it names: all unchecked.
+ALTER TABLE raw_entries ADD COLUMN msg_id BLOB;
+ALTER TABLE raw_entries ADD COLUMN claim TEXT;
+ALTER TABLE raw_entries ADD COLUMN claim_code INTEGER;
+ALTER TABLE raw_entries ADD COLUMN mailbox BLOB;
+-- The Stamp that came with it.
+ALTER TABLE raw_entries ADD COLUMN stamp BLOB;
+-- 1: it may count later; checked again when the directory or the counted
+-- statements change.
+ALTER TABLE raw_entries ADD COLUMN waits INTEGER NOT NULL DEFAULT 0;
+UPDATE raw_entries SET waits = 1 WHERE kind = 2 AND note LIKE 'did not verify:%';
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -263,7 +282,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=2 => {
+            0..=3 => {
                 let tx = self.conn.transaction()?;
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
@@ -271,7 +290,10 @@ impl Store {
                 if version <= 1 {
                     tx.execute_batch(SCHEMA_V2)?;
                 }
-                tx.execute_batch(SCHEMA_V3)?;
+                if version <= 2 {
+                    tx.execute_batch(SCHEMA_V3)?;
+                }
+                tx.execute_batch(SCHEMA_V4)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -499,13 +521,14 @@ mod tests {
             let store = Store::open(&path, &key).unwrap();
             store
                 .conn
-                .execute_batch(
-                    "ALTER TABLE submissions DROP COLUMN homes;
+                .execute_batch(&format!(
+                    "{DROP_V4}
+                     ALTER TABLE submissions DROP COLUMN homes;
                      ALTER TABLE receipts DROP COLUMN home;
                      INSERT INTO receipts (oid, msg_id, kind, at_ms, statement)
                          VALUES (x'01', x'02', 'accept', 0, x'');
-                     PRAGMA user_version = 2;",
-                )
+                     PRAGMA user_version = 2;"
+                ))
                 .unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
@@ -527,6 +550,56 @@ mod tests {
                 r.get::<_, i64>(0)
             })
             .unwrap();
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// Undoes version 4, to make a database as version 3 left it.
+    const DROP_V4: &str = "
+        ALTER TABLE raw_entries DROP COLUMN msg_id;
+        ALTER TABLE raw_entries DROP COLUMN claim;
+        ALTER TABLE raw_entries DROP COLUMN claim_code;
+        ALTER TABLE raw_entries DROP COLUMN mailbox;
+        ALTER TABLE raw_entries DROP COLUMN stamp;
+        ALTER TABLE raw_entries DROP COLUMN waits;";
+
+    /// A database of schema 3 opens and keeps its rows. Statements it kept
+    /// because they did not verify are checked again; other kept entries,
+    /// and capsules (stored without their message id and Stamp), are not
+    /// (design v1.4 row 38).
+    #[test]
+    fn a_schema_3_database_checks_its_refused_statements_again() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(8));
+        {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .conn
+                .execute_batch(&format!(
+                    "{DROP_V4}
+                     INSERT INTO raw_entries (log_epoch, seq, kind, body, note) VALUES
+                         (x'00', 1, 2, x'01', 'did not verify: the signing device is not known'),
+                         (x'00', 2, 3, x'02', 'did not open: the capsule does not open'),
+                         (x'00', 3, 5, x'03', 'sync operations are not applied yet');
+                     PRAGMA user_version = 3;"
+                ))
+                .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let waits: Vec<(i64, i64)> = store
+            .conn
+            .prepare("SELECT seq, waits FROM raw_entries ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(waits, vec![(1, 1), (2, 0), (3, 0)]);
         drop(store);
         remove_db(&path);
     }

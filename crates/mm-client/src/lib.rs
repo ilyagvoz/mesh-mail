@@ -41,8 +41,9 @@ pub use backoff::Backoff;
 pub use client::{CertState, Client, ClientParts, Connectivity, StoredReceipt, SyncReport};
 pub use clock::{Clock, OsRng, Rng, SystemClock};
 pub use crypto::{
-    CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto, OpenedMessage, OwnCert,
-    Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo, StatementKind,
+    CountedStatements, CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto,
+    NoStatements, NotCounted, OpenedMessage, OwnCert, Rejection, SealedBlob, SealedVariant,
+    SignatureState, StatementInfo, StatementKind,
 };
 pub use error::ClientError;
 pub use mm_core::MessageId;

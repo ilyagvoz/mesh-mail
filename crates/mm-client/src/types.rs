@@ -133,6 +133,9 @@ impl fmt::Display for DeliveryState {
 pub struct RecipientStatus {
     pub address: String,
     pub state: DeliveryState,
+    /// Receipts about this recipient that this device holds and does not
+    /// count, each as a line for the user saying why (design v1.4 row 38).
+    pub not_counted: Vec<String>,
 }
 
 /// The local id of a message on this device. Stable for the life of the
@@ -186,5 +189,9 @@ pub struct MessageDetail {
     pub read_receipt_sent: bool,
     /// For sent mail: one line per recipient.
     pub recipients: Vec<RecipientStatus>,
+    /// For sent mail: receipts this device holds and does not count that
+    /// name no one recipient, each as a line saying why (design v1.4 row
+    /// 38). Those that name one are on its [`RecipientStatus`].
+    pub not_counted: Vec<String>,
     pub outbox: Option<OutboxState>,
 }

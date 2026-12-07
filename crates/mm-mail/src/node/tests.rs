@@ -13,7 +13,7 @@ use std::net::UdpSocket;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto};
+use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto, NoStatements};
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{ObjectType, Seq, SignedObject, Statement};
@@ -1399,6 +1399,16 @@ fn only_own_mail_is_kept_for_the_next_pull() {
 
 /// Alice's real app, over a real link to the fixture's node.
 fn real_client(f: &Fixture, dir: &std::path::Path) -> mm_client::Client {
+    real_client_with(f, dir, std::time::Duration::from_millis(500)).0
+}
+
+/// The same, with its directory, which the link reads again every
+/// `refresh` (or at the next pull once an address is wanted).
+fn real_client_with(
+    f: &Fixture,
+    dir: &std::path::Path,
+    refresh: std::time::Duration,
+) -> (mm_client::Client, ClientDirectory) {
     use crate::client::LinkConfig;
     let home_addr = f.node.handle.local_addr().unwrap();
     let parts = {
@@ -1414,7 +1424,7 @@ fn real_client(f: &Fixture, dir: &std::path::Path) -> mm_client::Client {
                 address: Arc::new(move || Some(home_addr)),
                 dial_timeout: std::time::Duration::from_secs(5),
                 call_timeout: std::time::Duration::from_secs(10),
-                refresh: std::time::Duration::from_millis(500),
+                refresh,
                 link: mm_net::link::LinkClass::Lan.settings(),
             },
             7,
@@ -1428,7 +1438,6 @@ fn real_client(f: &Fixture, dir: &std::path::Path) -> mm_client::Client {
         parts,
     )
     .unwrap()
-    .0
 }
 
 /// The same with the real app, which shows the send as submitted and never
@@ -1467,6 +1476,22 @@ fn the_real_app_s_local_mail_is_filed_without_a_restart() {
     );
     assert_eq!(f.statements(ObjectType::AcceptReceipt), 1);
     assert_eq!(f.core().stats().envelopes_filed, 1);
+}
+
+/// Every statement filed in `mailbox`'s log, by `oid`: what that user's
+/// device holds once it counted them all (design v1.4 row 38).
+fn filed_statements(
+    f: &Fixture,
+    mailbox: &MailboxId,
+) -> std::collections::BTreeMap<mm_client::Oid, Vec<u8>> {
+    f.log(mailbox, kind::STATEMENT)
+        .iter()
+        .map(|b| proto::read_statement_body(b).unwrap().0)
+        .map(|st| {
+            let oid = SignedObject::decode(&st, &f.core().limits).unwrap().oid();
+            (mm_client::Oid(oid.0), st)
+        })
+        .collect()
 }
 
 /// The DeliveryReceipts filed in Alice's log, as their bytes.

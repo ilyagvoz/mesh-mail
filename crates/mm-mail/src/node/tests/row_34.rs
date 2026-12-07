@@ -341,7 +341,20 @@ fn statements_about_namesakes_count_for_their_own_home() {
             },
         )
     };
-    let info = |bytes: &[u8]| bob.verify_statement(bytes, None);
+    // The statements Bob's device counts so far: a device's receipt is
+    // settled by the acceptance it names (design v1.4 row 38).
+    let counted = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let info = |bytes: &[u8]| bob.verify_statement(bytes, None, &*counted.borrow());
+    let count = |bytes: &[u8]| {
+        let oid = mm_client::Oid(
+            SignedObject::decode(bytes, &f.core().limits)
+                .unwrap()
+                .oid()
+                .0,
+        );
+        counted.borrow_mut().insert(oid, bytes.to_vec());
+        oid
+    };
     let home = |bytes: &[u8]| {
         let i = info(bytes).unwrap();
         (i.home, i.mailbox.map(|m| m.0))
@@ -390,36 +403,47 @@ fn statements_about_namesakes_count_for_their_own_home() {
         (Some(n2.0), Some(f.bob.mailbox().0))
     );
 
-    // A device's receipt is about its own user's (home node, mailbox).
-    let delivery = |device: &SigningKey| {
+    // A device's receipt is about the (home node, mailbox) whose acceptance
+    // it names, and counts there as its own user's device.
+    let delivery = |device: &SigningKey, accepted_by: &str| {
+        let accept = count(&accept(accepted_by, alice));
         device_says(
             &f,
             device,
             DeliveryReceipt {
                 msg_id: MessageId([7; 32]),
-                accept: Oid([3; 32]),
+                accept: Oid(accept.0),
                 mailbox: alice,
                 wrap_hash: [2; 32],
                 nonce: [4; 16],
             },
         )
     };
-    assert_eq!(home(&delivery(&twin.device)), (Some(n2.0), Some(alice.0)));
-    assert_eq!(
-        home(&delivery(&f.alice.secrets.device)),
-        (Some(n1.0), Some(alice.0))
-    );
-    // So is its read receipt.
-    let read = |device: &SigningKey| {
+    let twin_s = delivery(&twin.device, "n2");
+    let alice_s = delivery(&f.alice.secrets.device, "n1");
+    assert_eq!(home(&twin_s), (Some(n2.0), Some(alice.0)));
+    assert_eq!(home(&alice_s), (Some(n1.0), Some(alice.0)));
+    // Neither counts for the other's home: each Alice's record lists only
+    // her own device.
+    for (device, node) in [(&twin.device, "n1"), (&f.alice.secrets.device, "n2")] {
+        let not = info(&delivery(device, node)).unwrap_err();
+        assert!(not.waits && not.why.contains("not one of"), "{not:?}");
+    }
+    // So is its read receipt, through its delivery receipt.
+    let read = |device: &SigningKey, delivery: &[u8]| {
+        let delivery = count(delivery);
         device_says(
             &f,
             device,
-            mm_crypto::receipt::displayed(MessageId([7; 32]), Oid([5; 32]), Oid([6; 32])),
+            mm_crypto::receipt::displayed(MessageId([7; 32]), Oid([5; 32]), Oid(delivery.0)),
         )
     };
-    assert_eq!(home(&read(&twin.device)), (Some(n2.0), Some(alice.0)));
     assert_eq!(
-        home(&read(&f.alice.secrets.device)),
+        home(&read(&twin.device, &twin_s)),
+        (Some(n2.0), Some(alice.0))
+    );
+    assert_eq!(
+        home(&read(&f.alice.secrets.device, &alice_s)),
         (Some(n1.0), Some(alice.0))
     );
 }
@@ -498,7 +522,12 @@ fn the_real_crypto_records_each_recipients_home() {
     let info = f
         .alice
         .crypto
-        .open_capsule(&msg_id, &capsule, &stamp)
+        .open_capsule(
+            &msg_id,
+            &capsule,
+            &stamp,
+            &filed_statements(&f, &f.alice.mailbox()),
+        )
         .unwrap();
     assert_eq!(
         (info.home, info.mailbox.map(|m| m.0)),
@@ -543,13 +572,17 @@ fn a_namesakes_submit_is_not_taken_for_an_own_device() {
     };
     assert!(
         alice
-            .verify_statement(&submit(&f.alice.secrets.device), None)
+            .verify_statement(&submit(&f.alice.secrets.device), None, &NoStatements)
             .is_ok()
     );
     let err = alice
-        .verify_statement(&submit(&twin.device), None)
+        .verify_statement(&submit(&twin.device), None, &NoStatements)
         .unwrap_err();
-    assert!(err.to_string().contains("another user's device"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("not one of alice@n1's devices that this computer knows"),
+        "{err}"
+    );
 }
 
 /// Row 34 (c) on the node for the other published keys: a KeyBundle or

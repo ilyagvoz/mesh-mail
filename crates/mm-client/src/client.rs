@@ -9,8 +9,9 @@ use crate::address::{normalize_address, parse_address_list};
 use crate::backoff::Backoff;
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    CryptoError, GrantCert, IncomingError, MailCrypto, OpenedMessage, OwnCert, SealedBlob,
-    SealedVariant, SignatureState, StatementInfo, StatementKind,
+    CountedStatements, CryptoError, GrantCert, IncomingError, MailCrypto, NoStatements, NotCounted,
+    OpenedMessage, OwnCert, SealedBlob, SealedVariant, SignatureState, StatementInfo,
+    StatementKind,
 };
 use crate::error::ClientError;
 use crate::node::{
@@ -137,6 +138,12 @@ pub struct Client {
     /// Unaccepted certificates were published in this session (design
     /// §11.4: at the start of each session, before any Release).
     certs_published: bool,
+    /// The directory generation the receipts that wait were last checked
+    /// against (design v1.4 row 38); `None` until the first check.
+    checked_generation: Option<u64>,
+    /// A receipt counted since the receipts that wait were last checked:
+    /// one of them may name it.
+    recheck_due: bool,
 }
 
 impl std::fmt::Debug for Client {
@@ -259,6 +266,8 @@ impl Client {
             connectivity: Connectivity::Unknown,
             work_offline: false,
             certs_published: false,
+            checked_generation: None,
+            recheck_due: false,
         };
         client.load_own_certs()?;
         Ok(client)
@@ -764,6 +773,7 @@ impl Client {
         let notice = (folder == "inbox" && state == "open")
             .then(|| note.clone())
             .flatten();
+        let mut not_counted = Vec::new();
         let (folder, locked_reason, recipients, outbox) = if folder == "inbox" {
             let locked = match state.as_str() {
                 "open" => None,
@@ -781,6 +791,7 @@ impl Client {
             let outbox_id = outbox_id.unwrap_or(0);
             let outbox = self.outbox_state(outbox_id)?;
             let recipients = self.recipient_statuses(outbox_id, &outbox, &to, &cc)?;
+            not_counted = self.unnamed_not_counted(outbox_id)?;
             let folder = if state == "sent" {
                 Folder::Sent
             } else {
@@ -805,8 +816,36 @@ impl Client {
             read_receipt_requested: read_requested,
             read_receipt_sent: read_sent,
             recipients,
+            not_counted,
             outbox,
         })
+    }
+
+    /// Why receipts kept for a sent message do not count, for those that
+    /// name no recipient mailbox and whose variant went to several
+    /// recipients, so no one recipient's line can show them (design v1.4
+    /// row 38).
+    fn unnamed_not_counted(&self, outbox_id: i64) -> Result<Vec<String>, ClientError> {
+        let variants: Vec<(Vec<u8>, Vec<u8>)> = self
+            .store
+            .conn
+            .prepare("SELECT msg_id, recipients FROM submissions WHERE outbox_id = ?1")?
+            .query_map([outbox_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (msg_id, recipients) in variants {
+            let recipients: Vec<(String, MailboxId)> = from_cbor(&recipients)?;
+            for (named, line) in self.not_counted(&msg_id)? {
+                let shown = match named {
+                    Some(m) => recipients.iter().any(|(_, r)| *r == m),
+                    None => recipients.len() == 1,
+                };
+                if !shown && !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn outbox_state(&self, outbox_id: i64) -> Result<OutboxState, ClientError> {
@@ -848,6 +887,7 @@ impl Client {
                 .map(|address| RecipientStatus {
                     address,
                     state: DeliveryState::Failed(why.clone()),
+                    not_counted: Vec::new(),
                 })
                 .collect());
         }
@@ -871,11 +911,25 @@ impl Client {
         let mut out = Vec::new();
         for address in all {
             let mut state = DeliveryState::Waiting;
+            let mut not_counted = Vec::new();
             for (msg_id, recipients, sub_state, last_error, homes) in &variants {
                 let recipients: Vec<(String, MailboxId)> = from_cbor(recipients)?;
                 let Some((_, mailbox)) = recipients.iter().find(|(a, _)| *a == address) else {
                     continue;
                 };
+                // Receipts kept for this variant that do not count, and why
+                // (design v1.4 row 38): those naming this recipient's
+                // mailbox, and those that name none, when this variant has
+                // this recipient alone.
+                for (named, line) in self.not_counted(msg_id)? {
+                    let ours = match named {
+                        Some(m) => m == *mailbox,
+                        None => recipients.len() == 1,
+                    };
+                    if ours && !not_counted.contains(&line) {
+                        not_counted.push(line);
+                    }
+                }
                 // The recipient is (home node, mailbox); a variant stored
                 // before homes were kept has none (design v1.4 row 34 (a)).
                 let homes: Vec<(String, [u8; 32])> = match homes {
@@ -893,7 +947,11 @@ impl Client {
                     self.state_from_receipts(msg_id, mailbox, home, sub_state == "submitted")?
                 };
             }
-            out.push(RecipientStatus { address, state });
+            out.push(RecipientStatus {
+                address,
+                state,
+                not_counted,
+            });
         }
         Ok(out)
     }
@@ -1429,6 +1487,7 @@ impl Client {
         self.resolve_keys()?;
         report.submitted += self.submit_outbox()?;
         report.more = self.pull(&mut report.pulled)?;
+        self.recheck_held_receipts()?;
         self.check_new_incoming()?;
         report.opened += self.release_pending()?;
         report.receipts_sent += self.send_receipts()?;
@@ -1535,7 +1594,7 @@ impl Client {
                 .try_for_each(|b| self.node.put_blob(&b.root, &b.data))
                 .and_then(|()| self.node.submit(&submission));
             match result {
-                Ok(receipt) => match self.crypto.verify_statement(&receipt, None) {
+                Ok(receipt) => match self.crypto.verify_statement(&receipt, None, &NoStatements) {
                     Ok(info) if info.msg_id == msg_id && info.kind == StatementKind::Submission => {
                         let tx = self.store.conn.transaction()?;
                         insert_receipt(&tx, &info, &receipt, None)?;
@@ -1668,6 +1727,149 @@ impl Client {
         Ok(())
     }
 
+    /// Checks again the receipts that wait for something this device did
+    /// not have, their signer's record or a statement they name (design
+    /// v1.4 row 38): when the directory changed, or a receipt counted,
+    /// since the last check. A receipt counted here may settle another that
+    /// names it, so it goes round until nothing more counts. Returns how
+    /// many now count.
+    fn recheck_held_receipts(&mut self) -> Result<usize, ClientError> {
+        let generation = self.crypto.directory_generation();
+        if !self.recheck_due && self.checked_generation == Some(generation) {
+            return Ok(0);
+        }
+        type Held = (Vec<u8>, i64, i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let mut total = 0;
+        loop {
+            let held: Vec<Held> = self
+                .store
+                .conn
+                .prepare(
+                    "SELECT log_epoch, seq, kind, body, stamp, msg_id FROM raw_entries
+                     WHERE waits = 1 AND kind IN (2, 3) ORDER BY log_epoch, seq",
+                )?
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            let tx = self.store.conn.transaction()?;
+            let mut counted = 0;
+            for (epoch, seq, kind, body, stamp, msg_id) in held {
+                let msg_id = msg_id
+                    .and_then(|m| <[u8; 32]>::try_from(m.as_slice()).ok())
+                    .map(MessageId);
+                let result = match (kind, msg_id, &stamp) {
+                    (2, _, _) => {
+                        self.crypto
+                            .verify_statement(&body, stamp.as_deref(), &TxStatements(&tx))
+                    }
+                    (3, Some(msg_id), Some(stamp)) => self
+                        .crypto
+                        .open_capsule(&msg_id, &body, stamp, &TxStatements(&tx))
+                        .map_err(|mut not| {
+                            not.msg_id = Some(msg_id);
+                            not
+                        }),
+                    // A capsule kept without its message id or Stamp cannot
+                    // be opened again.
+                    _ => Err(NotCounted::refused(
+                        "kept without what it needs to be checked",
+                    )),
+                };
+                match result {
+                    Ok(info) => {
+                        if kind == 2 {
+                            count_statement(&tx, &info, &body, stamp.as_deref())?;
+                        } else {
+                            insert_receipt(&tx, &info, &body, stamp.as_deref())?;
+                        }
+                        tx.execute(
+                            "DELETE FROM raw_entries WHERE log_epoch = ?1 AND seq = ?2",
+                            params![epoch, seq],
+                        )?;
+                        counted += 1;
+                    }
+                    Err(not) => {
+                        let at = (
+                            <[u8; 8]>::try_from(epoch.as_slice()).unwrap_or_default(),
+                            seq,
+                        );
+                        hold_receipt(&tx, at, kind, &body, stamp.as_deref(), &not)?;
+                    }
+                }
+            }
+            tx.commit()?;
+            total += counted;
+            if counted == 0 {
+                break;
+            }
+        }
+        self.recheck_due = false;
+        self.checked_generation = Some(generation);
+        Ok(total)
+    }
+
+    /// Why the receipts kept for `msg_id` do not count, as lines for the
+    /// user, each with the recipient mailbox it names, if any (design v1.4
+    /// row 38).
+    fn not_counted(&self, msg_id: &[u8]) -> Result<Vec<(Option<MailboxId>, String)>, ClientError> {
+        type Row = (
+            Option<String>,
+            Option<i64>,
+            Option<Vec<u8>>,
+            bool,
+            Option<String>,
+        );
+        let rows: Vec<Row> = self
+            .store
+            .conn
+            .prepare(
+                "SELECT claim, claim_code, mailbox, waits, note FROM raw_entries
+                 WHERE msg_id = ?1 AND kind IN (2, 3) ORDER BY log_epoch, seq",
+            )?
+            .query_map([msg_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(claim, code, mailbox, waits, note)| {
+                let what = match claim
+                    .as_deref()
+                    .and_then(|c| statement_kind_from_tag(c, code))
+                {
+                    Some(StatementKind::Delivery) => "A delivery receipt",
+                    Some(StatementKind::Read) => "A read receipt",
+                    Some(StatementKind::Rejected { .. }) => "A refusal by their device",
+                    Some(StatementKind::Declined) => "A declined certified read",
+                    Some(StatementKind::Submit) => "Your device's signed send",
+                    Some(_) => "A server's receipt",
+                    None => "A receipt",
+                };
+                let mailbox = mailbox
+                    .and_then(|m| <[u8; 16]>::try_from(m.as_slice()).ok())
+                    .map(MailboxId);
+                let line = format!(
+                    "{what} {}: {}",
+                    if waits {
+                        "does not count yet"
+                    } else {
+                        "does not count"
+                    },
+                    note.unwrap_or_default()
+                );
+                (mailbox, line)
+            })
+            .collect())
+    }
+
     /// Pulls the log from the cursor, a page at a time. Each page and the
     /// cursor after it commit together, so a cut loses nothing and repeats
     /// nothing.
@@ -1696,7 +1898,9 @@ impl Client {
             check_page(state.as_ref(), &page.entries, &page.state)?;
             let tx = self.store.conn.transaction()?;
             for entry in &page.entries {
-                apply_entry(&tx, self.crypto.as_ref(), page.state.log_epoch, entry)?;
+                if apply_entry(&tx, self.crypto.as_ref(), page.state.log_epoch, entry)? {
+                    self.recheck_due = true;
+                }
             }
             Store::meta_set(&tx, META_SYNC, &page.state)?;
             tx.commit()?;
@@ -2187,14 +2391,98 @@ fn settle_outbox(tx: &Transaction<'_>, outbox_id: i64) -> Result<(), ClientError
     Ok(())
 }
 
+/// The statements this device counts, as the transaction sees them: what
+/// a receipt that names one is settled by (design v1.4 row 38).
+struct TxStatements<'a, 'c>(&'a Transaction<'c>);
+
+impl CountedStatements for TxStatements<'_, '_> {
+    fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
+        self.0
+            .query_row(
+                "SELECT statement FROM receipts WHERE oid = ?1",
+                [oid.0.to_vec()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+}
+
+/// Counts a verified statement: stores it, and if it is the node's
+/// SubmissionReceipt, marks the submission done.
+fn count_statement(
+    tx: &Transaction<'_>,
+    info: &StatementInfo,
+    statement: &[u8],
+    stamp: Option<&[u8]>,
+) -> Result<(), ClientError> {
+    insert_receipt(tx, info, statement, stamp)?;
+    if info.kind == StatementKind::Submission {
+        // The node filed our submission even if its reply was lost: stop
+        // resending.
+        let row: Option<i64> = tx
+            .query_row(
+                "SELECT outbox_id FROM submissions WHERE msg_id = ?1",
+                [id_blob(&info.msg_id)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(outbox_id) = row {
+            mark_submitted(tx, &id_blob(&info.msg_id), outbox_id, statement)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps a statement (kind 2) or read capsule (kind 3) that does not count,
+/// whole, with what it claims and why, so it can be checked again if it
+/// waits and the user can be told (design v1.4 row 38).
+fn hold_receipt(
+    tx: &Transaction<'_>,
+    (epoch, seq): ([u8; 8], i64),
+    kind: i64,
+    body: &[u8],
+    stamp: Option<&[u8]>,
+    not: &NotCounted,
+) -> Result<(), ClientError> {
+    let (claim, code) = match &not.kind {
+        Some(k) => {
+            let (tag, code) = statement_kind_tag(k);
+            (Some(tag), code)
+        }
+        None => (None, None),
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO raw_entries (log_epoch, seq, kind, body, note, msg_id, claim,
+             claim_code, mailbox, stamp, waits)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            epoch.to_vec(),
+            seq,
+            kind,
+            body,
+            not.why,
+            not.msg_id.as_ref().map(id_blob),
+            claim,
+            code,
+            not.mailbox.map(|m| m.0.to_vec()),
+            stamp,
+            not.waits,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Applies one log entry inside the page's transaction. Every entry is
-/// idempotent: applying the same entry twice changes nothing.
+/// idempotent: applying the same entry twice changes nothing. Returns
+/// whether a receipt counted.
 fn apply_entry(
     tx: &Transaction<'_>,
     crypto: &dyn MailCrypto,
     epoch: [u8; 8],
     entry: &LogEntry,
-) -> Result<(), ClientError> {
+) -> Result<bool, ClientError> {
     let seq = i64::try_from(entry.seq).unwrap_or(i64::MAX);
     let at = (epoch, seq);
     match &entry.body {
@@ -2206,34 +2494,27 @@ fn apply_entry(
             )?;
         }
         EntryBody::Statement { statement, stamp } => {
-            match crypto.verify_statement(statement, stamp.as_deref()) {
+            match crypto.verify_statement(statement, stamp.as_deref(), &TxStatements(tx)) {
                 Ok(info) => {
-                    insert_receipt(tx, &info, statement, stamp.as_deref())?;
-                    if info.kind == StatementKind::Submission {
-                        // The node filed our submission even if its reply
-                        // was lost: stop resending.
-                        let row: Option<i64> = tx
-                            .query_row(
-                                "SELECT outbox_id FROM submissions WHERE msg_id = ?1",
-                                [id_blob(&info.msg_id)],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        if let Some(outbox_id) = row {
-                            mark_submitted(tx, &id_blob(&info.msg_id), outbox_id, statement)?;
-                        }
-                    }
+                    count_statement(tx, &info, statement, stamp.as_deref())?;
+                    return Ok(true);
                 }
-                Err(e) => keep_raw(tx, at, 2, statement, &format!("did not verify: {e}"))?,
+                Err(not) => hold_receipt(tx, at, 2, statement, stamp.as_deref(), &not)?,
             }
         }
         EntryBody::ReadCapsule {
             msg_id,
             capsule,
             stamp,
-        } => match crypto.open_capsule(msg_id, capsule, stamp) {
-            Ok(info) => insert_receipt(tx, &info, capsule, Some(stamp))?,
-            Err(e) => keep_raw(tx, at, 3, capsule, &format!("did not open: {e}"))?,
+        } => match crypto.open_capsule(msg_id, capsule, stamp, &TxStatements(tx)) {
+            Ok(info) => {
+                insert_receipt(tx, &info, capsule, Some(stamp))?;
+                return Ok(true);
+            }
+            Err(mut not) => {
+                not.msg_id = Some(*msg_id);
+                hold_receipt(tx, at, 3, capsule, Some(stamp), &not)?;
+            }
         },
         EntryBody::SentCopy(copy) => apply_sent_copy(tx, crypto, at, copy)?,
         EntryBody::SyncOp(op) => keep_raw(tx, at, 5, op, "sync operations are not applied yet")?,
@@ -2245,7 +2526,7 @@ fn apply_entry(
             "not processed by this version",
         )?,
     }
-    Ok(())
+    Ok(false)
 }
 
 fn apply_sent_copy(
@@ -2391,26 +2672,39 @@ fn keep_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
+    use crate::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, TestDirectory, unique};
     use crate::{MemoryVault, Params};
 
     fn open(node: &FakeNode, clock: &ManualClock, address: &str, vault: &MemoryVault) -> Client {
+        open_with_directory(node, clock, address, vault).0
+    }
+
+    /// The same, with the crypto layer's view of the directory.
+    fn open_with_directory(
+        node: &FakeNode,
+        clock: &ManualClock,
+        address: &str,
+        vault: &MemoryVault,
+    ) -> (Client, TestDirectory) {
         let dir =
             std::env::temp_dir().join(format!("mm-client-ut-{}-{}", std::process::id(), unique()));
         std::fs::create_dir_all(&dir).unwrap();
         let seed = unique() + 1;
+        let crypto = TestCrypto::new(
+            address,
+            Box::new(clock.clone()),
+            Box::new(SeededRng::new(seed)),
+        );
+        let directory = crypto.directory();
         let parts = ClientParts {
             node: Box::new(node.link(address)),
-            crypto: Box::new(TestCrypto::new(
-                address,
-                Box::new(clock.clone()),
-                Box::new(SeededRng::new(seed)),
-            )),
+            crypto: Box::new(crypto),
             clock: Box::new(clock.clone()),
             rng: Box::new(SeededRng::new(seed ^ 0xabcdef)),
             params: Params::default(),
         };
-        Client::open(&dir.join("mailbox.db"), address, vault, parts).unwrap()
+        let client = Client::open(&dir.join("mailbox.db"), address, vault, parts).unwrap();
+        (client, directory)
     }
 
     fn settle(c: &mut Client) {
@@ -2456,5 +2750,135 @@ mod tests {
             a.store.conn.execute_batch(forget).unwrap();
             assert_eq!(state(&a), DeliveryState::Delivered(1), "after {forget}");
         }
+    }
+
+    /// Design v1.4 row 38: a receipt whose signer this device does not
+    /// know yet is kept, says why on its recipient's line, is not checked
+    /// again while nothing changed, and counts once the directory changes.
+    #[test]
+    fn a_receipt_that_waits_counts_once_the_directory_changes() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south"] {
+            node.add_user(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let (va, vb) = (MemoryVault::default(), MemoryVault::default());
+        let (mut a, seen) = open_with_directory(&node, &clock, "alice@north", &va);
+        let mut b = open(&node, &clock, "bob@south", &vb);
+        seen.hide("bob@south");
+        let id = a
+            .send(&Draft {
+                to: "bob@south".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        settle(&mut b);
+        settle(&mut a);
+        let bob = |a: &Client| a.message(id).unwrap().recipients.remove(0);
+        let why = "A delivery receipt does not count yet: the device that signed it is not one \
+                   of bob@south's devices that this computer knows";
+        assert_eq!(bob(&a).state, DeliveryState::Accepted);
+        assert_eq!(bob(&a).not_counted, vec![why.to_owned()]);
+        // Nothing changed: the next pass leaves it as it was.
+        a.sync_now().unwrap();
+        assert_eq!(bob(&a).state, DeliveryState::Accepted);
+        seen.show("bob@south");
+        a.sync_now().unwrap();
+        assert_eq!(bob(&a).state, DeliveryState::Delivered(1));
+        assert!(bob(&a).not_counted.is_empty(), "{:?}", bob(&a));
+        let held: i64 = a
+            .store
+            .conn
+            .query_row("SELECT count(*) FROM raw_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held, 0, "a receipt that counts is no longer kept aside");
+    }
+
+    /// A receipt that does not count goes on its recipient's line when it
+    /// names that recipient's mailbox, or names none in a variant sent to
+    /// that recipient alone; otherwise on the message, so it is shown once
+    /// and never under the wrong recipient (design v1.4 row 38).
+    #[test]
+    fn a_receipt_that_does_not_count_is_shown_where_it_belongs() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south", "carol@south"] {
+            node.add_user(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let va = MemoryVault::default();
+        let mut a = open(&node, &clock, "alice@north", &va);
+        let id = a
+            .send(&Draft {
+                to: "bob@south, carol@south".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        let msg_id = a.variants(id).unwrap()[0];
+        let recipients: Vec<u8> = a
+            .store
+            .conn
+            .query_row(
+                "SELECT recipients FROM submissions WHERE msg_id = ?1",
+                [id_blob(&msg_id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let recipients: Vec<(String, MailboxId)> = from_cbor(&recipients).unwrap();
+        let bob = recipients.iter().find(|(a, _)| a == "bob@south").unwrap().1;
+        for (seq, mailbox, claim, waits, note) in [
+            (900, Some(bob), "delivery", true, "for Bob"),
+            (901, None, "read", true, "for no one"),
+            (
+                902,
+                Some(MailboxId([9; 16])),
+                "delivery",
+                false,
+                "for a stranger",
+            ),
+        ] {
+            a.store
+                .conn
+                .execute(
+                    "INSERT INTO raw_entries (log_epoch, seq, kind, body, note, msg_id, claim,
+                         mailbox, waits)
+                     VALUES (x'00', ?1, 2, x'00', ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        seq,
+                        note,
+                        id_blob(&msg_id),
+                        claim,
+                        mailbox.map(|m| m.0.to_vec()),
+                        waits
+                    ],
+                )
+                .unwrap();
+        }
+        let d = a.message(id).unwrap();
+        let line = |a: &str| {
+            d.recipients
+                .iter()
+                .find(|r| r.address == a)
+                .unwrap()
+                .not_counted
+                .clone()
+        };
+        assert_eq!(
+            line("bob@south"),
+            vec!["A delivery receipt does not count yet: for Bob".to_owned()]
+        );
+        assert!(line("carol@south").is_empty());
+        assert_eq!(
+            d.not_counted,
+            vec![
+                "A read receipt does not count yet: for no one".to_owned(),
+                "A delivery receipt does not count: for a stranger".to_owned()
+            ]
+        );
     }
 }

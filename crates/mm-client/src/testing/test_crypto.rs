@@ -4,13 +4,15 @@
 //! delivery receipts before opening, rejections with reason codes, one
 //! counter value per signed statement.
 
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use super::wire::{self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, device_kid};
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    CryptoError, DeviceCounter, IncomingError, MailCrypto, OpenedMessage, Rejection, SealedBlob,
-    SealedVariant, SignatureState, StatementInfo, StatementKind,
+    CountedStatements, CryptoError, DeviceCounter, IncomingError, MailCrypto, NotCounted,
+    OpenedMessage, Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo,
+    StatementKind,
 };
 use crate::node::{DirectoryRecord, IncomingMail, OutgoingReceipt, SentCopy};
 use crate::store::{from_cbor, to_cbor};
@@ -20,11 +22,49 @@ use mm_core::MessageId;
 /// Sealed bodies larger than this go as a blob (`inline_body_max`, §16).
 const INLINE_BODY_MAX: usize = 8 * 1024;
 
+/// What a [`TestCrypto`] knows of the directory: every signer, but those
+/// hidden. A receipt a hidden signer signed waits, as one whose signer's
+/// record the real layer has not seen yet does (design v1.4 row 38).
+/// Clones share the same view.
+#[derive(Clone, Debug, Default)]
+pub struct TestDirectory {
+    inner: Arc<Mutex<(BTreeSet<String>, u64)>>,
+}
+
+impl TestDirectory {
+    /// From now on, receipts `address`'s devices sign wait.
+    pub fn hide(&self, address: &str) {
+        let mut i = self.inner.lock().expect("directory lock");
+        i.0.insert(address.to_owned());
+        i.1 += 1;
+    }
+
+    /// `address`'s devices are known again: the directory changed.
+    pub fn show(&self, address: &str) {
+        let mut i = self.inner.lock().expect("directory lock");
+        i.0.remove(address);
+        i.1 += 1;
+    }
+
+    fn hidden(&self, address: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .0
+            .contains(address)
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.lock().expect("directory lock").1
+    }
+}
+
 /// The insecure test double. One per device.
 pub struct TestCrypto {
     address: String,
     clock: Box<dyn Clock>,
     rng: Mutex<Box<dyn Rng>>,
+    directory: TestDirectory,
 }
 
 impl std::fmt::Debug for TestCrypto {
@@ -41,7 +81,31 @@ impl TestCrypto {
             address: address.to_owned(),
             clock,
             rng: Mutex::new(rng),
+            directory: TestDirectory::default(),
         }
+    }
+
+    /// This device's view of the directory, to hide and show signers in.
+    pub fn directory(&self) -> TestDirectory {
+        self.directory.clone()
+    }
+
+    /// Whether `s` counts: a hidden signer's device statement waits.
+    fn counts(&self, s: &Statement) -> Result<(), NotCounted> {
+        if s.device.is_some() && self.directory.hidden(&s.signer) {
+            return Err(NotCounted {
+                msg_id: Some(MessageId(s.msg_id)),
+                kind: Some(s.kind.clone()),
+                mailbox: s.mailbox.map(MailboxId),
+                waits: true,
+                why: format!(
+                    "the device that signed it is not one of {}'s devices that this computer \
+                     knows",
+                    s.signer
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn salt(&self) -> [u8; 16] {
@@ -324,9 +388,11 @@ impl MailCrypto for TestCrypto {
         &self,
         statement: &[u8],
         _stamp: Option<&[u8]>,
-    ) -> Result<StatementInfo, CryptoError> {
+        _counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
         let s = Statement::verify(statement)
-            .ok_or_else(|| CryptoError("signature does not verify".into()))?;
+            .ok_or_else(|| NotCounted::refused("signature does not verify"))?;
+        self.counts(&s)?;
         Ok(info(&s, statement))
     }
 
@@ -335,13 +401,19 @@ impl MailCrypto for TestCrypto {
         msg_id: &MessageId,
         capsule: &[u8],
         _stamp: &[u8],
-    ) -> Result<StatementInfo, CryptoError> {
+        _counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
         let s = Statement::verify(capsule)
-            .ok_or_else(|| CryptoError("signature does not verify".into()))?;
+            .ok_or_else(|| NotCounted::refused("signature does not verify"))?;
         if s.msg_id != msg_id.0 || s.kind != StatementKind::Read {
-            return Err(CryptoError("the capsule is for another message".into()));
+            return Err(NotCounted::refused("the capsule is for another message"));
         }
+        self.counts(&s)?;
         Ok(info(&s, capsule))
+    }
+
+    fn directory_generation(&self) -> u64 {
+        self.directory.generation()
     }
 
     fn device_ack(
