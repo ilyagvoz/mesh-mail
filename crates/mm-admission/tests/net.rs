@@ -95,6 +95,45 @@ async fn genesis_nodes_admit_each_other() {
     assert_eq!(i.unwrap().peer, peer(&m, "n2"));
 }
 
+/// A Hello source that reports whether its node's trust set was free when
+/// the Hello was built: it may take locks of its own (discovery's state),
+/// and the trust set must not be held then, or a queued trust writer and
+/// discovery's own order close a cycle (pull request #33's review).
+fn hello_reporting_the_trust_lock(a: &AlliedAuthenticator) -> Arc<std::sync::Mutex<Vec<bool>>> {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (trust, out) = (a.trust(), seen.clone());
+    a.set_hello(Arc::new(move || {
+        // A held read lock never lets a writer in; another task's brief
+        // read may, so try for a while before calling the lock held.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let free = loop {
+            if trust.try_write().is_ok() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        out.lock().unwrap().push(free);
+        mm_admission::cbor::Value::Map(Vec::new())
+    }));
+    seen
+}
+
+#[tokio::test]
+async fn the_hello_is_built_while_the_trust_set_is_free_on_both_sides() {
+    let m = Mesh::new(78);
+    let n1 = node_auth_mode1(&m, "n1", m.genesis_trust());
+    let n2 = node_auth_mode1(&m, "n2", m.genesis_trust());
+    let initiator = hello_reporting_the_trust_lock(&n1);
+    let responder = hello_reporting_the_trust_lock(&n2);
+    let (r, i) = connect(&n2, &n1, peer(&m, "n2")).await;
+    assert!(r.is_ok() && i.is_ok(), "{r:?} {i:?}");
+    assert_eq!(*initiator.lock().unwrap(), [true], "initiator's Hello");
+    assert_eq!(*responder.lock().unwrap(), [true], "responder's Hello");
+}
+
 #[tokio::test]
 async fn the_joiner_is_admitted_and_its_certificate_stored() {
     let m = Mesh::new(71);

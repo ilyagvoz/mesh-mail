@@ -4,6 +4,7 @@ members = [
     "crates/mm-core",
     "crates/mm-crypto",
     "crates/mm-admission",
+    "crates/mm-discovery",
     "crates/mm-net",
     "crates/mm-node",
     "crates/mm-mail",
@@ -24,6 +25,7 @@ repository = "https://github.com/ilyagvoz/mesh-mail"
 mm-core = { path = "crates/mm-core" }
 mm-crypto = { path = "crates/mm-crypto" }
 mm-admission = { path = "crates/mm-admission" }
+mm-discovery = { path = "crates/mm-discovery" }
 mm-net = { path = "crates/mm-net" }
 mm-node = { path = "crates/mm-node" }
 mm-mail = { path = "crates/mm-mail" }

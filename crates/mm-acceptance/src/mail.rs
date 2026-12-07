@@ -24,6 +24,13 @@
 //! are left out and logged; the content checks catch it), Bcc variants
 //! under one id (each Bcc variant has its own `msg_id`, §11.2), evidence,
 //! beacons, the joiner, rogues and the fault hooks.
+//!
+//! Device renewal: [`ClientImpl::renew_device`] and
+//! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
+//! 31), but [`crate::sut::Part::DeviceRenewal`] is not declared: its check
+//! also needs certified read on the client (a draft's `certified_read`, and
+//! the certified open at display) and the evidence export and verifier
+//! with `grant_certs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -493,6 +500,7 @@ enum Cmd {
     Send(Box<Draft>, Reply<MsgId>),
     Display(MsgId, Reply<()>),
     Inspect(Reply<ClientView>),
+    Renew(Reply<()>),
 }
 
 struct Worker {
@@ -790,6 +798,32 @@ impl DeviceLoop {
                 let r = self.ready().and_then(|()| self.view());
                 let _ = reply.send(r);
             }
+            Cmd::Renew(reply) => {
+                let _ = reply.send(self.renew());
+            }
+        }
+    }
+
+    /// Renews the device's certificate (design §11.4) and waits until the
+    /// home node has accepted it: the syncing connection publishes it
+    /// (op 28) at its next pass, and again while the node answers status 23
+    /// (each session start and every 10 minutes).
+    fn renew(&mut self) -> Result<(), String> {
+        let oid = self.client.renew_device().map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let certs = self.client.device_certs().map_err(|e| e.to_string())?;
+            let state = certs.iter().find(|c| c.oid == oid);
+            if state.is_some_and(|c| c.accepted_ms.is_some()) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "the home node has not accepted the renewal (last status {:?})",
+                    state.and_then(|c| c.last_status)
+                ));
+            }
+            self.sync();
         }
     }
 
@@ -856,7 +890,14 @@ impl DeviceLoop {
     }
 
     fn view(&mut self) -> Result<ClientView, String> {
-        let mut view = ClientView::default();
+        let mut view = ClientView {
+            device_cert: self
+                .client
+                .current_cert()
+                .map_err(|e| e.to_string())?
+                .map(|o| o.0.to_vec()),
+            ..ClientView::default()
+        };
         for s in self.client.list(Folder::Inbox).map_err(|e| e.to_string())? {
             let Some(msg) = s.msg_id else {
                 continue;
@@ -1129,6 +1170,10 @@ impl ClientImpl for MailClients {
             })),
             None => Err("the device is not running".into()),
         }))
+    }
+
+    fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
+        self.call(spec, Cmd::Renew)
     }
 
     fn export_evidence(

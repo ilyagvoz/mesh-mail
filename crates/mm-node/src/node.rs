@@ -11,7 +11,7 @@
 //! Every step is idempotent or resumes from the store, so a cut link, a
 //! dead session or a restarted node loses at most the piece in flight.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -33,6 +33,7 @@ use mm_net::{
 use tokio::sync::Notify;
 
 use crate::chunks::{self, ChunkRef, MAX_CHUNK_SIZE, Root};
+use crate::hook::SessionHook;
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
@@ -40,7 +41,7 @@ use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
 use crate::trust::{self, NodeTrust, TrustAlerts, TrustError};
 use mm_admission::ids::{Kid, Oid};
 use mm_admission::kit::JoinKit;
-use mm_admission::object::SignedObject;
+use mm_admission::object::{ObjectType, SignedObject};
 
 /// Runs a future in the background. The node spawns all its work through
 /// this, so a test harness can stop every task of a node at once.
@@ -66,7 +67,8 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// What the node serves beyond store-and-forward: the device operations
 /// of design §8.5 (Pull, Submit, Release, ...) and any node operation the
 /// node itself does not know (mesh-state sync). The node routes every
-/// session of a device here, and every request it has no handler for.
+/// session of a device here, and every neighbour request that neither the
+/// node nor one of its [`SessionHook`]s serves.
 pub trait Service: Send + Sync + 'static {
     /// Whether an authenticated peer is a device rather than a neighbour
     /// node. Device sessions are served by [`handle`](Self::handle) alone
@@ -117,6 +119,9 @@ pub struct NodeConfig {
     pub params: NodeParams,
     /// Neighbours to keep sessions with.
     pub peers: Vec<PeerAddr>,
+    /// Features that serve their own operations on every neighbour
+    /// session (discovery's op 13, say): see [`SessionHook`].
+    pub hooks: Vec<Arc<dyn SessionHook>>,
     /// Static next hops per destination.
     pub routes: Vec<(NodeId, Vec<NodeId>)>,
     /// Seed for jitter and backoff.
@@ -140,6 +145,7 @@ impl NodeConfig {
             data_dir: data_dir.into(),
             params: NodeParams::default(),
             peers: Vec::new(),
+            hooks: Vec::new(),
             routes: Vec::new(),
             seed: Rng::from_entropy().next_u64(),
             trust: None,
@@ -379,6 +385,7 @@ struct Inner {
     transport: Transport,
     store: Mutex<Store>,
     codec: Arc<dyn ItemCodec>,
+    hooks: Vec<Arc<dyn SessionHook>>,
     clock: Arc<dyn Clock>,
     router: Mutex<StaticRouter>,
     peers: Mutex<HashMap<NodeId, Peer>>,
@@ -396,6 +403,9 @@ struct Inner {
     trust_wake: Notify,
     /// Signalled when a session becomes Ready (its trust sync done).
     trust_ready_changed: Notify,
+    /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
+    /// per Ready peer, the origins whose newest record it is still owed.
+    record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -479,6 +489,7 @@ impl Node {
             transport,
             store: Mutex::new(store),
             codec,
+            hooks: config.hooks.clone(),
             clock,
             router: Mutex::new(router),
             peers: Mutex::new(HashMap::new()),
@@ -492,6 +503,7 @@ impl Node {
             trust_ready: Mutex::new(HashMap::new()),
             trust_wake: Notify::new(),
             trust_ready_changed: Notify::new(),
+            record_backlog: Mutex::new(HashMap::new()),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -628,6 +640,40 @@ impl NodeHandle {
     pub fn add_peer(&self, peer: PeerAddr) -> Result<(), NodeError> {
         self.get()?.add_peer(peer);
         Ok(())
+    }
+
+    /// Dials `peer.addr` once, expecting `peer.id`, outside the
+    /// neighbour's backoff: discovery's attempt at an address it is not
+    /// sure of (design §7.6). On success the session is registered and
+    /// `peer` becomes a neighbour at that address, as with
+    /// [`Self::add_peer`]; on failure nothing is kept. True if a session
+    /// with the peer is up afterwards.
+    pub async fn dial_once(&self, peer: PeerAddr) -> Result<bool, NodeError> {
+        let inner = self.get()?;
+        if peer.id == inner.id {
+            return Ok(false);
+        }
+        if lock(&inner.peers).get(&peer.id).is_some_and(Peer::busy) {
+            return Ok(true);
+        }
+        let wait = lock(&inner.bucket).take(Instant::now());
+        if let Err(w) = wait {
+            tokio::time::sleep(w).await;
+        }
+        let link = inner.dial_link(peer.id);
+        let limit = link.idle_timeout + inner.params.auth_timeout_min.max(link.initial_rtt * 4);
+        match tokio::time::timeout(limit, inner.transport.dial(peer.addr, peer.id, link)).await {
+            Ok(Ok(s)) => {
+                inner.register_session(s);
+                inner.add_peer(peer);
+                Ok(true)
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(node = %inner.name, peer = %peer.id, "one-off dial failed: {e}");
+                Ok(false)
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     pub fn set_route(&self, dest: NodeId, via: Vec<NodeId>) -> Result<(), NodeError> {
@@ -851,6 +897,12 @@ impl Inner {
     fn register_session_after(self: &Arc<Self>, s: Session, probed: bool) {
         let peer = s.peer();
         if peer == self.id {
+            s.close(close::REFUSED, b"");
+            return;
+        }
+        // Past its junk budget: refused for 10 min (§9.4, row 35 (f)).
+        if self.trust.as_ref().is_some_and(|nt| nt.cut_off(&kid(peer))) {
+            tracing::debug!(node = %self.name, %peer, "peer cut off for junk: refused");
             s.close(close::REFUSED, b"");
             return;
         }
@@ -1475,7 +1527,7 @@ impl Inner {
             op::MANIFEST_GET => self.on_manifest_get(s, &req.body),
             op::CHUNK_HAVE => self.on_chunk_have(&req.body),
             op::STATUS => self.on_status(&req.body),
-            _ => return Response::error(status::UNKNOWN_OP),
+            _ => return self.serve_hook(peer, req),
         };
         result.unwrap_or_else(|e| match e {
             ServeError::Bad => Response::error(status::BAD_REQUEST),
@@ -1484,6 +1536,20 @@ impl Inner {
                 Response::error(status::INTERNAL)
             }
         })
+    }
+
+    /// A request for an operation the node does not serve itself.
+    fn serve_hook(&self, peer: NodeId, req: &Request) -> Response {
+        match self.hook_for(req.op) {
+            Some(h) => h.serve(peer, req),
+            None => Response::error(status::UNKNOWN_OP),
+        }
+    }
+
+    /// The first hook that lists `op`, if any. Hook ops are claimed (see
+    /// [`Self::claims`]), so a node with a client service still serves them.
+    fn hook_for(&self, op: u64) -> Option<&Arc<dyn SessionHook>> {
+        self.hooks.iter().find(|h| h.ops().contains(&op))
     }
 
     fn on_offer(&self, peer: NodeId, body: &Value) -> Result<Response, ServeError> {
@@ -1966,15 +2032,17 @@ enum SyncError {
     Stalled,
     /// The sync passed `trust_sync_max_pages`.
     TooLong,
+    /// The peer passed its `peer_junk_budget` (§9.4, row 35 (f)).
+    Junk,
     /// This node's own store failed: the bookmark stays before the page.
     Store(TrustError),
 }
 
 impl SyncError {
     /// Whether the peer broke the sync's rules (§9.2, §9.4): its session
-    /// is closed, not retried.
+    /// is closed, not retried, and never becomes Ready.
     fn by_peer(&self) -> bool {
-        matches!(self, Self::Stalled | Self::TooLong)
+        matches!(self, Self::Stalled | Self::TooLong | Self::Junk)
     }
 }
 
@@ -1985,6 +2053,7 @@ impl fmt::Display for SyncError {
             Self::Refused(st) => write!(f, "StateDelta answered status {st}"),
             Self::Stalled => f.write_str("StateDelta page said more without moving on"),
             Self::TooLong => f.write_str("trust sync passed its page limit"),
+            Self::Junk => f.write_str("peer passed its junk budget"),
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -1992,6 +2061,12 @@ impl fmt::Display for SyncError {
 
 fn kid(peer: NodeId) -> Kid {
     Kid(peer.0)
+}
+
+/// Whether `s` runs on a C or S link, where `peer_record_pace` is one
+/// record per 5 min (§7.1, row 35 (c)).
+fn slow_link(s: &Session) -> bool {
+    matches!(s.link().class, LinkClass::Constrained | LinkClass::Severe)
 }
 
 impl Inner {
@@ -2032,9 +2107,10 @@ impl Inner {
             let mut failed = None;
             for b in &page.objects {
                 // An object that does not decode or verify is simply not
-                // stored.
+                // stored, and counts against the peer (§9.4, row 35 (f)).
                 let Ok(obj) = SignedObject::decode(b, mm_admission::object::MAX_OBJECT_BYTES)
                 else {
+                    let _ = nt.insert_bytes(b, mm_admission::trust::Source::Peer(from));
                     continue;
                 };
                 let oid = obj.oid();
@@ -2051,6 +2127,10 @@ impl Inner {
             self.after_trust_store(stored, Some(s.peer()));
             if let Some(e) = failed {
                 return Err(SyncError::Store(e));
+            }
+            // Row 35 (f): past its junk budget the sync ends without Ready.
+            if nt.cut_off(&from) {
+                return Err(SyncError::Junk);
             }
             nt.set_bookmark(&from, page.upto)
                 .map_err(SyncError::Store)?;
@@ -2086,16 +2166,48 @@ impl Inner {
             .cloned()
             .collect();
         if !targets.is_empty() {
-            for batch in pages(nt.encoded(&stored), self.params.trust_page_bytes) {
-                let req = trust::put_request(&batch);
-                for s in &targets {
-                    let (s, req) = (s.clone(), req.clone());
-                    let timeout = self.params.request_timeout;
-                    add(&self.stats.trust_pushes, 1);
-                    self.go(async move {
-                        let _ = s.call(&req, prio::AUTH, timeout).await;
-                    });
+            // PeerRecords go to each peer at `peer_record_pace` per origin
+            // (§7.1, row 35 (c)); what it may not have now waits in the
+            // backlog, and goes later as the newest held.
+            let (records, rest): (Vec<Oid>, Vec<Oid>) = stored
+                .iter()
+                .partition(|o| nt.object_type(o) == Some(ObjectType::PeerRecord));
+            let records: Vec<(Oid, Kid)> = records
+                .into_iter()
+                .filter_map(|o| Some((o, nt.signer_of(&o)?)))
+                .collect();
+            for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
+                self.push_batch(&targets, &batch);
+            }
+            for s in &targets {
+                let mut send = Vec::new();
+                let mut owed = Vec::new();
+                for (o, origin) in &records {
+                    if nt.pace_record(kid(s.peer()), *origin, slow_link(s)) {
+                        // The newest held of its origin: one stored
+                        // meanwhile supersedes `o`.
+                        send.push((nt.peer_record_of(origin).unwrap_or(*o), *origin));
+                    } else {
+                        owed.push(*origin);
+                    }
                 }
+                let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
+                for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
+                    self.push_batch(std::slice::from_ref(s), &batch);
+                }
+                // What went out clears what was owed of its origin; a record
+                // superseded before it was encoded leaves it owed, so the
+                // backlog sends the newest (§7.1, row 35 (c)).
+                let mut b = lock(&self.record_backlog);
+                let backlog = b.entry(s.peer()).or_default();
+                for (o, origin) in send {
+                    if nt.contains(&o) {
+                        backlog.remove(&origin);
+                    } else {
+                        backlog.insert(origin);
+                    }
+                }
+                backlog.extend(owed);
             }
         }
         if standing {
@@ -2103,8 +2215,65 @@ impl Inner {
         }
     }
 
+    /// Sends one PutObjects batch to each of `targets`.
+    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>]) {
+        let req = trust::put_request(batch);
+        for s in targets {
+            let (s, req) = (s.clone(), req.clone());
+            let timeout = self.params.request_timeout;
+            add(&self.stats.trust_pushes, 1);
+            self.go(async move {
+                let _ = s.call(&req, prio::AUTH, timeout).await;
+            });
+        }
+    }
+
+    /// Sends each Ready peer the newest PeerRecord of each origin the pace
+    /// held back, once the pace allows (§7.1, row 35 (c)).
+    fn flush_record_backlog(self: &Arc<Self>) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let ready: HashMap<NodeId, Session> = lock(&self.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(|s| (s.peer(), s.clone()))
+            .collect();
+        let owed: Vec<(NodeId, Vec<Kid>)> = {
+            let mut b = lock(&self.record_backlog);
+            b.retain(|p, o| ready.contains_key(p) && !o.is_empty());
+            b.iter()
+                .map(|(p, o)| (*p, o.iter().copied().collect()))
+                .collect()
+        };
+        for (peer, origins) in owed {
+            let s = &ready[&peer];
+            let mut send = Vec::new();
+            for origin in origins {
+                let Some(newest) = nt.peer_record_of(&origin) else {
+                    lock(&self.record_backlog)
+                        .entry(peer)
+                        .or_default()
+                        .remove(&origin);
+                    continue;
+                };
+                if nt.pace_record(kid(peer), origin, slow_link(s)) {
+                    send.push(newest);
+                    lock(&self.record_backlog)
+                        .entry(peer)
+                        .or_default()
+                        .remove(&origin);
+                }
+            }
+            for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
+                self.push_batch(std::slice::from_ref(s), &batch);
+            }
+        }
+    }
+
     /// Closes the session of every peer the trust set no longer finds
-    /// allied, with its code (0x11 revoked, 0x13 suspended, 0x10 else).
+    /// allied, with its code (0x11 revoked, 0x13 suspended, 0x10 else), and
+    /// of every peer cut off for junk (0x10, §9.4).
     fn enforce_trust(&self) {
         let Some(nt) = &self.trust else {
             return;
@@ -2124,6 +2293,10 @@ impl Inner {
                 s.close(code, b"");
             }
         }
+        for s in live.iter().filter(|s| nt.cut_off(&kid(s.peer()))) {
+            tracing::info!(node = %self.name, peer = %s.peer(), "peer past its junk budget: closing");
+            s.close(close::REFUSED, b"");
+        }
     }
 
     /// The close code for `peer` if the trust set does not find it allied
@@ -2140,9 +2313,17 @@ impl Inner {
         let Some(nt) = &self.trust else {
             return Response::error(status::UNKNOWN_OP);
         };
+        if nt.cut_off(&kid(peer)) {
+            self.enforce_trust();
+            return Response::error(status::FORBIDDEN);
+        }
         match nt.serve(kid(peer), req, self.params.trust_page_bytes) {
             Some(served) => {
                 self.after_trust_store(served.stored, Some(peer));
+                // Row 35 (f): what it sent may have put it past its budget.
+                if nt.cut_off(&kid(peer)) {
+                    self.enforce_trust();
+                }
                 served.response
             }
             None => Response::error(status::UNKNOWN_OP),
@@ -2316,6 +2497,8 @@ async fn trust_loop(inner: Arc<Inner>) {
             })
             .await;
         inner.after_trust_store(stored, None);
+        // An asked-for answer may have put a peer past its junk budget.
+        inner.enforce_trust();
         nt.refresh_chain_alerts(tau);
         if last_prune.elapsed() >= inner.params.trust_prune_interval {
             last_prune = Instant::now();
@@ -2354,6 +2537,7 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
     let mut last_rotation = Instant::now();
     loop {
         tokio::time::sleep(inner.params.tick).await;
+        inner.flush_record_backlog();
         let now = inner.now();
         let mut changed = false;
         {
@@ -2437,6 +2621,15 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
             }
         }
         first = false;
+        // Cut off for junk (§9.4): not dialled; the backoff grows instead.
+        if inner
+            .trust
+            .as_ref()
+            .is_some_and(|nt| nt.cut_off(&kid(peer)))
+        {
+            inner.dial_failed(peer);
+            continue;
+        }
         loop {
             let wait = lock(&inner.bucket).take(Instant::now());
             match wait {
@@ -2560,6 +2753,9 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
 
 async fn serve_loop(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
+    for h in &inner.hooks {
+        h.session_up(&s);
+    }
     while let Ok(stream) = s.accept_stream().await {
         let me = inner.clone();
         let session = s.clone();
@@ -2611,10 +2807,12 @@ impl Inner {
     /// Whether a neighbour's request is the node's own to serve: its
     /// store-and-forward ops and its trust store's ops 2, 4 and 5 (bar the
     /// client service's directory push). The one rule for what reaches the
-    /// client service: only requests nothing here claims. An op that
-    /// another part of the node serves (a session hook's) joins it here.
+    /// client service: only requests nothing here claims. Ops a session
+    /// hook lists (discovery's op 13) are claimed too.
     fn claims(&self, req: &Request) -> bool {
-        is_node_op(req.op) || (trust::is_trust_op(req.op) && !is_directory_push(req))
+        is_node_op(req.op)
+            || (trust::is_trust_op(req.op) && !is_directory_push(req))
+            || self.hook_for(req.op).is_some()
     }
 }
 
