@@ -17,7 +17,9 @@ use mm_admission::ids::Oid;
 use mm_admission::mint::{self, Chain};
 use mm_admission::object::{PeerAddr, PeerRecord, Revocation, SignedObject, revoke};
 use mm_admission::sig::{Signer, SigningKey};
-use mm_admission::trust::{ClockState, MAX_PENDING_PER_PEER, Source};
+use mm_admission::trust::{
+    ClockState, LinkKind, MAX_PENDING_PER_PEER, MAX_PENDING_REVOCATIONS_PER_PEER, Source,
+};
 use mm_node::trust::{
     CUT_OFF_MS, NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS,
 };
@@ -743,6 +745,164 @@ fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
     assert_eq!(asked.into_inner().unwrap().len(), 301);
     // Round one: 256 and 45; round two: the 300 still missing, 256 and 44.
     assert_eq!(gets.load(Ordering::SeqCst), 4);
+}
+
+/// `n`'s waiting Revocations of itself, each naming a made-up `last_good`
+/// with a low `oid` that no peer holds, sent by `n` itself as far as its
+/// per-peer bound lets it. Returns how many wait.
+fn fake_last_goods(m: &Mesh, nt: &NodeTrust, n: &str, tag: u8, count: usize) -> usize {
+    let k = &m.nodes[n].key;
+    let kid = k.kid();
+    let mut waiting = 0;
+    for i in 0..count {
+        let mut lg = [0u8; 32];
+        lg[27] = tag;
+        lg[28..].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+        let rv = mint::revoke_self(
+            k,
+            m.mesh,
+            Revocation {
+                subject: kid,
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(Oid(lg)),
+                evidence: vec![],
+            },
+            hlc(T0) + 10 + i as u64,
+        )
+        .unwrap();
+        if matches!(nt.insert_from(rv, Source::Peer(kid)), Ok(v) if v.is_empty()) {
+            waiting += 1;
+        }
+    }
+    waiting
+}
+
+/// One allied peer (or a thief of one node key) cannot keep a real chain
+/// link from being fetched (row 35 (e)): its 4096 waiting Revocations of
+/// itself name made-up `last_good`s that sort below the link. Asked for in
+/// `oid` order, the link was 4097th, past the 4096 a peer is asked for in a
+/// round, so no peer was ever asked for it, an honest one that holds it
+/// included.
+#[test]
+fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
+    let mut m = Mesh::new(35_917);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n1"].key.kid();
+    let rogue = m.nodes["n4"].key.kid();
+    let (k1, k2) = (
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+    );
+    let c1 = m.cert_for(&k1, "j1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let c2 = m.cert_for(&k2, "j2", "op2", (T0, T0 + 300 * DAY), hlc(T0));
+    let e = m.endorse("op1", &c2, hlc(T0) + 1);
+    nt.insert_from(c2.clone(), Source::Peer(honest)).unwrap();
+    nt.insert_from(e.clone(), Source::Peer(honest)).unwrap();
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let r = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: Some(e.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 2,
+    )
+    .unwrap();
+    nt.insert_from(r, Source::Peer(honest)).unwrap();
+    let waiting = fake_last_goods(&m, &nt, "n4", 0, MAX_PENDING_REVOCATIONS_PER_PEER + 100);
+    assert_eq!(waiting, MAX_PENDING_REVOCATIONS_PER_PEER);
+    // In `oid` order the link comes after every made-up `last_good`.
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(
+        details.iter().position(|d| d.oid == c1.oid()),
+        Some(MAX_PENDING_REVOCATIONS_PER_PEER)
+    );
+    // The walk link is told apart from the made-up `last_good`s.
+    for d in &details {
+        let kind = if d.oid == c1.oid() {
+            LinkKind::Walk
+        } else {
+            LinkKind::LastGood
+        };
+        assert_eq!(d.kind, kind, "{:?}", d.oid);
+    }
+    let link = c1.clone();
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let stored = futures_lite_block_on(nt.fetch_missing_links(
+        T0,
+        &[(rogue, false), (honest, true)],
+        |holds, ids| {
+            let want = ids.contains(&link.oid());
+            asked.fetch_or(want, Ordering::SeqCst);
+            let c = link.clone();
+            let give = *holds && want;
+            async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+        },
+    ));
+    assert!(asked.load(Ordering::SeqCst), "the link was never asked for");
+    assert!(stored.contains(&c1.oid()), "{}", stored.len());
+    assert!(nt.contains(&c1.oid()));
+}
+
+/// Two rogue keys' made-up `last_good`s (4096 each) do not crowd out the
+/// `last_good` an honest node's Revocation of itself waits for (row 35
+/// (e)): each key takes one place in each turn, so the honest one is asked
+/// for in the first round, though its `oid` sorts after all 8192.
+#[test]
+fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
+    let m = Mesh::new(35_918);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n2"].key.kid();
+    let n1 = &m.nodes["n1"].key;
+    let good = record(n1, &m, 7, false, T0);
+    let rv = mint::revoke_self(
+        n1,
+        m.mesh,
+        Revocation {
+            subject: n1.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    assert!(nt.insert_from(rv, Source::Peer(honest)).unwrap().is_empty());
+    for (n, tag) in [("n3", 1), ("n4", 2)] {
+        assert_eq!(
+            fake_last_goods(&m, &nt, n, tag, MAX_PENDING_REVOCATIONS_PER_PEER),
+            MAX_PENDING_REVOCATIONS_PER_PEER
+        );
+    }
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(
+        details.iter().position(|d| d.oid == good.oid()),
+        Some(2 * MAX_PENDING_REVOCATIONS_PER_PEER)
+    );
+    let peers: Vec<_> = ["n3", "n4", "n2"]
+        .iter()
+        .map(|n| (m.nodes[*n].key.kid(), *n == "n2"))
+        .collect();
+    let g = good.clone();
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |holds, ids| {
+        let give = *holds && ids.contains(&g.oid());
+        let c = g.clone();
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&good.oid()), "{}", stored.len());
+    assert!(nt.contains(&good.oid()));
 }
 
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):

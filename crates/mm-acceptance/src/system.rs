@@ -13,16 +13,22 @@ use crate::sut::{Part, System};
 
 /// The system as built so far: founding and admission (`mm-admission`),
 /// nodes and clients over `mm-mail` (`mm-node`, `mm-client`, `mm-crypto`),
-/// and `mm-crypto`'s evidence verifier, the adapters sharing what the
-/// founding fixed; with the cheating cases and faults their hooks plant.
+/// with discovery (`mm-discovery`: LAN beacons, joiner mode); `mm-crypto`'s
+/// evidence verifier, the adapters sharing what the founding fixed; rogues
+/// that dial those nodes with bad credentials (`mm-net`); and the cheating
+/// cases and faults the hooks plant.
 pub fn current() -> System {
     let shared = Arc::new(crate::mail::Shared::default());
+    let nodes = crate::mail::MailNodes::new(shared.clone());
+    let rogue = crate::rogue::MailRogues::new(&nodes);
     System {
         admin: Some(Arc::new(crate::mail::MailAdmin::new(shared.clone()))),
-        node: Some(Arc::new(crate::mail::MailNodes::new(shared.clone()))),
+        node: Some(Arc::new(nodes)),
         client: Some(Arc::new(crate::mail::MailClients::new(shared.clone()))),
         evidence: Some(Arc::new(crate::mail::MailEvidence::new(shared))),
+        rogue: Some(Arc::new(rogue)),
         features: [
+            Part::Beacons,
             Part::JunkWrap,
             Part::JunkK2,
             Part::UncommittedJunkK2,
@@ -36,6 +42,5 @@ pub fn current() -> System {
             Part::DiskFull,
         ]
         .into(),
-        ..System::none()
     }
 }
