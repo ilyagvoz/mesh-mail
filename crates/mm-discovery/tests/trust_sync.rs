@@ -1,6 +1,9 @@
 //! Discovery keys and the trust sync (design §7.3, §8.6, §9.4): op 13 is
 //! served, and a key offered, only on a session whose trust sync is done
-//! (Ready), and a key a Syncing peer answered BUSY is offered again.
+//! (Ready), and a key a Syncing peer answered BUSY is offered again. On a
+//! Ready session op 13 is served only once the receiver holds what the
+//! offering peer's trust log held when it offered, so a revocation whose
+//! eager push was lost or delayed still comes before the key it caused.
 //!
 //! Real nodes over QUIC in the fault harness, each with a trust store, so
 //! every session syncs the trust set before it is Ready.
@@ -17,7 +20,13 @@ use mm_testkit::LinkProfile;
 
 /// N1, N2 and N3, each with a trust store, up and connected.
 async fn genesis(net: &Net) -> (Running, Running, Running) {
-    for n in ["N1", "N2", "N3"] {
+    genesis_with(net, Opts::genesis().with_store()).await
+}
+
+/// As [`genesis`], with N1 run as `n1` says.
+async fn genesis_with(net: &Net, n1: Opts) -> (Running, Running, Running) {
+    net.add_founded("N1", n1);
+    for n in ["N2", "N3"] {
         net.add_founded(n, Opts::genesis().with_store());
     }
     for n in ["N1", "N2", "N3"] {
@@ -54,23 +63,7 @@ async fn a_key_made_after_a_revocation_never_reaches_the_revoked_node() {
     })
     .await;
 
-    let boot = net.boot("N3");
-    let key = boot.identity();
-    let now = now_ms();
-    let rev = mm_admission::mint::revoke_self(
-        &key,
-        boot.kit.trust_set().unwrap().mesh_id(),
-        Revocation {
-            subject: key.kid(),
-            subject_kind: revoke::NODE,
-            reason: revoke::COMPROMISE,
-            effective: now - 60_000,
-            last_good: None,
-            evidence: Vec::new(),
-        },
-        mm_admission::mint::hlc(now - 60_000),
-    )
-    .unwrap();
+    let rev = revoke_n3(&net);
     let oid = rev.oid();
     n1.handle.insert_trust(rev).unwrap();
     net.wait(secs(20), "N1 to rotate", || n1.disc.epoch() > old.epoch)
@@ -236,4 +229,127 @@ async fn a_key_is_offered_only_after_the_offering_side_synced() {
     );
     assert_eq!(n1.disc.stats().keys_sent, 0, "{:?}", n1.disc.stats());
     net.shutdown().await;
+}
+
+/// N3's own Revocation of itself (as a compromised node would be
+/// revoked), dated a minute ago.
+fn revoke_n3(net: &Net) -> mm_admission::object::SignedObject {
+    let boot = net.boot("N3");
+    let key = boot.identity();
+    let now = now_ms();
+    mm_admission::mint::revoke_self(
+        &key,
+        boot.kit.trust_set().unwrap().mesh_id(),
+        Revocation {
+            subject: key.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: now - 60_000,
+            last_good: None,
+            evidence: Vec::new(),
+        },
+        mm_admission::mint::hlc(now - 60_000),
+    )
+    .unwrap()
+}
+
+/// N1, N2 and N3 all Ready with each other. N1 stores N3's revocation;
+/// its one eager push of it to N2 is lost or held back as `n1` says, and
+/// N1 rotates its discovery key and offers the new key to N2, still on
+/// the same Ready session. N2 must not take the key before it holds the
+/// revocation: until then N3 looks allied to N2, which would hand the key
+/// on to it. Before the fix N2 took the key first and N3 got it.
+async fn revocation_push_lost_or_late(seed: u64, n1: Opts) {
+    let _turn = TURN.lock().await;
+    let net = Net::new(seed, LinkProfile::perfect());
+    let (n1, n2, n3) = genesis_with(&net, n1).await;
+    let id = |n: &str| mm_net::PeerId(net.id(n).0);
+    for (a, b) in [("N1", "N2"), ("N2", "N1"), ("N2", "N3"), ("N3", "N2")] {
+        let h = net.running(a).unwrap().handle;
+        net.wait(secs(30), &format!("{a} Ready with {b}"), || {
+            h.trust_ready().unwrap().contains(&id(b))
+        })
+        .await;
+    }
+    let old = n1.disc.current_key().unwrap();
+    assert!(n3.disc.current_key().unwrap().epoch >= old.epoch);
+
+    let rev = revoke_n3(&net);
+    let oid = rev.oid();
+    let n2_trust = n2.handle.trust().unwrap();
+    let pushes = n1.handle.stats().unwrap().trust_pushes;
+    n1.handle.insert_trust(rev).unwrap();
+    assert!(
+        n1.handle.stats().unwrap().trust_pushes > pushes,
+        "N1 pushed the revocation to N2"
+    );
+
+    let t0 = Instant::now();
+    let (mut n2_key_at, mut n2_rev_at, mut n1_rotated_at) = (None, None, None);
+    while t0.elapsed() < secs(12) {
+        if n1_rotated_at.is_none() && n1.disc.epoch() > old.epoch {
+            n1_rotated_at = Some(t0.elapsed());
+        }
+        let new_epoch = n1.disc.epoch();
+        // The key is read first: if N2 holds it, the revocation, read
+        // after, must be there too.
+        let has_key =
+            n1_rotated_at.is_some() && n2.disc.current_key().is_some_and(|k| k.epoch >= new_epoch);
+        let has_rev = n2_trust.contains(&oid);
+        if has_key && n2_key_at.is_none() {
+            n2_key_at = Some(t0.elapsed());
+        }
+        if has_rev && n2_rev_at.is_none() {
+            n2_rev_at = Some(t0.elapsed());
+        }
+        assert!(
+            !has_key || has_rev,
+            "N2 took N1's new key before the revocation, at {:?}",
+            t0.elapsed()
+        );
+        let n3_epoch = n3.disc.current_key().map_or(0, |k| k.epoch);
+        assert!(
+            n1_rotated_at.is_none() || n3_epoch < new_epoch,
+            "the revoked N3 got a key made after its revocation (epoch {n3_epoch}) at {:?}; \
+             N1 rotated at {n1_rotated_at:?}, N2 took the key at {n2_key_at:?}, \
+             the revocation at {n2_rev_at:?}",
+            t0.elapsed()
+        );
+        if n2_key_at.is_some() && t0.elapsed() > secs(8) {
+            break;
+        }
+        tokio::time::sleep(ms(2)).await;
+    }
+    let rotated = n1_rotated_at.expect("N1 rotated its key after the revocation");
+    let took = n2_key_at.expect("N2 took N1's new key");
+    let held = n2_rev_at.expect("N2 holds the revocation");
+    assert!(held <= took, "{held:?} {took:?}");
+    assert!(
+        n3.disc.current_key().unwrap().epoch < n1.disc.epoch(),
+        "N3 stays behind"
+    );
+    // N2 took the key while N1's push had not reached it: the test tested
+    // a Ready session's catch-up, not the push.
+    assert!(
+        took < rotated + secs(4),
+        "N2 took the key only at {took:?}, N1 rotated at {rotated:?}"
+    );
+    net.shutdown().await;
+}
+
+/// The push is lost: it goes once, and nothing sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_made_after_a_revocation_whose_push_was_lost_never_reaches_the_revoked_node() {
+    let mut n1 = Opts::genesis().with_store();
+    n1.node.trust_push_lost = true;
+    revocation_push_lost_or_late(803, n1).await;
+}
+
+/// The push is held back 6 s, as on a slow or lossy link, so the key's
+/// offer, sent later on the same session, overtakes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_made_after_a_revocation_whose_push_was_delayed_never_reaches_the_revoked_node() {
+    let mut n1 = Opts::genesis().with_store();
+    n1.node.trust_push_delay = secs(6);
+    revocation_push_lost_or_late(804, n1).await;
 }

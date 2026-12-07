@@ -2377,14 +2377,23 @@ impl Inner {
         }
     }
 
-    /// Sends one PutObjects batch to each of `targets`.
+    /// Sends one PutObjects batch to each of `targets`, once: a push that
+    /// is lost is not sent again. What the peer must hold before it acts
+    /// on this node's word it pulls itself (see [`Self::catch_up_trust`]).
     fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>]) {
         let req = trust::put_request(batch);
         for s in targets {
             let (s, req) = (s.clone(), req.clone());
             let timeout = self.params.request_timeout;
+            let (delay, lost) = (self.params.trust_push_delay, self.params.trust_push_lost);
             add(&self.stats.trust_pushes, 1);
             self.go(async move {
+                if lost {
+                    return;
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let _ = s.call(&req, prio::AUTH, timeout).await;
             });
         }
@@ -2502,13 +2511,13 @@ fn is_item_op(o: u64) -> bool {
 }
 
 impl Inner {
-    /// With a trust store, waits until `s` is Ready, for at most half the
-    /// request timeout. False if it is not Ready by then or closes.
-    async fn wait_trust_ready(&self, s: &Session) -> bool {
+    /// With a trust store, waits until `s` is Ready, until `deadline`.
+    /// False if it is not Ready by then or closes.
+    async fn wait_trust_ready(&self, s: &Session, deadline: tokio::time::Instant) -> bool {
         if self.trust.is_none() {
             return true;
         }
-        let deadline = tokio::time::sleep(self.params.request_timeout / 2);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             let changed = self.trust_ready_changed.notified();
@@ -2522,6 +2531,44 @@ impl Inner {
                 _ = changed => {}
                 _ = &mut deadline => return false,
                 _ = s.closed() => return false,
+            }
+        }
+    }
+
+    /// With a trust store, before a hooked op from a Ready peer is served
+    /// (discovery's op 13, design §7.3, §9.4): pulls the peer's log from
+    /// the bookmark kept for it, as the trust sync does, until `deadline`.
+    /// The pull starts after the peer asked, so this node then holds every
+    /// object the peer held when it asked, whether its eager push arrived,
+    /// is still on its way, or was lost: a key a node made after storing a
+    /// revocation reaches only nodes that hold the revocation too, so none
+    /// of them hands it on to the node it revokes. False if the pull did
+    /// not finish by `deadline` (the op is answered BUSY, and offered
+    /// again); pages already pulled are kept, so the next one goes on from
+    /// there. A peer slow to answer delays only its own requests; one that
+    /// breaks the sync's rules (§9.4) is closed, as during the sync. Kit
+    /// key 9's hold is left to the next trust sync.
+    async fn catch_up_trust(self: &Arc<Self>, s: &Session, deadline: tokio::time::Instant) -> bool {
+        let Some(nt) = self.trust.clone() else {
+            return true;
+        };
+        let pulled =
+            tokio::time::timeout_at(deadline, self.pull_trust(&nt, s, &mut Vec::new())).await;
+        let peer = s.peer();
+        match pulled {
+            Ok(Ok(())) => !s.is_closed(),
+            Ok(Err(e)) if e.by_peer() => {
+                tracing::info!(node = %self.name, %peer, "trust catch-up refused: {e}");
+                s.close(close::PROTOCOL_VIOLATION, b"");
+                false
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(node = %self.name, %peer, "trust catch-up failed: {e}");
+                false
+            }
+            Err(_) => {
+                tracing::debug!(node = %self.name, %peer, "trust catch-up not done in time");
+                false
             }
         }
     }
@@ -2932,13 +2979,22 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            let held = is_item_op(req.request.op) || me.is_hooked(req.request.op);
-            if held && !me.wait_trust_ready(&session).await {
-                // Design §9.4: items flow only once the trust sync with
-                // this peer is done; a peer that holds it up gets nothing.
-                // Hooked ops (discovery's op 13, §7.3) wait too: a key
-                // taken before the sync could be handed on to a node whose
-                // revocation the sync would have brought.
+            let hooked = me.is_hooked(req.request.op);
+            // One wait for both steps below, half the request timeout, so
+            // the answer reaches the asker within its own.
+            let deadline = tokio::time::Instant::now() + me.params.request_timeout / 2;
+            // Design §9.4: items flow only once the trust sync with this
+            // peer is done; a peer that holds it up gets nothing. Hooked
+            // ops (discovery's op 13, §7.3) wait too: a key taken before
+            // the sync could be handed on to a node whose revocation the
+            // sync would have brought. On a Ready session they also wait
+            // until this node holds the peer's log as it is now, for the
+            // same reason: an eager push of that revocation goes once, and
+            // can be lost or overtaken.
+            let busy = ((is_item_op(req.request.op) || hooked)
+                && !me.wait_trust_ready(&session, deadline).await)
+                || (hooked && !me.catch_up_trust(&session, deadline).await);
+            if busy {
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
