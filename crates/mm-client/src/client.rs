@@ -1544,7 +1544,10 @@ impl Client {
                         }
                     }
                     Err(code) => {
-                        let permanent = matches!(code, 5 | 6 | 17 | 18 | 21);
+                        // 8: the stored DeliveryReceipt does not decode or
+                        // does not match what the node filed; the same bytes
+                        // go every time, so a retry cannot succeed.
+                        let permanent = matches!(code, 5 | 6 | 8 | 17 | 18 | 21);
                         let note = format!("your server could not release its key (status {code})");
                         self.store.conn.execute(
                             "UPDATE messages SET note = ?2,
