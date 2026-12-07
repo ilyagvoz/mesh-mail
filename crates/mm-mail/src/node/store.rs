@@ -113,7 +113,7 @@ impl MailStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // Schema and migration in one transaction, as the node's store:
+        // Schema and migration in one transaction (as mm-node's store does):
         // a crash leaves the old schema or the new one.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
