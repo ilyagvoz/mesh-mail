@@ -1167,6 +1167,8 @@ impl Client {
             )?;
             return Ok(false);
         }
+        // New mail carries the newest certificate the node has accepted.
+        self.crypto.send_with_cert(self.current_cert()?);
         let variants = match self
             .crypto
             .seal(&composed, &records, &mut self.store.counter())

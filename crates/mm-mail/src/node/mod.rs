@@ -1850,6 +1850,20 @@ impl MailCore {
                     ));
                 }
                 let kid = device_pk.kid();
+                // A device enrolled under another mailbox is not this
+                // account's to certify: the UIK signature proves only that
+                // the publisher made the certificate, not that the device
+                // key is theirs.
+                if self
+                    .store()
+                    .device(&kid)?
+                    .is_some_and(|row| row.mailbox != account.mailbox)
+                {
+                    return Err(Refuse(
+                        status::FORBIDDEN,
+                        "the device is enrolled under another mailbox".into(),
+                    ));
+                }
                 let new =
                     self.store()
                         .put_device_cert(&obj.oid(), &kid, &account.mailbox, bytes)?;
@@ -1883,7 +1897,9 @@ impl MailCore {
 
     /// Makes `cert` the device's enrolled certificate (the one the
     /// directory carries) if it is newer than the stored one and valid
-    /// now, or the stored one is not; true if it did.
+    /// now, or the stored one is not; true if it did. A device row never
+    /// changes mailbox: a certificate for a device enrolled under another
+    /// mailbox is refused.
     fn keep_newest_device_cert(
         &self,
         account: &Account,
@@ -1893,8 +1909,14 @@ impl MailCore {
         let now = self.clock.now_ms();
         let valid_now = |nb: u64, na: u64| nb <= now && now <= na;
         let store = self.store();
-        let stored = store
-            .device(kid)?
+        let row = store.device(kid)?;
+        if row.as_ref().is_some_and(|r| r.mailbox != account.mailbox) {
+            return Err(Refuse(
+                status::FORBIDDEN,
+                "the device is enrolled under another mailbox".into(),
+            ));
+        }
+        let stored = row
             .and_then(|old| SignedObject::decode(&old.cert, &self.limits).ok())
             .and_then(|old| old.parse::<DeviceCert>(&self.limits).ok())
             .map(|old| {

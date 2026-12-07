@@ -132,6 +132,10 @@ pub struct OpenedMessage {
     pub in_reply_to: Option<Oid>,
     pub read_receipt_requested: bool,
     pub signature: SignatureState,
+    /// The `oid` of the sender's DeviceCert the Message carried, where the
+    /// crypto layer reads it.
+    #[serde(default)]
+    pub sender_cert: Option<Oid>,
 }
 
 /// What a verified statement says about one of the user's messages.
@@ -325,6 +329,14 @@ pub trait MailCrypto: Send {
     /// The `oid` of the certificate this device enrolled with.
     fn enrolled_cert(&self) -> Option<Oid> {
         None
+    }
+
+    /// Names the own certificate new mail carries: the newest the home
+    /// node has accepted (`None`: the enrolment one). A renewal still
+    /// waiting for the node's answer is not used, since recipients judge
+    /// it by the node's clock, not this device's.
+    fn send_with_cert(&self, cert: Option<Oid>) {
+        let _ = cert;
     }
 
     /// The certificate a grant was sealed to, read from the ReleaseReceipt

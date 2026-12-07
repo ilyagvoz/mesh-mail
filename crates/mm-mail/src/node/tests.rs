@@ -885,7 +885,7 @@ fn only_live_local_envelopes_must_be_filed_before_ok() {
     assert_eq!(f.core().file_here(&stored).map_err(|e| e.0), Ok(()));
     let resign = |e: mm_core::types::Envelope| {
         let core = f.core();
-        vec![core.sign(core.tick(), e).unwrap().to_bytes()]
+        vec![core.sign(core.tick().unwrap(), e).unwrap().to_bytes()]
     };
     let unfiled = mm_core::types::Envelope {
         msg_id: MessageId([3; 32]),
@@ -1022,7 +1022,7 @@ fn expired_mail_is_not_kept_for_the_next_pull() {
     let core = f.core();
     let expired = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 msg_id: MessageId([6; 32]),
                 ttl: 1,
@@ -1236,7 +1236,7 @@ fn mail_for_another_node_is_kept_until_queued() {
     let core = f.core();
     let elsewhere = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 dest: Kid([9; 32]),
                 ..sent

@@ -145,6 +145,9 @@ pub struct CoreCrypto {
     /// enrolment one, then renewals (design §11.4). A grant opens with the
     /// key of the one its ReleaseReceipt carries (key 23, v1.4 row 31).
     own: std::sync::RwLock<Vec<OwnKey>>,
+    /// The own certificate new mail carries, as the client names it: the
+    /// newest the home node accepted; `None` is the enrolment one.
+    sending: std::sync::RwLock<Option<Oid>>,
 }
 
 impl std::fmt::Debug for CoreCrypto {
@@ -199,6 +202,7 @@ impl CoreCrypto {
             dir,
             clock,
             own: std::sync::RwLock::new(own),
+            sending: std::sync::RwLock::new(None),
         }
     }
 
@@ -215,20 +219,21 @@ impl CoreCrypto {
             .collect()
     }
 
-    /// The certificate a message sent at `now_ms` carries: the newest own
-    /// one valid then with no tolerance (a renewal, once its `not_before`
-    /// has come), else the enrolment one. Grants still open with any own
-    /// key; this only keeps new mail from carrying an expired certificate.
-    pub(crate) fn sending_cert(&self, now_ms: u64) -> SignedObject {
-        let own = self.own.read().unwrap_or_else(|e| e.into_inner());
-        own.iter()
-            .filter_map(|k| {
-                let c = k.cert.parse::<DeviceCert>(self.limits()).ok()?;
-                (c.body.not_before <= now_ms && now_ms <= c.body.not_after)
-                    .then_some(((c.header.hlc, c.body.not_before), &k.cert))
+    /// The certificate new mail carries: the own one the client named
+    /// (the newest the home node accepted), if this device holds it, else
+    /// the enrolment one. Grants still open with any own key.
+    pub(crate) fn sending_cert(&self) -> SignedObject {
+        let named = *self.sending.read().unwrap_or_else(|e| e.into_inner());
+        named
+            .and_then(|oid| {
+                self.own
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|k| k.cert.oid() == oid)
+                    .map(|k| k.cert.clone())
             })
-            .max_by_key(|(rank, _)| *rank)
-            .map_or_else(|| self.device_cert.clone(), |(_, cert)| cert.clone())
+            .unwrap_or_else(|| self.device_cert.clone())
     }
 
     /// Checks that `cert` is this device's, for this mailbox, carrying the
@@ -347,6 +352,7 @@ impl CoreCrypto {
             in_reply_to: m.in_reply_to.map(|o| mm_client::Oid(o.0)),
             read_receipt_requested: m.receipts.read || m.receipts.certified_read,
             signature,
+            sender_cert: Some(mm_client::Oid(m.device_cert.oid().0)),
         }
     }
 
@@ -479,7 +485,7 @@ impl CoreCrypto {
         let uid: [u8; 16] = OsRng.bytes();
         let now = self.clock.now_ms();
         let ttl = now + MSG_TTL_MS;
-        let device_cert = self.sending_cert(now);
+        let device_cert = self.sending_cert();
         let mek = self.s.current_mek();
         let own_mb = OwnMailbox {
             mailbox: self.s.mailbox,
@@ -923,6 +929,10 @@ impl MailCrypto for CoreCrypto {
 
     fn enrolled_cert(&self) -> Option<mm_client::Oid> {
         Some(mm_client::Oid(self.device_cert.oid().0))
+    }
+
+    fn send_with_cert(&self, cert: Option<mm_client::Oid>) {
+        *self.sending.write().unwrap_or_else(|e| e.into_inner()) = cert.map(|c| Oid(c.0));
     }
 
     fn grant_cert(&self, grant: &[u8]) -> Option<GrantCert> {

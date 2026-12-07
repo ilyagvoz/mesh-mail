@@ -105,6 +105,7 @@ fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
         in_reply_to: m.in_reply_to.map(Oid),
         read_receipt_requested: m.read_receipt,
         signature,
+        sender_cert: None,
     })
 }
 

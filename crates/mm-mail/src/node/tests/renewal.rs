@@ -169,6 +169,37 @@ impl Fixture {
             .is_ok()
     }
 
+    /// The last mail filed for `user`, released to and opened by that
+    /// user's device.
+    fn open_last(&self, user: &User) -> mm_client::OpenedMessage {
+        let l = self.core().limits;
+        let last = self
+            .log(&user.mailbox(), kind::INCOMING)
+            .pop()
+            .expect("mail filed");
+        let e = IncomingMail::from_value(
+            &mm_core::cbor::decode(&last, l.max_envelope_bytes).unwrap(),
+            &l,
+        )
+        .unwrap();
+        let mail = mm_client::IncomingMail {
+            msg_id: e
+                .accept
+                .parse::<mm_core::types::AcceptReceipt>(&l)
+                .unwrap()
+                .body
+                .msg_id,
+            k3_required: e.k3_required,
+            entry: mm_core::cbor::encode(&e.to_value()),
+        };
+        let mut counter = user.counter.lock().unwrap();
+        let d = user.crypto.check_incoming(&mail, &mut *counter).unwrap();
+        let g = Fixture::release(self.core(), &user.kid(), &d).unwrap();
+        user.crypto
+            .open_incoming(&mail, &g, &d, &mut *counter)
+            .unwrap()
+    }
+
     /// Bob's device signs a statement.
     fn bob_signs<B: Body>(&self, body: B) -> SignedObject {
         let device = &self.bob.secrets.device;
@@ -352,45 +383,6 @@ fn a_clock_stepping_back_after_op_28_keeps_the_renewal() {
     );
 }
 
-/// New mail carries the sender's current certificate: the renewal once its
-/// `not_before` has come, not the enrolment one, which may since have
-/// expired; the recipient's device takes mail that carries it.
-#[test]
-fn new_mail_carries_the_renewed_certificate() {
-    let f = Fixture::new();
-    let enrolment = enrolled(&f, &f.alice);
-    let now = f.clock.now();
-    assert_eq!(f.alice.crypto.sending_cert(now).oid(), enrolment);
-    // A renewal not yet valid is not used.
-    let ahead = f.cert(
-        &f.alice,
-        now,
-        now + HOUR,
-        &KemSecretKey::from_bytes(seed("alice's later kem")),
-    );
-    f.alice.crypto.add_own_certs(&[OwnCert {
-        oid: mm_client::Oid(oid_of(&ahead).0),
-        cert: ahead.clone(),
-        secret: seed("alice's later kem").to_vec(),
-        hlc: now << 16,
-        not_before_ms: now + HOUR,
-        not_after_ms: now + 3650 * 86_400_000,
-    }]);
-    assert_eq!(f.alice.crypto.sending_cert(now).oid(), enrolment);
-    let renewal = f.alice.crypto.renew_device(f.clock.now()).unwrap();
-    assert_eq!(
-        f.alice.crypto.sending_cert(f.clock.now()).oid().0,
-        renewal.oid.0
-    );
-    let m = f.send();
-    let d = f.delivery_for(&m);
-    let g = Fixture::release(f.core(), &f.bob.kid(), &d).unwrap();
-    assert!(
-        f.bob_opens(&m, &g, &d),
-        "mail carrying the renewal does not open"
-    );
-}
-
 /// Row 18's limit on the choice: a node that is not allied at the
 /// release keeps to certificates also valid at the DeliveryReceipt's
 /// `hlc`, since the verifier then dates the delivery by it. A renewal valid
@@ -453,6 +445,80 @@ fn publish_keys_takes_only_the_users_own_valid_certificates() {
             status::OK,
             status::INVALID_OBJECT
         ]
+    );
+}
+
+/// Op 28 cannot move a device of another account: Alice certifies Bob's
+/// device key under her own identity key and mailbox, newer than Bob's
+/// certificate. The node refuses it, keeps nothing of it in the directory,
+/// and Bob's address, sign-in and releases are untouched.
+#[test]
+fn publish_keys_refuses_a_device_of_another_account() {
+    let f = Fixture::new();
+    let now = f.clock.now();
+    let bob_before = f.core().store().device(&f.bob.kid()).unwrap().unwrap();
+    let a = &f.alice.secrets;
+    let theft = sig::sign(
+        &a.uik,
+        &Statement::new(
+            f.mesh,
+            a.uik.kid(),
+            (now + 1000 * HOUR) << 16,
+            Seq::None,
+            DeviceCert {
+                device_pk: f.bob.secrets.device.public_key().to_bytes(),
+                kem_pk: KemSecretKey::from_bytes(seed("alice's kem for bob"))
+                    .public_key()
+                    .0
+                    .to_vec(),
+                name: "taken".into(),
+                primary: false,
+                not_before: now - HOUR,
+                not_after: now + 3650 * 86_400_000,
+                mailbox: a.mailbox,
+                suite: 1,
+            },
+        ),
+    )
+    .unwrap()
+    .to_bytes();
+    assert_eq!(
+        Fixture::publish(f.core(), &f.alice.kid(), std::slice::from_ref(&theft)),
+        vec![status::FORBIDDEN]
+    );
+    let row = f.core().store().device(&f.bob.kid()).unwrap().unwrap();
+    assert_eq!(
+        row.mailbox, bob_before.mailbox,
+        "Bob's device changed mailbox"
+    );
+    assert_eq!(row.cert, bob_before.cert);
+    assert!(
+        !f.core()
+            .store()
+            .device_certs(&f.bob.kid())
+            .unwrap()
+            .contains(&theft),
+        "the refused certificate was kept"
+    );
+    assert_eq!(
+        f.core()
+            .lookup(std::slice::from_ref(&f.bob.secrets.address))
+            .len(),
+        1,
+        "Bob's address no longer resolves"
+    );
+    let m = f.send();
+    let g = Fixture::release(f.core(), &f.bob.kid(), &f.delivery_for(&m)).unwrap();
+    assert_eq!(cert_of(&g), oid_of(&bob_before.cert));
+
+    // Nor does a sign-in move it: the same certificate presented at
+    // admission is refused, and the row keeps Bob's mailbox.
+    let obj = SignedObject::decode(&theft, &f.core().limits).unwrap();
+    assert!(f.core().admit_device(&obj, None).is_err());
+    let row = f.core().store().device(&f.bob.kid()).unwrap().unwrap();
+    assert_eq!(
+        row.mailbox, bob_before.mailbox,
+        "a sign-in moved Bob's device"
     );
 }
 
@@ -915,6 +981,100 @@ fn the_client_publishes_a_renewal_until_its_node_takes_it() {
     client.sync_now().unwrap();
     assert_eq!(bob_message(&client, &m3), ("Open".into(), None));
     assert_eq!(client.current_cert().unwrap(), Some(renewed));
+}
+
+/// New mail carries the newest certificate the home node has accepted:
+/// the enrolment one while a renewal waits on status 23 (a device whose
+/// clock runs ahead would otherwise send a certificate that recipients,
+/// judging it by the node's clock, refuse), then the renewal once taken.
+#[test]
+fn new_mail_carries_the_certificate_the_node_accepted() {
+    let f = Fixture::new();
+    let clock = Arc::new(TestClock::default());
+    clock.advance(2 * HOUR as i64);
+    let vault = MemoryVault::default();
+    let (mut client, _link) = bob_client(&f, clock.clone(), &vault);
+    client.sync_now().unwrap();
+    let renewed = client.renew_device().unwrap();
+    client.sync_now().unwrap();
+    assert_eq!(client.device_certs().unwrap()[0].last_status, Some(23));
+    let draft = mm_client::Draft {
+        to: f.alice.secrets.address.clone(),
+        subject: "hello".into(),
+        body: "from Bob".into(),
+        ..mm_client::Draft::default()
+    };
+    let sent_and_opened = |client: &mut Client| {
+        let before = f.log(&f.alice.mailbox(), kind::INCOMING).len();
+        client.send(&draft).unwrap();
+        for _ in 0..20 {
+            client.sync_now().unwrap();
+            if f.log(&f.alice.mailbox(), kind::INCOMING).len() > before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        f.open_last(&f.alice)
+    };
+    assert_eq!(
+        sent_and_opened(&mut client).sender_cert.map(|o| o.0),
+        Some(enrolled(&f, &f.bob).0),
+        "mail carried a renewal the node had not accepted"
+    );
+
+    f.clock.advance(2 * HOUR as i64);
+    clock.advance(10 * 60_000);
+    client.sync_now().unwrap();
+    assert!(client.device_certs().unwrap()[0].accepted_ms.is_some());
+    assert_eq!(
+        sent_and_opened(&mut client).sender_cert,
+        Some(renewed),
+        "mail did not carry the accepted renewal"
+    );
+}
+
+/// A renewal's `not_before` is at most `cert_skew_tolerance` before its
+/// signing time, never after it, and never before the older certificate's
+/// (design §11.4): a second renewal made after the device's clock stepped
+/// back keeps the first one's `not_before`.
+#[test]
+fn a_renewal_never_starts_before_the_older_certificate() {
+    let f = Fixture::new();
+    let t = f.clock.now();
+    let first = f.bob.crypto.renew_device(t).unwrap();
+    assert_eq!(first.not_before_ms, t - CERT_SKEW_TOLERANCE_MS);
+    let second = f.bob.crypto.renew_device(t - HOUR / 2).unwrap();
+    assert_eq!(second.not_before_ms, first.not_before_ms);
+    assert!(second.hlc > first.hlc);
+}
+
+/// The device keeps the key of a renewal until 30 days past its
+/// `not_after`, so late grants still open; after that the client deletes
+/// it at its next start.
+#[test]
+fn an_own_key_is_deleted_30_days_after_its_certificate_ends() {
+    let f = Fixture::new();
+    let clock = Arc::new(TestClock::default());
+    let vault = MemoryVault::default();
+    let (mut client, _link) = bob_client(&f, clock.clone(), &vault);
+    let renewed = client.renew_device().unwrap();
+    let end = client.device_certs().unwrap()[0].not_after_ms;
+    drop(client);
+    let to_end = end as i64 - clock.now() as i64;
+    clock.advance(to_end + 29 * 86_400_000);
+    let (client, _link) = bob_client(&f, clock.clone(), &vault);
+    assert_eq!(
+        client.device_certs().unwrap().first().map(|c| c.oid),
+        Some(renewed),
+        "deleted within 30 days of its end"
+    );
+    drop(client);
+    clock.advance(2 * 86_400_000);
+    let (client, _link) = bob_client(&f, clock, &vault);
+    assert!(
+        client.device_certs().unwrap().is_empty(),
+        "kept more than 30 days past its end"
+    );
 }
 
 /// Row 31's notice: shown only when the node had accepted the newer
