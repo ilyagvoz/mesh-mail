@@ -93,6 +93,17 @@ pub struct NodeParams {
     /// Zero but in tests, which use it to keep one end Syncing after the
     /// other is Ready, as a slow link or a large trust log would.
     pub trust_sync_delay: Duration,
+    /// Holds each eager trust push (§9.4) back this long before it is
+    /// sent. Zero but in tests, which use it for a push that a slow or
+    /// lossy link delays past later requests on the same session.
+    pub trust_push_delay: Duration,
+    /// Sends of one eager push of trust objects (§9.4) to one peer, the
+    /// first included, while each gets no answer (row 37).
+    pub trust_push_sends: usize,
+    /// Drops the first this many sends of each eager trust push, as if
+    /// each got no answer. Zero but in tests, which use it for pushes that
+    /// a lossy link loses: the first send, or every one (`u32::MAX`).
+    pub trust_push_drops: u32,
     /// The ephemeral TLS certificate is replaced this often (§8.1).
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
@@ -154,6 +165,9 @@ impl Default for NodeParams {
             probe_timeout: None,
             status_answer_delay: Duration::ZERO,
             trust_sync_delay: Duration::ZERO,
+            trust_push_delay: Duration::ZERO,
+            trust_push_sends: 6,
+            trust_push_drops: 0,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
             trust_check_interval: Duration::from_secs(60),
