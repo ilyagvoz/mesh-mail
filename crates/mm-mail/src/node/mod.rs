@@ -18,7 +18,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
@@ -556,15 +556,34 @@ impl MailCore {
         out
     }
 
+    /// Lookup (op 33) as a LAN or WAN device asks it.
+    #[cfg(test)]
     fn lookup(&self, addresses: &[String]) -> Vec<Vec<u8>> {
+        self.lookup_lazy(addresses, &BTreeSet::new(), false)
+    }
+
+    /// Lookup (op 33). With no address and no `home`, every record this
+    /// node holds (directory sync on LAN and WAN links). Otherwise the
+    /// records of `addresses`, and with `home` every record of this node's
+    /// own users too (the lazy sync of constrained and severe links, design
+    /// §12.9). A record whose digest is in `have` is left out: the device
+    /// holds it already.
+    fn lookup_lazy(
+        &self,
+        addresses: &[String],
+        have: &BTreeSet<[u8; 8]>,
+        home: bool,
+    ) -> Vec<Vec<u8>> {
         let all = self.records();
-        if addresses.is_empty() {
-            return all.into_iter().map(|(_, _, m)| m).collect();
-        }
-        addresses
-            .iter()
-            .filter_map(|a| all.iter().find(|(addr, _, _)| addr == a))
-            .map(|(_, _, m)| m.clone())
+        let suffix = format!("@{}", self.me.name);
+        let wanted = |addr: &String| {
+            (addresses.is_empty() && !home)
+                || addresses.contains(addr)
+                || (home && addr.ends_with(&suffix))
+        };
+        all.into_iter()
+            .filter(|(addr, _, m)| wanted(addr) && !have.contains(&proto::record_digest(m)))
+            .map(|(_, _, m)| m)
             .collect()
     }
 
@@ -2407,9 +2426,50 @@ impl MailCore {
         let max_items = u32::try_from(proto::u64_at(body, 3, "max_items")?).unwrap_or(u32::MAX);
         let (rows, more) = store.entries(&dev.mailbox, after, max_items, max_bytes)?;
         let last = rows.last().map_or(after, |r| r.0);
+        // A device that pulls on from a state it holds and asks for it
+        // (key 4) gets the Sent copies of its own submissions in brief,
+        // their msg_id alone: it sealed them, and holds the rest (design
+        // §12.1). A device starting afresh gets them whole.
+        // A DeviceAck may ride in the Pull (key 5) instead of an Ack call
+        // of its own (design §12.2): it is taken as op 21 would take it.
+        if let Some(ack) = body.get(5) {
+            ack.as_bytes()
+                .ok_or_else(|| invalid("ack is not a byte string"))?;
+        }
+        let brief = body.get(0).is_some() && body.get(4).and_then(Value::as_bool) == Some(true);
+        // Key 6 names this device's own submissions whose Submit and
+        // SubmissionReceipt it holds (it signed the one and was answered
+        // the other): those come in brief, by their index in key 6.
+        let own: Vec<MessageId> = match body.get(6) {
+            None => Vec::new(),
+            Some(v) => {
+                let a = v.as_array().ok_or_else(|| invalid("own is not an array"))?;
+                if a.len() > proto::MAX_PULL_OWN {
+                    return Err(Refuse(
+                        status::BAD_REQUEST,
+                        "too many own submissions".into(),
+                    ));
+                }
+                a.iter()
+                    .map(|m| {
+                        m.as_bytes()
+                            .and_then(|b| b.try_into().ok())
+                            .map(MessageId)
+                            .ok_or_else(|| invalid("own msg_id"))
+                    })
+                    .collect::<Result<_, _>>()?
+            }
+        };
         let entries = rows
             .into_iter()
             .map(|(seq, kind, filed_hlc, body)| {
+                let body = if brief && kind == kind::SENT_COPY {
+                    own_copy_in_brief(&store, device, &body).unwrap_or(body)
+                } else if !own.is_empty() && kind == kind::STATEMENT {
+                    own_statement_in_brief(&body, &own, device, &self.limits).unwrap_or(body)
+                } else {
+                    body
+                };
                 WireEntry {
                     seq,
                     kind,
@@ -2442,10 +2502,47 @@ impl MailCore {
                     .iter()
                     .filter_map(|a| a.as_text().map(str::to_owned))
                     .collect();
-                Ok(Value::map([(
-                    0,
-                    Value::Array(self.lookup(&addrs).into_iter().map(Value::bytes).collect()),
-                )]))
+                let have: BTreeSet<[u8; 8]> = req
+                    .body
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|d| d.as_bytes().and_then(|b| b.try_into().ok()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if have.len() > proto::MAX_LOOKUP_HAVE {
+                    return Err(Refuse(status::BAD_REQUEST, "too many held records".into()));
+                }
+                let home = req.body.get(2).and_then(Value::as_bool).unwrap_or(false);
+                let records = Value::Array(
+                    self.lookup_lazy(&addrs, &have, home)
+                        .into_iter()
+                        .map(Value::bytes)
+                        .collect(),
+                );
+                // Key 3 names the trust feed the device holds (empty when
+                // none): the feed comes along in key 1, or `true` when it
+                // is the same, which saves a GetObjects round trip on each
+                // refresh (design §12.9).
+                let feed = match req.body.get(3) {
+                    None => None,
+                    Some(held) => {
+                        let held = held.as_bytes().ok_or_else(|| invalid("feed digest"))?;
+                        let nodes = Value::Array(
+                            self.trust.nodes().iter().map(NodeEntry::to_value).collect(),
+                        );
+                        Some(if held == proto::feed_digest(&nodes) {
+                            Value::Bool(true)
+                        } else {
+                            nodes
+                        })
+                    }
+                };
+                Ok(Value::map(
+                    std::iter::once((0, records)).chain(feed.map(|n| (1, n))),
+                ))
             }
             op::GET_OBJECTS => Ok(Value::map([(
                 0,
@@ -2479,6 +2576,44 @@ impl MailCore {
             _ => Err(Refuse(status::UNKNOWN_OP, "unknown operation".into())),
         }
     }
+}
+
+/// A Sent copy's brief form, `{0: msg_id}`, if `device` submitted it.
+fn own_copy_in_brief(store: &MailStore, device: &Kid, body: &[u8]) -> Option<Vec<u8>> {
+    let v = Value::decode(body).ok()?;
+    let msg_id = MessageId(proto::fixed_at(&v, 0, "sent copy msg_id").ok()?);
+    let (_, submitter) = store.origin_of(&msg_id).ok()??;
+    (submitter == *device).then(|| proto::brief_sent_copy(&msg_id))
+}
+
+/// A kind-2 body's brief form (design §12.1), if it holds `device`'s own
+/// Submit or the SubmissionReceipt that answered it, for a msg_id in
+/// `own`. The device named those msg_ids itself, so a brief tells it
+/// nothing new.
+fn own_statement_in_brief(
+    body: &[u8],
+    own: &[MessageId],
+    device: &Kid,
+    limits: &Limits,
+) -> Option<Vec<u8>> {
+    let (statement, stamp) = proto::read_statement_body(body).ok()?;
+    if stamp.is_some() {
+        return None;
+    }
+    let obj = SignedObject::decode(&statement, limits).ok()?;
+    let (msg_id, which) = match obj.t() {
+        ObjectType::Submit => {
+            let s = obj.parse::<Submit>(limits).ok()?;
+            (s.header.signer == *device).then_some((s.body.msg_id, proto::OWN_SUBMIT))?
+        }
+        ObjectType::SubmissionReceipt => {
+            let r = obj.parse::<SubmissionReceipt>(limits).ok()?.body;
+            (r.device == *device).then_some((r.msg_id, proto::OWN_SUBMISSION_RECEIPT))?
+        }
+        _ => return None,
+    };
+    let i = own.iter().position(|m| *m == msg_id)?;
+    Some(proto::brief_own_statement(i, which))
 }
 
 /// A NodeKeys' signer, epoch and release key, read without checking its

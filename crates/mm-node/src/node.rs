@@ -1333,7 +1333,12 @@ impl Inner {
         let Some(oldest) = oldest else {
             return Ok(false);
         };
-        let delay = self.params.custody_batch_delay.as_millis() as u64;
+        let delay = if s.link().class == mm_net::link::LinkClass::Severe {
+            self.params.custody_batch_delay_severe
+        } else {
+            self.params.custody_batch_delay
+        };
+        let delay = delay.as_millis() as u64;
         if self.now().saturating_sub(oldest) < delay {
             return Ok(false);
         }
