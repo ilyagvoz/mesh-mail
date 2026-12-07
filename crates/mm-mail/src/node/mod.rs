@@ -14,6 +14,8 @@
 //! flood between nodes as mesh state.
 
 pub mod store;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -36,6 +38,7 @@ use mm_net::cbor::Value;
 use mm_net::{PeerId, Request, Response, Session};
 use mm_node::item::{ItemError, ItemId, ItemKind, ItemMeta};
 use mm_node::{BoxFuture, Clock, ItemCodec, NodeHandle, Service, Spawner};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::devauth::DeviceGate;
@@ -189,6 +192,9 @@ pub struct MailCore {
     /// message for [`MailCore::relayed_receipts`].
     envelope_msgs: Mutex<HashMap<ItemId, (MessageId, u64)>>,
     stats: Mutex<MailStats>,
+    /// Failures and interleavings that tests inject.
+    #[cfg(test)]
+    faults: tests::Faults,
 }
 
 impl fmt::Debug for MailCore {
@@ -290,6 +296,8 @@ impl MailCore {
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
             stats: Mutex::new(MailStats::default()),
+            #[cfg(test)]
+            faults: tests::Faults::default(),
         }))
     }
 
@@ -311,31 +319,51 @@ impl MailCore {
     /// Queues again the Envelopes among `stored` that have not expired and
     /// that the node has never seen, or has forgotten: one it holds, filed
     /// or knows as delivered is not sent again.
+    ///
+    /// An Envelope addressed here that the node filed but this service did
+    /// not (the node commits its filing before it calls the codec, so a
+    /// crash or a failure between the two leaves it so) is filed now: no
+    /// origin re-offers mail that this node originated itself.
     fn requeue_unknown(&self, stored: Vec<Vec<u8>>) -> Result<(), Refuse> {
         let Some(node) = self.node.get() else {
             return Err(Refuse(status::INTERNAL, "node not attached".into()));
         };
         let now = self.clock.now_ms();
         let mut lost = Vec::new();
+        let mut unfiled = Vec::new();
         for env in stored {
             let Ok(obj) = SignedObject::decode(&env, &self.limits) else {
                 continue;
             };
-            let live = obj
-                .parse::<Envelope>(&self.limits)
-                .is_ok_and(|e| e.body.ttl > now);
+            let parsed = obj.parse::<Envelope>(&self.limits).ok();
+            let live = parsed.as_ref().is_some_and(|e| e.body.ttl > now);
+            let to_me = parsed.as_ref().is_some_and(|e| e.body.dest == self.me.id());
             let eid = ItemId(obj.oid().0);
             let held = node
                 .lookup(&eid)
                 .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?;
-            if live && matches!(held, mm_node::Held::Unknown) {
-                lost.push(env);
+            if matches!(held, mm_node::Held::Unknown) {
+                if live {
+                    lost.push(env);
+                }
+            } else if to_me && self.store().filed_envelope(&obj.oid())?.is_none() {
+                unfiled.push((obj.oid(), env));
+            }
+        }
+        let mut first = Ok(());
+        for (eid, env) in unfiled {
+            tracing::info!(node = %self.me.name, "filing an Envelope the node filed alone");
+            if let Err(e) = self.try_file_envelope(&eid, &env)
+                && first.is_ok()
+            {
+                first = Err(e);
             }
         }
         if !lost.is_empty() {
             tracing::info!(node = %self.me.name, n = lost.len(), "queuing stored Envelopes again");
         }
-        self.queue(&lost)
+        let queued = self.queue(&lost);
+        first.and(queued)
     }
 
     pub fn id(&self) -> NodeId {
@@ -703,9 +731,20 @@ impl MailCore {
         };
         let env_bytes: Vec<Vec<u8>> = envelopes.iter().map(SignedObject::to_bytes).collect();
         let receipt_bytes = receipt.to_bytes();
+        self.before_store();
         {
             let mut st = self.store();
             let tx = st.tx()?;
+            // The check above and this insert are not one step: the same
+            // submission from another session may have been stored since.
+            // Under the lock, the stored one wins, and this call answers
+            // and queues what is stored, not what it signed itself.
+            if let Some((receipt, envelopes)) = store::submission(&tx, &submit_oid)? {
+                drop(tx);
+                drop(st);
+                self.requeue_unknown(envelopes)?;
+                return Ok(Value::map([(0, Value::bytes(receipt))]));
+            }
             store::put_submission(
                 &tx,
                 &submit_oid,
@@ -768,6 +807,10 @@ impl MailCore {
     /// Hands items to the node to route (or file, if addressed here).
     /// Every item is tried; the first failure is returned.
     fn queue(&self, items: &[Vec<u8>]) -> Result<(), Refuse> {
+        #[cfg(test)]
+        if !items.is_empty() && tests::take(&self.faults.queue) {
+            return Err(Refuse(status::INTERNAL, "injected queue failure".into()));
+        }
         let Some(node) = self.node.get() else {
             return Err(Refuse(status::INTERNAL, "node not attached".into()));
         };
@@ -808,7 +851,9 @@ impl MailCore {
 
     /// ReceiptEnvelopes to `dest` carrying `items`, at most 32 each, sealed
     /// and padded to `dest`'s release key (§11.7). `accepts` (key 22) names
-    /// the Envelope whose acceptance they carry.
+    /// the Envelope whose acceptance they carry; only the first names it,
+    /// since any one that names it ends the origin's re-offers, and the
+    /// first is the one handed back after the others are queued.
     fn receipt_envelopes(
         &self,
         dest: &NodeId,
@@ -826,7 +871,8 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::NOT_FOUND, "no release key for that node".into()))?;
         items
             .chunks(mm_core::types::receipts::MAX_RECEIPT_ITEMS)
-            .map(|batch| {
+            .enumerate()
+            .map(|(i, batch)| {
                 let sealed = cnode::seal_receipt_items(
                     &mut mm_crypto::OsRng,
                     &self.me.mesh,
@@ -845,7 +891,7 @@ impl MailCore {
                         release_epoch: epoch,
                         suite: 1,
                         sealed,
-                        accepts,
+                        accepts: accepts.filter(|_| i == 0),
                     },
                 )
             })
@@ -871,13 +917,15 @@ impl MailCore {
     }
 
     fn try_file_envelope(&self, eid: &Oid, bytes: &[u8]) -> Result<Option<Vec<u8>>, Refuse> {
+        #[cfg(test)]
+        if tests::take(&self.faults.file_envelope) {
+            return Err(Refuse(status::INTERNAL, "injected filing failure".into()));
+        }
         let obj = SignedObject::decode(bytes, &self.limits).map_err(invalid)?;
         let origin = obj.header(&self.limits).map_err(invalid)?.signer;
-        if let Some(stored) = self.store().filed_envelope(eid)? {
-            if origin == self.me.id() {
-                return Ok(None);
-            }
-            return Ok(self.hand_back(split_stored(&stored)));
+        let stored = self.store().filed_envelope(eid)?;
+        if let Some(stored) = stored {
+            return Ok(self.filed_before(&origin, &stored));
         }
         let origin_key = if origin == self.me.id() {
             self.me.signing.public_key()
@@ -915,9 +963,18 @@ impl MailCore {
         } else {
             Err(3)
         };
+        self.before_store();
         {
             let mut st = self.store();
             let tx = st.tx()?;
+            // The same Envelope may have been filed since the check above
+            // (the node and a restart's pass can both hand it here): the
+            // stored filing wins, so no Bounce is signed twice.
+            if let Some(stored) = store::filed_envelope(&tx, eid)? {
+                drop(tx);
+                drop(st);
+                return Ok(self.filed_before(&origin, &stored));
+            }
             match opened {
                 Err(reason) => {
                     let b = self.sign(
@@ -1023,11 +1080,20 @@ impl MailCore {
                 }
             }
             if origin == self.me.id() {
+                // The sender's log gets the acceptances in the filing's
+                // own transaction: a repeat of a filed Envelope returns
+                // early, so acceptances filed after the commit would be
+                // lost to a crash or a failure in between.
+                let filed = self.receipt_entries(&tx, &items)?;
+                if !filed.is_empty() {
+                    store::append(&tx, &filed, hlc)?;
+                }
                 store::put_filed_envelope(&tx, eid, &[])?;
                 tx.commit()?;
                 drop(st);
-                lock(&self.stats).envelopes_filed += 1;
-                self.file_receipt_items(&items)?;
+                let mut stats = lock(&self.stats);
+                stats.envelopes_filed += 1;
+                stats.receipts_filed += filed.len() as u64;
                 return Ok(None);
             }
             let envelopes: Vec<Vec<u8>> = self
@@ -1043,6 +1109,15 @@ impl MailCore {
         }
     }
 
+    /// The answer for an Envelope filed before: its stored ReceiptEnvelopes
+    /// again (none when this node is its origin).
+    fn filed_before(&self, origin: &NodeId, stored: &[u8]) -> Option<Vec<u8>> {
+        if *origin == self.me.id() {
+            return None;
+        }
+        self.hand_back(split_stored(stored))
+    }
+
     /// The first ReceiptEnvelope to hand back to the node; any others are
     /// queued.
     fn hand_back(&self, mut envelopes: Vec<Vec<u8>>) -> Option<Vec<u8>> {
@@ -1050,9 +1125,18 @@ impl MailCore {
             return None;
         }
         let first = envelopes.remove(0);
-        // Already logged; the stored copies are handed back again on a
-        // repeat of this Envelope.
-        let _ = self.queue(&envelopes);
+        // The others are queued first, and the first goes back only if
+        // they all were: it names the Envelope in `accepts`, so once it is
+        // routed the origin stops offering the Envelope, and nothing would
+        // prompt this node to queue the others again. On a failure none
+        // goes back; the origin re-offers, and the repeat hands back the
+        // stored copies again.
+        if !envelopes.is_empty()
+            && let Err(Refuse(_, why)) = self.queue(&envelopes)
+        {
+            tracing::warn!(node = %self.me.name, "acceptance held back: {why}");
+            return None;
+        }
         Some(first)
     }
 
@@ -1108,10 +1192,32 @@ impl MailCore {
     }
 
     fn file_receipt_items(&self, items: &[ReceiptItem]) -> Result<(), Refuse> {
-        let mut st_store = self.store();
+        let mut st = self.store();
+        let tx = st.tx()?;
+        let new = self.receipt_entries(&tx, items)?;
+        if !new.is_empty() {
+            let hlc = self.tick();
+            store::append(&tx, &new, hlc)?;
+            tx.commit()?;
+            lock(&self.stats).receipts_filed += new.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// The log entries that file `items` in their senders' logs (items for
+    /// messages that did not start here are skipped).
+    fn receipt_entries(
+        &self,
+        conn: &Connection,
+        items: &[ReceiptItem],
+    ) -> Result<Vec<NewEntry>, Refuse> {
+        #[cfg(test)]
+        if tests::take(&self.faults.receipt_entries) {
+            return Err(Refuse(status::INTERNAL, "injected receipt failure".into()));
+        }
         let mut new = Vec::new();
         for item in items {
-            let Some((sender, _)) = st_store.origin_of(&item.msg_id)? else {
+            let Some((sender, _)) = store::origin_of(conn, &item.msg_id)? else {
                 continue;
             };
             let stamp = item.stamp.as_ref().map(SignedObject::to_bytes);
@@ -1138,14 +1244,7 @@ impl MailCore {
                 }
             }
         }
-        if !new.is_empty() {
-            let hlc = self.tick();
-            let tx = st_store.tx()?;
-            store::append(&tx, &new, hlc)?;
-            tx.commit()?;
-            lock(&self.stats).receipts_filed += new.len() as u64;
-        }
-        Ok(())
+        Ok(new)
     }
 
     // ----- release (design §11.4) -----
@@ -1223,7 +1322,7 @@ impl MailCore {
             // A repeat: the device did not get the grant, or the receipts
             // may not have been queued before a failure or a crash. Send
             // them again; the origin files each once.
-            self.resend_release_receipts(&m, &d.mailbox, &obj, &g)
+            self.resend_release_receipts(&m, d, &obj, &g)
                 .map_err(|e| (m, e))?;
             return Ok((m, g));
         }
@@ -1249,9 +1348,24 @@ impl MailCore {
             release: rr.clone(),
         };
         let grant_bytes = mm_core::cbor::encode(&grant.to_value());
+        self.before_store();
         {
             let mut st = self.store();
             let tx = st.tx().map_err(|e| (m, e.into()))?;
+            // A release of the same delivery from another session may have
+            // been stored since the check above: the stored grant wins, and
+            // this call answers as a repeat does. It sends the stored
+            // receipts too, since the other call's send may yet fail while
+            // this answer reaches the device.
+            if let Some(g) = store::release(&tx, &m, &d.mailbox, device, Which::K2 as u8)
+                .map_err(|e| (m, e.into()))?
+            {
+                drop(tx);
+                drop(st);
+                self.resend_release_receipts(&m, d, &obj, &g)
+                    .map_err(|e| (m, e))?;
+                return Ok((m, g));
+            }
             store::put_release(&tx, &m, &d.mailbox, device, Which::K2 as u8, &grant_bytes)
                 .map_err(|e| (m, e.into()))?;
             tx.commit().map_err(|e| (m, e.into()))?;
@@ -1283,34 +1397,47 @@ impl MailCore {
     }
 
     /// Sends a stored release's DeliveryReceipt and ReleaseReceipt to the
-    /// origin again.
+    /// origin again. The repeat's DeliveryReceipt must match the filing,
+    /// as a first release's must, and goes to the origin only if it is the
+    /// one the stored ReleaseReceipt answers: a receipt the device signed
+    /// again is not a second delivery.
     fn resend_release_receipts(
         &self,
         m: &MessageId,
-        mailbox: &MailboxId,
+        d: &DeliveryReceipt,
         delivery: &SignedObject,
         grant_bytes: &[u8],
     ) -> Result<(), Refuse> {
-        let row = self.store().escrow(m, mailbox)?;
+        let row = self.store().escrow(m, &d.mailbox)?;
         let Some(row) = row else {
             return Ok(());
         };
+        if row.accept_oid != d.accept || row.wrap_hash != d.wrap_hash {
+            return Err(invalid("receipt does not match the filing"));
+        }
         let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
             .ok()
             .and_then(|v| Grant::from_value(&v, &self.limits).ok())
             .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
+        let answers = grant
+            .release
+            .parse::<mm_core::types::ReleaseReceipt>(&self.limits)
+            .map_err(|e| Refuse(status::INTERNAL, format!("stored release: {e}")))?
+            .body
+            .predecessor;
         let item = |data: Vec<u8>| ReceiptItem {
             msg_id: *m,
             kind: ReceiptItemKind::Statement,
             data,
             stamp: None,
-            mailbox: Some(*mailbox),
+            mailbox: Some(d.mailbox),
         };
-        self.send_receipts(
-            &row.origin,
-            self.clock.now_ms() + 30 * DAY_MS,
-            vec![item(delivery.to_bytes()), item(grant.release.to_bytes())],
-        )
+        let mut items = Vec::with_capacity(2);
+        if answers == delivery.oid() {
+            items.push(item(delivery.to_bytes()));
+        }
+        items.push(item(grant.release.to_bytes()));
+        self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
     }
 
     // ----- read receipts (design §11.5) -----
@@ -1338,10 +1465,12 @@ impl MailCore {
         if let Some(stamp_bytes) = cached {
             // A repeat: the device did not get the stamp, or the receipt
             // may not have been queued before a failure or a crash. Send it
-            // again; the origin files it once.
+            // again; the origin files it once. The stamp is found by the
+            // bytes' digest alone, so it must name this request's message
+            // and mailbox.
+            let stamp = self.stored_stamp(&stamp_bytes, &msg_id, &dev.mailbox)?;
             let row = self.store().escrow(&msg_id, &dev.mailbox)?;
             if let Some(row) = row {
-                let stamp = SignedObject::decode(&stamp_bytes, &self.limits).map_err(invalid)?;
                 self.send_receipts(
                     &row.origin,
                     self.clock.now_ms() + 30 * DAY_MS,
@@ -1370,9 +1499,31 @@ impl MailCore {
             },
         )?;
         let stamp_bytes = stamp.to_bytes();
+        self.before_store();
         {
             let mut st = self.store();
             let tx = st.tx()?;
+            // The same bytes from another session may have been stamped
+            // since the check above: the stored stamp wins, and this call
+            // sends the receipt with it, as a repeat does (the origin files
+            // it once).
+            if let Some(stored) = store::stamp(&tx, &digest)? {
+                drop(tx);
+                drop(st);
+                let stamp = self.stored_stamp(&stored, &msg_id, &dev.mailbox)?;
+                self.send_receipts(
+                    &row.origin,
+                    self.clock.now_ms() + 30 * DAY_MS,
+                    vec![ReceiptItem {
+                        msg_id,
+                        kind: item_kind,
+                        data,
+                        stamp: Some(stamp),
+                        mailbox: Some(dev.mailbox),
+                    }],
+                )?;
+                return Ok(Value::map([(0, Value::bytes(stored))]));
+            }
             store::put_stamp(&tx, &digest, &stamp_bytes)?;
             tx.commit()?;
         }
@@ -1390,6 +1541,40 @@ impl MailCore {
         )?;
         Ok(Value::map([(0, Value::bytes(stamp_bytes))]))
     }
+
+    /// A stored Stamp, if it names `msg_id` and `mailbox`.
+    fn stored_stamp(
+        &self,
+        bytes: &[u8],
+        msg_id: &MessageId,
+        mailbox: &MailboxId,
+    ) -> Result<SignedObject, Refuse> {
+        let stamp = SignedObject::decode(bytes, &self.limits).map_err(invalid)?;
+        let body = stamp
+            .parse::<Stamp>(&self.limits)
+            .map_err(|e| Refuse(status::INTERNAL, format!("stored stamp: {e}")))?
+            .body;
+        if body.msg_id != Some(*msg_id) || body.mailbox != *mailbox {
+            return Err(Refuse(
+                status::FORBIDDEN,
+                "these bytes were stamped for another message".into(),
+            ));
+        }
+        Ok(stamp)
+    }
+
+    /// Runs a test's injected step right before a Submit, Release or
+    /// SendReceipt stores its answer.
+    #[cfg(test)]
+    fn before_store(&self) {
+        let step = lock(&self.faults.before_store).take();
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn before_store(&self) {}
 
     // ----- pull (design §12.2) -----
 
@@ -1611,12 +1796,13 @@ impl Service for MailCore {
     }
 }
 
-impl DeviceGate for MailCore {
-    fn admit_device(
+impl MailCore {
+    /// Checks a DeviceCert against the account it names: signed by the
+    /// account's UIK and within its validity.
+    fn check_device_cert(
         &self,
         device_cert: &SignedObject,
-        key_bundle: Option<&SignedObject>,
-    ) -> Result<PublicKey, String> {
+    ) -> Result<(&Account, mm_crypto::sig::Verified<DeviceCert>, PublicKey), String> {
         let dc = device_cert
             .parse::<DeviceCert>(&self.limits)
             .map_err(|e| e.to_string())?;
@@ -1632,6 +1818,22 @@ impl DeviceGate for MailCore {
             return Err("device certificate outside its validity".into());
         }
         let device_pk = PublicKey::from_bytes(&dc.body().device_pk).map_err(|e| e.to_string())?;
+        Ok((account, dc, device_pk))
+    }
+}
+
+impl DeviceGate for MailCore {
+    fn device_key(&self, device_cert: &SignedObject) -> Result<PublicKey, String> {
+        self.check_device_cert(device_cert).map(|(_, _, pk)| pk)
+    }
+
+    fn admit_device(
+        &self,
+        device_cert: &SignedObject,
+        key_bundle: Option<&SignedObject>,
+    ) -> Result<PublicKey, String> {
+        let (account, dc, device_pk) = self.check_device_cert(device_cert)?;
+        let uik = PublicKey::from_bytes(&account.uik_pk).map_err(|e| e.to_string())?;
         let mut changed = false;
         if let Some(kb) = key_bundle {
             let kb = sig::verify::<KeyBundle>(kb, &uik, &self.me.mesh, &self.limits)
@@ -1642,22 +1844,47 @@ impl DeviceGate for MailCore {
                 .map_err(|e| e.to_string())?;
         }
         let kid = device_pk.kid();
-        changed |= self
-            .store()
-            .put_device(
-                &kid,
-                &DeviceRow {
-                    mailbox: account.mailbox,
-                    cert: device_cert.to_bytes(),
-                    kem: dc
-                        .body()
-                        .kem_pk
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "the device's KEM key is not a suite-1 key")?,
-                },
-            )
-            .map_err(|e| e.to_string())?;
+        // Only the newest certificate of a device that is valid now is
+        // kept (design v1.4 row 30): it names the KEM key that grants are
+        // sealed to, so an older one presented again must not replace it,
+        // nor may one that is not valid yet replace one that is. One guard
+        // for the read and the write.
+        let now = self.clock.now_ms();
+        let valid_now = |nb: u64, na: u64| nb <= now && now <= na;
+        let store = self.store();
+        let stored = store
+            .device(&kid)
+            .map_err(|e| e.to_string())?
+            .and_then(|old| SignedObject::decode(&old.cert, &self.limits).ok())
+            .and_then(|old| old.parse::<DeviceCert>(&self.limits).ok())
+            .map(|old| {
+                (
+                    old.header.hlc,
+                    valid_now(old.body.not_before, old.body.not_after),
+                )
+            });
+        let replace = stored.is_none_or(|(old_hlc, old_valid)| {
+            old_hlc < dc.header().hlc
+                && (valid_now(dc.body().not_before, dc.body().not_after) || !old_valid)
+        });
+        if replace {
+            changed |= store
+                .put_device(
+                    &kid,
+                    &DeviceRow {
+                        mailbox: account.mailbox,
+                        cert: device_cert.to_bytes(),
+                        kem: dc
+                            .body()
+                            .kem_pk
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "the device's KEM key is not a suite-1 key")?,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        drop(store);
         self.devices
             .write()
             .unwrap_or_else(|e| e.into_inner())
