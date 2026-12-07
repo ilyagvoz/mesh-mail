@@ -3793,6 +3793,21 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
 async fn link_probe(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
     let t = inner.params.rate_timers();
+    // No probe until the session has settled, up two keep-alive
+    // intervals (§14.6: a link with no other traffic). Just after it
+    // comes up, a dial crossing it may still be signing in over the same
+    // slow link, and a probe's answer, seconds of airtime there, would
+    // hold that sign-in up past its timeout.
+    loop {
+        let settle = (s.link().keep_alive * 2).saturating_sub(s.established().elapsed());
+        if settle.is_zero() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(settle) => {}
+            _ = s.closed() => return,
+        }
+    }
     loop {
         if s.is_closed()
             || !inner.is_current(&s)
@@ -4874,9 +4889,28 @@ mod rate_tests {
         node.shutdown();
     }
 
+    /// §14.6: probes go on a link with no other traffic, so none until
+    /// the session has settled (up two keep-alive intervals).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_probe_waits_until_the_session_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        let (accepted, _dialled) = pair(None).await;
+        inner.register_session(accepted.clone());
+        let probed = |inner: &Inner| lock(&inner.rates).get(&a).and_then(|r| r.last_probe);
+        tokio::spawn(link_probe(inner.clone(), accepted.clone()));
+        // Two keep-alive intervals are 1.4 s in tests.
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(probed(&inner), None, "no probe on a session just up");
+        tokio::time::sleep(ms(1200)).await;
+        assert!(probed(&inner).is_some(), "a settled session probes");
+        node.shutdown();
+    }
+
     /// §14.6: a settled session (Ready, up two keep-alive intervals) sets
-    /// the path floor; a later settled one far above it makes the
-    /// estimate stale.
+    /// the path floor; a settled one whose minimum RTT is under half
+    /// another session's floor makes the estimate stale.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settled_session_sets_the_floor_and_shows_a_changed_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -4888,7 +4922,7 @@ mod rate_tests {
         // Not settled yet: no floor.
         inner.reclassify(&accepted);
         assert_eq!(lock(&inner.rates).get(&a).unwrap().floor_us, None);
-        // Two keep-alive intervals (0.7 s in tests) later it is.
+        // Two keep-alive intervals (1.4 s in tests) later it is.
         tokio::time::sleep(ms(1500)).await;
         inner.reclassify(&accepted);
         let floor = lock(&inner.rates).get(&a).unwrap().floor_us;
