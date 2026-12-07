@@ -134,11 +134,11 @@ fn a_thiefs_revocations_go_on_at_the_pace_and_the_kept_one_later() {
     assert_eq!(send, vec![(revs[0].oid(), (n2, n2), vec![last])]);
     assert!(!nt.pace_revocation(to, (n2, n2), false));
     // A pace that still holds back is not forgotten.
-    nt.prune_revocation_paces();
+    nt.prune_revocation_paces(|_| true);
     assert!(!nt.pace_revocation(to, (n2, n2), false));
     // One whose turns are all back is, and behaves as if none were taken.
     now.store(T0 + 60_000 * (2 + PEER_RECORD_BURST), Ordering::SeqCst);
-    nt.prune_revocation_paces();
+    nt.prune_revocation_paces(|_| true);
     for _ in 0..PEER_RECORD_BURST {
         assert!(nt.pace_revocation(to, (n2, n2), false));
     }
@@ -223,6 +223,110 @@ fn an_honest_revocation_goes_at_the_groups_next_turn() {
     assert!(send.is_empty());
     assert_eq!(owed, vec![group]);
     now.store(T0 + 20 * DAY + 60_000, Ordering::SeqCst);
-    assert!(nt.pace_revocation(to, group, false), "the next turn");
-    assert!(nt.deciding_revocations(group).contains(&honest.oid()));
+    // The next turn, whatever takes it, sends it.
+    let (send, owed) = nt.revocations_to_send(to, false, &[(honest.oid(), group)]);
+    assert!(owed.is_empty(), "the next turn");
+    assert_eq!(send.len(), 1);
+    assert!(send[0].2.contains(&honest.oid()), "{send:?}");
+}
+
+/// Row 40 (a, d): an operator key's Revocations of itself whose walks do
+/// not show yet where they join the lowest one's are open: not bounded in
+/// number, each goes to a peer once, with the group's first turn after it
+/// comes, and the rest of the group at every turn. The thief of op4's key
+/// signs the lowest, then heads whose first links it never sends.
+#[test]
+fn open_revocations_go_to_each_peer_once() {
+    let m = Mesh::new(40_904);
+    let (_d, nt) = open(&m);
+    let _now = clock(&nt, T0 + DAY);
+    let to = m.nodes["n1"].key.kid();
+    let other = m.nodes["n2"].key.kid();
+    let from = m.nodes["n3"].key.kid();
+    let o4 = &m.ops["op4"];
+    let op4 = o4.key.kid();
+    let key = SigningKey::from_seed(&o4.key.to_seed());
+    let pending = |chain: &mut mint::Chain, at: u64| {
+        mint::pending_admission(
+            &key,
+            chain,
+            m.mesh,
+            &m.nodes["n1"].cert,
+            T0 + 7 * DAY,
+            "p",
+            hlc(at),
+        )
+        .unwrap()
+    };
+    let own_rev = |chain: &mut mint::Chain, lg, at: u64| {
+        mint::revoke_chained(
+            &key,
+            chain,
+            m.mesh,
+            Revocation {
+                subject: op4,
+                subject_kind: revoke::OPERATOR,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(lg),
+                evidence: vec![],
+            },
+            hlc(at),
+        )
+        .unwrap()
+    };
+    let group = (op4, op4);
+    let mut lc = o4.chain.clone();
+    let p = pending(&mut lc, T0 + 1);
+    let low = own_rev(&mut lc, p.oid(), T0 + 2);
+    nt.insert(p).unwrap();
+    assert!(
+        nt.insert_from(low.clone(), Source::Peer(from))
+            .unwrap()
+            .contains(&low.oid())
+    );
+    let head = |i: u64| {
+        let mut c = o4.chain.clone();
+        let _unsent = pending(&mut c, T0 + 10 + 3 * i);
+        let top = pending(&mut c, T0 + 11 + 3 * i);
+        let h = own_rev(&mut c, top.oid(), T0 + 12 + 3 * i);
+        nt.insert(top).unwrap();
+        assert!(
+            nt.insert_from(h.clone(), Source::Peer(from))
+                .unwrap()
+                .contains(&h.oid())
+        );
+        h
+    };
+    let heads: Vec<SignedObject> = (0..3).map(head).collect();
+    let (each, open) = nt.deciding_and_open(group);
+    assert_eq!(each, vec![low.oid()]);
+    assert_eq!(open.len(), 3);
+    let turn = |peer| {
+        let (send, owed) = nt.revocations_to_send(peer, false, &[(low.oid(), group)]);
+        assert!(owed.is_empty());
+        let mut sent = send[0].2.clone();
+        sent.sort();
+        sent
+    };
+    let all = |extra: &[&SignedObject]| {
+        let mut v: Vec<_> = [&low]
+            .into_iter()
+            .chain(&heads)
+            .chain(extra.iter().copied())
+            .map(|o| o.oid())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(turn(to), all(&[]), "the first turn: all");
+    assert_eq!(turn(to), vec![low.oid()], "then only the lowest");
+    let late = head(3);
+    let mut want = vec![low.oid(), late.oid()];
+    want.sort();
+    assert_eq!(turn(to), want, "and what came since");
+    assert_eq!(turn(other), all(&[&late]), "another peer: all");
+    // A peer whose session went gets them all again.
+    nt.prune_revocation_paces(|p| *p != to);
+    assert_eq!(turn(to), all(&[&late]));
 }

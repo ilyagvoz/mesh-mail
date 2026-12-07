@@ -2623,12 +2623,12 @@ impl Inner {
                 if !taken {
                     continue;
                 }
-                let deciding = nt.deciding_revocations(group);
-                if deciding.is_empty() {
+                let (each, open) = nt.deciding_and_open(group);
+                if each.is_empty() && open.is_empty() {
                     continue;
                 }
                 if nt.pace_revocation(kid(peer), group, slow_link(s)) {
-                    send.extend(deciding);
+                    send.extend(nt.group_turn(kid(peer), group, each, open));
                 } else {
                     lock(&self.revocation_backlog)
                         .entry(peer)
@@ -2640,7 +2640,8 @@ impl Inner {
                 self.push_batch(std::slice::from_ref(s), &batch, true);
             }
         }
-        nt.prune_revocation_paces();
+        let ready: HashSet<Kid> = ready.keys().map(|p| kid(*p)).collect();
+        nt.prune_revocation_paces(|p| ready.contains(p));
     }
 
     /// Closes the session of every peer the trust set no longer finds

@@ -1840,15 +1840,17 @@ fn the_roots_revocation_releases_what_its_walk_excludes() {
         assert!(t.kept_as_link(&o.oid(), tau), "{o:?}");
     }
     // Row 35 (d): of op3's own Revocations of itself only those that decide
-    // live, and of its node Revocations of n3 only `on_walk` (lowest in the
-    // chain and earliest in effect); above the highest `last_good`, no run
-    // keeps the rest. Row 40 (b, c): the thief's lie above `own` and
-    // `on_walk` on their branch, so none decides, and none is kept.
+    // live (`own`, whose `last_good` is highest, and one naming n3's
+    // NodeCert, the lowest), and of its node Revocations of n3 only
+    // `on_walk` (lowest in the chain and earliest in effect); above the
+    // highest `last_good`, no run keeps the rest. Row 40 (b) refuses, from
+    // a peer, one that lies above another on its branch; these come
+    // without intake, so they are judged by content alone, as once held.
     let kept = thief
         .iter()
         .filter(|o| t.kept_as_link(&o.oid(), tau))
         .count();
-    assert_eq!(kept, 0, "none of the thief's decides");
+    assert_eq!(kept, 1, "one of the thief's names the lowest last_good");
     let root = root_revokes(&mut m, op3, on_walk.oid(), T0 + 3 * DAY);
     insert(&mut t, &root);
     for o in thief.iter().chain([&own]) {

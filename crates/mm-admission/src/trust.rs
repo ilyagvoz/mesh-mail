@@ -1280,6 +1280,11 @@ impl TrustSet {
                         _ => {}
                     }
                 }
+                if sent && lies_above_another(&view, s) {
+                    return Err(Error::Invalid(
+                        "a Revocation above another of its key's of the same subject on its own branch (row 40 (b))",
+                    ));
+                }
                 if sent && !revocation_decides(&view, s) {
                     return Err(Error::Invalid(
                         "a Revocation that decides nothing the kept ones do not (row 35 (d))",
@@ -1917,9 +1922,21 @@ impl TrustSet {
     /// a root key, signed of `subject`, those that decide (row 35 (d)), in
     /// `oid` order: what a node sends on once the pace holds the rest back.
     pub fn deciding_revocations(&self, signer: &Kid, subject: &Kid) -> Vec<Oid> {
+        let (mut all, open) = self.deciding_and_open(signer, subject);
+        all.extend(open);
+        all.sort();
+        all
+    }
+
+    /// Row 40 (a, d): [`Self::deciding_revocations`], split into those a
+    /// node sends a peer at each turn of the group, at most five, and those
+    /// that are open (an operator key's Revocations of itself whose place
+    /// or join is not known yet), which are not bounded in number and go to
+    /// each peer once; each in `oid` order.
+    pub fn deciding_and_open(&self, signer: &Kid, subject: &Kid) -> (Vec<Oid>, Vec<Oid>) {
         let view = self.view();
         if view.root_key(signer).is_some() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let mut groups: BTreeMap<u64, Vec<&Statement>> = BTreeMap::new();
         for x in view.revocations(subject) {
@@ -1929,12 +1946,16 @@ impl TrustSet {
                 groups.entry(r.subject_kind).or_default().push(x);
             }
         }
-        let mut out: Vec<Oid> = groups
-            .values()
-            .flat_map(|g| deciding_of_group(&view, g))
-            .collect();
-        out.sort();
-        out
+        let mut each: Vec<Oid> = Vec::new();
+        let mut open: Vec<Oid> = Vec::new();
+        for g in groups.values() {
+            let (keep, o) = deciding_and_open(&view, g);
+            each.extend(keep.difference(&o));
+            open.extend(o);
+        }
+        each.sort();
+        open.sort();
+        (each, open)
     }
 
     /// The `oid` of the newest PeerRecord of `node`.
@@ -3336,27 +3357,45 @@ fn revocation_decides(view: &View<'_>, s: &Statement) -> bool {
 ///   subject's first held certificate counting as that day (ties: lowest
 ///   `oid`).
 ///
-/// Row 40 (b): of a chained group, only those that lie above no other on
-/// their own branch take part ([`survivors`]); row 40 (d): of an operator
-/// key's Revocations of itself, at most [`MAX_OWN_REVOCATION_HEADS`]
-/// highest ones on a branch are kept beside the lowest, those whose walks
-/// join the lowest one's walk lowest; one that lies on the lowest one's
-/// walk is none of them.
+/// Row 40 (b): one that lies above another on its own branch is refused
+/// at intake ([`lies_above_another`]), but once held it is judged here like
+/// any other, by content, so a link that comes later never takes one out
+/// of those that decide (and with it what it put out). Row 40 (d): of an
+/// operator key's Revocations of itself, one at a `cseq` not above its
+/// `last_good`'s decides nothing (an honest tool's sits on its
+/// `last_good`); of the highest ones on a branch, those whose walks show
+/// where they join the lowest one's walk, at most
+/// [`MAX_OWN_REVOCATION_HEADS`] are kept beside the lowest, those that join
+/// it lowest; one whose walk does not show it yet is kept, uncut.
 fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
+    deciding_and_open(view, group).0
+}
+
+/// [`deciding_of_group`], with those of them that are open: an operator
+/// key's Revocations of itself kept with no place known yet, their
+/// `last_good` not held, or heads whose walks do not show yet where they
+/// join the lowest one's (row 40 (d)). These are not bounded in number, so
+/// a node sends each of them a peer once, the rest at each turn (row 40
+/// (a)).
+fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, HashSet<Oid>) {
     const D: u64 = 86_400_000;
     let mut keep = HashSet::new();
-    let group = survivors(view, group);
-    let group = group.as_slice();
+    let mut open = HashSet::new();
     let Some(first) = group.first() else {
-        return keep;
+        return (keep, open);
     };
     let Body::Revocation(r0) = &first.body else {
-        return keep;
+        return (keep, open);
     };
     let signer = first.header.signer;
     if r0.subject_kind == revoke::OPERATOR && r0.subject == signer {
-        // (cseq of `last_good`, `last_good`, the Revocation).
-        let mut placed: Vec<(u64, Oid, Oid)> = Vec::new();
+        // (cseq of `last_good`, `last_good`, whether it does not sit on its
+        // `last_good`, the Revocation). Of those with one `last_good`, which
+        // all place the key alike, one is kept: one that sits on it (its
+        // `cprev`), as an honest tool's does, before any other, then the
+        // lowest `oid`, so a thief's that names the same `last_good` from
+        // elsewhere never takes an honest one's place.
+        let mut placed: Vec<(u64, Oid, bool, Oid)> = Vec::new();
         let mut foreign: Option<Oid> = None;
         for s in group {
             let Body::Revocation(r) = &s.body else {
@@ -3368,7 +3407,21 @@ fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
                 .filter(|g| g.header.signer == signer)
                 .and_then(|g| g.header.chain.map(|c| (c.cseq, g.oid())));
             match at {
-                Some((c, lg)) => placed.push((c, lg, s.oid())),
+                // Row 40 (d): one at a `cseq` not above its `last_good`'s
+                // decides nothing and places nothing. An honest tool's sits
+                // on its `last_good`, one above it; this one is a thief's
+                // whatever arrives later, so judging it so never changes.
+                // Every one that lies on the lowest one's walk is such a one
+                // (its `cseq` is at most the lowest `last_good`'s, which is
+                // at most its own `last_good`'s), so whether its own walk is
+                // held never moves it: else, cut, it would lose that walk's
+                // free links, be kept again, its join not known, have them
+                // fetched, and be cut again, without end.
+                Some((c, _)) if s.header.chain.is_some_and(|p| p.cseq <= c) => {}
+                Some((c, lg)) => {
+                    let off = s.header.chain.and_then(|p| p.cprev) != Some(lg);
+                    placed.push((c, lg, off, s.oid()));
+                }
                 // A `last_good` held but not a chain statement of the key
                 // places nothing: of those, one (lowest `oid`), so they
                 // cannot grow without bound.
@@ -3378,50 +3431,63 @@ fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
                 // Not held here: its place is unknown.
                 None => {
                     keep.insert(s.oid());
+                    open.insert(s.oid());
                 }
             }
         }
         if let Some(f) = foreign {
             keep.insert(f);
         }
-        let low = placed.iter().min().copied();
-        if let Some(low) = low {
-            keep.insert(low.2);
-            // Row 40 (d): one that lies on the lowest one's run is no head,
-            // nor places anything for the heads. Its `last_good` is not below
-            // it, as an honest tool's is (were it, it would lie lower than
-            // the lowest), and as a link of a kept walk it is held whatever
-            // it decides, so whether its own walk is held must not move it:
-            // else, cut, it would lose that walk's free links, rank first,
-            // have them fetched, and be cut again, without end.
-            let run = walk(view, &signer, &low.1).run;
-            placed.retain(|x| x.1 == low.1 || !run.contains(&x.2));
-        }
+        let Some(low) = placed.iter().min().copied() else {
+            return (keep, open);
+        };
+        keep.insert(low.3);
         let lgs: BTreeSet<Oid> = placed.iter().map(|x| x.1).collect();
         let walks: HashMap<Oid, Walk> = lgs
             .iter()
             .map(|lg| (*lg, walk(view, &signer, lg)))
             .collect();
+        let low_walk = &walks[&low.1];
+        // A walk that ends where nothing that comes later moves it: whole,
+        // or at a link of another key or a jump in `cseq`.
+        let settled = |w: &Walk| matches!(w.end, WalkEnd::Complete | WalkEnd::Foreign(..));
         // The highest on each branch, with where its walk joins the lowest
-        // one's (row 40 (d)): `None` where it does not show that (a link not
-        // held), which ranks lowest, as a walk that joins at the start.
-        let mut heads: Vec<(Option<u64>, u64, Oid, Oid)> = Vec::new();
+        // one's (row 40 (d)). Only a join that no later link can move is
+        // ranked: one at a statement both walks hold, or none, where both
+        // walks are settled and share nothing (`None`, ranked first). Where
+        // a walk stops at a link not held before they meet, where they join
+        // is not known yet, and the head is kept, uncut, and open:
+        // were it cut, the link could show it joins lower than those kept,
+        // when it was already gone.
+        let mut ranked: Vec<(Option<u64>, u64, Oid, Oid)> = Vec::new();
         for lg in &lgs {
-            if low.is_some_and(|l| l.1 == *lg) {
+            if *lg == low.1 {
                 continue;
             }
             let below_another = lgs.iter().any(|m| m != lg && walks[m].run.contains(lg));
             if below_another {
                 continue;
             }
-            let Some(x) = placed.iter().filter(|x| x.1 == *lg).min_by_key(|x| x.2) else {
+            let Some(x) = placed
+                .iter()
+                .filter(|x| x.1 == *lg)
+                .min_by_key(|x| (x.2, x.3))
+            else {
                 continue;
             };
-            let joins = low.and_then(|l| joins_at(view, &walks[lg], &walks[&l.1]));
-            heads.push((joins, x.0, x.1, x.2));
+            match joins_at(view, &walks[lg], low_walk) {
+                Some(j) => ranked.push((Some(j), x.0, x.1, x.3)),
+                None if settled(&walks[lg]) && settled(low_walk) => {
+                    ranked.push((None, x.0, x.1, x.3));
+                }
+                None => {
+                    keep.insert(x.3);
+                    open.insert(x.3);
+                }
+            }
         }
-        heads.sort();
-        for h in heads.iter().take(MAX_OWN_REVOCATION_HEADS) {
+        ranked.sort();
+        for h in ranked.iter().take(MAX_OWN_REVOCATION_HEADS) {
             keep.insert(h.3);
         }
     } else {
@@ -3452,7 +3518,7 @@ fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
             keep.insert(early);
         }
     }
-    keep
+    (keep, open)
 }
 
 /// Row 35 (d): every held Revocation by a key other than a root key that
@@ -3481,44 +3547,51 @@ fn deciding_revocations(view: &View<'_>) -> HashSet<Oid> {
 /// leaves out is undecided, not excluded ([`own_heads_full`]).
 pub const MAX_OWN_REVOCATION_HEADS: usize = 3;
 
-/// Row 40 (b): how far down its own branch a walk looks for another of its
-/// group: 4096 steps, the default `max_chain_run` (row 35 (e)), fixed so
-/// that every node judges alike.
+/// Row 40 (b): how far down its own branch a newcomer's walk looks for
+/// another of its group: 4096 steps, the default `max_chain_run` (row 35
+/// (e)), fixed so that every node judges alike.
 const SURVIVOR_WALK_STEPS: u64 = 4096;
 
-/// Row 40 (b): of one key's Revocations of one subject, those that lie
-/// above no other of them on their own branch. An honest tool signs one
-/// Revocation of each subject and chains only on its own statements, so a
-/// second one on a branch is a thief's, and decides nothing. Only a held
-/// walk shows it: one whose walk down breaks first (a link not held, a link
-/// of another key, a jump in `cseq`, past 4096 steps) takes
-/// part, so an honest one that comes before its links is never refused for
-/// a thief's lower one on another branch. Unchained ones, and siblings at
-/// one `cseq`, all take part.
-fn survivors<'s>(view: &View<'_>, group: &[&'s Statement]) -> Vec<&'s Statement> {
-    let members: HashSet<Oid> = group
-        .iter()
-        .filter(|x| x.header.chain.is_some())
-        .map(|x| x.oid())
+/// Row 40 (b): whether Revocation `s`, by a key other than a root key,
+/// lies above another held one of its key of the same subject (and kind)
+/// on its own branch: the held walk down its `cprev` links meets it. An
+/// honest tool signs one Revocation of each subject and chains only on its
+/// own statements, so such a one is a thief's, and intake refuses it. Only
+/// a held walk shows it: one whose walk down breaks first (a link not held,
+/// a link of another key, a jump in `cseq`, past 4096 steps) is taken, so
+/// an honest one that comes before its links is never refused for a
+/// thief's lower one on another branch. It is judged only at intake, on
+/// the newcomer: once held, a Revocation is judged by content alone (row
+/// 35 (d)), so a link that comes later, or one that goes, never takes it
+/// out of those that decide, nor puts back what it had put out.
+fn lies_above_another(view: &View<'_>, s: &Statement) -> bool {
+    let Body::Revocation(r) = &s.body else {
+        return false;
+    };
+    if s.header.chain.is_none() {
+        return false;
+    }
+    let signer = s.header.signer;
+    let others: Vec<&Statement> = view
+        .revocations(&r.subject)
+        .into_iter()
+        .filter(|x| {
+            x.header.signer == signer
+                && x.oid() != s.oid()
+                && x.header.chain.is_some()
+                && matches!(&x.body, Body::Revocation(xr) if xr.subject_kind == r.subject_kind)
+        })
         .collect();
-    // The lowest `cseq` of the group: no walk need look below it.
-    let floor = group
+    // The lowest `cseq` of the others: no walk need look below it.
+    let Some(floor) = others
         .iter()
         .filter_map(|y| y.header.chain.map(|c| c.cseq))
-        .min();
-    group
-        .iter()
-        .copied()
-        .filter(|x| {
-            let Some(pos) = x.header.chain else {
-                return true;
-            };
-            match floor {
-                Some(f) if f < pos.cseq => !above_on_branch(view, x, &members, f),
-                _ => true,
-            }
-        })
-        .collect()
+        .min()
+    else {
+        return false;
+    };
+    let members: HashSet<Oid> = others.iter().map(|x| x.oid()).collect();
+    above_on_branch(view, s, &members, floor)
 }
 
 /// Whether the held walk down from chained statement `s` meets one of
@@ -4891,6 +4964,14 @@ impl<'a> Judge<'a> {
             ended_sets,
             frozen_at,
         }
+    }
+
+    /// Whether held statement `oid`, a chain statement of an operator key,
+    /// counts in its key's chain (§6.8; design v1.4 rows 23, 26 and 40):
+    /// neither excluded nor undecided. `None` when it is not held.
+    pub fn counts_in_chain(&self, oid: &Oid) -> Option<bool> {
+        let s = self.view.get(oid)?;
+        Some(self.op_counts(s))
     }
 
     pub fn params(&self) -> &Params {

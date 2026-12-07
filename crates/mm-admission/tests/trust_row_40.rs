@@ -1,12 +1,14 @@
 //! Design v1.4 row 40: how many Revocations one stolen key can make every
 //! node keep. Row 35 (d) chose them by content, but a key's thief could
 //! still sign ever "better" ones on its own chain, each kept as a link of
-//! the one above it. Here: (b) a second one of a subject on one branch
-//! decides nothing, (c) one that decides nothing is deleted unless a kept
-//! Revocation names it as `last_good` or walks through it (a key's own
-//! walk only so far as `max_chain_run`), and (d) a key's own Revocations
-//! of itself keep at most `MAX_OWN_REVOCATION_HEADS` heads beside the
-//! lowest, the rest of the key undecided.
+//! the one above it. Here: (b) a second one of a subject on one branch is
+//! refused from a peer, (c) one that decides nothing is deleted unless a
+//! kept Revocation names it as `last_good` or walks through it (a key's
+//! own walk only so far as `max_chain_run`), and (d) of a key's own
+//! Revocations of itself, one not above its `last_good` decides nothing,
+//! and beside the lowest at most `MAX_OWN_REVOCATION_HEADS` heads whose
+//! walks show where they join the lowest one's are kept, the rest of the
+//! key undecided, and every head whose walk does not show it yet, open.
 //! How many such Revocations a node sends on is the node's pace (mm-node).
 
 mod common;
@@ -83,6 +85,17 @@ fn pending(key: &SigningKey, chain: &mut Chain, m: &Mesh, at: u64) -> SignedObje
     .unwrap()
 }
 
+/// Signs PendingAdmissions on `chain`, none of them sent, until what it
+/// signs next sits above the statement `of` signed last: a Revocation of
+/// the key by itself at a `cseq` not above its `last_good`'s decides
+/// nothing (row 40 (d)), and one on the branch of another lies above it
+/// (row 40 (b)).
+fn lift(key: &SigningKey, chain: &mut Chain, m: &Mesh, of: &Chain) {
+    while chain.next < of.next {
+        pending(key, chain, m, T0);
+    }
+}
+
 fn start(m: &Mesh) -> TrustSet {
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
     t.set_now(T0, SYNCED);
@@ -131,18 +144,23 @@ fn b_c_a_thiefs_ever_better_node_revocations_are_not_kept() {
 /// The thief of op4's key climbs: a node Revocation, then a Revocation of
 /// op4 whose `last_good` is it, again and again on one branch (the probe:
 /// 400 of 400 kept for ever under row 35). Each pair is stored and sent
-/// on, but one that lies above the first pair on its branch decides
-/// nothing (b) and goes (c). One whose walk breaks at one that went takes
-/// part, so a node holds: the lowest pair; at most
-/// `MAX_OWN_REVOCATION_HEADS` heads, each with its `last_good`; the node
-/// group's second (earliest day); the newest node Revocation while the
-/// Revocation of op4 naming it waits; and one left over until the next
-/// Revocation from a peer. It does not grow with what the thief signs.
+/// on, but a Revocation of op4 that lies above the one before on its
+/// branch is refused (b), so the next one's walk breaks at it: where that
+/// one's walk joins the lowest one's is not known, so it is kept, open,
+/// outside the cap (d). That is what still grows with what the thief
+/// signs, one open head for each two pairs that reach a node, at the pace
+/// (row 40 (f)); the rest stays bounded: the lowest pair, at most
+/// `MAX_OWN_REVOCATION_HEADS` heads whose join is known, each with its
+/// `last_good`, the node group's second, the newest node Revocation while
+/// the one naming it waits, and one left over until the next sweep. Once
+/// the links held back come, every head's join is known, and the cap
+/// holds again.
 #[test]
 fn b_c_d_a_thiefs_climbing_revocations_stay_bounded() {
     let m = Mesh::new(40_002);
     let o4 = &m.ops["op4"];
     let key = SigningKey::from_seed(&o4.key.to_seed());
+    let op4 = key.kid();
     let mut chain = o4.chain.clone();
     let n1 = m.nodes["n1"].key.kid();
     let bound = 2 + 2 * MAX_OWN_REVOCATION_HEADS + 3;
@@ -157,16 +175,36 @@ fn b_c_d_a_thiefs_climbing_revocations_stay_bounded() {
         let _ = t.insert_from(x.clone(), Source::Asked(n1));
         all.push(x);
         all.push(r);
-        assert!(held(&t, &all) <= bound, "{i}: {}", held(&t, &all));
+        let (_, open) = t.deciding_and_open(&op4, &op4);
+        assert!(open.len() as u64 <= i.div_ceil(2), "{i}: {}", open.len());
+        // Each open one with its `last_good`.
+        let rest = held(&t, &all) - 2 * open.len();
+        assert!(rest <= bound, "{i}: {rest}");
     }
     assert!(t.contains(&all[0].oid()) && t.contains(&all[1].oid()));
-    assert!(kept(&t, &all, FAR) <= bound);
+    // The links held back come, as a node asks for them.
+    for _ in 0..40 {
+        let want = t.missing_links(FAR);
+        let mut got = false;
+        for o in want {
+            if let Some(x) = all.iter().find(|x| x.oid() == o) {
+                let _ = t.insert_from(x.clone(), Source::Asked(n1));
+                got = true;
+            }
+        }
+        if !got {
+            break;
+        }
+    }
+    let (each, open) = t.deciding_and_open(&op4, &op4);
+    assert!(open.is_empty(), "{open:?}");
+    assert!(each.len() <= 1 + MAX_OWN_REVOCATION_HEADS, "{each:?}");
 }
 
 /// An honest operator signs one node Revocation; the thief of its key
 /// signs more of the same node on top of it, each dated a day earlier. The
-/// first lies above the honest one on its branch, so it decides nothing and
-/// is refused; each later one rests on a refused one, so its walk breaks
+/// first lies above the honest one on its branch, so it is refused (b);
+/// each later one rests on a refused one, so its walk breaks
 /// and it takes part, as the earliest day. Whatever the thief signs, a node
 /// holds the honest one and at most one of the thief's.
 #[test]
@@ -326,7 +364,7 @@ fn b_a_walk_ends_at_a_jump_back_up_the_chain() {
 
 /// The same jump forward: the thief's statement at `cseq` 2 names as
 /// `cprev` a node Revocation of op4 high in the chain that decides nothing
-/// (it lies above another), and op4's Revocation of itself names that
+/// (it lies above another, a day later), and op4's Revocation of itself names that
 /// statement. The walk ends at the jump, so nothing keeps the node
 /// Revocation as its link: the sweep deletes it, the keep plan keeps it
 /// at no position, and no node asks for it again.
@@ -337,7 +375,7 @@ fn c_a_jump_is_no_link_to_keep_or_fetch() {
     let key = SigningKey::from_seed(&o4.key.to_seed());
     let mut a = o4.chain.clone();
     let s1 = node_rev(&key, &mut a, &m, "n4", T0, T0);
-    let s2 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 1);
+    let s2 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY);
     let mut th = a.clone();
     th.next = 2;
     let x = pending(&key, &mut th, &m, T0 + DAY);
@@ -406,10 +444,11 @@ fn d_own_heads_are_capped_and_what_they_leave_out_is_undecided() {
 
 /// Row 40 (c): a Revocation that decides nothing stays while a held
 /// Revocation that decides names it as `last_good`. On one branch op4
-/// revokes n4 three times (the second and third decide nothing, (b)); on
-/// another, a Revocation of op4 names the second as its `last_good`. A
-/// later Revocation of op4 from a peer deletes the third, which nothing
-/// names, and keeps the second.
+/// revokes n4 three times (the second and third are neither lowest nor
+/// earliest, so they decide nothing); on a branch from the second, a
+/// Revocation of op4 sits on it and names it as its `last_good`. A later
+/// Revocation of op4 from a peer deletes the third, which nothing names,
+/// and keeps the second.
 #[test]
 fn c_a_named_last_good_is_not_deleted() {
     let m = Mesh::new(40_006);
@@ -419,12 +458,12 @@ fn c_a_named_last_good_is_not_deleted() {
     let base = o4.chain.clone();
     let mut a = base.clone();
     let x0 = node_rev(&key, &mut a, &m, "n4", T0, T0);
-    let x1 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 1);
-    let x2 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 2);
-    let mut b = base.clone();
-    let r = own_rev(&key, &mut b, &m, x1.oid(), T0 + DAY);
+    let x1 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY + 1);
+    let mut b = a.clone();
+    let x2 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY + 2);
+    let r = own_rev(&key, &mut b, &m, x1.oid(), T0 + 2 * DAY);
     let mut c = base.clone();
-    let low = own_rev(&key, &mut c, &m, m.nodes["n4"].cert.oid(), T0 + DAY + 1);
+    let low = own_rev(&key, &mut c, &m, m.nodes["n4"].cert.oid(), T0 + 2 * DAY + 1);
     let mut t = start(&m);
     assert!(
         t.insert_from(x0.clone(), Source::Peer(n1))
@@ -458,8 +497,9 @@ fn c_a_named_last_good_is_not_deleted() {
 
 /// Row 40 (c): what comes without intake (the node's own tools, a kit) is
 /// judged by the keep rule alone. A thief's node Revocations on top of the
-/// honest one decide nothing, and nothing kept rests on them: the honest
-/// one keeps the run above it, but no run keeps them.
+/// honest one, each a day later, are neither lowest nor earliest, so they
+/// decide nothing, and nothing kept rests on them: the honest one keeps the
+/// run above it, but no run keeps them.
 #[test]
 fn c_free_ones_are_kept_at_no_position() {
     let m = Mesh::new(40_007);
@@ -468,7 +508,7 @@ fn c_free_ones_are_kept_at_no_position() {
     let mut chain = o4.chain.clone();
     let honest = node_rev(&key, &mut chain, &m, "n4", T0, T0);
     let thief: Vec<SignedObject> = (1..6u64)
-        .map(|i| node_rev(&key, &mut chain, &m, "n4", T0, T0 + i))
+        .map(|i| node_rev(&key, &mut chain, &m, "n4", T0 + i * DAY, T0 + i * DAY))
         .collect();
     let mut t = start(&m);
     t.insert(honest.clone()).unwrap();
@@ -483,10 +523,11 @@ fn c_free_ones_are_kept_at_no_position() {
 
 /// Row 40 (c): a free one is no fork evidence (row 27 (f)). op4 signs a
 /// NodeCert of a new node, revokes n4, then revokes the new node; the thief
-/// forks the chain there with a second Revocation of n4, which lies above
-/// the first (it decides nothing, (b)) and which nothing rests on. Without
-/// intake it is held; the honest Revocation at the fork point keeps the
-/// fork's evidence, but not the free one.
+/// forks the chain there with a second Revocation of n4, a day later,
+/// which lies above the first (neither lowest nor earliest, it decides
+/// nothing) and which nothing rests on. Without intake it is held; the
+/// honest Revocation at the fork point keeps the fork's evidence, but not
+/// the free one.
 #[test]
 fn c_a_free_one_is_no_fork_evidence() {
     let mut m = Mesh::new(40_008);
@@ -524,7 +565,7 @@ fn c_a_free_one_is_no_fork_evidence() {
         hlc(T0 + 2),
     )
     .unwrap();
-    let thief = node_rev(&key, &mut fork, &m, "n4", T0, T0 + 3);
+    let thief = node_rev(&key, &mut fork, &m, "n4", T0 + DAY, T0 + DAY);
     let mut t = start(&m);
     for o in [&cert, &honest, &rev_y, &thief] {
         t.insert(o.clone()).unwrap();
@@ -539,8 +580,9 @@ fn c_a_free_one_is_no_fork_evidence() {
 /// Revocations of n4 one on another, and a PendingAdmission on top of
 /// them. The node takes the top Revocation from a peer, the
 /// PendingAdmission from its own tools, then the rest from the top down.
-/// Each newcomer's walk breaks below it, so it decides; the one above it
-/// then decides nothing. A statement that names a Revocation as `cprev`
+/// Each newcomer's walk breaks below it, so it is taken, the lowest; of
+/// the rest only the earliest (of one day, the lowest `oid`) still
+/// decides. A statement that names a Revocation as `cprev`
 /// keeps none, so a node holds at most two of them, whatever the thief
 /// signs.
 #[test]
@@ -588,6 +630,7 @@ fn c_a_walk_keeps_a_stack_only_as_far_as_max_chain_run() {
         .map(|i| node_rev(&key, &mut a, &m, "n4", T0, T0 + i))
         .collect();
     let mut b = base.clone();
+    lift(&key, &mut b, &m, &a);
     let head = own_rev(&key, &mut b, &m, stack[19].oid(), T0 + DAY);
     let tau = T0 + 2 * DAY;
     let mut t = start(&m);
@@ -652,6 +695,7 @@ fn c_a_newer_charter_does_not_cut_a_walk_the_node_fetches() {
         .map(|i| node_rev(&key, &mut a, &m, "n4", T0, T0 + i))
         .collect();
     let mut b = base.clone();
+    lift(&key, &mut b, &m, &a);
     let head = own_rev(&key, &mut b, &m, stack[11].oid(), T0 + DAY);
     let tau = T0 + 2 * DAY;
     let mut t = start(&m);
@@ -704,6 +748,7 @@ fn c_the_keep_plan_keeps_what_the_sweep_leaves() {
         .map(|i| node_rev(&key, &mut a, &m, "n4", T0, T0 + i))
         .collect();
     let mut b = base.clone();
+    lift(&key, &mut b, &m, &a);
     let head = own_rev(&key, &mut b, &m, stack[11].oid(), T0 + DAY);
     let tau = T0 + 2 * DAY;
     let mut t = start(&m);
@@ -846,8 +891,10 @@ fn d_with_two_heads_what_no_walk_passes_is_not_undecided() {
 /// Row 40 (d) ranks heads by where their walks join the lowest one's: the
 /// lowest names the top of a trunk of five; four heads branch off it at
 /// the trunk's first to fourth statement, and a fifth's walk breaks at a
-/// link not held, which shows nothing and ranks first. A node keeps that
-/// one and the two that join lowest, and lets the others go.
+/// link not held, so where it joins is not known yet. A node keeps that
+/// one, open, outside the cap (a link that comes later could show that it
+/// joins lowest), and of the four the three that join lowest, and lets the
+/// last go.
 #[test]
 fn d_heads_are_those_whose_walks_join_lowest() {
     let m = Mesh::new(40_016);
@@ -901,16 +948,22 @@ fn d_heads_are_those_whose_walks_join_lowest() {
     }
     let _ = t.insert_from(blind.clone(), peer(&m, "n2"));
     assert!(t.contains(&low.oid()));
-    assert!(t.contains(&blind.oid()), "shows nothing: ranks first");
-    assert!(t.contains(&heads[0].oid()) && t.contains(&heads[1].oid()));
-    assert!(!t.contains(&heads[2].oid()) && !t.contains(&heads[3].oid()));
+    assert!(t.contains(&blind.oid()), "shows nothing: kept, uncut");
+    let (_, open) = t.deciding_and_open(&key.kid(), &key.kid());
+    assert_eq!(open, vec![blind.oid()]);
+    for h in &heads[..3] {
+        assert!(t.contains(&h.oid()));
+    }
+    assert!(!t.contains(&heads[3].oid()));
 }
 
-/// Row 40 (b): only what row 35 (d) keeps decides. op1 retires its key at
-/// its second statement; a thief of the key signs a Revocation of it on
-/// top of the retirement, naming the first. Held without intake, it lies
-/// above the retirement on its branch, so it decides nothing: the second
-/// statement still counts, and there is no dispute to alert on.
+/// Row 40 (b): op1 retires its key at its second statement; a thief of the
+/// key signs a Revocation of it on top of the retirement, naming the first.
+/// From a peer it lies above the retirement on its branch, so it is
+/// refused: the second statement still counts, and there is no dispute to
+/// alert on. Without intake (a node's own tools) it is held and judged by
+/// content, as once held: it names a lower `last_good`, so the second
+/// statement is in dispute.
 #[test]
 fn b_one_above_the_retirement_plays_no_part() {
     let m = Mesh::new(40_013);
@@ -923,28 +976,39 @@ fn b_one_above_the_retirement_plays_no_part() {
     let end = own_rev(&key, &mut c, &m, p2.oid(), T0 + DAY);
     let thief = own_rev(&key, &mut c, &m, p1.oid(), T0 + 2 * DAY);
     let mut t = start(&m);
-    for o in [&p1, &p2, &end, &thief] {
+    for o in [&p1, &p2, &end] {
         assert!(t.insert(o.clone()).unwrap().is_stored());
     }
+    assert!(
+        t.insert_from(thief.clone(), peer(&m, "n2")).is_err(),
+        "above the retirement on its branch"
+    );
     let alerts = t.chain_alerts(T0 + 3 * DAY);
     assert!(alerts.iter().all(|a| a.key != op1), "{alerts:?}");
     assert!(t.kept_as_link(&p2.oid(), T0 + 3 * DAY));
+    assert!(t.insert(thief.clone()).unwrap().is_stored());
+    let alerts = t.chain_alerts(T0 + 3 * DAY);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.key == op1 && a.undecided.contains(&p2.oid())),
+        "{alerts:?}"
+    );
 }
 
 /// Row 40 (c): only a kept Revocation keeps what it names, and a key's
 /// Revocation of itself kept as a link keeps its `last_good`. The thief of
 /// op4's key revokes n4 three times on one branch (the second and third,
-/// above the first, decide nothing), revokes op4 on another (the lowest),
-/// then above that once more naming the second node Revocation (it too
-/// decides nothing), signs a PendingAdmission on top, and on a third
-/// branch revokes op4 naming that: a head, whose walk keeps the one below
-/// as a link. That link keeps the second node Revocation as its
-/// `last_good` (it lies above the lowest on its branch, so it decides
-/// nothing either way; the next test shows one that would decide again).
-/// Beside the link, at the same height, a fourth Revocation of op4 names
-/// the third node Revocation; no kept walk passes through it, so a node
-/// deletes it, and the third with it, and again when a peer sends them
-/// again.
+/// above the first and later, decide nothing), revokes op4 on another (the
+/// lowest), then above that once more naming the second node Revocation,
+/// signs a PendingAdmission on top, and on a third branch revokes op4
+/// naming that: a head, whose walk keeps the one below as a link. That
+/// link keeps the second node Revocation as its `last_good` (held, it is a
+/// head too; the next test shows one that decides nothing). Beside the
+/// link, at the same height, a fourth Revocation of op4 names the third
+/// node Revocation, which is no lower (it decides nothing, (d)); no kept
+/// walk passes through it, so a node deletes it, and the third with it,
+/// and again when a peer sends them again.
 #[test]
 fn c_only_a_kept_revocation_keeps_what_it_names() {
     let m = Mesh::new(40_014);
@@ -954,8 +1018,8 @@ fn c_only_a_kept_revocation_keeps_what_it_names() {
     let base = o4.chain.clone();
     let mut a = base.clone();
     let y1 = node_rev(&key, &mut a, &m, "n4", T0, T0);
-    let y2 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 1);
-    let y3 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 2);
+    let y2 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY);
+    let y3 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY + 1);
     let mut b = base.clone();
     let pb = pending(&key, &mut b, &m, T0 + 3);
     let s1 = own_rev(&key, &mut b, &m, pb.oid(), T0 + DAY);
@@ -964,6 +1028,7 @@ fn c_only_a_kept_revocation_keeps_what_it_names() {
     let n2 = own_rev(&key, &mut beside, &m, y3.oid(), T0 + DAY + 1);
     let top = pending(&key, &mut b, &m, T0 + DAY + 2);
     let mut c = base.clone();
+    lift(&key, &mut c, &m, &b);
     let head = own_rev(&key, &mut c, &m, top.oid(), T0 + DAY + 3);
     let tau = T0 + 2 * DAY;
     let mut t = start(&m);
@@ -984,7 +1049,8 @@ fn c_only_a_kept_revocation_keeps_what_it_names() {
     assert!(!t.contains(&y3.oid()), "named only by one that went");
     // Settled: nothing is asked for. What a peer sends again waits for its
     // `last_good`, which is asked for once; when it comes, the one that
-    // waited is refused (above the lowest, (b)), and the link goes too.
+    // waited is refused (not above its `last_good`, (d)), and the link goes
+    // too.
     assert!(
         t.missing_links(tau).is_empty(),
         "{:?}",
@@ -1004,13 +1070,14 @@ fn c_only_a_kept_revocation_keeps_what_it_names() {
 }
 
 /// The loop a review of row 40 found: a key's Revocation of itself held
-/// only as a link of the lowest one's walk, which takes part ((b): nothing
-/// of its group lies below it on its branch). Its `last_good` is a node
+/// only as a link of the lowest one's walk. Its `last_good` is a node
 /// Revocation that decides nothing. Were that deleted, the link would
 /// decide again, its place unknown, and the node would fetch it and delete
-/// it again without end; the link keeps it. Nor is the link a head (d): its
-/// walk's free links go, and it would rank first among the heads, have them
-/// fetched, and be cut again; on the lowest one's walk it is none.
+/// it again without end; the link keeps it. Nor is the link a head: on the
+/// lowest one's walk, it lies no higher than its `last_good`, so it decides
+/// nothing and places nothing (d), whether its own walk is held or not;
+/// were it a head, its walk's free links would go, and it would be kept
+/// again, have them fetched, and be cut again.
 #[test]
 fn c_a_link_that_would_decide_again_keeps_its_last_good() {
     let m = Mesh::new(40_019);
@@ -1018,11 +1085,11 @@ fn c_a_link_that_would_decide_again_keeps_its_last_good() {
     let key = SigningKey::from_seed(&o4.key.to_seed());
     let base = o4.chain.clone();
     // Three node Revocations of n4 on one branch: the second and third lie
-    // above the first, and decide nothing.
+    // above the first, later, and decide nothing.
     let mut a = base.clone();
     let x1 = node_rev(&key, &mut a, &m, "n4", T0, T0);
-    let x2 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 1);
-    let x3 = node_rev(&key, &mut a, &m, "n4", T0, T0 + 2);
+    let x2 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY);
+    let x3 = node_rev(&key, &mut a, &m, "n4", T0 + DAY, T0 + DAY + 1);
     // The link, naming the third, and a PendingAdmission above it.
     let mut b = base.clone();
     let link = own_rev(&key, &mut b, &m, x3.oid(), T0 + DAY);
@@ -1030,6 +1097,7 @@ fn c_a_link_that_would_decide_again_keeps_its_last_good() {
     // The lowest, beside the link, naming the PendingAdmission: its walk
     // passes through the link.
     let mut c = base.clone();
+    lift(&key, &mut c, &m, &b);
     let low = own_rev(&key, &mut c, &m, p.oid(), T0 + DAY + 2);
     // Three heads whose walks break (their first link never sent), whose
     // `last_good`s tie with the link's: were the link a head, it would rank
@@ -1105,7 +1173,8 @@ fn c_a_chain_across_two_keys_settles() {
     let n1 = m.nodes["n1"].key.kid();
     let mut c1 = m.ops["op1"].chain.clone();
     let c4 = m.ops["op4"].chain.clone();
-    // op1 revokes n1 twice, one above the other: the second decides nothing.
+    // op1 revokes n1 twice, one above the other: held without intake, the
+    // second is judged by content.
     let w0 = node_rev(&k1, &mut c1, &m, "n1", T0, T0);
     let w = node_rev(&k1, &mut c1, &m, "n1", T0, T0 + 1);
     let y2 = own_rev(&k4, &mut c4.clone(), &m, w.oid(), T0 + DAY);
@@ -1169,7 +1238,7 @@ fn c_a_free_one_of_another_key_keeps_nothing() {
     let w0 = node_rev(&k1, &mut c1.clone(), &m, "n1", T0, T0);
     let mut c1w = c1.clone();
     let _ = node_rev(&k1, &mut c1w, &m, "n1", T0, T0);
-    let w = node_rev(&k1, &mut c1w, &m, "n1", T0, T0 + 1);
+    let w = node_rev(&k1, &mut c1w, &m, "n1", T0 + DAY, T0 + DAY);
     let y2 = own_rev(&k4, &mut c4.clone(), &m, w.oid(), T0 + DAY);
     let z1 = own_rev(&k1, &mut c1.clone(), &m, y2.oid(), T0 + DAY + 1);
     let y1 = own_rev(&k4, &mut c4.clone(), &m, z1.oid(), T0 + DAY + 2);
@@ -1224,7 +1293,9 @@ fn c_a_link_may_name_another_keys_revocation_of_itself() {
     let mut a = base.clone();
     let y = own_rev(&k4, &mut a, &m, z.oid(), T0 + DAY);
     let top = pending(&k4, &mut a, &m, T0 + DAY + 1);
-    let head = own_rev(&k4, &mut base.clone(), &m, top.oid(), T0 + DAY + 2);
+    let mut hc = base.clone();
+    lift(&k4, &mut hc, &m, &a);
+    let head = own_rev(&k4, &mut hc, &m, top.oid(), T0 + DAY + 2);
     let tau = T0 + 2 * DAY;
     let mut t = start(&m);
     t.set_now(tau, SYNCED);
@@ -1244,4 +1315,266 @@ fn c_a_link_may_name_another_keys_revocation_of_itself() {
             .is_stored(),
         "a link of the head's walk"
     );
+}
+
+/// The honest side of the tests below: op1's tool signs four statements,
+/// P1 to P4, and a Revocation of op1 that sits on P4 and names it, which a
+/// node takes from a peer. Returns the node, the four, the chain state
+/// before each of them and after the last, and the Revocation.
+fn honest_op1(
+    m: &Mesh,
+    key: &SigningKey,
+) -> (TrustSet, Vec<SignedObject>, Vec<Chain>, SignedObject) {
+    let mut t = start(m);
+    let mut hon = m.ops["op1"].chain.clone();
+    let mut ps = Vec::new();
+    let mut states = vec![hon.clone()];
+    for i in 0..4 {
+        let p = pending(key, &mut hon, m, T0 + 1 + i);
+        assert!(t.insert(p.clone()).unwrap().is_stored());
+        ps.push(p);
+        states.push(hon.clone());
+    }
+    let r_h = own_rev(key, &mut hon, m, ps[3].oid(), T0 + 10);
+    assert!(
+        t.insert_from(r_h.clone(), peer(m, "n2"))
+            .unwrap()
+            .is_stored()
+    );
+    (t, ps, states, r_h)
+}
+
+/// A PendingAdmission on a copy of `base` that `ok` takes, and the chain
+/// after it: a thief tries `hlc`s until the `oid` suits it.
+fn grind_pending(
+    key: &SigningKey,
+    base: &Chain,
+    m: &Mesh,
+    at: &mut u64,
+    ok: impl Fn(&SignedObject) -> bool,
+) -> (SignedObject, Chain) {
+    loop {
+        *at += 1;
+        let mut c = base.clone();
+        let p = pending(key, &mut c, m, *at);
+        if ok(&p) {
+            return (p, c);
+        }
+    }
+}
+
+/// As [`grind_pending`], a Revocation of the key by itself naming `lg`.
+fn grind_rev(
+    key: &SigningKey,
+    base: &Chain,
+    m: &Mesh,
+    lg: Oid,
+    at: &mut u64,
+    ok: impl Fn(&SignedObject) -> bool,
+) -> (SignedObject, Chain) {
+    loop {
+        *at += 1;
+        let mut c = base.clone();
+        let r = own_rev(key, &mut c, m, lg, *at);
+        if ok(&r) {
+            return (r, c);
+        }
+    }
+}
+
+/// Whether statement `s`, held, counts in its key's chain at `tau`.
+fn counts(t: &TrustSet, s: &SignedObject, tau: u64) -> bool {
+    t.judge(tau, SYNCED).counts_in_chain(&s.oid()) == Some(true)
+}
+
+/// The second look at row 40 found this: the thief of op1's key signs T'
+/// on P4 beside the honest Revocation, a Revocation R0 on T' naming it, and
+/// R_t on R0 naming P4, as the honest one does, with a lower `oid`. It
+/// sends R_t alone: R_t's walk broke at R0, so R_t took part, took the
+/// honest one's place (one `last_good`, the lowest `oid`), and the honest
+/// one was deleted and refused when it came again; once R0 came, R_t lay
+/// above it and decided nothing, and T' counted. Of those that name one
+/// `last_good`, the one that sits on it, as an honest tool's does, is kept
+/// (d), so R_t decides nothing and is refused; and once held, none is
+/// taken out by a link that comes later (b). The honest one stays, and T'
+/// never counts.
+#[test]
+fn b_d_a_link_held_back_never_deletes_the_honest_revocation() {
+    let m = Mesh::new(40_025);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let (mut t, ps, states, r_h) = honest_op1(&m, &key);
+    let mut at = T0 + 100;
+    let (t_prime, after_t) = grind_pending(&key, &states[4], &m, &mut at, |_| true);
+    let (r0, after_r0) = grind_rev(&key, &after_t, &m, t_prime.oid(), &mut at, |_| true);
+    let rh = r_h.oid();
+    let (r_t, _) = grind_rev(&key, &after_r0, &m, ps[3].oid(), &mut at, |r| r.oid() < rh);
+    let tau = T0 + DAY;
+    t.set_now(tau, SYNCED);
+    let _ = t.insert_from(r_t.clone(), peer(&m, "n3"));
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    for o in [&t_prime, &r0] {
+        let _ = t.insert_from(o.clone(), peer(&m, "n3"));
+        assert!(t.contains(&r_h.oid()), "the honest one stays");
+        assert!(!counts(&t, &t_prime, tau), "T' does not count");
+    }
+    assert!(t.contains(&r0.oid()));
+    assert!(counts(&t, &ps[3], tau), "P4 counts");
+}
+
+/// Row 40 (b) is judged only at intake, on the newcomer: once held, a
+/// Revocation stays among those that decide whatever link comes later. The
+/// thief of op1's key signs X2 on P1 and L on X2 naming it, the lowest;
+/// Q5 on P4, R0 on Q5 naming X3 (another statement on X2), and R_t on R0
+/// naming Q5. It sends L, Q5 and R_t, holding R0 back: R_t's walk breaks,
+/// so R_t takes part, and the honest one, whose `last_good` lies on R_t's
+/// walk, goes, R_t placing all it placed. Then X3 and R0 come. Under (b)
+/// as first built, R_t then lay above R0 and decided nothing, and X2, on
+/// the walks of L and R0, counted. R_t still decides, so X2 stays in
+/// dispute; and so R_t never decides again only to have R0 fetched and be
+/// taken out once more, the loop the second look found.
+#[test]
+fn b_a_link_that_comes_later_takes_no_revocation_out() {
+    let m = Mesh::new(40_026);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let op1 = key.kid();
+    let (mut t, _ps, states, r_h) = honest_op1(&m, &key);
+    let mut at = T0 + 100;
+    let (x2, after_x2) = grind_pending(&key, &states[1], &m, &mut at, |_| true);
+    let (l, _) = grind_rev(&key, &after_x2, &m, x2.oid(), &mut at, |_| true);
+    let (x3, _) = grind_pending(&key, &after_x2, &m, &mut at, |_| true);
+    let (q5, after_q5) = grind_pending(&key, &states[4], &m, &mut at, |_| true);
+    let (r0, after_r0) = grind_rev(&key, &after_q5, &m, x3.oid(), &mut at, |_| true);
+    let (r_t, _) = grind_rev(&key, &after_r0, &m, q5.oid(), &mut at, |_| true);
+    let tau = T0 + DAY;
+    t.set_now(tau, SYNCED);
+    for o in [&x2, &l, &q5, &r_t] {
+        assert!(
+            t.insert_from(o.clone(), peer(&m, "n3"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    assert!(
+        !t.contains(&r_h.oid()),
+        "its `last_good` lies on R_t's walk"
+    );
+    assert!(t.deciding_revocations(&op1, &op1).contains(&r_t.oid()));
+    assert!(!counts(&t, &x2, tau));
+    for o in [&x3, &r0] {
+        assert!(
+            t.insert_from(o.clone(), peer(&m, "n3"))
+                .unwrap()
+                .is_stored()
+        );
+        assert!(
+            t.deciding_revocations(&op1, &op1).contains(&r_t.oid()),
+            "R_t stays"
+        );
+        assert!(!counts(&t, &x2, tau), "X2 does not count");
+    }
+    assert!(!t.missing_links(tau).contains(&r0.oid()));
+}
+
+/// The first build of row 40 dropped from the heads a Revocation that lay
+/// on the lowest one's walk. The thief of op1's key signs X at `cseq` 3 on
+/// P2, naming Y5, a statement of its own on P4; then T4 on X, and L' on P4
+/// naming T4, with a lower `oid` than P4. L' became the lowest, X lay on
+/// its walk and was dropped, the honest one, whose `last_good` lay on X's
+/// walk, was gone, and T4 counted. A Revocation of a key by itself at a
+/// `cseq` not above its `last_good`'s decides nothing (d): an honest tool's
+/// sits on its `last_good`. So X is refused, the honest one stays, and T4
+/// stays in dispute.
+#[test]
+fn d_one_not_above_its_last_good_decides_nothing() {
+    let m = Mesh::new(40_027);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let (mut t, ps, states, r_h) = honest_op1(&m, &key);
+    let mut at = T0 + 100;
+    let (y5, _) = grind_pending(&key, &states[4], &m, &mut at, |_| true);
+    let (x, after_x) = grind_rev(&key, &states[2], &m, y5.oid(), &mut at, |_| true);
+    let p4 = ps[3].oid();
+    let (t4, _) = grind_pending(&key, &after_x, &m, &mut at, |p| p.oid() < p4);
+    let (l2, _) = grind_rev(&key, &states[4], &m, t4.oid(), &mut at, |_| true);
+    let tau = T0 + DAY;
+    t.set_now(tau, SYNCED);
+    assert!(
+        t.insert_from(y5.clone(), peer(&m, "n3"))
+            .unwrap()
+            .is_stored()
+    );
+    assert!(
+        t.insert_from(x.clone(), peer(&m, "n3")).is_err(),
+        "not above its last_good"
+    );
+    // Held without intake, it places nothing either.
+    assert!(t.insert(x.clone()).unwrap().is_stored());
+    for o in [&t4, &l2] {
+        let _ = t.insert_from(o.clone(), peer(&m, "n3"));
+    }
+    assert!(t.contains(&l2.oid()));
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    assert!(!counts(&t, &t4, tau), "T4 does not count");
+    assert!(counts(&t, &ps[1], tau), "P2 counts");
+}
+
+/// Row 40 (d) cuts only heads whose walks show where they join the lowest
+/// one's. The thief of op1's key signs A2 on P1, A3 on A2, which it holds
+/// back, and A4 on A3, and the lowest, L, naming A4; then three heads,
+/// each on a statement B4 on A3 naming it. L's walk stops at A3, so where
+/// the three join it is not known, and under the first build they ranked
+/// first, so the cap cut the honest one, and once A3 came, A2 and A3
+/// counted. Now they are kept, open, outside the cap: the honest one stays
+/// through it all, and A2 and A3 never count.
+#[test]
+fn d_a_head_whose_join_is_not_known_cuts_no_other() {
+    let m = Mesh::new(40_028);
+    let key = SigningKey::from_seed(&m.ops["op1"].key.to_seed());
+    let op1 = key.kid();
+    let (mut t, ps, states, r_h) = honest_op1(&m, &key);
+    let mut at = T0 + 100;
+    let p4 = ps[3].oid();
+    let (a2, s_a2) = grind_pending(&key, &states[1], &m, &mut at, |_| true);
+    let (a3, s_a3) = grind_pending(&key, &s_a2, &m, &mut at, |_| true);
+    let (a4, s_a4) = grind_pending(&key, &s_a3, &m, &mut at, |p| p.oid() < p4);
+    let a4o = a4.oid();
+    let (l, _) = grind_rev(&key, &s_a4, &m, a4.oid(), &mut at, |_| true);
+    let tau = T0 + DAY;
+    t.set_now(tau, SYNCED);
+    for o in [&a2, &a4, &l] {
+        assert!(
+            t.insert_from(o.clone(), peer(&m, "n3"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    let mut heads = Vec::new();
+    for _ in 0..3 {
+        let (b4, s_b4) = grind_pending(&key, &s_a3, &m, &mut at, |p| p.oid() > a4o && p.oid() < p4);
+        let (h, _) = grind_rev(&key, &s_b4, &m, b4.oid(), &mut at, |_| true);
+        for o in [&b4, &h] {
+            assert!(
+                t.insert_from(o.clone(), peer(&m, "n3"))
+                    .unwrap()
+                    .is_stored()
+            );
+        }
+        heads.push(h);
+    }
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    // The honest one too: L's walk stops at A3.
+    let (_, open) = t.deciding_and_open(&op1, &op1);
+    assert_eq!(open.len(), 4, "{open:?}");
+    assert!(open.contains(&r_h.oid()));
+    assert!(
+        t.insert_from(a3.clone(), peer(&m, "n3"))
+            .unwrap()
+            .is_stored()
+    );
+    assert!(t.contains(&r_h.oid()), "the honest one stays");
+    let (_, open) = t.deciding_and_open(&op1, &op1);
+    assert!(open.is_empty(), "every join is known now: {open:?}");
+    for s in [&a2, &a3] {
+        assert!(!counts(&t, s, tau), "does not count");
+    }
+    assert!(counts(&t, &ps[0], tau), "P1 counts");
 }

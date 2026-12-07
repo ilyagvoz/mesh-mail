@@ -177,6 +177,9 @@ struct Junk {
     /// Revocations by keys other than root keys this node sends: per
     /// (peer, signer, subject) (row 40 (a)).
     revocations_sent: HashMap<(Kid, Kid, Kid), Pace>,
+    /// Of those, the open ones (row 40 (d)) this node has sent each peer:
+    /// not bounded in number, each goes to a peer once, not at every turn.
+    revocations_open_sent: HashMap<(Kid, Kid, Kid), HashSet<Oid>>,
 }
 
 const SCHEMA: &str = "
@@ -793,7 +796,8 @@ impl NodeTrust {
                 continue;
             }
             if self.pace_revocation(peer, *group, slow) {
-                send.push((*o, *group, self.deciding_revocations(*group)));
+                let (each, open) = self.deciding_and_open(*group);
+                send.push((*o, *group, self.group_turn(peer, *group, each, open)));
             } else {
                 owed.push(*group);
             }
@@ -802,12 +806,18 @@ impl NodeTrust {
     }
 
     /// Forgets the pace of every (peer, signer, subject) whose turns are
-    /// all back, as if it had sent none (row 40 (a)).
-    pub fn prune_revocation_paces(&self) {
+    /// all back, as if it had sent none (row 40 (a)); and, of the open
+    /// Revocations sent each peer, those no longer held, and all sent a
+    /// peer that `ready` no longer holds, so a new session gets them again.
+    pub fn prune_revocation_paces(&self, ready: impl Fn(&Kid) -> bool) {
         let tau = self.now().0;
-        lock(&self.shared.junk)
-            .revocations_sent
-            .retain(|_, p| p.due > tau);
+        let set = self.read();
+        let mut junk = lock(&self.shared.junk);
+        junk.revocations_sent.retain(|_, p| p.due > tau);
+        junk.revocations_open_sent.retain(|(peer, _, _), sent| {
+            sent.retain(|o| set.contains(o));
+            ready(peer) && !sent.is_empty()
+        });
     }
 
     /// The held Revocations of a paced group that decide (row 35 (d)): what
@@ -815,6 +825,36 @@ impl NodeTrust {
     /// (a)).
     pub fn deciding_revocations(&self, group: RevocationGroup) -> Vec<Oid> {
         self.read().deciding_revocations(&group.0, &group.1)
+    }
+
+    /// [`Self::deciding_revocations`], split into those bounded in number
+    /// and those open (row 40 (d)).
+    pub fn deciding_and_open(&self, group: RevocationGroup) -> (Vec<Oid>, Vec<Oid>) {
+        self.read().deciding_and_open(&group.0, &group.1)
+    }
+
+    /// What of `group` to send `peer` at a turn the pace gave it (row 40
+    /// (a)): `each`, those that decide and are bounded in number, at every
+    /// turn, so what the pace held back goes too; and of `open`, which are
+    /// not, those not sent to `peer` yet, now marked sent. So a turn
+    /// carries at most five Revocations of a group beside what came since
+    /// the last, and an honest one that is open goes with the next turn.
+    pub fn group_turn(
+        &self,
+        peer: Kid,
+        group: RevocationGroup,
+        each: Vec<Oid>,
+        open: Vec<Oid>,
+    ) -> Vec<Oid> {
+        let mut junk = lock(&self.shared.junk);
+        let sent = junk
+            .revocations_open_sent
+            .entry((peer, group.0, group.1))
+            .or_default();
+        let mut out = each;
+        out.extend(open.into_iter().filter(|o| sent.insert(*o)));
+        out.sort();
+        out
     }
 
     /// The signer of a stored object.
