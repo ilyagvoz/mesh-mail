@@ -13,8 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{DAY, Mesh, T0, hlc};
 use mm_admission::cbor::Value;
-use mm_admission::ids::Kid;
-use mm_admission::ids::Oid;
+use mm_admission::ids::{Kid, Oid};
 use mm_admission::mint::{self, Chain};
 use mm_admission::object::{PeerAddr, PeerRecord, Revocation, SignedObject, revoke};
 use mm_admission::sig::{Signer, SigningKey};
@@ -135,6 +134,64 @@ fn junk_past_the_budget_cuts_the_peer_off_for_ten_minutes() {
     now.store(T0 + CUT_OFF_MS, Ordering::SeqCst);
     assert!(!nt.cut_off(&p));
     assert!(nt.alerts().cut_off.is_empty());
+}
+
+/// Sends `n` junk NodeCerts under fresh operator keys from `from`, each
+/// after an Endorsement of it signed by a made-up key.
+fn fake_endorsed_junk(m: &mut Mesh, nt: &NodeTrust, from: Kid, n: u64, at: u64) {
+    for i in 0..n {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&k, &m.mesh, &o.kid(), "junk", &mut m.rng);
+        let c = mint::node_cert(
+            &o,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "junk",
+            3,
+            (T0, T0 + 300 * DAY),
+            None,
+            hlc(at + i),
+        )
+        .unwrap();
+        let f = SigningKey::generate(&mut m.rng);
+        let e = mint::endorse(&f, &mut Chain::new(), m.mesh, &c, 3, hlc(at + i) + 1).unwrap();
+        let _ = nt.insert_from(e, Source::Peer(from));
+        let _ = nt.insert_from(c, Source::Peer(from));
+    }
+}
+
+/// A peer that sends junk NodeCerts, each with an Endorsement signed by a
+/// made-up key, is cut off once its overflow's charges pass the budget,
+/// though the pruner rebuilt the set in between; the other peers are not
+/// (row 35 (f)). Without the charges' carry over, the 200 pairs after the
+/// rebuild charge about 40 KB, within the budget.
+#[test]
+fn junk_with_endorsements_under_made_up_keys_cuts_the_peer_off() {
+    let mut m = Mesh::new(35_910);
+    let (_d, nt) = open(&m);
+    let _now = clock(&nt, T0 + DAY, ClockState::Synced);
+    let p = m.nodes["n4"].key.kid();
+    let q = m.nodes["n1"].key.kid();
+    // Something for the pruner to delete, so it rebuilds the set.
+    let keys = mint::node_keys(
+        &m.nodes["n1"].key,
+        m.mesh,
+        5,
+        [5; 32],
+        (T0 + 10 * DAY, T0 + 40 * DAY),
+        hlc(T0),
+    )
+    .unwrap();
+    nt.insert(keys).unwrap();
+    fake_endorsed_junk(&mut m, &nt, p, 250, T0);
+    assert!(!nt.cut_off(&p), "its charges still wait");
+    assert!(nt.prune(T0 + 100 * DAY).unwrap() > 0);
+    fake_endorsed_junk(&mut m, &nt, p, 200, T0 + 1000);
+    assert!(nt.cut_off(&p));
+    assert_eq!(nt.alerts().cut_off, vec![p]);
+    assert!(!nt.cut_off(&q));
 }
 
 /// The budget counts over an hour: the same junk spread over more than an

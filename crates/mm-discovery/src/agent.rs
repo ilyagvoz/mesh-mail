@@ -17,9 +17,10 @@
 //! passes the guard down. [`Discovery::hello`], which the authenticator
 //! calls during a handshake, takes no lock at all.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -37,11 +38,12 @@ use mm_node::Spawner;
 use tokio::sync::Notify;
 
 use crate::joiner::{self, StaleProbes};
-use crate::keys::{KeyRing, Offer, Rotation};
+use crate::keys::{self, KeyRing, Offer, Rotation};
 use crate::lan::{BoxFuture, Lan};
 use crate::params::DiscoveryParams;
 use crate::schedule::BeaconSchedule;
 use crate::select::{self, Candidate};
+use crate::store::{KeyStore, Saved, StoreError};
 use crate::wire;
 
 /// How discovery reaches peers: the node it runs in.
@@ -101,8 +103,11 @@ pub struct DiscoveryStats {
     pub stale_attempts: u64,
     pub keys_sent: u64,
     pub keys_adopted: u64,
-    /// Op-13 requests refused (not allied, or malformed).
+    /// Op-13 requests refused (not allied, malformed, or an epoch above
+    /// the cap, §7.3).
     pub keys_refused: u64,
+    /// Op-13 keys answered "later" (status 4): the adoption gap or the cap.
+    pub keys_deferred: u64,
     /// Op-13 calls the peer answered BUSY: its trust sync with this node
     /// was not done yet (§7.3, §9.4). The key is offered again.
     pub keys_busy: u64,
@@ -121,6 +126,7 @@ struct Counters {
     keys_sent: AtomicU64,
     keys_adopted: AtomicU64,
     keys_refused: AtomicU64,
+    keys_deferred: AtomicU64,
     keys_busy: AtomicU64,
     rotations: AtomicU64,
     reviews: AtomicU64,
@@ -177,11 +183,11 @@ struct State {
     allied: Vec<Allied>,
     allied_at: Option<Instant>,
     trust_len: usize,
-    /// Revocations and suspension votes held, to notice new ones.
-    revocations: usize,
-    /// The trust set's size when they were last counted. Kept apart from
-    /// `trust_len`, which a beacon's allied refresh may update first.
-    revocations_at_len: usize,
+    /// The revocations and suspension votes acted on, by object id: one
+    /// in the trust set that is not here is news (stored, §18.1). Ids are
+    /// kept after the trust set prunes their objects, so an object that
+    /// comes back is not news again.
+    revocations: BTreeSet<[u8; 32]>,
     /// Last beacon address and dial time per node heard.
     beacon_dials: HashMap<NodeId, (SocketAddr, Instant)>,
     /// Nodes reached, or being tried, by a stale-key attempt.
@@ -196,6 +202,11 @@ struct State {
     /// review: the node redials it with backoff from then on.
     dialled: HashMap<NodeId, SocketAddr>,
     next_review: Instant,
+    /// Where the ring, the planned rotation and `revocations` are kept
+    /// (§18.1); none for a discovery that keeps nothing.
+    store: Option<KeyStore>,
+    /// What was last written to `store`.
+    saved: Option<Saved>,
 }
 
 /// One node's discovery.
@@ -209,6 +220,9 @@ pub struct Discovery {
     /// that the Hello needs no lock. Written under `state` whenever the
     /// ring changes.
     epoch_plus_one: Arc<AtomicU64>,
+    /// The first 8 bytes of the newest key, written with `epoch_plus_one`,
+    /// so a resend stops once an equal-epoch key replaced the one sent.
+    key_tag: Arc<AtomicU64>,
     /// Set by the first `start`; a later call does nothing.
     started: AtomicBool,
     dialer: OnceLock<Arc<dyn Dialer>>,
@@ -231,6 +245,10 @@ fn peer_kid(p: PeerId) -> NodeId {
 }
 
 impl Discovery {
+    /// A discovery that keeps nothing on disk: it starts on `key` at
+    /// every start, and what it held before is no news. For tests and
+    /// tools; a node uses [`Self::open`].
+    ///
     /// `key`: the discovery key the node starts with (its kit's), if any.
     /// `trust`: the node's live trust set, shared with its authenticator.
     pub fn new(
@@ -239,22 +257,91 @@ impl Discovery {
         trust: Arc<RwLock<TrustSet>>,
         clock: Clock,
     ) -> Arc<Self> {
+        Self::build(config, key, trust, clock, None, None).0
+    }
+
+    /// A node's discovery, kept in `discovery.db` in `data_dir` (§18.1,
+    /// row 36). On a first start it begins on `key` (its kit's), as
+    /// [`Self::new`]; on a later one it goes on from what it stored: its
+    /// keys, when they began, its last adoption, its planned rotation and
+    /// the revocations and suspensions it acted on, so a restart between
+    /// learning of a revocation and rotating still rotates, and a key held
+    /// above the epoch cap stays held over. `key` then replaces the stored
+    /// key only when it is greater and within the cap (an operator's newer
+    /// kit), or when none is stored. Revocations and suspensions in `trust`
+    /// that it has not acted on plan a rotation at once. Times stored by a
+    /// clock that ran ahead are brought back to now.
+    ///
+    /// A database that cannot be read (damaged, or of a newer schema) is an
+    /// error, as for the node's other stores: the node does not start on a
+    /// guess.
+    pub fn open(
+        config: DiscoveryConfig,
+        key: Option<DiscKey>,
+        trust: Arc<RwLock<TrustSet>>,
+        clock: Clock,
+        data_dir: &Path,
+    ) -> Result<Arc<Self>, StoreError> {
+        let store = KeyStore::open_in(data_dir)?;
+        let saved = store.load()?;
+        // What the node starts on (a newer start key, a rotation planned
+        // for news) is on disk before anything is handed on, or it does
+        // not start.
+        match Self::build(config, key, trust, clock, Some(store), saved) {
+            (d, true) => Ok(d),
+            (_, false) => Err(StoreError(
+                "could not store the discovery state at start".into(),
+            )),
+        }
+    }
+
+    fn build(
+        config: DiscoveryConfig,
+        key: Option<DiscKey>,
+        trust: Arc<RwLock<TrustSet>>,
+        clock: Clock,
+        store: Option<KeyStore>,
+        saved: Option<Saved>,
+    ) -> (Arc<Self>, bool) {
         let now = clock().0;
         let joined = !config.joining;
         let review = Instant::now() + config.params.review_interval;
+        let (ring, rotation) = match &saved {
+            Some(s) => {
+                let ring = match (s.ring.clone(), key) {
+                    (Some(mut parts), key) => {
+                        // A clock that ran ahead when these were stored:
+                        // they count from now (the plan's time is handled
+                        // by `Rotation::due`).
+                        parts.began_ms = parts.began_ms.min(now);
+                        if let Some((_, replaced)) = parts.previous.as_mut() {
+                            *replaced = (*replaced).min(now);
+                        }
+                        let mut ring = KeyRing::from_parts(parts);
+                        if let Some(k) = key {
+                            ring.take_start_key(k, now, &config.params);
+                        }
+                        Some(ring)
+                    }
+                    (None, key) => key.map(|k| KeyRing::new(k, now)),
+                };
+                (ring, Rotation::from_planned(s.rotation))
+            }
+            None => (key.map(|k| KeyRing::new(k, now)), Rotation::default()),
+        };
+        let acted_on = saved.as_ref().map(|s| s.acted.clone());
         let d = Arc::new(Self {
             trust,
             clock,
             state: Mutex::new(State {
-                ring: key.map(|k| KeyRing::new(k, now)),
-                rotation: Rotation::default(),
+                ring,
+                rotation,
                 listener: Listener::new(),
                 probes: StaleProbes::new(),
                 allied: Vec::new(),
                 allied_at: None,
                 trust_len: usize::MAX,
-                revocations: 0,
-                revocations_at_len: 0,
+                revocations: BTreeSet::new(),
                 beacon_dials: HashMap::new(),
                 probed: HashSet::new(),
                 live: Vec::new(),
@@ -263,9 +350,12 @@ impl Discovery {
                 addrs: HashMap::new(),
                 dialled: HashMap::new(),
                 next_review: review,
+                store,
+                saved: None,
             }),
             counters: Arc::default(),
             epoch_plus_one: Arc::new(AtomicU64::new(0)),
+            key_tag: Arc::new(AtomicU64::new(0)),
             started: AtomicBool::new(false),
             dialer: OnceLock::new(),
             resolver: OnceLock::new(),
@@ -273,16 +363,66 @@ impl Discovery {
             wake: Notify::new(),
             config,
         });
-        // What is already held when the node starts is no news: only
-        // revocations learned later start a rotation.
-        {
+        // On a first start, what is already held is no news: only
+        // revocations learned later start a rotation. On a later one,
+        // those beyond the ones acted on are news (learned just before a
+        // crash, or while the node was down), and plan a rotation now.
+        let stored = {
             let (trust, mut st) = d.lock_with_trust();
             d.refresh_allied(&trust, &mut st, true);
-            st.revocations = count_revocations(&trust);
-            st.revocations_at_len = st.trust_len;
+            let held = revocation_ids(&trust);
+            drop(trust);
+            if let Some(acted) = &acted_on
+                && !held.is_subset(acted)
+            {
+                let st = &mut *st;
+                if let Some(r) = st.ring.as_ref() {
+                    st.rotation.trigger(r, now, &mut OsRng, &d.config.params);
+                }
+            }
+            st.revocations = acted_on.unwrap_or_default();
+            st.revocations.extend(held);
+            st.saved = saved;
+            let stored = d.persist(&mut st);
             d.note_epoch(&st);
+            stored
+        };
+        (d, stored)
+    }
+
+    /// Writes the ring, the planned rotation and the revocations acted on
+    /// when they changed since the last write (§18.1). Call under `state`
+    /// after every change to them, before a new key is handed on. Returns
+    /// false when the write failed: the caller undoes a new key rather
+    /// than hand on one that is not on disk, and the write is tried again
+    /// at the next change or tick.
+    fn persist(&self, st: &mut State) -> bool {
+        let Some(store) = st.store.as_mut() else {
+            return true;
+        };
+        let now = Saved {
+            ring: st.ring.as_ref().map(KeyRing::parts),
+            rotation: st.rotation.planned(),
+            acted: st.revocations.clone(),
+        };
+        if st.saved.as_ref() == Some(&now) {
+            return true;
         }
-        d
+        match store.save(&now) {
+            Ok(()) => {
+                st.saved = Some(now);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(me = %self.config.me, error = %e, "could not store the discovery state");
+                false
+            }
+        }
+    }
+
+    /// The planned rotation: when, and its baseline epoch (§7.3).
+    pub fn planned_rotation(&self) -> Option<(u64, u32)> {
+        self.lock().rotation.planned()
     }
 
     /// Discovery's own state alone. Never ask for the trust set while
@@ -303,6 +443,8 @@ impl Discovery {
     /// `state` after every change to the ring.
     fn note_epoch(&self, st: &State) {
         let e = st.ring.as_ref().map_or(0, |r| u64::from(r.epoch()) + 1);
+        let tag = st.ring.as_ref().map_or(0, |r| key_tag(r.current()));
+        self.key_tag.store(tag, Ordering::Release);
         self.epoch_plus_one.store(e, Ordering::Release);
     }
 
@@ -417,6 +559,11 @@ impl Discovery {
         }
     }
 
+    /// The timers and limits this discovery runs with.
+    pub fn params(&self) -> &DiscoveryParams {
+        &self.config.params
+    }
+
     /// The newest discovery-key epoch held (0: none).
     pub fn epoch(&self) -> u32 {
         self.held_epoch().unwrap_or(0)
@@ -427,11 +574,13 @@ impl Discovery {
         self.lock().ring.as_ref().map(|r| r.current().clone())
     }
 
-    /// This node's Hello entries (§8.4): key 7, its newest epoch. Give it
-    /// to the authenticator ([`crate::glue::hello_source`]). Takes no
-    /// lock, so the authenticator may call it in any state.
+    /// This node's Hello entries (§8.4): key 7, its newest epoch, absent
+    /// while it holds no key or one above its epoch cap (§7.3, row 36: a
+    /// held-over key counts as none, so peers send theirs). Give it to the
+    /// authenticator ([`crate::glue::hello_source`]). Takes no lock, so the
+    /// authenticator may call it in any state.
     pub fn hello(&self) -> mm_admission::cbor::Value {
-        match self.held_epoch() {
+        match keys::stated_epoch(self.held_epoch(), self.now_ms(), &self.config.params) {
             Some(e) => mm_admission::cbor::Value::map([wire::hello_entry(e)]),
             None => mm_admission::cbor::Value::Map(Vec::new()),
         }
@@ -450,6 +599,7 @@ impl Discovery {
             keys_sent: g(&c.keys_sent),
             keys_adopted: g(&c.keys_adopted),
             keys_refused: g(&c.keys_refused),
+            keys_deferred: g(&c.keys_deferred),
             keys_busy: g(&c.keys_busy),
             rotations: g(&c.rotations),
             reviews: g(&c.reviews),
@@ -648,13 +798,15 @@ impl Discovery {
 
     /// An authenticated session with a neighbour came up. `peer_epoch` is
     /// what its Hello stated (§8.4 key 7). Sends the newest key when this
-    /// node's epoch is not older (§7.3; see [`KeyRing::should_send`]).
+    /// node's epoch is not older and its key is not held over (§7.3; see
+    /// [`KeyRing::hands_on`]).
     ///
     /// A node with a trust store calls this only once the session is
     /// Ready (§8.6): the key goes to no peer before this node's trust sync
     /// with it, which may bring the peer's revocation, is done.
     pub fn on_session(&self, s: &Session, peer_epoch: Option<u64>) {
         let peer = peer_kid(s.peer());
+        let now = self.now_ms();
         let key = {
             let mut st = self.lock();
             st.live.retain(|l| !l.is_closed());
@@ -679,7 +831,7 @@ impl Discovery {
             st.next_review = Instant::now();
             st.ring
                 .as_ref()
-                .filter(|r| r.should_send(peer_epoch))
+                .filter(|r| r.hands_on(peer_epoch, now, &self.config.params))
                 .map(|r| r.current().clone())
         };
         self.wake.notify_one();
@@ -700,24 +852,30 @@ impl Discovery {
         let req = wire::key_request(&key);
         let p = &self.config.params;
         let (timeout, backoff) = (p.request_timeout, Backoff::of(p));
-        let held = self.epoch_plus_one.clone();
-        let sent = u64::from(key.epoch) + 1;
+        let (held, held_tag) = (self.epoch_plus_one.clone(), self.key_tag.clone());
+        let (sent, sent_tag) = (u64::from(key.epoch) + 1, key_tag(&key));
         let counters = self.counters.clone();
         self.go(async move {
             let call = || {
                 let (s, req, counters) = (s.clone(), req.clone(), counters.clone());
                 async move {
                     match s.call(&req, prio::AUTH, timeout).await {
-                        Ok(r) if r.status == status::BUSY => {
-                            add(&counters.keys_busy);
-                            Answer::Busy
+                        Ok(r) => {
+                            let a = answer_of(&r);
+                            if a == Answer::Busy {
+                                add(&counters.keys_busy);
+                            }
+                            a
                         }
-                        Ok(_) => Answer::Answered,
                         Err(_) => Answer::None,
                     }
                 }
             };
-            let moot = || s.is_closed() || held.load(Ordering::Acquire) != sent;
+            let moot = || {
+                s.is_closed()
+                    || held.load(Ordering::Acquire) != sent
+                    || held_tag.load(Ordering::Acquire) != sent_tag
+            };
             send_until_answered(call, moot, backoff).await;
         });
     }
@@ -755,25 +913,55 @@ impl Discovery {
             return Response::error(status::BAD_REQUEST);
         };
         let now = self.now_ms();
+        let p = &self.config.params;
         // A key older than ours needs no answer: a peer sends only what its
         // view of our Hello said was not older, and a key adopted here
         // since then is spread to every live session, that one included.
-        let adopted = {
+        let answer = {
             let mut st = self.lock();
-            let adopted = match st.ring.as_mut() {
+            let before = st.ring.clone();
+            let mut answer = match st.ring.as_mut() {
                 None => {
-                    st.ring = Some(KeyRing::new(offered, now));
-                    true
+                    let a = keys::first_key(&offered, now, p);
+                    if a == Offer::Adopted {
+                        st.ring = Some(KeyRing::adopted(offered, now));
+                    }
+                    a
                 }
-                Some(r) => r.offer(offered, now) == Offer::Adopted,
+                Some(r) => r.offer(offered, now, p),
             };
+            // A key that could not be stored is not taken: the sender
+            // offers it again after the wait.
+            if answer == Offer::Adopted && !self.persist(&mut st) {
+                st.ring = before;
+                answer = Offer::Later {
+                    retry_after_ms: (p.key_resend.as_millis() as u64).max(1),
+                };
+            }
             self.note_epoch(&st);
-            adopted
+            answer
         };
-        if adopted {
-            add(&self.counters.keys_adopted);
-            tracing::debug!(me = %self.config.me, %peer, epoch = self.epoch(), "adopted a discovery key");
-            self.spread(Some(peer));
+        match answer {
+            Offer::Adopted => {
+                add(&self.counters.keys_adopted);
+                tracing::debug!(me = %self.config.me, %peer, epoch = self.epoch(), "adopted a discovery key");
+                self.spread(Some(peer));
+            }
+            Offer::Kept => {}
+            // §7.3: the epoch cap and the adoption gap (row 36).
+            Offer::Later { retry_after_ms } => {
+                add(&self.counters.keys_deferred);
+                return Response {
+                    status: status::RATE_LIMITED,
+                    body: Value::Null,
+                    retry_after_ms: Some(retry_after_ms),
+                };
+            }
+            Offer::Refused => {
+                add(&self.counters.keys_refused);
+                tracing::warn!(me = %self.config.me, %peer, "refused a discovery key above the epoch cap");
+                return Response::error(status::POLICY_REFUSED);
+            }
         }
         Response::ok(Value::map(Vec::<(u64, Value)>::new()))
     }
@@ -786,30 +974,40 @@ impl Discovery {
         let (rotate, review) = {
             let (trust, mut st) = self.lock_with_trust();
             self.refresh_allied(&trust, &mut st, false);
-            let len = trust.len();
-            let counted = (len != st.revocations_at_len).then(|| count_revocations(&trust));
+            // Every tick, by object id: a trust set that lost one and gained
+            // another has as many objects as before, so its size says nothing.
+            let held = revocation_ids(&trust);
             drop(trust);
-            if let Some(n) = counted {
-                st.revocations_at_len = len;
-                if n > st.revocations {
-                    // §7.3: a revoked node must stop recognising beacons.
-                    let st = &mut *st;
-                    if let Some(r) = st.ring.as_ref() {
-                        st.rotation.trigger(r, now_ms, &mut OsRng, params);
-                    }
+            if !held.is_subset(&st.revocations) {
+                // §7.3: a revoked node must stop recognising beacons.
+                let st = &mut *st;
+                if let Some(r) = st.ring.as_ref() {
+                    st.rotation.trigger(r, now_ms, &mut OsRng, params);
                 }
-                st.revocations = n;
+                st.revocations.extend(held);
             }
             let st = &mut *st;
-            let rotate = match st.ring.as_ref() {
+            let (ring_before, plan_before) = (st.ring.clone(), st.rotation.planned());
+            let mut rotate = match st.ring.as_ref() {
                 Some(r) => st.rotation.due(r, now_ms, &mut OsRng, params),
                 None => false,
             };
             if rotate && let Some(r) = st.ring.as_mut() {
-                let k = r.rotate(&mut OsRng, now_ms);
+                let k = r.rotate_within(&mut OsRng, now_ms, params);
                 tracing::info!(me = %self.config.me, epoch = k.epoch, "rotated the discovery key");
-                self.note_epoch(st);
             }
+            // Before the new key is spread: a node that crashes now finds
+            // it, and its plan, on the next start. A new key that could not
+            // be stored is undone, still planned, and made again at the
+            // next tick.
+            if !self.persist(st) && rotate {
+                let epoch = ring_before.as_ref().map_or(0, KeyRing::epoch);
+                st.ring = ring_before;
+                let baseline = plan_before.map_or(epoch, |(_, b)| b);
+                st.rotation = Rotation::from_planned(Some((now_ms, baseline)));
+                rotate = false;
+            }
+            self.note_epoch(st);
             let review = Instant::now() >= st.next_review;
             if review {
                 st.next_review = Instant::now() + jittered(params.review_interval);
@@ -887,6 +1085,9 @@ struct Backoff {
     first: Duration,
     max: Duration,
     sends: usize,
+    /// The wait before a key refused as above the peer's cap is offered
+    /// again.
+    refused: Duration,
 }
 
 impl Backoff {
@@ -895,58 +1096,94 @@ impl Backoff {
             first: p.key_resend,
             max: p.key_resend_max,
             sends: p.key_sends.max(1),
+            refused: p.key_reoffer,
         }
     }
 }
 
-/// How the peer met one op-13 call.
+/// What became of one op-13 call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
-    /// It answered (the key taken, older, or refused).
+    /// The peer adopted or kept the key, or refused it for a reason that
+    /// time does not change.
     Answered,
-    /// It answered BUSY: its trust sync with this node is not done yet.
+    /// Status 4: the peer takes the key after this many ms (§7.3).
+    Later(u64),
+    /// Status 22: the key is above the peer's epoch cap, whose clock runs
+    /// behind this node's (§7.3, row 36).
+    Refused,
+    /// Status 11: the peer's trust sync with this node is not done yet
+    /// (§7.3, §9.4); offered again after `first`, not counted.
     Busy,
     /// No answer: the call timed out or its stream failed.
     None,
 }
 
+/// What an op-13 response means for the sender (§7.3, row 36).
+fn answer_of(r: &Response) -> Answer {
+    match r.status {
+        // The peer takes it later: its adoption gap, or just above its cap.
+        status::RATE_LIMITED => Answer::Later(r.retry_after_ms.unwrap_or(0)),
+        // Above the peer's cap: offered again hourly.
+        status::POLICY_REFUSED => Answer::Refused,
+        // Still Syncing with this node: offered again once it may be Ready.
+        status::BUSY => Answer::Busy,
+        _ => Answer::Answered,
+    }
+}
+
 /// Calls until one is answered, `moot` says the call no longer matters,
-/// or `b.sends` calls got no answer. A BUSY answer counts against no
-/// bound and does not grow the backoff: the peer is there and still
-/// syncing (it held the call for half its request timeout first), so the
-/// key is offered again every `b.first` until it is Ready or `moot`.
-/// Returns the calls made.
+/// or `b.sends` calls got no answer or "later". A "later" answer is
+/// called again after the wait it asks for (at most `b.max`), or the
+/// backoff's if longer. A refusal as above the peer's cap is called again
+/// after `b.refused`, without end while the call matters, and is not
+/// counted in `b.sends`. A BUSY answer counts against no bound and does
+/// not grow the backoff: the peer is there and still syncing (it held the
+/// call for half its request timeout first), so the key is offered again
+/// every `b.first` until it is Ready or `moot`. Returns the calls made.
 async fn send_until_answered<C, F>(mut call: C, moot: impl Fn() -> bool, b: Backoff) -> usize
 where
     C: FnMut() -> F,
     F: std::future::Future<Output = Answer>,
 {
-    let mut wait = b.first;
-    let (mut made, mut unanswered) = (0usize, 0usize);
+    let (mut wait, mut calls, mut counted) = (b.first, 0, 0);
     loop {
-        made += 1;
-        let pause = match call().await {
-            Answer::Answered => return made,
+        let answer = call().await;
+        calls += 1;
+        let pause = match answer {
+            Answer::Answered => return calls,
+            Answer::Refused => b.refused,
             Answer::Busy => b.first,
-            Answer::None => {
-                unanswered += 1;
-                if unanswered >= b.sends {
-                    return made;
+            Answer::Later(_) | Answer::None => {
+                counted += 1;
+                if counted >= b.sends {
+                    return calls;
                 }
-                let pause = wait;
+                let pause = match answer {
+                    Answer::Later(ms) => wait.max(Duration::from_millis(ms)).min(b.max),
+                    _ => wait,
+                };
                 wait = (wait * 2).min(b.max);
                 pause
             }
         };
         tokio::time::sleep(pause).await;
         if moot() {
-            return made;
+            return calls;
         }
     }
 }
 
+/// The first 8 bytes of a key, to tell two keys of one epoch apart.
+fn key_tag(k: &DiscKey) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&k.key[..8]);
+    u64::from_le_bytes(b)
+}
+
 /// Revocations and suspension votes held.
-fn count_revocations(trust: &TrustSet) -> usize {
+/// The revocations and suspension votes the trust set holds, by object id.
+fn revocation_ids(trust: &TrustSet) -> BTreeSet<[u8; 32]> {
     trust
         .objects()
         .iter()
@@ -956,7 +1193,8 @@ fn count_revocations(trust: &TrustSet) -> usize {
                 ObjectType::Revocation | ObjectType::SuspensionVote
             )
         })
-        .count()
+        .map(|o| o.oid().0)
+        .collect()
 }
 
 fn jittered(d: Duration) -> Duration {
@@ -1003,6 +1241,7 @@ mod tests {
             first: Duration::from_millis(1),
             max: Duration::from_millis(4),
             sends,
+            refused: Duration::from_millis(30),
         }
     }
 
@@ -1057,6 +1296,120 @@ mod tests {
         assert_eq!(run(0, Some(2), 6).await, (2, 2));
     }
 
+    #[tokio::test]
+    async fn a_later_answer_is_sent_again_after_the_wait_it_asks_for() {
+        let b = Backoff {
+            first: Duration::from_millis(1),
+            max: Duration::from_millis(60),
+            sends: 6,
+            refused: Duration::from_millis(30),
+        };
+        // Answered "later" twice (status 4) with a 25 ms wait, then taken:
+        // three calls, and the waits follow the answers (the backoff alone
+        // would wait 1 and 2 ms).
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n < 3 {
+                    Answer::Later(25)
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, b).await, 3);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // A wait asked for beyond the resend cap is cut to it.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n < 2 {
+                    Answer::Later(60_000)
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, b).await, 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Still bounded by the number of sends.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Answer::Later(1) }
+        };
+        assert_eq!(send_until_answered(call, || false, quick(4)).await, 4);
+    }
+
+    #[test]
+    fn op_13_answers_map_to_taken_later_or_refused() {
+        let ok = Response::ok(Value::map(Vec::<(u64, Value)>::new()));
+        assert_eq!(answer_of(&ok), Answer::Answered);
+        let later = Response {
+            status: status::RATE_LIMITED,
+            body: Value::Null,
+            retry_after_ms: Some(42_000),
+        };
+        assert_eq!(answer_of(&later), Answer::Later(42_000));
+        let refused = Response::error(status::POLICY_REFUSED);
+        assert_eq!(answer_of(&refused), Answer::Refused);
+        // A refusal that time does not change ends the calls.
+        assert_eq!(
+            answer_of(&Response::error(status::NOT_ALLIED)),
+            Answer::Answered
+        );
+        assert_eq!(
+            answer_of(&Response::error(status::BAD_REQUEST)),
+            Answer::Answered
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_above_the_peers_cap_is_offered_again_until_taken_or_moot() {
+        // Refused (status 22) ten times, more than `sends`, then taken:
+        // each refusal waits `refused` and none is counted.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n <= 10 {
+                    Answer::Refused
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, quick(4)).await, 11);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        // Refusals and silence together: only the silences are counted.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n % 2 == 1 {
+                    Answer::Refused
+                } else {
+                    Answer::None
+                }
+            }
+        };
+        assert_eq!(send_until_answered(call, || false, quick(3)).await, 6);
+        // It stops once the key is no longer the newest, or the session
+        // closed.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Answer::Refused }
+        };
+        let moot = || calls.load(Ordering::SeqCst) >= 5;
+        assert_eq!(send_until_answered(call, moot, quick(2)).await, 5);
+    }
+
     /// A peer still Syncing answers BUSY (§9.4): the key is offered again,
     /// past the bound on unanswered calls, until the peer takes it.
     #[tokio::test]
@@ -1078,6 +1431,7 @@ mod tests {
             first: Duration::from_millis(10),
             max: Duration::from_secs(1),
             sends: 3,
+            refused: Duration::from_secs(1),
         };
         let calls = AtomicUsize::new(0);
         let call = || {
@@ -1099,5 +1453,10 @@ mod tests {
     #[tokio::test]
     async fn offering_to_a_busy_peer_stops_once_the_session_closed() {
         assert_eq!(run_busy(0, usize::MAX, Some(4), 2).await, (4, 4));
+    }
+
+    #[test]
+    fn a_busy_answer_maps_to_busy() {
+        assert_eq!(answer_of(&Response::error(status::BUSY)), Answer::Busy);
     }
 }

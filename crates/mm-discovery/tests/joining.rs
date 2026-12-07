@@ -12,7 +12,7 @@ use mm_admission::auth::Mode;
 use mm_admission::beacon::{self, BEACON_LEN, DiscKey};
 use mm_admission::object::{Revocation, revoke};
 use mm_admission::sig::Signer;
-use mm_discovery::ContactSource;
+use mm_discovery::{ContactSource, DiscoveryParams};
 use mm_net::PeerId;
 use mm_testkit::{LinkProfile, Proto};
 
@@ -271,6 +271,96 @@ async fn a_revocation_rolls_the_key_and_the_revoked_node_is_left_behind() {
     let b = beacon::build(&new, 0, addr, &n2.id, &mut mm_admission::rng::OsRng);
     assert!(beacon::tag_verifies(&b, addr.ip(), std::slice::from_ref(&old)).is_none());
     assert!(beacon::tag_verifies(&b, addr.ip(), &[new]).is_some());
+    net.shutdown().await;
+}
+
+/// Row 36: a key held above the node's own epoch cap (here a kit made
+/// before the cap, at the top of the field) counts as no key. N1 states no
+/// epoch in its Hello and hands the key on to nobody, and its own planned
+/// rotation makes a fresh key just under its cap, which the mesh takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_held_above_the_cap_is_replaced_over_real_sessions() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(57, LinkProfile::perfect());
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    net.add_founded(
+        "N1",
+        Opts {
+            key: Some(Some(top.clone())),
+            ..Opts::genesis()
+        },
+    );
+    net.add_founded("N2", Opts::genesis());
+    net.add_founded("N3", Opts::genesis());
+    for n in ["N1", "N2", "N3"] {
+        net.started(n).await;
+    }
+    net.wait(secs(30), "all three on one key under the cap", || {
+        let keys: Vec<_> = ["N1", "N2", "N3"]
+            .iter()
+            .map(|n| net.running(n).and_then(|r| r.disc.current_key()))
+            .collect();
+        keys.iter().all(|k| k.is_some() && k != &Some(top.clone()))
+            && keys.iter().all(|k| k == &keys[0])
+    })
+    .await;
+    let p = DiscoveryParams::default();
+    let k = net.running("N1").unwrap().disc.current_key().unwrap();
+    assert!(k.epoch <= mm_discovery::keys::epoch_cap(now_ms(), &p));
+    for n in ["N2", "N3"] {
+        let r = net.running(n).unwrap();
+        assert_eq!(
+            r.disc.stats().keys_refused,
+            0,
+            "{n} was never offered the held-over key"
+        );
+    }
+    net.shutdown().await;
+}
+
+/// The Hello rule alone over real sessions: N1 holds a key above its cap
+/// and its own rotation is far off, so it takes N2's key because its Hello
+/// states no epoch and N2 sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_holding_a_key_above_its_cap_states_no_epoch_and_is_sent_one() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(58, LinkProfile::perfect());
+    let top = DiscKey {
+        epoch: u32::MAX - 1,
+        key: [0x43; 32],
+    };
+    net.add_founded(
+        "N1",
+        Opts {
+            key: Some(Some(top.clone())),
+            params: DiscoveryParams {
+                rotation_jitter: secs(3600),
+                ..common::fast_params()
+            },
+            ..Opts::genesis()
+        },
+    );
+    net.add_founded("N2", Opts::genesis());
+    let n1 = net.started("N1").await;
+    let n2 = net.started("N2").await;
+    let kit = n2.disc.current_key().unwrap();
+    net.wait(secs(30), "N1 to take N2's key", || {
+        n1.disc.current_key().as_ref() == Some(&kit)
+    })
+    .await;
+    assert_eq!(n1.disc.stats().rotations, 0);
+    assert_eq!(n1.disc.stats().keys_adopted, 1);
+    assert_eq!(n2.disc.current_key(), Some(kit));
+    assert_eq!(n2.disc.stats().keys_refused, 0);
+    // N1's Hello, as N2 holds it from their session, stated no epoch.
+    let hello = n2
+        .auth
+        .peer_hello(&PeerId(n1.id.0))
+        .expect("a Hello from N1");
+    assert_eq!(mm_discovery::wire::hello_epoch(&hello), None);
     net.shutdown().await;
 }
 

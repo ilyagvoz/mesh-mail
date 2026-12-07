@@ -71,6 +71,7 @@ impl TestCrypto {
             StatementKind::Rejected { code },
             mail.msg_id.0,
             entry.map(|e| e.mailbox),
+            entry.map(|_| wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             dseq,
@@ -85,12 +86,11 @@ impl TestCrypto {
 
 fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
     let m = sealed.decode()?;
-    let mailboxes =
-        m.to.iter()
-            .chain(&m.cc)
-            .chain(&m.bcc)
-            .map(|a| (a.clone(), MailboxId(wire::mailbox_of(a))))
-            .collect();
+    let all = || m.to.iter().chain(&m.cc).chain(&m.bcc);
+    let mailboxes = all()
+        .map(|a| (a.clone(), MailboxId(wire::mailbox_of(a))))
+        .collect();
+    let homes = all().map(|a| (a.clone(), wire::home_of(a))).collect();
     Some(OpenedMessage {
         oid: Oid(sealed.oid()),
         uid: m.uid,
@@ -99,11 +99,12 @@ fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
         cc: m.cc,
         bcc: m.bcc,
         mailboxes,
+        homes,
         subject: m.subject,
         body: m.body,
         date_ms: m.date_ms,
         in_reply_to: m.in_reply_to.map(Oid),
-        read_receipt_requested: m.read_receipt,
+        read_receipt_requested: m.read_receipt || m.certified,
         signature,
         sender_cert: None,
     })
@@ -115,6 +116,7 @@ fn info(s: &Statement, oid_of: &[u8]) -> StatementInfo {
         kind: s.kind.clone(),
         oid: Oid(wire::sha(&[b"test-oid", oid_of])),
         mailbox: s.mailbox.map(MailboxId),
+        home: s.home,
         device: s.device,
         at_ms: s.at_ms,
     }
@@ -157,6 +159,7 @@ impl MailCrypto for TestCrypto {
                 date_ms: message.created_ms,
                 in_reply_to: message.in_reply_to.map(|o| o.0),
                 read_receipt: message.read_receipt,
+                certified: message.certified_read,
                 salt: self.salt(),
                 uid,
             };
@@ -183,6 +186,10 @@ impl MailCrypto for TestCrypto {
             };
             out.push(SealedVariant {
                 msg_id: MessageId(msg_id),
+                homes: recipients
+                    .iter()
+                    .map(|(a, _)| (a.clone(), wire::home_of(a)))
+                    .collect(),
                 recipients: recipients
                     .into_iter()
                     .map(|(a, m)| (a, MailboxId(m)))
@@ -226,6 +233,7 @@ impl MailCrypto for TestCrypto {
             StatementKind::Delivery,
             mail.msg_id.0,
             Some(entry.mailbox),
+            Some(wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             dseq,
@@ -241,41 +249,8 @@ impl MailCrypto for TestCrypto {
     ) -> Result<OpenedMessage, IncomingError> {
         let entry: Entry = from_cbor(&mail.entry)
             .map_err(|_| self.reject(mail, None, 7, "the entry is malformed", counter))?;
-        let grant: Grant = from_cbor(grant).map_err(|_| {
-            self.reject(mail, Some(&entry), 4, "the key grant is malformed", counter)
-        })?;
-        if !grant.key_ok || grant.msg_id != mail.msg_id.0 {
-            return Err(self.reject(
-                mail,
-                Some(&entry),
-                4,
-                "the released key does not match",
-                counter,
-            ));
-        }
-        if !entry.sealed.verifies() {
-            return Err(self.reject(
-                mail,
-                Some(&entry),
-                9,
-                "the sender's signature does not verify",
-                counter,
-            ));
-        }
-        let Some(message) = opened(&entry.sealed, SignatureState::Verified) else {
-            return Err(self.reject(mail, Some(&entry), 7, "the body does not decode", counter));
-        };
-        let me = &self.address;
-        if !message.to.contains(me) && !message.cc.contains(me) && !message.bcc.contains(me) {
-            return Err(self.reject(
-                mail,
-                Some(&entry),
-                10,
-                "you are not among its recipients",
-                counter,
-            ));
-        }
-        Ok(message)
+        self.check_grant(mail, &entry, grant, 2, counter)?;
+        self.open_entry(mail, &entry, counter)
     }
 
     fn open_sent_copy(&self, copy: &SentCopy) -> Result<OpenedMessage, CryptoError> {
@@ -286,6 +261,56 @@ impl MailCrypto for TestCrypto {
             SignatureState::Invalid("the self copy's signature does not verify".into())
         };
         opened(&c.sealed, state).ok_or_else(|| CryptoError("the self copy does not decode".into()))
+    }
+
+    fn check_certified(
+        &self,
+        mail: &IncomingMail,
+        grant: &[u8],
+        _delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<(), IncomingError> {
+        let entry: Entry = from_cbor(&mail.entry)
+            .map_err(|_| self.reject(mail, None, 7, "the entry is malformed", counter))?;
+        self.check_grant(mail, &entry, grant, 2, counter)
+    }
+
+    fn certified_open(
+        &self,
+        mail: &IncomingMail,
+        _delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let entry: Entry = from_cbor(&mail.entry).map_err(|e| CryptoError(e.to_string()))?;
+        Ok(Statement::sign(
+            &self.address,
+            StatementKind::CertifiedOpen,
+            mail.msg_id.0,
+            Some(entry.mailbox),
+            Some(wire::home_of(&self.address)),
+            Some(device_kid(&self.address)),
+            self.clock.now_ms(),
+            counter.next_dseq()?,
+        ))
+    }
+
+    fn open_certified(
+        &self,
+        mail: &IncomingMail,
+        k2_grant: &[u8],
+        read_receipt: &[u8],
+        k3_grant: &[u8],
+        _delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry: Entry = from_cbor(&mail.entry)
+            .map_err(|_| self.reject(mail, None, 7, "the entry is malformed", counter))?;
+        Statement::verify(read_receipt)
+            .filter(|r| r.kind == StatementKind::CertifiedOpen && r.msg_id == mail.msg_id.0)
+            .ok_or_else(|| CryptoError("the stored open receipt is not this message's".into()))?;
+        self.check_grant(mail, &entry, k2_grant, 2, counter)?;
+        self.check_grant(mail, &entry, k3_grant, 3, counter)?;
+        self.open_entry(mail, &entry, counter)
     }
 
     fn read_receipt(
@@ -301,6 +326,7 @@ impl MailCrypto for TestCrypto {
             StatementKind::Read,
             mail.msg_id.0,
             Some(entry.mailbox),
+            Some(wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             counter.next_dseq()?,
@@ -343,5 +369,65 @@ impl MailCrypto for TestCrypto {
     ) -> Result<Vec<u8>, CryptoError> {
         let dseq = counter.next_dseq()?;
         Ok(to_cbor(&(self.address.clone(), upto_seq, dseq)))
+    }
+}
+
+impl TestCrypto {
+    /// The grant for key `which` checks: the right message, the right
+    /// key (code 4 otherwise).
+    fn check_grant(
+        &self,
+        mail: &IncomingMail,
+        entry: &Entry,
+        grant: &[u8],
+        which: u8,
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<(), IncomingError> {
+        let grant: Grant = from_cbor(grant).map_err(|_| {
+            self.reject(mail, Some(entry), 4, "the key grant is malformed", counter)
+        })?;
+        if !grant.key_ok || grant.msg_id != mail.msg_id.0 || grant.which != which {
+            return Err(self.reject(
+                mail,
+                Some(entry),
+                4,
+                "the released key does not match",
+                counter,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decryption steps after the grants: signature, body, recipients.
+    fn open_entry(
+        &self,
+        mail: &IncomingMail,
+        entry: &Entry,
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let entry = entry.clone();
+        if !entry.sealed.verifies() {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                9,
+                "the sender's signature does not verify",
+                counter,
+            ));
+        }
+        let Some(message) = opened(&entry.sealed, SignatureState::Verified) else {
+            return Err(self.reject(mail, Some(&entry), 7, "the body does not decode", counter));
+        };
+        let me = &self.address;
+        if !message.to.contains(me) && !message.cc.contains(me) && !message.bcc.contains(me) {
+            return Err(self.reject(
+                mail,
+                Some(&entry),
+                10,
+                "you are not among its recipients",
+                counter,
+            ));
+        }
+        Ok(message)
     }
 }

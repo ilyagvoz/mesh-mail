@@ -1,7 +1,8 @@
 //! A seam for node-to-node features that live in their own crates, such
 //! as discovery (design §7): extra operations served on a neighbour's
 //! session, and a notice when each neighbour's session comes up. With a
-//! trust store, both wait for the session's trust sync (Ready, §8.6).
+//! trust store, both wait for the session's trust sync (Ready, §8.6), and
+//! each operation also for a pull of the peer's log (§7.3).
 //!
 //! The node serves its own operations first; a request for an operation it
 //! does not know goes to the first hook that lists it, ahead of the
@@ -20,9 +21,12 @@ pub trait SessionHook: Send + Sync + fmt::Debug + 'static {
     /// Answers one request for an operation in [`Self::ops`] from the
     /// authenticated neighbour `peer`. It runs on the node's serving task:
     /// keep it short, and spawn anything slow. With a trust store, only
-    /// once the session is Ready (its trust sync done, design §8.6, §9.4);
-    /// until then, for at most half the request timeout, the request
-    /// waits, and then gets status 11 (BUSY) without reaching the hook.
+    /// once the session is Ready (its trust sync done, design §8.6, §9.4)
+    /// and the node has then pulled the peer's log as it stood when the
+    /// request came (§7.3), so the hook acts with every revocation the
+    /// peer held when it asked; until then, for at most half the request
+    /// timeout, the request waits, and then gets status 11 (BUSY) without
+    /// reaching the hook.
     fn serve(&self, peer: NodeId, request: &Request) -> Response;
 
     /// A neighbour's authenticated session was registered and is served
