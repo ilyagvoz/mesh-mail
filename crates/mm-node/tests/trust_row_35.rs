@@ -494,6 +494,83 @@ fn an_endorsements_subject_is_fetched_and_stored() {
     assert!(nt.contains(&n4.cert.oid()));
 }
 
+/// A NodeCert the node asked for by oid, as a missing link of its
+/// operator's chain, is stored though no Endorsement names it (row 35 (a)).
+#[test]
+fn an_asked_for_chain_link_is_stored_though_unendorsed() {
+    let mut m = Mesh::new(35_911);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let (k1, k2) = (
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+    );
+    // op1 certifies j1 (endorsed by nobody), then endorses j2: j1's
+    // NodeCert is the link before that Endorsement in op1's chain.
+    let c1 = m.cert_for(&k1, "j1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let c2 = m.cert_for(&k2, "j2", "op2", (T0, T0 + 300 * DAY), hlc(T0));
+    let e = m.endorse("op1", &c2, hlc(T0) + 1);
+    assert!(
+        nt.insert_from(c2.clone(), Source::Peer(p))
+            .unwrap()
+            .is_empty()
+    );
+    let stored = nt.insert_from(e.clone(), Source::Peer(p)).unwrap();
+    assert!(stored.contains(&e.oid()) && stored.contains(&c2.oid()));
+    assert!(!nt.contains(&c1.oid()));
+    // op1 revokes itself with that Endorsement as its last good statement:
+    // the walk down from it needs j1's NodeCert.
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let r = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: Some(e.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 2,
+    )
+    .unwrap();
+    nt.insert_from(r, Source::Peer(p)).unwrap();
+    let link = c1.clone();
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        let want = ids.contains(&link.oid());
+        let c = link.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&c1.oid()), "{stored:?}");
+    assert!(nt.contains(&c1.oid()));
+}
+
+/// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
+/// one more than a rotation ahead of it is refused.
+#[test]
+fn nodekeys_are_judged_at_the_authenticators_clock() {
+    let m = Mesh::new(35_912);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let k = &m.nodes["n1"].key;
+    let ahead = mint::node_keys(
+        k,
+        m.mesh,
+        1000,
+        [7; 32],
+        (T0 + 100 * DAY, T0 + 110 * DAY),
+        hlc(T0),
+    )
+    .unwrap();
+    assert!(
+        nt.insert_from(ahead, Source::Peer(m.nodes["n2"].key.kid()))
+            .is_err()
+    );
+}
+
 fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .build()
@@ -532,6 +609,36 @@ fn waiting_rows_follow_the_per_peer_bound() {
         assert!(nt.insert_from(c, Source::Peer(p)).unwrap().is_empty());
     }
     assert_eq!(nt.read().pending_len(), MAX_PENDING_PER_PEER);
+    // The rows on disk follow the set.
+    let rows: i64 = rusqlite::Connection::open(dir.path().join("trust.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM pending", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows as usize, MAX_PENDING_PER_PEER);
+    assert!(
+        !nt.cut_off(&p),
+        "40 dropped NodeCerts are within the budget"
+    );
+    // The dropped NodeCerts count as junk (§9.4): some 200 more pass it.
+    for i in 0..200u64 {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&k, &m.mesh, &o.kid(), "junk", &mut m.rng);
+        let c = mint::node_cert(
+            &o,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "junk",
+            3,
+            (T0, T0 + 300 * DAY),
+            None,
+            hlc(T0 + 1000 + i),
+        )
+        .unwrap();
+        let _ = nt.insert_from(c, Source::Peer(p));
+    }
+    assert!(nt.cut_off(&p));
     drop(nt);
     let nt = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
     assert!(nt.read().pending_len() <= MAX_PENDING_PER_PEER);
