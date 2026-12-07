@@ -43,9 +43,9 @@ pub use client::{
 };
 pub use clock::{Clock, OsRng, Rng, SystemClock};
 pub use crypto::{
-    BlobRef, CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto, OpenedAttachment,
-    OpenedMessage, OwnCert, Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo,
-    StatementKind, chunk_id, merkle_root,
+    BlobRef, CountedStatements, CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto,
+    NoStatements, NotCounted, OpenedAttachment, OpenedMessage, OwnCert, Rejection, SealedBlob,
+    SealedVariant, SignatureState, StatementInfo, StatementKind, chunk_id, merkle_root,
 };
 pub use error::ClientError;
 pub use mm_core::MessageId;

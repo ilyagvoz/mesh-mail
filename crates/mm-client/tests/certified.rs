@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, Fault, ManualClock, Op, SeededRng, TestCrypto};
 use mm_client::{
-    Certified, Client, ClientParts, CryptoError, DeliveryState, DeviceCounter, DirectoryRecord,
-    Folder, GrantCert, IncomingError, IncomingMail, KeyVault, LocalId, MailCrypto, OpenedMessage,
-    OutgoingReceipt, OwnCert, SealedVariant, StatementInfo, StatementKind,
+    Certified, Client, ClientParts, CountedStatements, CryptoError, DeliveryState, DeviceCounter,
+    DirectoryRecord, Folder, GrantCert, IncomingError, IncomingMail, KeyVault, LocalId, MailCrypto,
+    NotCounted, OpenedMessage, OutgoingReceipt, OwnCert, SealedVariant, StatementInfo,
+    StatementKind,
 };
 use mm_client::{Composed, MessageId, Oid, SentCopy};
 
@@ -344,16 +345,21 @@ impl MailCrypto for Watched {
         &self,
         statement: &[u8],
         stamp: Option<&[u8]>,
-    ) -> Result<StatementInfo, CryptoError> {
-        self.inner.verify_statement(statement, stamp)
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
+        self.inner.verify_statement(statement, stamp, counted)
     }
     fn open_capsule(
         &self,
         msg_id: &MessageId,
         capsule: &[u8],
         stamp: &[u8],
-    ) -> Result<StatementInfo, CryptoError> {
-        self.inner.open_capsule(msg_id, capsule, stamp)
+        counted: &dyn CountedStatements,
+    ) -> Result<StatementInfo, NotCounted> {
+        self.inner.open_capsule(msg_id, capsule, stamp, counted)
+    }
+    fn directory_generation(&self) -> u64 {
+        self.inner.directory_generation()
     }
     fn open_attachment(
         &self,

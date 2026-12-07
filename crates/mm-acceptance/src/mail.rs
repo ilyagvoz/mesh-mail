@@ -1656,7 +1656,13 @@ impl DeviceLoop {
                         | ReceiptKind::ReleaseReceipt
                         | ReceiptKind::ReadReceipt => r
                             .device
-                            .and_then(|k| mm_mail::client::device_name(&self.dir, &k))
+                            .zip(r.home)
+                            .zip(r.mailbox)
+                            // The device of the recipient the receipt
+                            // counted for (design v1.4 row 38).
+                            .and_then(|((k, h), m)| {
+                                mm_mail::client::device_name(&self.dir, &h, &m, &k)
+                            })
                             .map(|(_, name)| name),
                         _ => None,
                     },

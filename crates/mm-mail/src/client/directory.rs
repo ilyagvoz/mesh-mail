@@ -52,6 +52,18 @@ struct Inner {
     /// Records the client stored, handed back at start and not checked
     /// yet (the trust feed may not be here): by address.
     kept: BTreeMap<String, Vec<u8>>,
+    /// Counts the changes to `nodes` and `records`.
+    generation: u64,
+}
+
+/// Why no device of a user's record answers to a key (design v1.4 row 38).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoDevice {
+    /// No record of that user, that (home node, mailbox), is known here.
+    NoRecord,
+    /// The user's record is known, under `address`, and lists no device
+    /// with that key.
+    NotListed { address: String },
 }
 
 /// The device's shared view of the mesh.
@@ -103,7 +115,22 @@ impl ClientDirectory {
                 map.insert(Kid(n.id), (pk, n.name.clone()));
             }
         }
-        self.lock().nodes = map;
+        let mut i = self.lock();
+        let same = |a: &BTreeMap<NodeId, (PublicKey, String)>| {
+            a.len() == map.len()
+                && a.iter().zip(&map).all(|((ia, (ka, na)), (ib, (kb, nb)))| {
+                    ia == ib && ka.to_bytes() == kb.to_bytes() && na == nb
+                })
+        };
+        if !same(&i.nodes) {
+            i.generation += 1;
+        }
+        i.nodes = map;
+    }
+
+    /// A number that grows whenever the allied nodes or a record change.
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
     }
 
     /// Whether the trust feed has arrived.
@@ -191,7 +218,10 @@ impl ClientDirectory {
         let mut i = self.lock();
         i.wanted.remove(&record.address);
         i.missed.remove(&record.address);
-        i.records.insert(record.address.clone(), record.clone());
+        let old = i.records.insert(record.address.clone(), record.clone());
+        if old.is_none_or(|o| o.material != record.material) {
+            i.generation += 1;
+        }
         Ok(record)
     }
 
@@ -230,28 +260,40 @@ impl ClientDirectory {
             .collect()
     }
 
-    /// The user and device a device key belongs to.
+    /// The device of key `kid` in the record of the user (`home`,
+    /// `mailbox`), with that record: the only user a statement that names
+    /// (`home`, `mailbox`) and is signed by `kid` can count for (design v1.4
+    /// row 38).
     ///
-    /// `None` if no record holds the key, and also if records of two users,
-    /// two (home node, mailbox) pairs, both hold it. A DeviceCert proves no
-    /// possession of its key, so any allied node can publish a user of its
-    /// own whose certificate carries another user's device key, and can
-    /// even copy that user's mailbox id, identity key and certificates
-    /// whole. Nothing then tells the true holder from the copy, so a
-    /// statement that key signed is credited to neither: never to the
-    /// first namesake in address order.
-    pub fn device(&self, kid: &Kid) -> Option<(Record, DeviceIdentity)> {
+    /// A DeviceCert proves no possession of its key, so any allied node can
+    /// publish a user of its own whose certificate carries another user's
+    /// device key, or copy that user's mailbox id, identity key and
+    /// certificates whole under its own name. Neither matters here: what
+    /// other records hold the key is never asked. A receipt names its user
+    /// through the statement it names (a DeliveryReceipt its AcceptReceipt,
+    /// signed by the recipient's home node), and it counts for that user
+    /// only if that user's own record lists the key.
+    pub fn user_device(
+        &self,
+        home: &NodeId,
+        mailbox: &MailboxId,
+        kid: &Kid,
+    ) -> Result<(Record, DeviceIdentity), NoDevice> {
         let i = self.lock();
-        let mut found: Option<(&Record, &DeviceIdentity)> = None;
+        let mut address = None;
         for r in i.records.values() {
-            let Some(d) = r.device(kid) else { continue };
-            match found {
-                None => found = Some((r, d)),
-                Some((f, _)) if (f.home, f.mailbox) == (r.home, r.mailbox) => {}
-                Some(_) => return None,
+            if r.home != *home || r.mailbox != *mailbox {
+                continue;
             }
+            if let Some(d) = r.device(kid) {
+                return Ok((r.clone(), d.clone()));
+            }
+            address.get_or_insert_with(|| r.address.clone());
         }
-        found.map(|(r, d)| (r.clone(), d.clone()))
+        Err(match address {
+            Some(address) => NoDevice::NotListed { address },
+            None => NoDevice::NoRecord,
+        })
     }
 
     pub fn records(&self) -> Vec<Record> {
