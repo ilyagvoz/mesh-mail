@@ -530,9 +530,11 @@ impl<'a> View<'a> {
     }
 
     fn list(&self, pick: impl Fn(&'a Index) -> Option<&'a Vec<Oid>>) -> Vec<&'a Statement> {
-        // One index lists an oid once: `Index::add` takes only what it does
-        // not hold, and a list keeps an oid only while its statement is
-        // held or replaced for good. So only a second layer can repeat
+        // One index lists an oid once: every caller of `Index::add` (intake,
+        // the genesis Charter, an overlay's bundle) first checks that the
+        // index does not hold it, and a list keeps an oid only while its
+        // statement is held or replaced for good. A new caller must check
+        // too. So only a second layer can repeat
         // what the first lists, and only then is a seen-set needed (it is
         // the hot path of every judgement: no hashing on a lone index).
         let picks: Vec<&'a Vec<Oid>> = self.layers().filter_map(&pick).collect();

@@ -17,10 +17,10 @@ use mm_net::PeerId;
 use mm_testkit::{LinkProfile, Proto};
 
 /// N1, N2 and N3 up and connected through their kits' contacts; N2 also
-/// beacons on the LAN segment. N2 closes a refusal after 20–80 ms, not the
-/// 200–800 ms of §8.3: whom it refuses, how often a joiner or rogue tries,
-/// and what the refused learn do not turn on that wait, and these tests
-/// would otherwise spend most of their time in it.
+/// beacons on the LAN segment. N2 closes a refusal of an unknown dialler
+/// after 20–80 ms, not the 200–800 ms of §8.3: whom it refuses, how often
+/// a joiner or rogue tries, and what the refused learn do not turn on that
+/// wait, and these tests would otherwise spend most of their time in it.
 async fn genesis(net: &Net) {
     let mut n2 = Opts::genesis().on_lan();
     n2.node.refusal_delay = (ms(20), ms(80));

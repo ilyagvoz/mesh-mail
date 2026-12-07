@@ -31,7 +31,9 @@ pub struct NodeParams {
     /// How long an address or host over its refusal bound is ignored.
     pub refusal_block: Duration,
     /// A refusal before authentication closes after a random wait in this
-    /// range (§8.3: 200–800 ms), so a prober cannot tell why from when.
+    /// range (§8.3: 200–800 ms), so a prober cannot tell why from when. A
+    /// known peer refused with a status (revoked, expired, suspended) is
+    /// closed at once, whatever this says.
     pub refusal_delay: (Duration, Duration),
     /// `backoff_base` / `backoff_cap` (§8.7).
     pub backoff_base: Duration,
