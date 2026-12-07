@@ -11,8 +11,10 @@
 
 pub mod demo;
 pub mod format;
+pub mod picker;
 pub mod vault;
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -27,6 +29,7 @@ use mm_client::{
     Folder, LocalId, MessageDetail, MessageSummary, Oid, OutboxState, Params, SignatureState,
     SyncReport,
 };
+use picker::{FilePicker, Pick, SystemPicker};
 
 /// The window title.
 pub const TITLE: &str = "Mesh Mail";
@@ -103,9 +106,19 @@ pub struct Compose {
     pub in_reply_to: Option<Oid>,
     /// Files to send, read from disk when attached.
     pub attachments: Vec<Attachment>,
-    /// The path typed in the attach field.
+    /// The path typed in the attach field, the way to attach where no file
+    /// dialog can open.
     pub attach_path: String,
     pub error: Option<String>,
+    /// Tells this form from any other opened in this run, so a file
+    /// dialog's answer goes only to the form it was opened for.
+    form: u64,
+}
+
+/// A new form's tag.
+fn next_form() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Compose {
@@ -123,6 +136,7 @@ impl Compose {
             attachments: Vec::new(),
             attach_path: String::new(),
             error: None,
+            form: next_form(),
         }
     }
 
@@ -140,7 +154,13 @@ impl Compose {
             attachments: d.attachments.clone(),
             attach_path: String::new(),
             error: None,
+            form: next_form(),
         }
+    }
+
+    /// This form's tag, which [`Message::AttachmentsChosen`] carries.
+    pub fn form(&self) -> u64 {
+        self.form
     }
 
     /// The draft as typed. The editor always ends its text with a newline;
@@ -167,13 +187,33 @@ impl Compose {
 
     /// Reads the file at `attach_path` and adds it.
     fn attach(&mut self) {
-        let path = std::path::PathBuf::from(self.attach_path.trim());
+        let path = PathBuf::from(self.attach_path.trim());
         if path.as_os_str().is_empty() {
             return;
         }
+        match self.add_file(&path) {
+            Ok(()) => self.attach_path.clear(),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Reads the files chosen in the file dialog and adds each one that
+    /// can be read; says which could not.
+    fn attach_chosen(&mut self, paths: &[PathBuf]) {
+        let problems: Vec<String> = paths
+            .iter()
+            .filter_map(|path| self.add_file(path).err())
+            .collect();
+        if !problems.is_empty() {
+            self.error = Some(problems.join("\n"));
+        }
+    }
+
+    /// Reads the file at `path` and adds it.
+    fn add_file(&mut self, path: &Path) -> Result<(), String> {
         // A regular file within the message limit, read only then: a device
         // or a pipe would hang the window, and a huge file fill memory.
-        let fits = std::fs::metadata(&path).and_then(|m| {
+        let fits = std::fs::metadata(path).and_then(|m| {
             if !m.is_file() {
                 Err(std::io::Error::other("it is not a regular file"))
             } else if m.len() > Params::default().max_message_bytes as u64 {
@@ -186,7 +226,7 @@ impl Compose {
                 Ok(())
             }
         });
-        match fits.and_then(|()| std::fs::read(&path)) {
+        match fits.and_then(|()| std::fs::read(path)) {
             Ok(data) => {
                 let name = path
                     .file_name()
@@ -194,9 +234,9 @@ impl Compose {
                     .unwrap_or_else(|| "file".into());
                 let mime = format::mime_for(&name).to_owned();
                 self.attachments.push(Attachment { name, mime, data });
-                self.attach_path.clear();
+                Ok(())
             }
-            Err(e) => self.error = Some(format!("Could not read {}: {e}", path.display())),
+            Err(e) => Err(format!("Could not read {}: {e}", path.display())),
         }
     }
 }
@@ -221,10 +261,20 @@ pub enum Message {
     ComposeBody(text_editor::Action),
     ComposeReadReceipt(bool),
     ComposeAttachPath(String),
+    /// Adds the file whose path was typed.
     AttachFile,
+    /// Opens the system's dialog to choose files to attach.
+    ChooseAttachments,
+    /// The files chosen in that dialog (none if it was cancelled), for the
+    /// form with that tag ([`Compose::form`]).
+    AttachmentsChosen(u64, Vec<PathBuf>),
     RemoveAttachment(usize),
     /// Saves a received or sent file to the Downloads folder.
     SaveAttachment(LocalId, u32),
+    /// Opens the system's dialog to choose where to save a file.
+    SaveAttachmentAs(LocalId, u32),
+    /// Where that dialog said to save it (`None` if it was cancelled).
+    SaveAttachmentTo(LocalId, u32, Option<PathBuf>),
     ComposeCertified(bool),
     SaveDraft,
     Send,
@@ -257,6 +307,10 @@ pub struct App {
     sync_again: Option<bool>,
     status: String,
     notice: Option<String>,
+    /// Opens the file dialogs.
+    picker: Arc<dyn FilePicker>,
+    /// A file dialog is open: no second one opens until it is answered.
+    picking: bool,
 }
 
 impl std::fmt::Debug for App {
@@ -326,13 +380,49 @@ impl App {
             sync_again: None,
             status: "Your mailbox is on this computer.".to_owned(),
             notice,
+            picker: Arc::new(SystemPicker),
+            picking: false,
         };
         app.refresh();
         app
     }
 
+    /// The same app, with `picker` in place of the system's file dialogs
+    /// (the tests answer them this way).
+    #[must_use]
+    pub fn with_picker(mut self, picker: impl FilePicker + 'static) -> Self {
+        self.picker = Arc::new(picker);
+        self
+    }
+
     fn client(&self) -> MutexGuard<'_, Client> {
         lock(&self.client)
+    }
+
+    /// Waits for a file dialog's answer (inline in tests, else without
+    /// holding up the window) and hands it on as a message.
+    fn await_pick<T: Default + Send + 'static>(
+        &mut self,
+        pick: Pick<T>,
+        answer: impl Fn(T) -> Message + Send + 'static,
+    ) -> Task<Message> {
+        self.picking = true;
+        // A dialog that fails outright answers as if cancelled, so the
+        // buttons it greys out come back.
+        let pick = async move {
+            use iced::futures::FutureExt as _;
+            std::panic::AssertUnwindSafe(pick)
+                .catch_unwind()
+                .await
+                .unwrap_or_default()
+        };
+        match self.mode {
+            SyncMode::Inline => {
+                let picked = iced::futures::executor::block_on(pick);
+                self.update(answer(picked))
+            }
+            SyncMode::Background => Task::perform(pick, answer),
+        }
     }
 
     // ----- Read-only accessors (for tests) -------------------------------
@@ -354,6 +444,10 @@ impl App {
     }
     pub fn status(&self) -> &str {
         &self.status
+    }
+    /// Whether a file dialog is open.
+    pub fn picking(&self) -> bool {
+        self.picking
     }
     pub fn connectivity(&self) -> &Connectivity {
         &self.connectivity
@@ -561,6 +655,38 @@ impl App {
             Message::ComposeReadReceipt(on) => self.edit(|c| c.read_receipt = on),
             Message::ComposeAttachPath(v) => self.edit(|c| c.attach_path = v),
             Message::AttachFile => self.edit(Compose::attach),
+            Message::ChooseAttachments => {
+                if let Some(form) = self.compose.as_ref().map(Compose::form)
+                    && !self.picking
+                {
+                    let pick = self.picker.open_files();
+                    task =
+                        self.await_pick(pick, move |paths| Message::AttachmentsChosen(form, paths));
+                }
+            }
+            Message::AttachmentsChosen(form, paths) => {
+                self.picking = false;
+                // The dialog does not hold the window: while it was open,
+                // the user may have closed the message, or opened a reply
+                // to someone else. Files go only to the message they were
+                // chosen for, never to another one's recipients.
+                let same_form = self.compose.as_ref().is_some_and(|c| c.form == form);
+                if !same_form {
+                    if !paths.is_empty() {
+                        self.status = "The message the files were chosen for was closed, \
+                                       so nothing was attached."
+                            .into();
+                    }
+                } else if paths.is_empty() {
+                    // A cancel, or a system with no file dialog to show (on
+                    // Linux: no desktop portal or zenity).
+                    self.status = "No file was attached. If no window opened to choose one, \
+                                   type the file's path instead."
+                        .into();
+                } else {
+                    self.edit(|c| c.attach_chosen(&paths));
+                }
+            }
             Message::RemoveAttachment(i) => self.edit(|c| {
                 if i < c.attachments.len() {
                     c.attachments.remove(i);
@@ -576,6 +702,36 @@ impl App {
                         }
                     },
                     Err(e) => format!("Could not save the file: {e}"),
+                };
+            }
+            Message::SaveAttachmentAs(id, index) => {
+                if !self.picking {
+                    let name = self
+                        .detail
+                        .as_ref()
+                        .filter(|d| d.id == id)
+                        .and_then(|d| d.attachments.iter().find(|a| a.index == index))
+                        .map_or_else(|| "attachment".to_owned(), |a| format::file_name(&a.name));
+                    let pick = self.picker.save_file(&name);
+                    task = self
+                        .await_pick(pick, move |path| Message::SaveAttachmentTo(id, index, path));
+                }
+            }
+            Message::SaveAttachmentTo(id, index, path) => {
+                self.picking = false;
+                // Read only now: nothing is held while the dialog is open.
+                // No answer is a cancel, or a system with no file dialog
+                // to show (on Linux: no desktop portal or zenity).
+                let file = path.as_ref().map(|_| self.client().attachment(id, index));
+                self.status = match (path, file) {
+                    (Some(path), Some(Ok(a))) => match save_to(&a.data, &path) {
+                        Ok(()) => format!("Saved {}.", path.display()),
+                        Err(e) => format!("Could not save {}: {e}", path.display()),
+                    },
+                    (_, Some(Err(e))) => format!("Could not save the file: {e}"),
+                    _ => "Nothing was saved. If no window opened to choose where, \
+                          use Save to Downloads."
+                        .into(),
                 };
             }
             Message::ComposeCertified(on) => self.edit(|c| c.certified_read = on),
@@ -1019,11 +1175,20 @@ impl App {
                 .spacing(8)
                 .align_y(iced::Center);
                 if a.state == AttachmentState::Ready {
-                    line = line.push(
-                        button("Save")
-                            .on_press(Message::SaveAttachment(d.id, a.index))
-                            .style(button::secondary),
-                    );
+                    line = line
+                        .push(
+                            button("Save as…")
+                                .on_press_maybe(
+                                    (!self.picking)
+                                        .then_some(Message::SaveAttachmentAs(d.id, a.index)),
+                                )
+                                .style(button::secondary),
+                        )
+                        .push(
+                            button("Save to Downloads")
+                                .on_press(Message::SaveAttachment(d.id, a.index))
+                                .style(button::text),
+                        );
                 }
                 files = files.push(line);
             }
@@ -1092,7 +1257,10 @@ impl App {
                 .on_toggle(Message::ComposeCertified),
             row![
                 text("Attach").size(13).width(60),
-                text_input("Path of a file on this computer", &c.attach_path)
+                button("Choose files…")
+                    .on_press_maybe((!self.picking).then_some(Message::ChooseAttachments))
+                    .style(button::secondary),
+                text_input("or type the path of a file", &c.attach_path)
                     .on_input(Message::ComposeAttachPath)
                     .on_submit(Message::AttachFile)
                     .padding(6)
@@ -1177,11 +1345,7 @@ fn ticker() -> impl iced::futures::Stream<Item = Message> {
 /// Writes a file into the user's Downloads folder, under a name not taken
 /// yet, and returns where.
 fn save_to_downloads(a: &Attachment) -> std::io::Result<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let dir = home.join("Downloads");
+    let dir = picker::downloads_dir();
     std::fs::create_dir_all(&dir)?;
     let name = format::file_name(&a.name);
     // A new file only: never one already there, nor through a link left in
@@ -1199,8 +1363,13 @@ fn save_to_downloads(a: &Attachment) -> std::io::Result<std::path::PathBuf> {
         {
             Ok(mut f) => {
                 use std::io::Write as _;
-                f.write_all(&a.data)?;
-                f.sync_all()?;
+                let written = f.write_all(&a.data).and_then(|()| f.sync_all());
+                drop(f);
+                // A cut-off file must not stay behind under the real name.
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1209,6 +1378,45 @@ fn save_to_downloads(a: &Attachment) -> std::io::Result<std::path::PathBuf> {
     }
     Err(std::io::Error::other(
         "too many files of that name in Downloads",
+    ))
+}
+
+/// Writes `data` to `path`, which the user chose in the save dialog (that
+/// dialog has already asked before replacing a file). The bytes go to a new
+/// file beside it first and take its name only once all are written, so a
+/// failed save never leaves a cut-off file, nor spoils the one it replaces.
+fn save_to(data: &[u8], path: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if path.file_name().is_none() {
+        return Err(std::io::Error::other("no file name was given"));
+    }
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for n in 0..100 {
+        // A short name of its own: one built from the target's could pass
+        // the file system's limit where the target's name does not.
+        let part = dir.join(format!(".mesh-mail-{}-{n}.part", std::process::id()));
+        let mut f = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = f.write_all(data).and_then(|()| f.sync_all());
+        drop(f);
+        let saved = written.and_then(|()| std::fs::rename(&part, path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        return saved;
+    }
+    Err(std::io::Error::other(
+        "too many unfinished saves of that name",
     ))
 }
 

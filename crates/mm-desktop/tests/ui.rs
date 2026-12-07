@@ -5,6 +5,7 @@ use mm_client::testing::{FakeNode, ManualClock, Op, SeededRng, TestCrypto, uniqu
 use mm_client::{
     Certified, Client, ClientParts, Connectivity, DeliveryState, Draft, MemoryVault, Params,
 };
+use mm_desktop::picker::{FilePicker, Pick};
 use mm_desktop::{App, Message, SyncMode, View};
 
 use iced::widget::text_editor;
@@ -635,4 +636,330 @@ fn the_window_and_the_sync_pass_use_separate_connections() {
     assert_eq!(rig.node.calls(mm_client::testing::Op::Submit), 1);
     let _ = app.update(Message::ShowView(View::Sent));
     assert_eq!(app.list().len(), 1);
+}
+
+/// Stands in for the system's file dialogs: answers them from a script, and
+/// counts how often each opened and with what file name.
+#[derive(Clone, Default)]
+struct ScriptedPicker(std::sync::Arc<std::sync::Mutex<Script>>);
+
+#[derive(Default)]
+struct Script {
+    open: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+    save: std::collections::VecDeque<Option<std::path::PathBuf>>,
+    opened: usize,
+    save_names: Vec<String>,
+}
+
+impl ScriptedPicker {
+    fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+        self.0.lock().unwrap()
+    }
+    fn will_open(&self, paths: &[&std::path::Path]) {
+        let paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        self.script().open.push_back(paths);
+    }
+    fn will_save(&self, path: Option<&std::path::Path>) {
+        self.script()
+            .save
+            .push_back(path.map(std::path::Path::to_path_buf));
+    }
+}
+
+impl FilePicker for ScriptedPicker {
+    fn open_files(&self) -> Pick<Vec<std::path::PathBuf>> {
+        let mut s = self.script();
+        s.opened += 1;
+        let answer = s.open.pop_front().expect("an answer for the open dialog");
+        Box::pin(async move { answer })
+    }
+    fn save_file(&self, name: &str) -> Pick<Option<std::path::PathBuf>> {
+        let mut s = self.script();
+        s.save_names.push(name.to_owned());
+        let answer = s.save.pop_front().expect("an answer for the save dialog");
+        Box::pin(async move { answer })
+    }
+}
+
+/// A file dialog that fails as it opens.
+struct Failing;
+
+impl FilePicker for Failing {
+    fn open_files(&self) -> Pick<Vec<std::path::PathBuf>> {
+        Box::pin(async { panic!("no dialog") })
+    }
+    fn save_file(&self, _: &str) -> Pick<Option<std::path::PathBuf>> {
+        Box::pin(async { panic!("no dialog") })
+    }
+}
+
+fn names(app: &App) -> Vec<String> {
+    app.compose()
+        .unwrap()
+        .attachments
+        .iter()
+        .map(|a| a.name.clone())
+        .collect()
+}
+
+/// Files below the rig's folder, bar the mailbox's own.
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn files_chosen_in_the_dialog_are_attached_sent_and_saved_where_chosen() {
+    let rig = Rig::new();
+    let vault = MemoryVault::default();
+    let picker = ScriptedPicker::default();
+    let mut app = rig.app(&vault).with_picker(picker.clone());
+    let src = rig.dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let notes = src.join("notes.txt");
+    let plan = src.join("harbour plan.pdf");
+    let typed = src.join("typed.csv");
+    std::fs::write(&notes, b"low tide at 06:10").unwrap();
+    std::fs::write(&plan, vec![7u8; 30_000]).unwrap();
+    std::fs::write(&typed, b"a,b\n1,2\n").unwrap();
+
+    compose(&mut app, "ada@north", "Plans", "The plans are attached.");
+    // Two files and one that is gone by the time it is read: the two are
+    // added, and the third is named in the error.
+    picker.will_open(&[&notes, &plan, &src.join("gone.bin")]);
+    let _ = app.update(Message::ChooseAttachments);
+    assert!(!app.picking());
+    assert_eq!(names(&app), ["notes.txt", "harbour plan.pdf"]);
+    assert_eq!(
+        app.compose().unwrap().attachments[1].mime,
+        "application/pdf"
+    );
+    let error = app.compose().unwrap().error.clone().unwrap();
+    assert!(error.contains("gone.bin"), "{error}");
+    assert!(!error.contains("notes.txt"), "{error}");
+
+    // A cancelled dialog (or none that could open) adds nothing, and names
+    // the other way to attach.
+    picker.will_open(&[]);
+    let _ = app.update(Message::ChooseAttachments);
+    assert_eq!(names(&app).len(), 2);
+    assert!(
+        app.status().contains("type the file's path"),
+        "{}",
+        app.status()
+    );
+
+    // Typing a path still works, beside the dialog.
+    let _ = app.update(Message::ComposeAttachPath(typed.display().to_string()));
+    let _ = app.update(Message::AttachFile);
+    assert_eq!(names(&app), ["notes.txt", "harbour plan.pdf", "typed.csv"]);
+    assert_eq!(app.compose().unwrap().attach_path, "");
+    assert_eq!(picker.script().opened, 2);
+
+    let _ = app.update(Message::Send);
+    let _ = app.update(Message::SyncNow);
+    let _ = app.update(Message::ShowView(View::Sent));
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let shown: Vec<_> = app
+        .detail()
+        .unwrap()
+        .attachments
+        .iter()
+        .map(|a| (a.index, a.name.clone()))
+        .collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    let plan_index = shown
+        .iter()
+        .find(|(_, n)| n == "harbour plan.pdf")
+        .unwrap()
+        .0;
+
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
+    std::fs::create_dir_all(&out).unwrap();
+    shot(&app, &out.join("reader-attachments.png"));
+
+    // The reader offers "Save as…" for each file.
+    let mut ui = simulator(app.view());
+    let _ = ui.click("Save as…").unwrap();
+    assert!(
+        ui.into_messages()
+            .any(|m| matches!(m, Message::SaveAttachmentAs(..)))
+    );
+
+    // Saved where the dialog says, under the name it was offered.
+    let out = rig.dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let target = out.join("plan copy.pdf");
+    picker.will_save(Some(&target));
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(!app.picking());
+    assert_eq!(picker.script().save_names, ["harbour plan.pdf"]);
+    assert_eq!(std::fs::read(&target).unwrap(), vec![7u8; 30_000]);
+    assert!(app.status().starts_with("Saved "), "{}", app.status());
+    assert!(app.status().contains("plan copy.pdf"), "{}", app.status());
+
+    // Cancelled (or no dialog could open): nothing written, and the other
+    // way to save is named.
+    picker.will_save(None);
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(
+        app.status().contains("Save to Downloads"),
+        "{}",
+        app.status()
+    );
+    assert_eq!(files_in(&out), ["plan copy.pdf"]);
+
+    // Over a file that is there (the dialog asked the user first): it is
+    // replaced whole, and no unfinished copy is left beside it.
+    std::fs::write(
+        &target,
+        b"an older, longer file than the one saved over it......",
+    )
+    .unwrap();
+    let notes_index = shown.iter().find(|(_, n)| n == "notes.txt").unwrap().0;
+    picker.will_save(Some(&target));
+    let _ = app.update(Message::SaveAttachmentAs(id, notes_index));
+    assert_eq!(std::fs::read(&target).unwrap(), b"low tide at 06:10");
+    assert_eq!(files_in(&out), ["plan copy.pdf"]);
+
+    // Into a folder that is not there: an error, and no file.
+    picker.will_save(Some(&out.join("missing").join("x.pdf")));
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(
+        app.status().starts_with("Could not save"),
+        "{}",
+        app.status()
+    );
+    assert_eq!(files_in(&out), ["plan copy.pdf"]);
+
+    // Under a name as long as the file system allows (255 bytes).
+    let long = format!("{}.pdf", "p".repeat(251));
+    picker.will_save(Some(&out.join(&long)));
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(app.status().starts_with("Saved "), "{}", app.status());
+    assert_eq!(std::fs::read(out.join(&long)).unwrap(), vec![7u8; 30_000]);
+    std::fs::remove_file(out.join(&long)).unwrap();
+
+    // Onto a folder: an error, and the unfinished copy is taken away.
+    std::fs::create_dir_all(out.join("a folder")).unwrap();
+    picker.will_save(Some(&out.join("a folder")));
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(
+        app.status().starts_with("Could not save"),
+        "{}",
+        app.status()
+    );
+    assert_eq!(files_in(&out), ["a folder", "plan copy.pdf"]);
+    assert!(files_in(&out.join("a folder")).is_empty());
+    assert_eq!(picker.script().save_names.len(), 6);
+
+    // While a save dialog is open, no other dialog opens.
+    let mut app =
+        App::new(rig.client(&vault), SyncMode::Background, None).with_picker(picker.clone());
+    let _ = app.update(Message::ShowView(View::Sent));
+    let _ = app.update(Message::Select(id));
+    picker.will_save(None);
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(app.picking());
+    let mut ui = simulator(app.view());
+    assert!(ui.click("Save as…").is_ok());
+    assert_eq!(ui.into_messages().count(), 0);
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::ChooseAttachments);
+    assert_eq!(picker.script().save_names.len(), 7);
+    assert_eq!(picker.script().opened, 2);
+    let _ = app.update(Message::SaveAttachmentTo(id, plan_index, None));
+    assert!(!app.picking());
+}
+
+#[test]
+fn one_file_dialog_at_a_time_and_none_without_a_message() {
+    let rig = Rig::new();
+    let vault = MemoryVault::default();
+    let picker = ScriptedPicker::default();
+    let mut app =
+        App::new(rig.client(&vault), SyncMode::Background, None).with_picker(picker.clone());
+    let file = rig.dir.join("chart.png");
+    std::fs::write(&file, b"\x89PNG").unwrap();
+
+    // No message being written: no dialog.
+    let _ = app.update(Message::ChooseAttachments);
+    assert_eq!(picker.script().opened, 0);
+
+    let _ = app.update(Message::NewMessage);
+    picker.will_open(&[&file]);
+    picker.will_open(&[&file]);
+    let _ = app.update(Message::ChooseAttachments);
+    assert!(app.picking());
+    // While it is open, the button is off and a second press opens nothing.
+    let mut ui = simulator(app.view());
+    assert!(ui.click("Choose files…").is_ok());
+    assert_eq!(ui.into_messages().count(), 0);
+    let _ = app.update(Message::ChooseAttachments);
+    assert_eq!(picker.script().opened, 1);
+
+    // Its answer attaches the file and frees the button.
+    let form = app.compose().unwrap().form();
+    let _ = app.update(Message::AttachmentsChosen(form, vec![file.clone()]));
+    assert!(!app.picking());
+    assert_eq!(names(&app), ["chart.png"]);
+    let mut ui = simulator(app.view());
+    let _ = ui.click("Choose files…").unwrap();
+    assert!(matches!(
+        ui.into_messages().next(),
+        Some(Message::ChooseAttachments)
+    ));
+
+    // A message closed while its dialog was open gets nothing, and says so.
+    let form = app.compose().unwrap().form();
+    let _ = app.update(Message::ChooseAttachments);
+    let _ = app.update(Message::CloseCompose);
+    let _ = app.update(Message::AttachmentsChosen(form, vec![file.clone()]));
+    assert!(app.compose().is_none());
+    assert!(!app.picking());
+    assert!(
+        app.status().contains("nothing was attached"),
+        "{}",
+        app.status()
+    );
+
+    // Nor does another message started while the dialog was open, such as
+    // a reply to someone else: the files never reach its recipients.
+    let _ = app.update(Message::NewMessage);
+    let first = app.compose().unwrap().form();
+    let _ = app.update(Message::ComposeTo("ada@north".into()));
+    picker.will_open(&[&file]);
+    let _ = app.update(Message::ChooseAttachments);
+    assert!(app.picking());
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::ComposeTo("ben@south".into()));
+    assert_ne!(app.compose().unwrap().form(), first);
+    let _ = app.update(Message::AttachmentsChosen(first, vec![file.clone()]));
+    assert!(names(&app).is_empty());
+    assert_eq!(app.compose().unwrap().to, "ben@south");
+    assert!(
+        app.status().contains("nothing was attached"),
+        "{}",
+        app.status()
+    );
+    // The first message, kept in Drafts, has no file either.
+    assert_eq!(app.drafts().len(), 1);
+    assert!(app.drafts()[0].attachments.is_empty());
+
+    // A dialog that fails outright frees its button too.
+    let mut app = App::new(rig.client(&vault), SyncMode::Inline, None).with_picker(Failing);
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::ChooseAttachments);
+    assert!(!app.picking());
+    assert!(
+        app.status().contains("type the file's path"),
+        "{}",
+        app.status()
+    );
 }
