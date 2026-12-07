@@ -231,6 +231,9 @@ struct Unvouched {
     /// The NodeCert the Endorsement named.
     subject: Oid,
     bytes: u64,
+    /// Whether the drop was that NodeCert, not the Endorsement: then a
+    /// stored Endorsement of it, by any key, forgives it too.
+    cert: bool,
 }
 
 /// A revocation or suspension vote waiting for its signer.
@@ -1401,9 +1404,11 @@ impl TrustSet {
     ///
     /// A charge that waits is made once [`MAX_UNVOUCHED_PER_PEER`] newer
     /// ones of the same peer push it out, unless its signer may sign
-    /// Endorsements by then: an honest Endorsement that outran its
-    /// endorser's OperatorCert costs its sender nothing, and one under a
-    /// made-up key, or a key that may not endorse, is charged.
+    /// Endorsements by then, or, for a NodeCert, a stored Endorsement names
+    /// it by then (another may have waited beside the one it waits on): an
+    /// honest Endorsement that outran its endorser's OperatorCert costs its
+    /// sender nothing, and one under a made-up key, or a key that may not
+    /// endorse, is charged.
     fn drop_pending(&mut self, i: usize) {
         let Some(h) = self.pending.remove(i) else {
             return;
@@ -1421,6 +1426,7 @@ impl TrustSet {
                 signer,
                 subject: en.subject,
                 bytes,
+                cert: false,
             },
             Body::NodeCert(_)
                 if !view.anchored(&oid)
@@ -1444,6 +1450,7 @@ impl TrustSet {
                         signer: e,
                         subject: oid,
                         bytes,
+                        cert: true,
                     },
                     None => {
                         self.junk.push((peer, bytes));
@@ -1468,7 +1475,7 @@ impl TrustSet {
         let view = self.view();
         let charged: Vec<u64> = out
             .into_iter()
-            .filter(|u| !view.can_endorse(&u.signer))
+            .filter(|u| !view.can_endorse(&u.signer) && !(u.cert && view.anchored(&u.subject)))
             .map(|u| u.bytes)
             .collect();
         self.junk.extend(charged.into_iter().map(|b| (peer, b)));

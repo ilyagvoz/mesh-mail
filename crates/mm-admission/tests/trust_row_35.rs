@@ -1825,6 +1825,86 @@ fn f_an_endorsement_another_peer_sent_first_still_shields_the_honest() {
     assert!(junk.iter().all(|(p, _)| *p != hp), "{junk:?}");
 }
 
+/// A rogue's Endorsement under a made-up key, sent ahead of a real one,
+/// does not get an honest peer charged for the NodeCert both name: once
+/// the real one is stored, the NodeCert's waiting charge is forgiven,
+/// whichever signer it waited on.
+#[test]
+fn f_a_made_up_endorsement_ahead_of_a_real_one_costs_the_honest_nothing() {
+    let mut m = Mesh::new(35_068);
+    let mut t = TrustSet::new(m.genesis.clone()).unwrap();
+    at_t0(&mut t);
+    let (h, q, r) = (peer(&m, "n1"), peer(&m, "n2"), peer(&m, "n3"));
+    let n4_cert = m.nodes["n4"].cert.clone();
+    let f = SigningKey::generate(&mut m.rng);
+    let fake = mint::endorse(&f, &mut Chain::new(), m.mesh, &n4_cert, 3, hlc(T0) + 1).unwrap();
+    // The rogue's Endorsement first, then the real one: both wait.
+    assert_eq!(t.insert_from(fake, r).unwrap(), Inserted::Pending);
+    let real = m.nodes["n4"].endorsements[0].clone();
+    assert_eq!(t.insert_from(real, q).unwrap(), Inserted::Pending);
+    // The honest peer's NodeCert, then honest pairs that outran their
+    // endorser: its overflow drops the NodeCert alone.
+    assert_eq!(
+        t.insert_from(n4_cert.clone(), h).unwrap(),
+        Inserted::Pending
+    );
+    for i in 0..MAX_PENDING_PER_PEER as u64 / 2 {
+        let k = SigningKey::generate(&mut m.rng);
+        let c = m.cert_for(
+            &k,
+            "late",
+            "op1",
+            (T0, T0 + 300 * DAY),
+            hlc(T0) + 100 + 2 * i,
+        );
+        let e = m.endorse("op1", &c, hlc(T0) + 101 + 2 * i);
+        let _ = t.insert_from(e, h);
+        let _ = t.insert_from(c, h);
+    }
+    assert!(!t.contains(&n4_cert.oid()));
+    assert!(t.take_junk().is_empty());
+    // The OperatorCerts come: the real Endorsement is stored.
+    for o in m.op_certs() {
+        assert!(t.insert_from(o, q).unwrap().is_stored());
+    }
+    // Junk from the honest peer's link pushes the NodeCert's waiting
+    // charge out, and nothing else of its: it is forgiven.
+    send_fake_pairs(
+        &mut m,
+        &mut t,
+        h,
+        MAX_UNVOUCHED_PER_PEER as u64,
+        T0 + 1000,
+        true,
+    );
+    assert!(t.take_junk().is_empty());
+    send_fake_pairs(&mut m, &mut t, h, 1, T0 + 5000, true);
+    assert!(!t.take_junk().is_empty(), "the junk's own are charged");
+}
+
+/// Endorsements under made-up keys of a NodeCert that real ones anchor
+/// are junk all the same: only a dropped NodeCert is forgiven by a stored
+/// Endorsement of it.
+#[test]
+fn f_made_up_endorsements_of_an_anchored_nodecert_are_charged() {
+    let mut m = Mesh::new(35_069);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    t.set_now(T0 + DAY, SYNCED);
+    let from = peer(&m, "n4");
+    let n1_cert = m.nodes["n1"].cert.clone();
+    assert!(t.contains(&n1_cert.oid()));
+    let mut sent = Vec::new();
+    for i in 0..600u64 {
+        let f = SigningKey::generate(&mut m.rng);
+        let e = mint::endorse(&f, &mut Chain::new(), m.mesh, &n1_cert, 3, hlc(T0) + i).unwrap();
+        sent.push(e.encode().len() as u64);
+        assert_eq!(t.insert_from(e, from).unwrap(), Inserted::Pending);
+    }
+    let charged: Vec<u64> = t.take_junk().iter().map(|j| j.1).collect();
+    let kept = MAX_PENDING_PER_PEER + MAX_UNVOUCHED_PER_PEER;
+    assert_eq!(charged, sent[..sent.len() - kept]);
+}
+
 /// The node builds its set again from the store when it prunes; carried
 /// over, the charges that wait on unknown signers are made all the same.
 #[test]
