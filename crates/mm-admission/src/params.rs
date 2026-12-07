@@ -28,12 +28,28 @@ pub struct Params {
     pub operator_cert_max_life: u64,
     /// 10 `cert_skew_tolerance`.
     pub cert_skew_tolerance: u64,
+    /// 11 `node_kem_rotation`.
+    pub node_kem_rotation: u64,
     /// 12 `node_kem_overlap`.
     pub node_kem_overlap: u64,
     /// 35 `disc_key_rotation`.
     pub disc_key_rotation: u64,
     /// 36 `max_object_bytes`.
     pub max_object_bytes: u64,
+    /// 39 `peer_record_min_interval`.
+    pub peer_record_min_interval: u64,
+    /// 49 `node_keys_max`: live NodeKeys kept per node (design v1.4 row 35
+    /// (b)).
+    pub node_keys_max: u64,
+    /// 50 `peer_record_max_bytes`: the most a whole encoded PeerRecord may
+    /// be (row 35 (c)).
+    pub peer_record_max_bytes: u64,
+    /// 51 `max_chain_run`: the most statements of one operator key a walk
+    /// fetches below a `last_good` (row 35 (e)); [`MAX_CHAIN_RUN_BYTES`]
+    /// bounds its bytes.
+    pub max_chain_run: u64,
+    /// 52 `node_new_mailboxes_per_day` (row 35 (g), for the identity layer).
+    pub node_new_mailboxes_per_day: u64,
 }
 
 impl Default for Params {
@@ -48,12 +64,22 @@ impl Default for Params {
             node_cert_renew_before: 30 * DAY,
             operator_cert_max_life: 730 * DAY,
             cert_skew_tolerance: HOUR,
+            node_kem_rotation: 30 * DAY,
             node_kem_overlap: 7 * DAY,
             disc_key_rotation: 30 * DAY,
             max_object_bytes: 12 * 1024,
+            peer_record_min_interval: 60_000,
+            node_keys_max: 4,
+            peer_record_max_bytes: 4608,
+            max_chain_run: 4096,
+            node_new_mailboxes_per_day: 200,
         }
     }
 }
+
+/// The most bytes of one operator key's statements a walk fetches below a
+/// `last_good` (§16.1 parameter 51, design v1.4 row 35 (e)).
+pub const MAX_CHAIN_RUN_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The window over which `suspend_quota` counts (§6.8).
 pub const SUSPEND_QUOTA_WINDOW: u64 = 30 * DAY;
@@ -84,9 +110,17 @@ impl Params {
                 8 => p.node_cert_renew_before = n,
                 9 => p.operator_cert_max_life = n,
                 10 => p.cert_skew_tolerance = n,
+                11 if n > 0 => p.node_kem_rotation = n,
                 12 => p.node_kem_overlap = n,
                 35 => p.disc_key_rotation = n,
                 36 if n >= 1024 => p.max_object_bytes = n,
+                39 => p.peer_record_min_interval = n,
+                49 if n > 0 => p.node_keys_max = n,
+                // A record the origination rules allow must always fit
+                // (row 35 (c): the largest is 4,455 B).
+                50 if n >= 4608 => p.peer_record_max_bytes = n,
+                51 if n > 0 => p.max_chain_run = n,
+                52 => p.node_new_mailboxes_per_day = n,
                 _ => {}
             }
         }

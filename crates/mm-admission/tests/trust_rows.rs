@@ -625,8 +625,11 @@ fn a_kept_renewal_endorsement_keeps_its_nodecert() {
         hlc(T0 + 2),
     );
     let k2 = mint::endorse(&op5, &mut chain5, m.mesh, &y1, 3, hlc(T0 + 3)).unwrap();
+    // Row 35 (a): op5's NodeCert lives in its own right, and keeps op5's
+    // run, only while an Endorsement names it.
+    let anchored_by = m.endorse("op1", &anchor, hlc(T0 + 4));
     let mut t = m.trust(&["n1", "n2", "n3"]);
-    for o in [&op5_cert, &op6_cert, &anchor, &y0, &y1, &k2] {
+    for o in [&op5_cert, &op6_cert, &anchor, &anchored_by, &y0, &y1, &k2] {
         insert(&mut t, o);
     }
     match &t.get(&k2.oid()).unwrap().body {
@@ -1420,7 +1423,7 @@ fn key_7_past_512_kib_fails_the_export_when_the_kit_relies_on_every_run() {
 /// to check. An entry that does verify stays.
 #[test]
 fn m2_planted_entries_that_never_verify_go_after_one_attempt() {
-    let m = Mesh::new(2901);
+    let mut m = Mesh::new(2901);
     let mut rng = SeededRng::new(29010);
     let mut t = m.genesis_trust();
     let n_prime = SigningKey::generate(&mut rng);
@@ -1466,12 +1469,15 @@ fn m2_planted_entries_that_never_verify_go_after_one_attempt() {
         )
         .unwrap()
     };
+    // Row 35 (a): the stranger's key is known only from a NodeCert that an
+    // Endorsement anchors.
+    let x_anchor = m.endorse("op1", &x, hlc(T0) + 1);
     let attempt = |t: &TrustSet, rng: &mut SeededRng| {
         let resp = responder(&m, "n1", t, T0, SYNCED);
         let init = initiator(
             &m,
             &n_prime,
-            Creds::Bundle(vec![x.clone()]),
+            Creds::Bundle(vec![x.clone(), x_anchor.clone()]),
             m.raw_target("n1"),
         );
         handshake(&init, &resp, rng).expect_err("a stranger is refused")

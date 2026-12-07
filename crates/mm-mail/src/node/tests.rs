@@ -6,8 +6,10 @@
 //!
 //! From the review of #26 (findings 1–5).
 
+mod renewal;
+
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto};
@@ -20,7 +22,7 @@ use mm_crypto::keys::MailboxKey;
 use mm_crypto::sig::{self, Signer as _, SigningKey};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, SharedSecretTrust};
-use mm_node::{NodeParams, SystemClock};
+use mm_node::NodeParams;
 use sha2::{Digest, Sha256};
 
 use super::{Account, MailCore, NodeIdentity, StaticTrust, kind, status};
@@ -29,6 +31,8 @@ use crate::devauth::DeviceGate;
 use crate::proto::{self, NodeEntry};
 use crate::wiring::{self, MailNode, NodeSetup};
 
+mod self_mail;
+
 /// What a test injects into a [`MailCore`].
 #[derive(Default)]
 pub(super) struct Faults {
@@ -36,6 +40,9 @@ pub(super) struct Faults {
     /// answer: a stand-in for the same call from another session that got
     /// there first.
     pub(super) before_store: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once inside a first release's transaction, after it read the
+    /// device's certificates and before it commits.
+    pub(super) during_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Filing an Envelope fails this many more times (a crash or a failure
     /// after the node filed it).
     pub(super) file_envelope: AtomicU32,
@@ -95,28 +102,73 @@ impl User {
     }
 }
 
+/// The wall clock moved by an offset a test sets.
+#[derive(Debug, Default)]
+struct TestClock {
+    offset_ms: AtomicI64,
+}
+
+impl TestClock {
+    fn now(&self) -> u64 {
+        now_ms().saturating_add_signed(self.offset_ms.load(Ordering::SeqCst))
+    }
+
+    fn advance(&self, ms: i64) {
+        self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl mm_node::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.now()
+    }
+}
+
+/// A [`TestClock`] shared with a client.
+#[derive(Debug, Clone)]
+struct SharedClock(Arc<TestClock>);
+
+impl mm_client::Clock for SharedClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now()
+    }
+}
+
 struct Fixture {
     _rt: tokio::runtime::Runtime,
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     mesh: MeshId,
     node: MailNode,
+    /// The node's clock.
+    clock: Arc<TestClock>,
     alice: User,
     bob: User,
 }
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_allies(&[])
+        Self::build(true, &[])
     }
 
     /// A fixture whose node also takes `allies` as allied nodes.
     fn with_allies(allies: &[NodeEntry]) -> Self {
+        Self::build(true, allies)
+    }
+
+    /// A fixture whose node is allied, or not (its own NodeCert lapsed:
+    /// it is not in the trust set it holds).
+    fn with_trust(self_allied: bool) -> Self {
+        Self::build(self_allied, &[])
+    }
+
+    fn build(self_allied: bool, allies: &[NodeEntry]) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(TestClock::default());
         let mesh = MeshId(seed("mesh"));
         let signing = SigningKey::from_seed(&seed("node n1"));
         let entry = NodeEntry {
@@ -153,7 +205,9 @@ impl Fixture {
                         })
                         .collect(),
                     trust: Arc::new(StaticTrust::new(
-                        std::iter::once(entry.clone())
+                        self_allied
+                            .then(|| entry.clone())
+                            .into_iter()
                             .chain(allies.iter().cloned())
                             .collect(),
                     )),
@@ -167,7 +221,7 @@ impl Fixture {
                 },
                 tmp.path(),
                 UdpSocket::bind("127.0.0.1:0").unwrap(),
-                Arc::new(SystemClock),
+                clock.clone(),
                 Arc::new(move |f| {
                     h.spawn(f);
                 }),
@@ -216,9 +270,10 @@ impl Fixture {
             alice: user(&secrets[0]),
             bob: user(&secrets[1]),
             _rt: rt,
-            _tmp: tmp,
+            tmp,
             mesh,
             node,
+            clock,
         }
     }
 
@@ -848,7 +903,7 @@ fn only_live_local_envelopes_must_be_filed_before_ok() {
     assert_eq!(f.core().file_here(&stored).map_err(|e| e.0), Ok(()));
     let resign = |e: mm_core::types::Envelope| {
         let core = f.core();
-        vec![core.sign(core.tick(), e).unwrap().to_bytes()]
+        vec![core.sign(core.tick().unwrap(), e).unwrap().to_bytes()]
     };
     let unfiled = mm_core::types::Envelope {
         msg_id: MessageId([3; 32]),
@@ -985,7 +1040,7 @@ fn expired_mail_is_not_kept_for_the_next_pull() {
     let core = f.core();
     let expired = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 msg_id: MessageId([6; 32]),
                 ttl: 1,
@@ -1358,7 +1413,7 @@ fn held_release_receipts_go_once_the_origin_key_arrives() {
         }],
         x_tmp.path(),
         Arc::new(StaticTrust::new(vec![x_entry.clone()])),
-        Arc::new(SystemClock),
+        Arc::new(mm_node::SystemClock),
         Arc::new(|_| {}),
     )
     .unwrap();
@@ -1486,7 +1541,7 @@ fn mail_for_another_node_is_kept_until_queued() {
     let core = f.core();
     let elsewhere = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 dest: Kid([9; 32]),
                 ..sent

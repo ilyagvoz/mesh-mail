@@ -390,6 +390,10 @@ pub struct Revocation {
     pub evidence: Vec<Oid>,
 }
 
+/// The most oids a Revocation's `evidence` may list (§6.8 field 21, design
+/// v1.4 row 35 (d)); more is malformed, and no tool signs one.
+pub const MAX_EVIDENCE: usize = 16;
+
 /// Revocation subject kinds and reasons.
 pub mod revoke {
     pub const NODE: u64 = 1;
@@ -445,6 +449,16 @@ pub struct PeerAddr {
     /// 1 LAN, 2 public, 3 observed by a peer, 4 via rendezvous.
     pub kind: u64,
 }
+
+/// Most addresses a PeerRecord may list (§7.1, design v1.4 row 35 (c));
+/// origination keeps the active ones first.
+pub const PEER_RECORD_MAX_ADDRS: usize = 16;
+
+/// Most links a PeerRecord may list (row 35 (c)).
+pub const PEER_RECORD_MAX_LINKS: usize = 32;
+
+/// Most bytes of a PeerRecord's `sw` (row 35 (c)).
+pub const PEER_RECORD_MAX_SW: usize = 64;
 
 /// A signed PeerRecord for discovery (t = 7, design §7.1). Fields this
 /// layer does not interpret (links, queue, time, elog) are kept as they
@@ -774,6 +788,10 @@ impl Body {
                 }
                 if r.last_good.is_none() && r.reason > revoke::MISBEHAVIOUR {
                     return Err(Error::Malformed("last_good null with reason 3 or 4"));
+                }
+                if r.evidence.len() > MAX_EVIDENCE {
+                    // §6.8 field 21, design v1.4 row 35 (d).
+                    return Err(Error::Malformed("revocation evidence of more than 16 oids"));
                 }
                 Self::Revocation(r)
             }

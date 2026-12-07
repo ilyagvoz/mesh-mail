@@ -38,11 +38,11 @@ pub mod testing;
 
 pub use address::{AddressError, normalize_address, parse_address_list};
 pub use backoff::Backoff;
-pub use client::{Client, ClientParts, Connectivity, StoredReceipt, SyncReport};
+pub use client::{CertState, Client, ClientParts, Connectivity, StoredReceipt, SyncReport};
 pub use clock::{Clock, OsRng, Rng, SystemClock};
 pub use crypto::{
-    CryptoError, DeviceCounter, IncomingError, MailCrypto, OpenedMessage, Rejection, SealedBlob,
-    SealedVariant, SignatureState, StatementInfo, StatementKind,
+    CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto, OpenedMessage, OwnCert,
+    Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo, StatementKind,
 };
 pub use error::ClientError;
 pub use mm_core::MessageId;

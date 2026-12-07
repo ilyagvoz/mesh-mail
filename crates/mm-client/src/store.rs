@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -149,6 +149,29 @@ CREATE TABLE raw_entries (
 );
 ";
 
+/// Version 2: the device's own renewed certificates (design §11.4, "Which
+/// certificate a release uses"), and when each received message's first
+/// Release went out.
+const SCHEMA_V2: &str = "
+-- Certificates this device made by renewing, with the KEM private key of
+-- each. accepted_ms: when the home node's PublishKeys (op 28) first
+-- answered success (0, or 12 for a repeat); until then the certificate is
+-- published again at each session start and every 10 minutes.
+CREATE TABLE own_certs (
+    oid BLOB PRIMARY KEY,
+    cert BLOB NOT NULL,
+    secret BLOB NOT NULL,
+    hlc INTEGER NOT NULL,
+    not_before INTEGER NOT NULL,
+    not_after INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    accepted_ms INTEGER,
+    last_publish_ms INTEGER,
+    last_status INTEGER
+);
+ALTER TABLE messages ADD COLUMN first_release_ms INTEGER;
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -229,9 +252,12 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 => {
+            0 | 1 => {
                 let tx = self.conn.transaction()?;
-                tx.execute_batch(SCHEMA_V1)?;
+                if version == 0 {
+                    tx.execute_batch(SCHEMA_V1)?;
+                }
+                tx.execute_batch(SCHEMA_V2)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())

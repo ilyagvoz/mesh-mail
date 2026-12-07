@@ -12,6 +12,8 @@ pub mod op {
     pub const CHUNK_GET: u64 = 9;
     pub const CUSTODY: u64 = 10;
     pub const STATUS: u64 = 11;
+    /// Hands on the discovery key (design §7.3).
+    pub const DISCOVERY_KEY: u64 = 13;
     pub const MANIFEST_GET: u64 = 14;
 }
 
