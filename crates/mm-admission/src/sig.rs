@@ -112,9 +112,14 @@ impl SigningKey {
 
 impl Signer for SigningKey {
     fn public_key(&self) -> PublicKey {
-        match PublicKey::from_bytes(&self.key.verifying_key().to_bytes()) {
-            Ok(pk) => pk,
-            Err(_) => unreachable!("[s]B is always a valid prime-order point"),
+        // [s]B is always a valid prime-order point (the test below checks
+        // it against `from_bytes`), so this skips the checks of
+        // `PublicKey::from_bytes`: two decompressions and a scalar
+        // multiplication on every `kid()` of a key we hold.
+        let key = self.key.verifying_key();
+        PublicKey {
+            bytes: key.to_bytes(),
+            key,
         }
     }
 
@@ -134,6 +139,16 @@ mod tests {
         let sig = k.sign_bytes(b"m");
         k.public_key().verify(b"m", &sig).unwrap();
         assert_eq!(k.public_key().verify(b"n", &sig), Err(Error::BadSignature));
+    }
+
+    #[test]
+    fn a_held_keys_public_key_passes_every_check_of_from_bytes() {
+        let mut rng = SeededRng::new(3);
+        for _ in 0..64 {
+            let k = SigningKey::generate(&mut rng);
+            let pk = k.public_key();
+            assert_eq!(PublicKey::from_bytes(&pk.to_bytes()), Ok(pk));
+        }
     }
 
     #[test]
