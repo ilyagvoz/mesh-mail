@@ -1,0 +1,623 @@
+//! The mail service's own tables, beside the node's `node.db`: accounts'
+//! certificates, enrolled devices, the directory records learned from other
+//! nodes, mailbox logs (design §12.1), the origin's submissions, and the
+//! destination's escrow rows and releases (§11.4).
+//!
+//! Every write that the design puts in one transaction is one SQLite
+//! transaction here (`synchronous = FULL`, as the node's store).
+
+use std::path::Path;
+
+use mm_core::MessageId;
+use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+pub type Result<T> = std::result::Result<T, rusqlite::Error>;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS user_certs(mailbox BLOB PRIMARY KEY, cert BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS devices(kid BLOB PRIMARY KEY, mailbox BLOB NOT NULL,
+    cert BLOB NOT NULL, kem BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS bundles(mailbox BLOB PRIMARY KEY, epoch INTEGER NOT NULL,
+    bundle BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS versions(mailbox BLOB PRIMARY KEY, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS remote(address TEXT PRIMARY KEY, version INTEGER NOT NULL,
+    material BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS logs(mailbox BLOB NOT NULL, seq INTEGER NOT NULL,
+    kind INTEGER NOT NULL, filed_hlc INTEGER NOT NULL, body BLOB NOT NULL,
+    dedup BLOB NOT NULL, PRIMARY KEY(mailbox, seq), UNIQUE(mailbox, dedup));
+CREATE TABLE IF NOT EXISTS log_heads(mailbox BLOB PRIMARY KEY, epoch BLOB NOT NULL,
+    next_seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS submissions(submit_oid BLOB PRIMARY KEY, msg_id BLOB NOT NULL,
+    receipt BLOB NOT NULL, envelopes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS origin_msgs(msg_id BLOB PRIMARY KEY, mailbox BLOB NOT NULL,
+    device BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS filed_envelopes(eid BLOB PRIMARY KEY, receipt BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS escrow(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
+    eid BLOB NOT NULL, accept_oid BLOB NOT NULL, wrap_hash BLOB NOT NULL, k2 BLOB NOT NULL,
+    k3 BLOB, origin BLOB NOT NULL, PRIMARY KEY(msg_id, mailbox));
+CREATE TABLE IF NOT EXISTS releases(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
+    device BLOB NOT NULL, which INTEGER NOT NULL, grant_bytes BLOB NOT NULL,
+    PRIMARY KEY(msg_id, mailbox, device, which));
+CREATE TABLE IF NOT EXISTS stamps(digest BLOB PRIMARY KEY, stamp BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS filings(n INTEGER PRIMARY KEY AUTOINCREMENT, msg_id BLOB NOT NULL,
+    mailbox BLOB NOT NULL);
+";
+
+/// A fixed-size value from a stored blob; a blob of another length is a
+/// corrupt row, and an error rather than a zeroed value.
+fn arr<const N: usize>(v: Vec<u8>) -> Result<[u8; N]> {
+    let len = v.len();
+    v.try_into().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            format!("a stored value of {len} bytes where {N} belong").into(),
+        )
+    })
+}
+
+/// A log entry as stored: (seq, kind, filed hlc, body).
+pub type RawEntry = (u64, u8, u64, Vec<u8>);
+
+/// A stored submission: its receipt and its Envelopes.
+pub type StoredSubmission = (Vec<u8>, Vec<Vec<u8>>);
+
+/// One escrow row (design §11.4 step 3).
+#[derive(Clone, Debug)]
+pub struct EscrowRow {
+    pub eid: Oid,
+    pub accept_oid: Oid,
+    pub wrap_hash: [u8; 32],
+    pub k2: zeroize::Zeroizing<[u8; 32]>,
+    pub k3: Option<zeroize::Zeroizing<[u8; 32]>>,
+    pub origin: NodeId,
+}
+
+/// A device enrolled here.
+#[derive(Clone, Debug)]
+pub struct DeviceRow {
+    pub mailbox: MailboxId,
+    pub cert: Vec<u8>,
+    pub kem: [u8; 32],
+}
+
+/// A log entry to append.
+#[derive(Clone, Debug)]
+pub struct NewEntry {
+    pub mailbox: MailboxId,
+    pub kind: u8,
+    pub body: Vec<u8>,
+    /// Entries with the same dedup key in one mailbox are filed once.
+    pub dedup: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct MailStore {
+    conn: Connection,
+}
+
+impl MailStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn tx(&mut self) -> Result<Transaction<'_>> {
+        self.conn.transaction()
+    }
+
+    // ----- meta -----
+
+    pub fn meta(&self, k: &str) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_meta(&self, k: &str, v: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)",
+            params![k, v],
+        )?;
+        Ok(())
+    }
+
+    // ----- directory -----
+
+    pub fn user_cert(&self, mailbox: &MailboxId) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT cert FROM user_certs WHERE mailbox = ?1",
+                [&mailbox.0[..]],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn set_user_cert(&self, mailbox: &MailboxId, cert: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO user_certs(mailbox, cert) VALUES (?1, ?2)",
+            params![&mailbox.0[..], cert],
+        )?;
+        Ok(())
+    }
+
+    pub fn device(&self, kid: &Kid) -> Result<Option<DeviceRow>> {
+        self.conn
+            .query_row(
+                "SELECT mailbox, cert, kem FROM devices WHERE kid = ?1",
+                [&kid.0[..]],
+                |r| {
+                    Ok(DeviceRow {
+                        mailbox: MailboxId(arr(r.get(0)?)?),
+                        cert: r.get(1)?,
+                        kem: arr(r.get(2)?)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn device_kids(&self) -> Result<Vec<Kid>> {
+        let mut st = self.conn.prepare("SELECT kid FROM devices")?;
+        let rows = st.query_map([], |r| Ok(Kid(arr(r.get(0)?)?)))?;
+        rows.collect()
+    }
+
+    pub fn devices_of(&self, mailbox: &MailboxId) -> Result<Vec<Vec<u8>>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT cert FROM devices WHERE mailbox = ?1 ORDER BY kid")?;
+        let rows = st.query_map([&mailbox.0[..]], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    /// Stores a device; true if it was new or changed.
+    pub fn put_device(&self, kid: &Kid, row: &DeviceRow) -> Result<bool> {
+        if let Some(old) = self.device(kid)?
+            && old.cert == row.cert
+        {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO devices(kid, mailbox, cert, kem) VALUES (?1, ?2, ?3, ?4)",
+            params![&kid.0[..], &row.mailbox.0[..], row.cert, &row.kem[..]],
+        )?;
+        Ok(true)
+    }
+
+    pub fn bundle(&self, mailbox: &MailboxId) -> Result<Option<(u64, Vec<u8>)>> {
+        self.conn
+            .query_row(
+                "SELECT epoch, bundle FROM bundles WHERE mailbox = ?1",
+                [&mailbox.0[..]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// Stores a KeyBundle if it is newer (or the first); true if stored.
+    pub fn put_bundle(&self, mailbox: &MailboxId, epoch: u64, bundle: &[u8]) -> Result<bool> {
+        if let Some((old, bytes)) = self.bundle(mailbox)?
+            && (old > epoch || (old == epoch && bytes == bundle))
+        {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO bundles(mailbox, epoch, bundle) VALUES (?1, ?2, ?3)",
+            params![&mailbox.0[..], epoch, bundle],
+        )?;
+        Ok(true)
+    }
+
+    pub fn version(&self, mailbox: &MailboxId) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT version FROM versions WHERE mailbox = ?1",
+                [&mailbox.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn bump_version(&self, mailbox: &MailboxId) -> Result<u64> {
+        let v = self.version(mailbox)? + 1;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO versions(mailbox, version) VALUES (?1, ?2)",
+            params![&mailbox.0[..], v],
+        )?;
+        Ok(v)
+    }
+
+    pub fn remote(&self, address: &str) -> Result<Option<(u64, Vec<u8>)>> {
+        self.conn
+            .query_row(
+                "SELECT version, material FROM remote WHERE address = ?1",
+                [address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
+    /// Stores a record learned from another node if newer; true if stored.
+    pub fn put_remote(&self, address: &str, version: u64, material: &[u8]) -> Result<bool> {
+        if let Some((old, _)) = self.remote(address)?
+            && old >= version
+        {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO remote(address, version, material) VALUES (?1, ?2, ?3)",
+            params![address, version, material],
+        )?;
+        Ok(true)
+    }
+
+    pub fn remotes(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT address, version, material FROM remote ORDER BY address")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect()
+    }
+
+    // ----- mailbox logs -----
+
+    /// The log's epoch, made on first use.
+    pub fn log_epoch(&self, mailbox: &MailboxId, fresh: [u8; 8]) -> Result<[u8; 8]> {
+        if let Some(e) = self
+            .conn
+            .query_row(
+                "SELECT epoch FROM log_heads WHERE mailbox = ?1",
+                [&mailbox.0[..]],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        {
+            return arr(e);
+        }
+        self.conn.execute(
+            "INSERT INTO log_heads(mailbox, epoch, next_seq) VALUES (?1, ?2, 1)",
+            params![&mailbox.0[..], &fresh[..]],
+        )?;
+        Ok(fresh)
+    }
+
+    /// Entries after `after`, at most `max_items` and about `max_bytes`.
+    /// Returns the entries and whether more wait.
+    pub fn entries(
+        &self,
+        mailbox: &MailboxId,
+        after: u64,
+        max_items: u32,
+        max_bytes: u32,
+    ) -> Result<(Vec<RawEntry>, bool)> {
+        let mut st = self.conn.prepare(
+            "SELECT seq, kind, filed_hlc, body FROM logs WHERE mailbox = ?1 AND seq > ?2
+             ORDER BY seq LIMIT ?3",
+        )?;
+        let limit = i64::from(max_items.max(1)) + 1;
+        let rows = st.query_map(params![&mailbox.0[..], after, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        let mut out: Vec<(u64, u8, u64, Vec<u8>)> = Vec::new();
+        let mut bytes = 0usize;
+        let mut more = false;
+        for row in rows {
+            let row: (u64, u8, u64, Vec<u8>) = row?;
+            if out.len() >= max_items.max(1) as usize
+                || (!out.is_empty() && bytes + row.3.len() > max_bytes as usize)
+            {
+                more = true;
+                break;
+            }
+            bytes += row.3.len();
+            out.push(row);
+        }
+        Ok((out, more))
+    }
+
+    // ----- origin -----
+
+    /// The Envelopes of every stored submission.
+    pub fn submission_envelopes(&self) -> Result<Vec<Vec<u8>>> {
+        let mut q = self.conn.prepare("SELECT envelopes FROM submissions")?;
+        let mut out = Vec::new();
+        for b in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+            out.extend(split_blobs(&b?));
+        }
+        Ok(out)
+    }
+
+    pub fn submission(&self, submit: &Oid) -> Result<Option<StoredSubmission>> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                "SELECT receipt, envelopes FROM submissions WHERE submit_oid = ?1",
+                [&submit.0[..]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(receipt, envs)| (receipt, split_blobs(&envs))))
+    }
+
+    pub fn origin_of(&self, msg_id: &MessageId) -> Result<Option<(MailboxId, Kid)>> {
+        self.conn
+            .query_row(
+                "SELECT mailbox, device FROM origin_msgs WHERE msg_id = ?1",
+                [&msg_id.0[..]],
+                |r| Ok((MailboxId(arr(r.get(0)?)?), Kid(arr(r.get(1)?)?))),
+            )
+            .optional()
+    }
+
+    pub fn filed_envelope(&self, eid: &Oid) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT receipt FROM filed_envelopes WHERE eid = ?1",
+                [&eid.0[..]],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    // ----- destination -----
+
+    pub fn escrow(&self, msg_id: &MessageId, mailbox: &MailboxId) -> Result<Option<EscrowRow>> {
+        self.conn
+            .query_row(
+                "SELECT eid, accept_oid, wrap_hash, k2, k3, origin FROM escrow
+                 WHERE msg_id = ?1 AND mailbox = ?2",
+                params![&msg_id.0[..], &mailbox.0[..]],
+                |r| {
+                    Ok(EscrowRow {
+                        eid: Oid(arr(r.get(0)?)?),
+                        accept_oid: Oid(arr(r.get(1)?)?),
+                        wrap_hash: arr(r.get(2)?)?,
+                        k2: zeroize::Zeroizing::new(arr(r.get(3)?)?),
+                        k3: r
+                            .get::<_, Option<Vec<u8>>>(4)?
+                            .map(arr)
+                            .transpose()?
+                            .map(zeroize::Zeroizing::new),
+                        origin: Kid(arr(r.get(5)?)?),
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn release(
+        &self,
+        msg_id: &MessageId,
+        mailbox: &MailboxId,
+        device: &Kid,
+        which: u8,
+    ) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT grant_bytes FROM releases WHERE msg_id = ?1 AND mailbox = ?2
+                 AND device = ?3 AND which = ?4",
+                params![&msg_id.0[..], &mailbox.0[..], &device.0[..], which],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn stamp(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT stamp FROM stamps WHERE digest = ?1",
+                [&digest[..]],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Every filing, in order: `(msg_id, mailbox)`.
+    pub fn filings(&self) -> Result<Vec<(MessageId, MailboxId)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT msg_id, mailbox FROM filings ORDER BY n")?;
+        let rows = st.query_map([], |r| {
+            Ok((MessageId(arr(r.get(0)?)?), MailboxId(arr(r.get(1)?)?)))
+        })?;
+        rows.collect()
+    }
+}
+
+/// Appends entries to mailbox logs inside a transaction; entries already
+/// filed (same dedup key) are skipped. Returns the seq of each, filed now
+/// or before.
+pub fn append(tx: &Transaction<'_>, entries: &[NewEntry], hlc: u64) -> Result<Vec<u64>> {
+    let mut seqs = Vec::with_capacity(entries.len());
+    for e in entries {
+        if let Some(seq) = tx
+            .query_row(
+                "SELECT seq FROM logs WHERE mailbox = ?1 AND dedup = ?2",
+                params![&e.mailbox.0[..], e.dedup],
+                |r| r.get::<_, u64>(0),
+            )
+            .optional()?
+        {
+            seqs.push(seq);
+            continue;
+        }
+        let next: Option<u64> = tx
+            .query_row(
+                "SELECT next_seq FROM log_heads WHERE mailbox = ?1",
+                [&e.mailbox.0[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let seq = match next {
+            Some(n) => n,
+            None => {
+                let epoch: [u8; 8] = sha2_8(&e.mailbox.0, hlc);
+                tx.execute(
+                    "INSERT INTO log_heads(mailbox, epoch, next_seq) VALUES (?1, ?2, 1)",
+                    params![&e.mailbox.0[..], &epoch[..]],
+                )?;
+                1
+            }
+        };
+        tx.execute(
+            "INSERT INTO logs(mailbox, seq, kind, filed_hlc, body, dedup)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![&e.mailbox.0[..], seq, e.kind, hlc, e.body, e.dedup],
+        )?;
+        tx.execute(
+            "UPDATE log_heads SET next_seq = ?2 WHERE mailbox = ?1",
+            params![&e.mailbox.0[..], seq + 1],
+        )?;
+        seqs.push(seq);
+    }
+    Ok(seqs)
+}
+
+/// The next seq a mailbox's log will use.
+pub fn next_seq(tx: &Transaction<'_>, mailbox: &MailboxId) -> Result<u64> {
+    Ok(tx
+        .query_row(
+            "SELECT next_seq FROM log_heads WHERE mailbox = ?1",
+            [&mailbox.0[..]],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(1))
+}
+
+fn sha2_8(mailbox: &[u8; 16], hlc: u64) -> [u8; 8] {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::new()
+        .chain_update(b"MM1-LOG-EPOCH\0")
+        .chain_update(mailbox)
+        .chain_update(hlc.to_be_bytes())
+        .finalize();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&d[..8]);
+    out
+}
+
+pub fn put_submission(
+    tx: &Transaction<'_>,
+    submit: &Oid,
+    msg_id: &MessageId,
+    receipt: &[u8],
+    envelopes: &[Vec<u8>],
+    mailbox: &MailboxId,
+    device: &Kid,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO submissions(submit_oid, msg_id, receipt, envelopes)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![&submit.0[..], &msg_id.0[..], receipt, join_blobs(envelopes)],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO origin_msgs(msg_id, mailbox, device) VALUES (?1, ?2, ?3)",
+        params![&msg_id.0[..], &mailbox.0[..], &device.0[..]],
+    )?;
+    Ok(())
+}
+
+pub fn has_escrow(tx: &Transaction<'_>, msg_id: &MessageId, mailbox: &MailboxId) -> Result<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM escrow WHERE msg_id = ?1 AND mailbox = ?2",
+            params![&msg_id.0[..], &mailbox.0[..]],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn put_escrow(
+    tx: &Transaction<'_>,
+    msg_id: &MessageId,
+    mailbox: &MailboxId,
+    row: &EscrowRow,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO escrow(msg_id, mailbox, eid, accept_oid, wrap_hash, k2, k3, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            &msg_id.0[..],
+            &mailbox.0[..],
+            &row.eid.0[..],
+            &row.accept_oid.0[..],
+            &row.wrap_hash[..],
+            &row.k2[..],
+            row.k3.as_ref().map(|k| k.to_vec()),
+            &row.origin.0[..],
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO filings(msg_id, mailbox) VALUES (?1, ?2)",
+        params![&msg_id.0[..], &mailbox.0[..]],
+    )?;
+    Ok(())
+}
+
+pub fn put_filed_envelope(tx: &Transaction<'_>, eid: &Oid, receipt: &[u8]) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO filed_envelopes(eid, receipt) VALUES (?1, ?2)",
+        params![&eid.0[..], receipt],
+    )?;
+    Ok(())
+}
+
+pub fn put_release(
+    tx: &Transaction<'_>,
+    msg_id: &MessageId,
+    mailbox: &MailboxId,
+    device: &Kid,
+    which: u8,
+    grant: &[u8],
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO releases(msg_id, mailbox, device, which, grant_bytes)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![&msg_id.0[..], &mailbox.0[..], &device.0[..], which, grant],
+    )?;
+    Ok(())
+}
+
+pub fn put_stamp(tx: &Transaction<'_>, digest: &[u8; 32], stamp: &[u8]) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO stamps(digest, stamp) VALUES (?1, ?2)",
+        params![&digest[..], stamp],
+    )?;
+    Ok(())
+}
+
+/// Length-prefixed concatenation, for lists of signed objects in one cell.
+fn join_blobs(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in items {
+        out.extend_from_slice(&(i.len() as u32).to_be_bytes());
+        out.extend_from_slice(i);
+    }
+    out
+}
+
+fn split_blobs(mut b: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while b.len() >= 4 {
+        let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        if b.len() < 4 + n {
+            break;
+        }
+        out.push(b[4..4 + n].to_vec());
+        b = &b[4 + n..];
+    }
+    out
+}

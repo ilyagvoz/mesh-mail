@@ -34,6 +34,10 @@ pub use session::{EndpointSettings, IncomingRequest, Session, Transport};
 /// Default ALPN, the Charter's `alpn` default (design §8.1).
 pub const ALPN: &[u8] = b"mm1";
 
+/// The protocol devices speak to their home node (design §8.5 device
+/// operations), on the same port as [`ALPN`].
+pub const DEVICE_ALPN: &[u8] = b"mm1-device";
+
 /// Default UDP port of a node's QUIC listener (design §16.2).
 pub const DEFAULT_PORT: u16 = 47700;
 
