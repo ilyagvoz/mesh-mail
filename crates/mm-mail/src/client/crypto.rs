@@ -586,9 +586,12 @@ impl CoreCrypto {
                 &recipients,
                 &dests,
                 &own_mb,
+                // The sender compresses before padding and encryption
+                // (design §11.3 step 2, §14.3): inside this one message
+                // only, so no other message's text shapes its size.
                 SealOptions {
                     certified,
-                    ..SealOptions::default()
+                    compress: true,
                 },
                 self.limits(),
             )
@@ -710,6 +713,15 @@ impl MailCrypto for CoreCrypto {
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
         #[cfg(feature = "fault-hooks")]
         crate::cheats::note_release(&self.s.device.kid(), &mail.msg_id, &g.release);
+        // A read receipt is sealed to the sender's mailbox key, from its
+        // directory record. A device that syncs the directory lazily
+        // (§12.9) may not hold it: ask for it now, so that it is here by
+        // the time the message is shown.
+        let m = opened.sender.message.body();
+        if (m.receipts.read || m.receipts.certified_read) && self.dir.record(&m.from.addr).is_none()
+        {
+            self.dir.want(&m.from.addr);
+        }
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),
@@ -1153,6 +1165,12 @@ impl MailCrypto for CoreCrypto {
             not_before_ms: not_before,
             not_after_ms: not_after,
         })
+    }
+
+    fn keep_records(&self, records: &[DirectoryRecord]) {
+        for r in records {
+            self.dir.keep(&r.address, r.material.clone());
+        }
     }
 
     fn add_own_certs(&self, certs: &[OwnCert]) {

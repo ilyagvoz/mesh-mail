@@ -293,7 +293,39 @@ impl Client {
             certs_published: false,
         };
         client.load_own_certs()?;
+        client.load_directory()?;
         Ok(client)
+    }
+
+    /// Hands the crypto layer the directory records stored for this
+    /// device's recipients, so that their receipts verify after a restart
+    /// even where the link keeps only the records it needs (§12.9).
+    fn load_directory(&self) -> Result<(), ClientError> {
+        let mut stmt = self
+            .store
+            .conn
+            .prepare("SELECT address, mailbox, material FROM directory ORDER BY address")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (address, mailbox, material) = row?;
+            let Ok(mailbox) = <[u8; 16]>::try_from(mailbox.as_slice()) else {
+                continue;
+            };
+            records.push(DirectoryRecord {
+                address,
+                mailbox: MailboxId(mailbox),
+                material,
+            });
+        }
+        self.crypto.keep_records(&records);
+        Ok(())
     }
 
     // ----- own certificates (design §11.4) -----
@@ -1082,6 +1114,9 @@ impl Client {
     /// Shows a message: marks it seen and, if the sender asked and this
     /// device has not yet, signs a read receipt and queues it for the node
     /// (§11.5). Works offline; the receipt goes out with the next sync.
+    /// A receipt that cannot be made yet, because the sender's keys are
+    /// not known here (a device on a slow link looks them up only when it
+    /// needs them, §12.9), is made by a later sync pass instead.
     pub fn open_message(&mut self, id: LocalId) -> Result<MessageDetail, ClientError> {
         let detail = self.detail(id)?;
         if detail.folder != Folder::Inbox || detail.locked_reason.is_some() {
@@ -1091,7 +1126,10 @@ impl Client {
             .conn
             .execute("UPDATE messages SET seen = 1 WHERE id = ?1", [id.0])?;
         if detail.read_receipt_requested && !detail.read_receipt_sent {
-            self.queue_read_receipt(id)?;
+            match self.queue_read_receipt(id) {
+                Ok(()) | Err(ClientError::Crypto(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.detail(id)
     }
@@ -1210,6 +1248,31 @@ impl Client {
             params![id.0, receipt],
         )?;
         self.detail(id)
+    }
+
+    /// Makes the read receipts of shown messages that could not be made
+    /// when they were shown. Returns how many were queued.
+    fn retry_read_receipts(&mut self) -> Result<usize, Halt> {
+        let ids: Vec<i64> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT id FROM messages WHERE folder = 'inbox' AND seen = 1
+                 AND read_requested = 1 AND read_sent = 0 AND opened IS NOT NULL
+                 AND delivery_receipt IS NOT NULL ORDER BY id",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        let mut queued = 0;
+        for id in ids {
+            match self.queue_read_receipt(LocalId(id)) {
+                Ok(()) => queued += 1,
+                // Still waiting for the sender's keys.
+                Err(ClientError::Crypto(_)) => {}
+                Err(e) => return Err(Halt::Local(e)),
+            }
+        }
+        Ok(queued)
     }
 
     // ----- Drafts -------------------------------------------------------
@@ -1627,6 +1690,7 @@ impl Client {
         self.check_new_incoming()?;
         report.opened += self.release_pending()?;
         report.opened += self.open_pending()?;
+        self.retry_read_receipts()?;
         report.receipts_sent += self.send_receipts()?;
         self.ack()?;
         Ok(())

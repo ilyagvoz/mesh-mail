@@ -1192,6 +1192,12 @@ impl DeviceLoop {
         let held = lock(&self.held);
         let missing: Vec<&String> = wanted.iter().filter(|a| !held.contains(*a)).collect();
         if !missing.is_empty() {
+            // On a constrained link the device keeps only its own node's
+            // users and what it asks for (design §12.9): its contacts are
+            // asked for here, as an app asks for those in its address book.
+            for a in &missing {
+                self.dir.want(a);
+            }
             return Err(format!("no keys yet for {missing:?}"));
         }
         drop(held);
