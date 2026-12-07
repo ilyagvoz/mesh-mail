@@ -2354,12 +2354,29 @@ mod tests {
     /// Notes the attempt a datagram from the dialler belongs to, if it is
     /// a long-header one: its source connection ID is the attempt's own.
     fn note_attempt(data: &[u8], attempts: &Attempts) {
+        if let Some(cid) = source_cid(data) {
+            lock(attempts).insert(cid.to_vec());
+        }
+    }
+
+    /// The source connection ID of a long-header datagram.
+    fn source_cid(data: &[u8]) -> Option<&[u8]> {
         if data.len() > 6 && data[0] & 0x80 != 0 {
             let at = 7 + usize::from(data[5]);
             let len = data.get(at - 1).map_or(0, |n| usize::from(*n));
-            if let Some(cid) = data.get(at..at + len) {
-                lock(attempts).insert(cid.to_vec());
-            }
+            data.get(at..at + len)
+        } else {
+            None
+        }
+    }
+
+    /// The destination connection ID of a datagram, given the length of
+    /// those its receiver chose: a short header does not carry it.
+    fn destination_cid(data: &[u8], short_len: usize) -> Option<&[u8]> {
+        if data.len() > 6 && data[0] & 0x80 != 0 {
+            data.get(6..6 + usize::from(data[5]))
+        } else {
+            data.get(1..1 + short_len)
         }
     }
 
@@ -2446,15 +2463,140 @@ mod tests {
         }
     }
 
+    /// A UDP relay to `peer` for a dial whose fresh attempt starts while
+    /// its first attempt's handshake waits to be confirmed, and comes
+    /// through after the confirmation. It sets that order by what it sees
+    /// rather than by the clock, so a loaded machine cannot change it:
+    /// - The dialler's datagrams beyond its Initials (the first attempt's
+    ///   Finished, and its authentication) wait until a fresh attempt's
+    ///   first packet reaches the relay, as on a slow link where they wait
+    ///   behind what was sent before. Only then can the peer confirm.
+    /// - The peer's datagrams wait `down`. Those to a fresh attempt also
+    ///   wait until `down` after the dialler has been passed the peer's
+    ///   first datagram to the first attempt since it was let through: the
+    ///   one with the confirmation.
+    ///
+    /// Each wait ends after `bound` at most, so a dial that starts no fresh
+    /// attempt still finishes, and the test's own check fails. It counts
+    /// the attempts that reach the peer, and the datagrams passed on from
+    /// the peer to fresh attempts.
+    ///
+    /// The fixed delays of [`relay`] left the order to the clock: a
+    /// datagram of the peer's first answer passed on a few ms late counts
+    /// as hearing from it after the handshake, which put the fresh attempt
+    /// off until after the confirmation, and none started.
+    async fn confirming_relay(
+        peer: SocketAddr,
+        down: Duration,
+        bound: Duration,
+    ) -> (SocketAddr, Attempts, tokio::sync::watch::Receiver<u64>) {
+        use tokio::time::Instant;
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let attempts = Attempts::default();
+        let (answered, answers) = tokio::sync::watch::channel(0u64);
+        let answered = Arc::new(answered);
+        // When the peer's confirmation of the first attempt reaches the
+        // dialler.
+        let (confirmed, _) = tokio::sync::watch::channel(None::<Instant>);
+        tokio::spawn({
+            let (attempts, answered) = (attempts.clone(), answered.clone());
+            async move {
+                let mut dialler = None;
+                // The first attempt's source connection ID.
+                let mut first: Option<Vec<u8>> = None;
+                // What waits for a fresh attempt; `None` once let through.
+                let mut held = Some(Vec::<Vec<u8>>::new());
+                // Till when, from the first datagram it held.
+                let mut hold_until = None;
+                let mut buf = vec![0u8; 65_536];
+                loop {
+                    let got = tokio::select! {
+                        got = socket.recv_from(&mut buf) => got,
+                        () = tokio::time::sleep_until(hold_until.unwrap_or_else(Instant::now)),
+                            if held.is_some() && hold_until.is_some() => {
+                            for data in held.take().unwrap_or_default() {
+                                let _ = socket.send_to(&data, peer).await;
+                            }
+                            continue;
+                        }
+                    };
+                    let Ok((n, from)) = got else { break };
+                    let data = buf[..n].to_vec();
+                    if from != peer {
+                        dialler = Some(from);
+                        note_attempt(&data, &attempts);
+                        if let Some(cid) = source_cid(&data) {
+                            if first.is_none() {
+                                first = Some(cid.to_vec());
+                            } else if first.as_deref() != Some(cid) {
+                                // A fresh attempt: let the first one's
+                                // datagrams through, in order.
+                                for data in held.take().unwrap_or_default() {
+                                    let _ = socket.send_to(&data, peer).await;
+                                }
+                            }
+                        }
+                        match &mut held {
+                            Some(held) if beyond_initial(&data) => {
+                                hold_until.get_or_insert(Instant::now() + bound);
+                                held.push(data);
+                            }
+                            _ => {
+                                let _ = socket.send_to(&data, peer).await;
+                            }
+                        }
+                        continue;
+                    }
+                    let (Some(to), Some(first)) = (dialler, first.as_deref()) else {
+                        continue;
+                    };
+                    let due = Instant::now() + down;
+                    let socket = socket.clone();
+                    // To a fresh attempt, by the connection ID it chose.
+                    // Once the first attempt's handshake is through, the
+                    // peer may address it by another one.
+                    let to_fresh = destination_cid(&data, first.len())
+                        .is_some_and(|cid| cid != first && lock(&attempts).contains(cid));
+                    if !to_fresh {
+                        if held.is_none() && confirmed.borrow().is_none() {
+                            confirmed.send_replace(Some(due));
+                        }
+                        tokio::spawn(async move {
+                            tokio::time::sleep_until(due).await;
+                            let _ = socket.send_to(&data, to).await;
+                        });
+                    } else {
+                        let (mut confirmed, answered) = (confirmed.subscribe(), answered.clone());
+                        tokio::spawn(async move {
+                            let at =
+                                tokio::time::timeout(bound, confirmed.wait_for(Option::is_some))
+                                    .await
+                                    .ok()
+                                    .and_then(|c| c.ok().and_then(|c| *c))
+                                    .map_or(due, |at| due.max(at + down));
+                            tokio::time::sleep_until(at).await;
+                            let _ = socket.send_to(&data, to).await;
+                            answered.send_modify(|n| *n += 1);
+                        });
+                    }
+                }
+            }
+        });
+        (addr, attempts, answers)
+    }
+
     /// Tester's note on #35: once the peer has confirmed an attempt's
     /// handshake, a fresh attempt that comes through later must not
     /// replace it. The peer may have registered the first already, and
     /// would be left a session this end drops.
     ///
-    /// Through the relay the attempt's handshake takes 400 ms and its
-    /// confirmation 640 ms more, so a fresh attempt starts (450 ms after
-    /// the handshake) before the confirmation and comes through after it,
-    /// while this end still finishes authenticating the first.
+    /// Through a [`confirming_relay`] the attempt's handshake takes 400
+    /// ms, and the dial starts a fresh attempt after about 450 ms more,
+    /// while the peer has not confirmed it. Only then does the peer
+    /// confirm, and the fresh attempt comes through 400 ms after the
+    /// confirmation, while this end still finishes authenticating the
+    /// first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_confirmed_authentication_is_kept_when_a_fresh_attempt_comes_through() {
         use crate::SharedSecretTrust;
@@ -2472,20 +2614,25 @@ mod tests {
             .unwrap(),
         );
         let admitted = Arc::new(Mutex::new(Vec::new()));
+        // How many attempts the peer has finished admitting or refusing.
+        let settled = Arc::new(tokio::sync::watch::Sender::new(0usize));
         tokio::spawn({
-            let (peer, admitted) = (peer.clone(), admitted.clone());
+            let (peer, admitted, settled) = (peer.clone(), admitted.clone(), settled.clone());
             async move {
                 while let Some(incoming) = peer.incoming().await {
-                    let (peer, admitted) = (peer.clone(), admitted.clone());
+                    let (peer, admitted, settled) =
+                        (peer.clone(), admitted.clone(), settled.clone());
                     tokio::spawn(async move {
                         if let Ok(s) = peer.admit(incoming).await {
                             lock(&admitted).push(s);
                         }
+                        settled.send_modify(|n| *n += 1);
                     });
                 }
             }
         });
-        let (addr, attempts) = relay_counting(peer_addr, ms(240), ms(400), false).await;
+        let (addr, attempts, mut answers) =
+            confirming_relay(peer_addr, ms(400), Duration::from_secs(5)).await;
         let dialler = Transport::new(
             std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
             EndpointSettings::new(b"mm1".to_vec()),
@@ -2515,8 +2662,23 @@ mod tests {
         .await
         .expect("dial returns")
         .expect("dial succeeds");
-        tokio::time::sleep(ms(1000)).await;
+        // The relay lets the first attempt's authentication through only
+        // once a fresh attempt has reached it.
         assert!(lock(&attempts).len() >= 2, "a fresh attempt started");
+        tokio::time::timeout(Duration::from_secs(10), answers.wait_for(|n| *n > 0))
+            .await
+            .expect("the fresh attempt comes through")
+            .unwrap();
+        // Once the peer has settled every attempt that reached it, a fresh
+        // one it let in is registered; a second's wait more lets a close
+        // either end sent arrive through the relay.
+        let reached = lock(&attempts).len();
+        let mut settled = settled.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), settled.wait_for(|n| *n >= reached))
+            .await
+            .expect("the peer settles every attempt")
+            .unwrap();
+        tokio::time::sleep(ms(1000)).await;
         let admitted = lock(&admitted);
         assert_eq!(admitted.len(), 1, "the peer registered one session");
         assert!(!s.is_closed() && !admitted[0].is_closed());
