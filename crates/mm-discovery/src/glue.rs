@@ -53,7 +53,9 @@ impl Dialer for NodeHandle {
 }
 
 /// The node's hook: serves op 13 and tells discovery of each session,
-/// with the epoch the peer's Hello stated.
+/// with the epoch the peer's Hello stated. A node with a trust store does
+/// both only once the session's trust sync is done (Ready, §8.6, §9.4), so
+/// a key goes to, or is taken from, no peer before it.
 #[derive(Debug)]
 pub struct NodeHook {
     disc: Arc<Discovery>,

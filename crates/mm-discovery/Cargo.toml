@@ -20,6 +20,12 @@ slow-tests = []
 name = "links"
 required-features = ["slow-tests"]
 
+# Real nodes with trust stores: discovery keys wait for the trust sync
+# (about 20 s).
+[[test]]
+name = "trust_sync"
+required-features = ["slow-tests"]
+
 [dependencies]
 mm-admission.workspace = true
 mm-net.workspace = true

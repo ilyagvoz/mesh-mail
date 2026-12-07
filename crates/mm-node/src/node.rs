@@ -949,6 +949,9 @@ impl Inner {
         tracing::debug!(node = %self.name, %peer, outbound = s.initiated_by_us(), "session up");
         self.reclassify(&s);
         let _ = self.store().requeue_handed_to(peer);
+        if self.trust.is_none() {
+            self.hooks_up(&s);
+        }
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
         if self.trust.is_some() {
@@ -961,6 +964,17 @@ impl Inner {
         }
         dial_wake.notify_one();
         self.queue_changed.notify_waiters();
+    }
+
+    /// Tells the session hooks (discovery, §7.3) of a node session: with a
+    /// trust store only once it is Ready, since a key offered before the
+    /// trust sync could reach a node whose revocation the sync was about to
+    /// bring; and before the session serves a hooked op, so a hook hears of
+    /// a session before it answers on it.
+    fn hooks_up(&self, s: &Session) {
+        for h in &self.hooks {
+            h.session_up(s);
+        }
     }
 
     /// Starts what moves over a node session: the send and pull loops and
@@ -1539,6 +1553,13 @@ impl Inner {
             Some(h) => h.serve(peer, req),
             None => Response::error(status::UNKNOWN_OP),
         }
+    }
+
+    /// Whether `op` goes to a session hook: one a hook lists and the node
+    /// does not serve itself. Such ops wait for the trust sync; the node's
+    /// own trust ops must not, or the sync would wait on itself.
+    fn is_hooked(&self, op: u64) -> bool {
+        !is_node_op(op) && !trust::is_trust_op(op) && self.hook_for(op).is_some()
     }
 
     /// The first hook that lists `op`, if any. Hook ops are claimed (see
@@ -2393,6 +2414,12 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     if let Ok(new) = nt.sweep() {
         inner.after_trust_store(new, Some(peer));
     }
+    if !inner.params.trust_sync_delay.is_zero() {
+        tokio::select! {
+            _ = tokio::time::sleep(inner.params.trust_sync_delay) => {}
+            _ = s.closed() => return,
+        }
+    }
     let mut served = Vec::new();
     loop {
         if s.is_closed() || !inner.is_current(&s) {
@@ -2432,6 +2459,9 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
         s.close(code, b"");
         return;
     }
+    // The hooks hear of the session before the requests held for Ready
+    // (op 13 among them) are let through.
+    inner.hooks_up(&s);
     lock(&inner.trust_ready).insert(s.id(), s.clone());
     inner.trust_ready_changed.notify_waiters();
     add(&inner.stats.sessions_ready, 1);
@@ -2748,9 +2778,6 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
 
 async fn serve_loop(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
-    for h in &inner.hooks {
-        h.session_up(&s);
-    }
     while let Ok(stream) = s.accept_stream().await {
         let me = inner.clone();
         let session = s.clone();
@@ -2758,9 +2785,13 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            if is_item_op(req.request.op) && !me.wait_trust_ready(&session).await {
+            let held = is_item_op(req.request.op) || me.is_hooked(req.request.op);
+            if held && !me.wait_trust_ready(&session).await {
                 // Design §9.4: items flow only once the trust sync with
                 // this peer is done; a peer that holds it up gets nothing.
+                // Hooked ops (discovery's op 13, §7.3) wait too: a key
+                // taken before the sync could be handed on to a node whose
+                // revocation the sync would have brought.
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
