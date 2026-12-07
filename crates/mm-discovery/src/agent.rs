@@ -253,7 +253,7 @@ impl Discovery {
         trust: Arc<RwLock<TrustSet>>,
         clock: Clock,
     ) -> Arc<Self> {
-        Self::build(config, key, trust, clock, None, None)
+        Self::build(config, key, trust, clock, None, None).0
     }
 
     /// A node's discovery, kept in `discovery.db` in `data_dir` (§18.1,
@@ -280,7 +280,15 @@ impl Discovery {
     ) -> Result<Arc<Self>, StoreError> {
         let store = KeyStore::open_in(data_dir)?;
         let saved = store.load()?;
-        Ok(Self::build(config, key, trust, clock, Some(store), saved))
+        // What the node starts on (a newer start key, a rotation planned
+        // for news) is on disk before anything is handed on, or it does
+        // not start.
+        match Self::build(config, key, trust, clock, Some(store), saved) {
+            (d, true) => Ok(d),
+            (_, false) => Err(StoreError(
+                "could not store the discovery state at start".into(),
+            )),
+        }
     }
 
     fn build(
@@ -290,7 +298,7 @@ impl Discovery {
         clock: Clock,
         store: Option<KeyStore>,
         saved: Option<Saved>,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, bool) {
         let now = clock().0;
         let joined = !config.joining;
         let review = Instant::now() + config.params.review_interval;
@@ -355,7 +363,7 @@ impl Discovery {
         // revocations learned later start a rotation. On a later one,
         // those beyond the ones acted on are news (learned just before a
         // crash, or while the node was down), and plan a rotation now.
-        {
+        let stored = {
             let (trust, mut st) = d.lock_with_trust();
             d.refresh_allied(&trust, &mut st, true);
             let held = revocation_ids(&trust);
@@ -371,10 +379,11 @@ impl Discovery {
             st.revocations = acted_on.unwrap_or_default();
             st.revocations.extend(held);
             st.saved = saved;
-            d.persist(&mut st);
+            let stored = d.persist(&mut st);
             d.note_epoch(&st);
-        }
-        d
+            stored
+        };
+        (d, stored)
     }
 
     /// Writes the ring, the planned rotation and the revocations acted on
