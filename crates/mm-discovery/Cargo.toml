@@ -20,6 +20,16 @@ slow-tests = []
 name = "links"
 required-features = ["slow-tests"]
 
+# Long runs of the epoch-bound model (some tens of seconds).
+[[test]]
+name = "epoch_bound_mesh"
+required-features = ["slow-tests"]
+
+# A store that refuses writes (each waits out its 5 s busy timeout).
+[[test]]
+name = "store_failure"
+required-features = ["slow-tests"]
+
 # Real nodes with trust stores: discovery keys wait for the trust sync
 # (about 20 s).
 [[test]]
@@ -30,11 +40,14 @@ required-features = ["slow-tests"]
 mm-admission.workspace = true
 mm-net.workspace = true
 mm-node.workspace = true
+# The node's discovery state on disk (§18.1); the same build as mm-node's.
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros"] }
 tracing = "0.1.44"
 
 [dev-dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 mm-acceptance = { path = "../mm-acceptance" }
 mm-testkit.workspace = true
 tempfile = "3.27.0"

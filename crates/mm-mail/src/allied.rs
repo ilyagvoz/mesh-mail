@@ -195,11 +195,19 @@ pub fn start_allied_node(
     dc.params = setup.discovery;
     dc.contacts = mm_discovery::joiner::kit_contacts(&boot.kit);
     dc.joining = setup.joining;
-    // The kit's key on every start, for now: once discovery keeps its key
-    // ring and planned rotation on disk (`Discovery::open` with
-    // `data_dir`), this call switches to it so a restart drops no key
-    // change.
-    let disc = Discovery::new(dc, boot.kit.disc_key.clone(), set, setup.clock.clone());
+    // The key ring, planned rotation and revocations acted on are kept in
+    // `data_dir` (§18.1), so a restart drops no key change; the kit's key
+    // is used only on a first start, or when it is newer and within the
+    // epoch cap (§7.3). A state that cannot be read or stored stops the
+    // start.
+    let disc = Discovery::open(
+        dc,
+        boot.kit.disc_key.clone(),
+        set,
+        setup.clock.clone(),
+        data_dir,
+    )
+    .map_err(|e| format!("discovery store: {e}"))?;
     auth.set_hello(mm_discovery::hello_source(&disc));
 
     let mesh_id = me.mesh;

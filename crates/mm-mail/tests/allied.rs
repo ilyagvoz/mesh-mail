@@ -423,3 +423,36 @@ async fn a_mail_server_blocks_a_host_past_its_per_host_refusal_bound() {
     assert_eq!(n2.mail.handle.refusals().unwrap().total(), 3);
     n2.shutdown();
 }
+
+/// A mail server keeps its discovery state in its data directory (§18.1):
+/// restarted from a kit whose key is older than the one it held, it keeps
+/// the newer key, which the kit's key would otherwise replace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_server_keeps_its_discovery_key_across_a_restart() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let kit = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    assert_eq!(kit.kit.disc_key.as_ref().map(|k| k.epoch), Some(1));
+    let mut newer = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    newer.kit.disc_key = Some(DiscKey::generate(2, &mut mm_admission::rng::OsRng));
+
+    let n2 = start(&newer, None, None, dir.path(), false);
+    assert_eq!(n2.discovery.epoch(), 2);
+    assert!(dir.path().join(mm_discovery::store::FILE_NAME).exists());
+    n2.shutdown();
+    drop(n2);
+
+    let n2 = start(&kit, None, None, dir.path(), false);
+    assert_eq!(
+        n2.discovery.epoch(),
+        2,
+        "the stored key, not the kit's older one"
+    );
+    n2.shutdown();
+
+    // A fresh data directory starts on the kit's key.
+    let fresh = tempfile::tempdir().unwrap();
+    let n2 = start(&kit, None, None, fresh.path(), false);
+    assert_eq!(n2.discovery.epoch(), 1);
+    n2.shutdown();
+}
