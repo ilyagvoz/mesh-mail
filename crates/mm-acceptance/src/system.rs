@@ -16,12 +16,14 @@ use crate::sut::{Part, System};
 /// with discovery (`mm-discovery`: LAN beacons, joiner mode), and rogues
 /// that dial those nodes with bad credentials (`mm-net`).
 pub fn current() -> System {
-    let nodes = crate::mail::MailNodes::default();
+    // Nodes and clients share one id per message across its Bcc variants.
+    let aliases = crate::mail::MsgAliases::default();
+    let nodes = crate::mail::MailNodes::new(aliases.clone());
     let rogue = crate::rogue::MailRogues::new(&nodes);
     System {
         admin: Some(Arc::new(crate::mail::MailAdmin)),
         node: Some(Arc::new(nodes)),
-        client: Some(Arc::new(crate::mail::MailClients::default())),
+        client: Some(Arc::new(crate::mail::MailClients::new(aliases))),
         rogue: Some(Arc::new(rogue)),
         features: [Part::Beacons].into_iter().collect(),
         ..System::none()

@@ -24,10 +24,13 @@
 //! and each user's mailbox key (MEK, epoch 1) from the identity seed its
 //! devices share. A real enrolment hands the MEK between devices (§12.5).
 //!
+//! A message with Bcc recipients is several variants, each with its own
+//! `msg_id` (§11.2); nodes and clients share a [`MsgAliases`], so the run
+//! sees each message under the one id that `send` returned.
+//!
 //! Not built yet, so declared nowhere: attachments (a draft's attachments
-//! are left out and logged; the content checks catch it), Bcc variants
-//! under one id (each Bcc variant has its own `msg_id`, §11.2), evidence
-//! and the fault hooks. The rogues are in [`crate::rogue`].
+//! are left out and logged; the content checks catch it), evidence and the
+//! fault hooks. The rogues are in [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
@@ -84,6 +87,77 @@ fn now_ms() -> u64 {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One id per message for the run, across its Bcc variants.
+///
+/// A message with Bcc recipients goes out as several variants, each with
+/// its own `msg_id` (design §11.2): the visible one, and one per Bcc
+/// recipient, sealed and filed only for that recipient. The run knows a
+/// message by the one id [`ClientImpl::send`] returns, the message's own
+/// (its first variant's). The sender's device records here every variant
+/// it sealed, and the views report a filing or a received copy of any
+/// variant under that id, as they report the sender's receipts for all
+/// variants under it. Nothing crosses the mesh: only the sender knows
+/// which variants belong together.
+#[derive(Clone, Default)]
+pub struct MsgAliases(Arc<Mutex<HashMap<Vec<u8>, MsgId>>>);
+
+impl std::fmt::Debug for MsgAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MsgAliases")
+            .field(&lock(&self.0).len())
+            .finish()
+    }
+}
+
+impl MsgAliases {
+    /// Records the variants of the message `id` that `client` sent, once
+    /// sealed, and returns the run's id for it: the message's own `msg_id`.
+    /// `None` while it waits to be sealed.
+    pub fn record_sent(
+        &self,
+        client: &Client,
+        id: mm_client::LocalId,
+    ) -> Result<Option<MsgId>, String> {
+        let Some(msg) = client.message(id).map_err(|e| e.to_string())?.msg_id else {
+            return Ok(None);
+        };
+        // The variants are stored in the same transaction as that id; one
+        // sealed again after a status-9 refusal gets a new id, so this is
+        // read again each time the sender's view is.
+        let variants = client.variants(id).map_err(|e| e.to_string())?;
+        let msg = MsgId(msg.0.to_vec());
+        self.record(&msg, variants.into_iter().map(|v| v.0.to_vec()));
+        Ok(Some(msg))
+    }
+
+    /// Records that each of `variants` belongs to the message `msg`.
+    pub(crate) fn record(&self, msg: &MsgId, variants: impl IntoIterator<Item = Vec<u8>>) {
+        let mut map = lock(&self.0);
+        for v in variants {
+            map.insert(v, msg.clone());
+        }
+    }
+
+    /// The run's id for a variant's `msg_id`: its message's, else itself.
+    pub fn message_of(&self, variant: &[u8]) -> MsgId {
+        lock(&self.0)
+            .get(variant)
+            .cloned()
+            .unwrap_or_else(|| MsgId(variant.to_vec()))
+    }
+
+    /// A node's filings, each under its message's id.
+    pub fn filings(&self, filed: Vec<(mm_core::MessageId, String)>) -> Vec<Filing> {
+        filed
+            .into_iter()
+            .map(|(msg, mailbox)| Filing {
+                msg: self.message_of(&msg.0),
+                mailbox,
+            })
+            .collect()
+    }
 }
 
 fn derive(label: &[u8], seed: &[u8; 32]) -> [u8; 32] {
@@ -276,9 +350,9 @@ pub(crate) struct NodesState {
 /// Runs nodes over `mm-mail`'s allied node: `mm-node` with the mail
 /// service, `mm-admission`'s authenticator over the node's trust store,
 /// and `mm-discovery`.
-#[derive(Default)]
 pub struct MailNodes {
     state: Arc<Mutex<NodesState>>,
+    aliases: MsgAliases,
 }
 
 impl std::fmt::Debug for MailNodes {
@@ -288,6 +362,15 @@ impl std::fmt::Debug for MailNodes {
 }
 
 impl MailNodes {
+    /// Nodes whose views name each message by the id that `aliases` (shared
+    /// with the [`MailClients`] of the same run) gives it.
+    pub fn new(aliases: MsgAliases) -> Self {
+        Self {
+            state: Arc::default(),
+            aliases,
+        }
+    }
+
     /// What the nodes this adapter started publish: for the rogues.
     pub(crate) fn state(&self) -> Arc<Mutex<NodesState>> {
         self.state.clone()
@@ -611,6 +694,7 @@ impl NodeImpl for MailNodes {
             )
         };
         let state = self.state.clone();
+        let aliases = self.aliases.clone();
         let name = spec.name.clone();
         Box::pin(async move {
             let r = running.ok_or("the node is not running")?;
@@ -650,14 +734,7 @@ impl NodeImpl for MailNodes {
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .unwrap_or(usize::MAX),
-                filed: core
-                    .filings()
-                    .into_iter()
-                    .map(|(msg, mailbox)| Filing {
-                        msg: MsgId(msg.0.to_vec()),
-                        mailbox,
-                    })
-                    .collect(),
+                filed: aliases.filings(core.filings()),
                 refusals: refusals(&state, &name, r.run, handle)?
                     .into_iter()
                     .map(|code| Refusal { code })
@@ -668,7 +745,7 @@ impl NodeImpl for MailNodes {
                     .relayed_receipts(handle.held_receipts().map_err(|e| e.to_string())?)
                     .into_iter()
                     .map(|(msg, bytes)| StoredReceipt {
-                        msg: msg.map(|m| MsgId(m.0.to_vec())),
+                        msg: msg.map(|m| aliases.message_of(&m.0)),
                         bytes,
                     })
                     .collect(),
@@ -728,9 +805,20 @@ struct DeviceReading {
 }
 
 /// Runs client devices over `mm-client` and `mm-mail`.
-#[derive(Default)]
 pub struct MailClients {
     workers: Arc<Mutex<HashMap<String, Worker>>>,
+    aliases: MsgAliases,
+}
+
+impl MailClients {
+    /// Devices that record the variants they seal in `aliases`, and name
+    /// each message they hold by the id it gives.
+    pub fn new(aliases: MsgAliases) -> Self {
+        Self {
+            workers: Arc::default(),
+            aliases,
+        }
+    }
 }
 
 impl std::fmt::Debug for MailClients {
@@ -781,6 +869,7 @@ fn secrets_of(kit: &DeviceKit) -> DeviceSecrets {
 
 async fn run_client(
     workers: Arc<Mutex<HashMap<String, Worker>>>,
+    aliases: MsgAliases,
     ctx: NodeCtx,
     spec: ClientSpec,
 ) -> Result<(), Error> {
@@ -857,6 +946,7 @@ async fn run_client(
                     last_error,
                     held,
                     workers,
+                    aliases,
                     warm: false,
                 }
                 .run(&rx, &stop);
@@ -943,6 +1033,8 @@ struct DeviceLoop {
     last_error: Arc<Mutex<Option<String>>>,
     held: Arc<Mutex<HashSet<String>>>,
     workers: Arc<Mutex<HashMap<String, Worker>>>,
+    /// Shared with the run's nodes: see [`MsgAliases`].
+    aliases: MsgAliases,
     /// Ready once; it stays so, offline or not.
     warm: bool,
 }
@@ -1060,11 +1152,11 @@ impl DeviceLoop {
         // give the link a few seconds to fetch them.
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            let detail = self.client.message(id).map_err(|e| e.to_string())?;
-            if let Some(m) = detail.msg_id {
-                return Ok(MsgId(m.0.to_vec()));
+            if let Some(msg) = self.aliases.record_sent(&self.client, id)? {
+                return Ok(msg);
             }
             if Instant::now() > deadline {
+                let detail = self.client.message(id).map_err(|e| e.to_string())?;
                 return Err(format!(
                     "not sealed: {}",
                     detail.outbox.map(|o| format!("{o:?}")).unwrap_or_default()
@@ -1076,12 +1168,16 @@ impl DeviceLoop {
     }
 
     fn display(&mut self, msg: &MsgId) -> Result<(), String> {
+        // A Bcc recipient holds its own variant of the message.
         let id = self
             .client
             .list(Folder::Inbox)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .find(|m| m.msg_id.is_some_and(|x| x.0.as_slice() == msg.0.as_slice()))
+            .find(|m| {
+                m.msg_id
+                    .is_some_and(|x| self.aliases.message_of(&x.0) == *msg)
+            })
             .map(|m| m.id)
             .ok_or("no such message in the inbox")?;
         let mut last = String::new();
@@ -1121,7 +1217,7 @@ impl DeviceLoop {
             let opened = d.locked_reason.is_none();
             let verified = d.signature == SignatureState::Verified;
             view.inbox.push(Received {
-                msg: MsgId(msg.0.to_vec()),
+                msg: self.aliases.message_of(&msg.0),
                 from: d.from,
                 visible_recipients: d.to.into_iter().chain(d.cc).collect(),
                 subject: d.subject,
@@ -1143,16 +1239,21 @@ impl DeviceLoop {
                 .map_err(|e| e.to_string())?,
         );
         for s in sent {
-            let Some(msg) = s.msg_id else {
+            let Some(own) = s.msg_id else {
                 continue;
             };
+            // This device's own variants (a Sent copy from another device
+            // has none here), and the run's id, which a Sent copy holds
+            // under whichever variant reached this device first.
+            self.aliases.record_sent(&self.client, s.id)?;
+            let msg = self.aliases.message_of(&own.0);
             let mut receipts = Vec::new();
             for v in self.client.variants(s.id).map_err(|e| e.to_string())? {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 receipts.extend(self.receipts(&v, &held));
             }
             view.sent.push(Sent {
-                msg: MsgId(msg.0.to_vec()),
+                msg,
                 receipts,
                 // mm-client does not rebuild Envelopes from the Submission
                 // yet (design v1.4 §11.3), so it neither counts them nor
@@ -1355,9 +1456,10 @@ impl MailClients {
 impl ClientImpl for MailClients {
     fn run(&self, ctx: NodeCtx, spec: ClientSpec) -> BoxFut<'static, ()> {
         let workers = self.workers.clone();
+        let aliases = self.aliases.clone();
         Box::pin(async move {
             let name = spec.name.clone();
-            if let Err(e) = run_client(workers, ctx, spec).await {
+            if let Err(e) = run_client(workers, aliases, ctx, spec).await {
                 tracing::error!(device = %name, "device failed to start: {e}");
             }
         })
