@@ -118,6 +118,15 @@ pub struct NodeParams {
     pub refusals_per_minute_per_host: usize,
     /// ...blocks that address, or that host, for this long.
     pub refusal_block: Duration,
+    /// Whether a node that keeps mesh time samples its neighbours' clocks
+    /// (design §13.2). Off, it still answers TimeSample, but its offset
+    /// never moves.
+    pub time_sampling: bool,
+    /// Each neighbour's clock is sampled at session start and then this
+    /// often, jittered by a tenth either way (§13.2: 10 minutes).
+    pub time_sample_interval: Duration,
+    /// A sample that failed (timeout, lost link) is tried again after this.
+    pub time_sample_retry: Duration,
 }
 
 impl Default for NodeParams {
@@ -161,6 +170,9 @@ impl Default for NodeParams {
             refusals_per_minute: 5,
             refusals_per_minute_per_host: 20,
             refusal_block: Duration::from_secs(600),
+            time_sampling: true,
+            time_sample_interval: Duration::from_secs(10 * 60),
+            time_sample_retry: Duration::from_secs(30),
         }
     }
 }
