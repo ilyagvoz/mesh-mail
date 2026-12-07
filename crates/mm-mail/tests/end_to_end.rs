@@ -538,7 +538,7 @@ fn cut_mid_transfer(
     })
 }
 
-/// A 100 KB file and a 20 KB body go from a client on one node to clients
+/// A 100 KB file and a 48 KB body go from a client on one node to clients
 /// on two others, over slow, lossy, high-latency links that are cut in the
 /// middle of the upload and of a download. Both readers open the body and
 /// the file, every receipt comes back, and neither transfer starts over.
@@ -633,7 +633,17 @@ fn attachment_and_long_body_over_poor_links() {
             && nodes[0].core.fingerprint() == nodes[2].core.fingerprint()
     });
 
-    let body = prose(20_000);
+    // Long enough that it still goes as a file of its own after the
+    // sender compresses it (design §11.3 step 2, §11.6 item 7): about
+    // 12 KB compressed against the 8 KiB inline limit.
+    let body = prose(48_000);
+    assert!(
+        mm_crypto::body::encode_payload(body.as_bytes(), true)
+            .unwrap()
+            .len()
+            > mm_core::params::Limits::default().inline_body_max,
+        "the body compresses under the inline limit, so no long body is sent"
+    );
     let file = noise(100_000, 0x1234_5678_9abc_def1);
     let sent_id = alice
         .send(&Draft {
@@ -747,8 +757,8 @@ fn attachment_and_long_body_over_poor_links() {
     );
 
     // Resumed, not restarted: a restart would carry again all that went
-    // before the cut (90 KB up, 80 KB down). The sealed file and body come
-    // to about 115 KB; with the link's overhead and the piece lost at the
+    // before the cut (90 KB up, 80 KB down). The sealed file and the
+    // compressed body come to about 115 KB; with the link's overhead and the piece lost at the
     // cut, a resumed upload carries about 150 KB.
     eprintln!("upload {up} B; downloads B1 {bob_down} B (cut), C1 {carol_down} B");
     assert!(up < 185_000, "the upload carried {up} bytes");

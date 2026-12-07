@@ -268,8 +268,9 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
         cc: Vec::new(),
         bcc: Vec::new(),
         subject: "the plan".into(),
-        // Over the inline limit: it goes as a file of its own.
-        // Incompressible, so it stays over the limit after compression.
+        // Over the inline limit: it goes as a file of its own. Hex of
+        // noise compresses only to about half, 12 KB, so it stays over the
+        // limit after compression.
         body: noise(12_000, 7)
             .iter()
             .map(|b| format!("{b:02x}"))
