@@ -74,12 +74,15 @@ pub fn start_node_with_time(
         mesh.0,
     );
     let keys = setup.trust.clone();
-    time.set_keys(Arc::new(move |peer: &PeerId| {
-        keys.node_key(&mm_core::ids::Kid(peer.0))
-            .map(|k| k.to_bytes())
-            .into_iter()
-            .collect()
-    }));
+    time.set_keys(
+        mesh.0,
+        Arc::new(move |peer: &PeerId| {
+            keys.node_key(&mm_core::ids::Kid(peer.0))
+                .map(|k| k.to_bytes())
+                .into_iter()
+                .collect()
+        }),
+    );
     let clock: Arc<dyn Clock> = time.clone();
     let core = MailCore::open(
         me,
