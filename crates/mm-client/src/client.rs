@@ -9,20 +9,20 @@ use crate::address::{normalize_address, parse_address_list};
 use crate::backoff::Backoff;
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    CryptoError, GrantCert, IncomingError, MailCrypto, OpenedMessage, OwnCert, SealedBlob,
-    SealedVariant, SignatureState, StatementInfo, StatementKind,
+    CryptoError, GrantCert, IncomingError, MailCrypto, OpenedAttachment, OpenedMessage, OwnCert,
+    SealedBlob, SealedVariant, SignatureState, StatementInfo, StatementKind, chunk_id, merkle_root,
 };
 use crate::error::ClientError;
 use crate::node::{
-    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
-    PullRequest, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError,
+    OutgoingReceipt, PullRequest, SentCopy, SyncState,
 };
 use crate::params::Params;
 use crate::search::fts_query;
 use crate::store::{Store, blob_id, from_cbor, id_blob, to_cbor};
 use crate::types::{
-    Composed, DeliveryState, Draft, DraftId, Folder, LocalId, MailboxId, MessageDetail,
-    MessageSummary, Oid, OutboxState, RecipientStatus,
+    Attachment, AttachmentState, AttachmentSummary, Composed, DeliveryState, Draft, DraftId,
+    Folder, LocalId, MailboxId, MessageDetail, MessageSummary, Oid, OutboxState, RecipientStatus,
 };
 use crate::vault::KeyVault;
 use mm_core::MessageId;
@@ -585,6 +585,7 @@ impl Client {
             locked: d.locked_reason.is_some(),
             signature: d.signature,
             delivery,
+            attachments: d.attachments.len(),
         })
     }
 
@@ -738,6 +739,8 @@ impl Client {
         let notice = (folder == "inbox" && state == "open")
             .then(|| note.clone())
             .flatten();
+        let (attachments, body_pending, body_failed) = self.attachment_summaries(id.0)?;
+        let mut problem = None;
         let (folder, locked_reason, recipients, outbox) = if folder == "inbox" {
             let locked = match state.as_str() {
                 "open" => None,
@@ -750,10 +753,20 @@ impl Client {
                 )),
                 _ => Some(note.unwrap_or_else(|| "this message cannot be opened".into())),
             };
+            // A long body still on its way, or lost, keeps the message
+            // shut: it is not shown (or receipted as read) half there.
+            let locked =
+                locked
+                    .or(body_failed.map(|why| format!("its text cannot be fetched: {why}")))
+                    .or(body_pending
+                        .then(|| "its text is still being fetched from your server".into()));
             (Folder::Inbox, locked, Vec::new(), None)
         } else {
             let outbox_id = outbox_id.unwrap_or(0);
             let outbox = self.outbox_state(outbox_id)?;
+            if state != "sent" {
+                problem = self.outbox_problem(outbox_id)?;
+            }
             let recipients = self.recipient_statuses(outbox_id, &outbox, &to, &cc)?;
             let folder = if state == "sent" {
                 Folder::Sent
@@ -780,7 +793,160 @@ impl Client {
             read_receipt_sent: read_sent,
             recipients,
             outbox,
+            problem,
+            attachments,
+            body_pending,
         })
+    }
+
+    /// Why an outgoing message has not left yet, when something other
+    /// than the link holds it: it could not be sealed, a lookup was
+    /// refused, or the server refused a variant for now.
+    fn outbox_problem(&self, outbox_id: i64) -> Result<Option<String>, ClientError> {
+        let (state, error): (String, Option<String>) = self.store.conn.query_row(
+            "SELECT state, error FROM outbox WHERE id = ?1",
+            [outbox_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if state == "failed" || state == "submitted" {
+            return Ok(None);
+        }
+        if let Some(e) = error {
+            return Ok(Some(e));
+        }
+        let held: Option<String> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT last_error FROM submissions
+                 WHERE outbox_id = ?1 AND state = 'sealed' AND last_error IS NOT NULL
+                 ORDER BY rowid LIMIT 1",
+                [outbox_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(held)
+    }
+
+    /// A message's files for the reader, whether its long body is still to
+    /// come, and why it never will, if so.
+    fn attachment_summaries(
+        &self,
+        message_id: i64,
+    ) -> Result<(Vec<AttachmentSummary>, bool, Option<String>), ClientError> {
+        type Row = (
+            i64,
+            String,
+            String,
+            i64,
+            bool,
+            Option<Vec<u8>>,
+            i64,
+            bool,
+            Option<String>,
+            Option<Vec<u8>>,
+            bool,
+        );
+        let mut stmt = self.store.conn.prepare(
+            "SELECT a.idx, a.name, a.mime, a.size, a.data IS NOT NULL, a.root, a.count,
+                    a.long_body, a.note, NULL, a.failed
+             FROM attachments a WHERE a.message_id = ?1 ORDER BY a.idx",
+        )?;
+        let rows: Vec<Row> = stmt
+            .query_map([message_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        let mut body_pending = false;
+        let mut body_failed = None;
+        for (idx, name, mime, size, ready, root, count, long_body, note, _manifest, failed) in rows
+        {
+            let state = if ready {
+                AttachmentState::Ready
+            } else if failed {
+                AttachmentState::Failed(
+                    note.clone().unwrap_or_else(|| "it cannot be opened".into()),
+                )
+            } else {
+                let held: i64 = match &root {
+                    Some(root) => self.store.conn.query_row(
+                        "SELECT count(*) FROM blob_chunks WHERE root = ?1 AND complete = 1",
+                        [root],
+                        |r| r.get(0),
+                    )?,
+                    None => 0,
+                };
+                AttachmentState::Fetching {
+                    chunks_held: u64::try_from(held).unwrap_or(0),
+                    chunks: u64::try_from(count).unwrap_or(0),
+                }
+            };
+            if long_body {
+                // The body itself, not a file: shown once it is here.
+                match state {
+                    AttachmentState::Failed(why) => body_failed = Some(why),
+                    AttachmentState::Fetching { .. } => body_pending = true,
+                    AttachmentState::Ready => {}
+                }
+                continue;
+            }
+            let note = if matches!(state, AttachmentState::Fetching { .. }) {
+                note
+            } else {
+                None
+            };
+            out.push(AttachmentSummary {
+                index: u32::try_from(idx).unwrap_or(u32::MAX),
+                name,
+                mime,
+                size: u64::try_from(size).unwrap_or(0),
+                state,
+                note,
+            });
+        }
+        Ok((out, body_pending, body_failed))
+    }
+
+    /// One file of a message, once held on this device (always, for mail
+    /// this device sent; for received mail, once fetched and opened).
+    pub fn attachment(&self, id: LocalId, index: u32) -> Result<Attachment, ClientError> {
+        type Row = (String, String, Option<Vec<u8>>, Option<String>, bool);
+        let row: Option<Row> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT name, mime, data, note, failed FROM attachments
+                 WHERE message_id = ?1 AND idx = ?2 AND long_body = 0",
+                params![id.0, i64::from(index)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((name, mime, data, note, failed)) = row else {
+            return Err(ClientError::NotFound);
+        };
+        match data {
+            Some(data) => Ok(Attachment { name, mime, data }),
+            None if failed => Err(ClientError::Invalid(format!(
+                "{name} cannot be opened: {}",
+                note.unwrap_or_default()
+            ))),
+            None => Err(ClientError::Invalid(format!(
+                "{name} is not here yet; it is being fetched from your server"
+            ))),
+        }
     }
 
     fn outbox_state(&self, outbox_id: i64) -> Result<OutboxState, ClientError> {
@@ -816,6 +982,17 @@ impl Client {
         };
         let _ = (to, cc);
         let all = composed.all_recipients();
+        // Not sealed yet for a reason other than missing keys: say why.
+        let unsealed_why: Option<String> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT error FROM outbox WHERE id = ?1 AND state = 'awaiting_keys'",
+                [outbox_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         if let OutboxState::Failed(why) = outbox {
             return Ok(all
                 .into_iter()
@@ -854,9 +1031,18 @@ impl Client {
                             .clone()
                             .unwrap_or_else(|| "refused by your server".into()),
                     )
+                } else if sub_state == "sealed"
+                    && let Some(why) = last_error
+                {
+                    DeliveryState::Held(why.clone())
                 } else {
                     self.state_from_receipts(msg_id, mailbox, sub_state == "submitted")?
                 };
+            }
+            if state == DeliveryState::Waiting
+                && let Some(why) = &unsealed_why
+            {
+                state = DeliveryState::Held(why.clone());
             }
             out.push(RecipientStatus { address, state });
         }
@@ -982,7 +1168,8 @@ impl Client {
             Some(id) => {
                 let n = self.store.conn.execute(
                     "UPDATE drafts SET to_line = ?2, cc_line = ?3, bcc_line = ?4, subject = ?5,
-                         body = ?6, in_reply_to = ?7, read_receipt = ?8, updated_ms = ?9
+                         body = ?6, in_reply_to = ?7, read_receipt = ?8, updated_ms = ?9,
+                         attachments = ?10
                      WHERE id = ?1",
                     params![
                         id.0,
@@ -993,7 +1180,8 @@ impl Client {
                         draft.body,
                         reply,
                         draft.read_receipt,
-                        now
+                        now,
+                        to_cbor(&draft.attachments)
                     ],
                 )?;
                 if n == 0 {
@@ -1004,8 +1192,8 @@ impl Client {
             None => {
                 self.store.conn.execute(
                     "INSERT INTO drafts (to_line, cc_line, bcc_line, subject, body, in_reply_to,
-                         read_receipt, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                         read_receipt, updated_ms, attachments)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         draft.to,
                         draft.cc,
@@ -1014,7 +1202,8 @@ impl Client {
                         draft.body,
                         reply,
                         draft.read_receipt,
-                        now
+                        now,
+                        to_cbor(&draft.attachments)
                     ],
                 )?;
                 Ok(DraftId(self.store.conn.last_insert_rowid()))
@@ -1026,26 +1215,37 @@ impl Client {
     pub fn drafts(&self) -> Result<Vec<Draft>, ClientError> {
         let mut stmt = self.store.conn.prepare(
             "SELECT id, to_line, cc_line, bcc_line, subject, body, in_reply_to, read_receipt,
-                    updated_ms
+                    updated_ms, attachments
              FROM drafts ORDER BY updated_ms DESC, id DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             let reply: Option<Vec<u8>> = r.get(6)?;
-            Ok(Draft {
-                id: Some(DraftId(r.get(0)?)),
-                to: r.get(1)?,
-                cc: r.get(2)?,
-                bcc: r.get(3)?,
-                subject: r.get(4)?,
-                body: r.get(5)?,
-                in_reply_to: reply
-                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                    .map(Oid),
-                read_receipt: r.get(7)?,
-                updated_ms: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
-            })
+            Ok((
+                Draft {
+                    id: Some(DraftId(r.get(0)?)),
+                    to: r.get(1)?,
+                    cc: r.get(2)?,
+                    bcc: r.get(3)?,
+                    subject: r.get(4)?,
+                    body: r.get(5)?,
+                    in_reply_to: reply
+                        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                        .map(Oid),
+                    read_receipt: r.get(7)?,
+                    updated_ms: u64::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    attachments: Vec::new(),
+                },
+                r.get::<_, Option<Vec<u8>>>(9)?,
+            ))
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        rows.map(|row| {
+            let (mut draft, files) = row?;
+            if let Some(files) = files {
+                draft.attachments = from_cbor(&files)?;
+            }
+            Ok(draft)
+        })
+        .collect()
     }
 
     pub fn delete_draft(&mut self, id: DraftId) -> Result<(), ClientError> {
@@ -1075,7 +1275,27 @@ impl Client {
         if draft.subject.contains(['\r', '\n']) {
             return Err(ClientError::Invalid("the subject must be one line".into()));
         }
-        let size = draft.subject.len() + draft.body.len();
+        if draft.attachments.len() > self.params.max_attachments {
+            return Err(ClientError::Invalid(format!(
+                "too many attachments ({}; the limit is {}): put the files in one archive, or \
+                 split the message",
+                draft.attachments.len(),
+                self.params.max_attachments
+            )));
+        }
+        if let Some(a) = draft.attachments.iter().find(|a| a.name.trim().is_empty()) {
+            return Err(ClientError::Invalid(format!(
+                "an attachment of {} bytes has no name",
+                a.data.len()
+            )));
+        }
+        let size = draft.subject.len()
+            + draft.body.len()
+            + draft
+                .attachments
+                .iter()
+                .map(|a| a.name.len() + a.data.len())
+                .sum::<usize>();
         if size > self.params.max_message_bytes {
             return Err(ClientError::Invalid(format!(
                 "the message is too large ({size} bytes; the limit is {})",
@@ -1092,6 +1312,19 @@ impl Client {
             in_reply_to: draft.in_reply_to,
             read_receipt: draft.read_receipt,
             created_ms: self.clock.now_ms(),
+            attachments: draft
+                .attachments
+                .iter()
+                .map(|a| Attachment {
+                    name: a.name.trim().to_owned(),
+                    mime: if a.mime.trim().is_empty() {
+                        "application/octet-stream".to_owned()
+                    } else {
+                        a.mime.trim().to_owned()
+                    },
+                    data: a.data.clone(),
+                })
+                .collect(),
         })
     }
 
@@ -1102,9 +1335,15 @@ impl Client {
         let composed = self.compose(draft)?;
         let now = now_i(composed.created_ms);
         let tx = self.store.conn.transaction()?;
+        // The files are kept once, in the message's attachment rows; the
+        // outbox keeps the rest, which every list of sent mail reads.
+        let headers = Composed {
+            attachments: Vec::new(),
+            ..composed.clone()
+        };
         tx.execute(
             "INSERT INTO outbox (created_ms, state, composed, missing) VALUES (?1, 'awaiting_keys', ?2, ?3)",
-            params![now, to_cbor(&composed), join_lines(&composed.all_recipients())],
+            params![now, to_cbor(&headers), join_lines(&composed.all_recipients())],
         )?;
         let outbox_id = tx.last_insert_rowid();
         tx.execute(
@@ -1125,6 +1364,13 @@ impl Client {
         )?;
         let id = tx.last_insert_rowid();
         index_message(&tx, id)?;
+        for (i, a) in composed.attachments.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO attachments (message_id, idx, name, mime, size, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, i as i64, a.name, a.mime, a.data.len() as i64, a.data],
+            )?;
+        }
         if let Some(draft_id) = draft.id {
             tx.execute("DELETE FROM drafts WHERE id = ?1", [draft_id.0])?;
         }
@@ -1151,7 +1397,8 @@ impl Client {
         if state != "awaiting_keys" {
             return Ok(false);
         }
-        let composed: Composed = from_cbor(&composed)?;
+        let mut composed: Composed = from_cbor(&composed)?;
+        composed.attachments = self.outgoing_files(outbox_id)?;
         let mut records = Vec::new();
         let mut missing = Vec::new();
         for addr in composed.all_recipients() {
@@ -1244,6 +1491,24 @@ impl Client {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The files of the message this device is sending from `outbox_id`.
+    fn outgoing_files(&self, outbox_id: i64) -> Result<Vec<Attachment>, ClientError> {
+        let mut stmt = self.store.conn.prepare(
+            "SELECT a.name, a.mime, a.data FROM attachments a
+             JOIN messages m ON m.id = a.message_id
+             WHERE m.outbox_id = ?1 AND m.folder = 'sent' AND a.long_body = 0
+             ORDER BY a.idx",
+        )?;
+        let rows = stmt.query_map([outbox_id], |r| {
+            Ok(Attachment {
+                name: r.get(0)?,
+                mime: r.get(1)?,
+                data: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn directory_record(&self, address: &str) -> Result<Option<DirectoryRecord>, ClientError> {
@@ -1380,6 +1645,7 @@ impl Client {
         self.check_new_incoming()?;
         report.opened += self.release_pending()?;
         report.receipts_sent += self.send_receipts()?;
+        self.fetch_attachments()?;
         self.ack()?;
         Ok(())
     }
@@ -1414,8 +1680,15 @@ impl Client {
                         .filter(|r| missing.contains(&r.address))
                         .collect();
                     self.add_directory_records(&wanted)?;
+                    // An older refusal no longer explains the wait; sealing
+                    // below notes what still does.
+                    self.clear_outbox_errors()?;
                 }
-                Err(e) if halts(&e) => return Err(Halt::Node(e)),
+                // The link is down: the connection state says so.
+                Err(e) if halts(&e) => {
+                    self.clear_outbox_errors()?;
+                    return Err(Halt::Node(e));
+                }
                 // Refused: the items keep waiting with a note, and the rest
                 // of the pass (incoming mail above all) goes on.
                 Err(e) => {
@@ -1439,6 +1712,14 @@ impl Client {
         Ok(())
     }
 
+    fn clear_outbox_errors(&self) -> Result<(), ClientError> {
+        self.store.conn.execute(
+            "UPDATE outbox SET error = NULL WHERE state = 'awaiting_keys'",
+            [],
+        )?;
+        Ok(())
+    }
+
     fn outbox_ids(&self, state: &str) -> Result<Vec<i64>, ClientError> {
         let mut stmt = self
             .store
@@ -1455,17 +1736,19 @@ impl Client {
     /// mail.
     fn submit_outbox(&mut self) -> Result<usize, Halt> {
         let now = now_i(self.clock.now_ms());
-        let pending: Vec<PendingSubmission> = {
+        // Ids first: each variant's sealed files are read only when its
+        // turn comes, so a queue of large messages is never all in memory.
+        let pending: Vec<(Vec<u8>, i64)> = {
             let mut stmt = self.store.conn.prepare(
-                "SELECT msg_id, outbox_id, submission, blobs FROM submissions
+                "SELECT msg_id, outbox_id FROM submissions
                  WHERE state = 'sealed' AND next_ms <= ?1 ORDER BY outbox_id, rowid",
             )?;
-            stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            stmt.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()
                 .map_err(ClientError::from)?
         };
         let mut done = 0;
-        for (msg_id_bytes, outbox_id, submission, blobs) in pending {
+        for (msg_id_bytes, outbox_id) in pending {
             let msg_id = blob_id(&msg_id_bytes)?;
             // The list was read before this loop: a status 9 on a sibling
             // variant (or the other connection) may have withdrawn this one.
@@ -1477,10 +1760,15 @@ impl Client {
             if still_sealed == 0 {
                 continue;
             }
+            let (submission, blobs): (Vec<u8>, Vec<u8>) = self.store.conn.query_row(
+                "SELECT submission, blobs FROM submissions WHERE msg_id = ?1",
+                [&msg_id_bytes],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let blobs: Vec<SealedBlob> = from_cbor(&blobs)?;
             let result = blobs
                 .iter()
-                .try_for_each(|b| self.node.put_blob(&b.root, &b.data))
+                .try_for_each(|b| self.node.put_blob(b))
                 .and_then(|()| self.node.submit(&submission));
             match result {
                 Ok(receipt) => match self.crypto.verify_statement(&receipt, None) {
@@ -1498,8 +1786,10 @@ impl Client {
                         self.defer_submission(&msg_id_bytes, "the server's receipt did not verify")?
                     }
                 },
+                // The link is down: the connection state says so, and an
+                // older refusal no longer explains the wait.
                 Err(e) if halts(&e) => {
-                    self.note_submit_error(&msg_id_bytes, &e.to_string())?;
+                    self.clear_submit_error(&msg_id_bytes)?;
                     return Err(Halt::Node(e));
                 }
                 Err(NodeError::StaleKeys { records }) => {
@@ -1608,10 +1898,10 @@ impl Client {
         Ok(())
     }
 
-    fn note_submit_error(&self, msg_id: &[u8], why: &str) -> Result<(), ClientError> {
+    fn clear_submit_error(&self, msg_id: &[u8]) -> Result<(), ClientError> {
         self.store.conn.execute(
-            "UPDATE submissions SET last_error = ?2 WHERE msg_id = ?1",
-            params![msg_id, why],
+            "UPDATE submissions SET last_error = NULL WHERE msg_id = ?1",
+            [msg_id],
         )?;
         Ok(())
     }
@@ -1833,6 +2123,227 @@ impl Client {
         Ok(opened)
     }
 
+    /// Fetches the chunks of received files and long bodies from the home
+    /// node, resuming at byte offsets after a cut (§11.6 items 5 and 6),
+    /// and opens each once it is whole. Long bodies go first. A refusal
+    /// that may pass is noted on the file and tried again with the next
+    /// sync; only a sign that the link is down stops the pass.
+    fn fetch_attachments(&mut self) -> Result<(), Halt> {
+        type Row = (i64, i64, Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, bool);
+        let rows: Vec<Row> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT message_id, idx, root, count, chunk_size, manifest, reference, long_body
+                 FROM attachments
+                 WHERE data IS NULL AND failed = 0 AND root IS NOT NULL AND reference IS NOT NULL
+                 ORDER BY long_body DESC, message_id, idx",
+            )?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(ClientError::from)?
+        };
+        for (message_id, idx, root, count, chunk_size, manifest, reference, long_body) in rows {
+            let file = FetchFile {
+                message_id,
+                idx,
+                root: <[u8; 32]>::try_from(root.as_slice()).unwrap_or([0; 32]),
+                count: u64::try_from(count).unwrap_or(0),
+                chunk_size: u64::try_from(chunk_size).unwrap_or(0),
+                long_body,
+            };
+            match self.fetch_file(&file, manifest, &reference) {
+                Ok(()) => {}
+                // The link dropped: the connection state says so, and an
+                // older note no longer explains the wait.
+                Err(Halt::Node(e)) if halts(&e) => {
+                    self.store.conn.execute(
+                        "UPDATE attachments SET note = NULL WHERE message_id = ?1 AND idx = ?2",
+                        params![file.message_id, file.idx],
+                    )?;
+                    return Err(Halt::Node(e));
+                }
+                Err(Halt::Node(e)) => {
+                    let why = match &e {
+                        NodeError::Status { code: 5, .. } => {
+                            "your server does not hold it yet (status 5)".to_owned()
+                        }
+                        e => e.to_string(),
+                    };
+                    self.note_file(&file, &why)?;
+                }
+                Err(Halt::Local(e)) => return Err(Halt::Local(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn note_file(&self, f: &FetchFile, why: &str) -> Result<(), ClientError> {
+        self.store.conn.execute(
+            "UPDATE attachments SET note = ?3 WHERE message_id = ?1 AND idx = ?2",
+            params![f.message_id, f.idx, why],
+        )?;
+        Ok(())
+    }
+
+    /// A file that cannot be fetched or opened, ever: its chunks go.
+    fn fail_file(&self, f: &FetchFile, why: &str) -> Result<(), ClientError> {
+        let tx = self.store.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE attachments SET failed = 1, note = ?3 WHERE message_id = ?1 AND idx = ?2",
+            params![f.message_id, f.idx, why],
+        )?;
+        drop_chunks(&tx, &f.root)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn fetch_file(
+        &mut self,
+        f: &FetchFile,
+        manifest: Option<Vec<u8>>,
+        reference: &[u8],
+    ) -> Result<(), Halt> {
+        // The sender signed these; a forged pair would have every piece
+        // dropped for ever, so it fails the file at once.
+        let max_bytes = self.params.max_message_bytes as u64;
+        if !f.chunk_size.is_power_of_two()
+            || !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&f.chunk_size)
+            || f.count == 0
+            || f.count > max_bytes / f.chunk_size + 1
+        {
+            self.fail_file(f, "its chunking is out of range")?;
+            return Ok(());
+        }
+        // The manifest, page by page, checked against the root the sender
+        // signed before any chunk is kept.
+        let ids: Vec<[u8; 32]> = match manifest {
+            Some(m) => m
+                .chunks_exact(32)
+                .map(|c| <[u8; 32]>::try_from(c).unwrap_or([0; 32]))
+                .collect(),
+            None => {
+                let mut ids: Vec<[u8; 32]> = Vec::new();
+                while (ids.len() as u64) < f.count {
+                    let page = self.node.manifest_page(&f.root, ids.len() as u64)?;
+                    // The list comes from the server, not the sender: one
+                    // that does not match is not kept, and asked for again.
+                    if page.total != f.count {
+                        self.note_file(f, "your server's list of its chunks does not match it")?;
+                        return Ok(());
+                    }
+                    if page.ids.is_empty() {
+                        self.note_file(f, "your server sent no more of its chunk list")?;
+                        return Ok(());
+                    }
+                    let room = (f.count as usize).saturating_sub(ids.len());
+                    ids.extend(page.ids.into_iter().take(room));
+                }
+                if merkle_root(&ids) != f.root {
+                    self.note_file(
+                        f,
+                        "your server's list of its chunks does not match what the sender signed",
+                    )?;
+                    return Ok(());
+                }
+                self.store.conn.execute(
+                    "UPDATE attachments SET manifest = ?3 WHERE message_id = ?1 AND idx = ?2",
+                    params![f.message_id, f.idx, ids.concat()],
+                )?;
+                ids
+            }
+        };
+        if ids.len() as u64 != f.count {
+            self.fail_file(f, "its stored chunk list is damaged")?;
+            return Ok(());
+        }
+        loop {
+            let missing = missing_chunks(&self.store.conn, &f.root, f.count)?;
+            if missing.is_empty() {
+                break;
+            }
+            let want: Vec<(u64, u64)> = missing.into_iter().take(FETCH_BATCH).collect();
+            let before = held_bytes(&self.store.conn, &f.root)?;
+            let conn = &self.store.conn;
+            let mut local: Option<ClientError> = None;
+            let result = self
+                .node
+                .get_chunks(&f.root, &want, &mut |piece: ChunkPiece| {
+                    if local.is_some() {
+                        return;
+                    }
+                    if let Err(e) = store_piece(conn, f, &ids, &piece) {
+                        local = Some(e);
+                    }
+                });
+            if let Some(e) = local {
+                return Err(Halt::Local(e));
+            }
+            result?;
+            // Bytes kept, net of chunks thrown away for a bad id: a server
+            // that sends nothing new, or the same wrong bytes again, ends
+            // the pass rather than looping in it.
+            if held_bytes(&self.store.conn, &f.root)? <= before {
+                // Unfinished chunks start over next time, in case what is
+                // held of them can never be completed.
+                self.store.conn.execute(
+                    "DELETE FROM blob_chunks WHERE root = ?1 AND complete = 0",
+                    [f.root.to_vec()],
+                )?;
+                self.note_file(
+                    f,
+                    "your server sent nothing new that checks; trying again later",
+                )?;
+                return Ok(());
+            }
+        }
+        let chunks: Vec<Vec<u8>> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT data FROM blob_chunks WHERE root = ?1 AND complete = 1 ORDER BY idx",
+            )?;
+            stmt.query_map([f.root.to_vec()], |r| r.get(0))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        match self.crypto.open_attachment(reference, &chunks) {
+            Ok(data) => {
+                let tx = self.store.conn.unchecked_transaction()?;
+                if f.long_body {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    tx.execute(
+                        "UPDATE messages SET body = ?2 WHERE id = ?1",
+                        params![f.message_id, text],
+                    )?;
+                    tx.execute(
+                        "UPDATE attachments SET data = x'', note = NULL
+                         WHERE message_id = ?1 AND idx = ?2",
+                        params![f.message_id, f.idx],
+                    )?;
+                    index_message(&tx, f.message_id)?;
+                } else {
+                    tx.execute(
+                        "UPDATE attachments SET data = ?3, note = NULL
+                         WHERE message_id = ?1 AND idx = ?2",
+                        params![f.message_id, f.idx, data],
+                    )?;
+                }
+                drop_chunks(&tx, &f.root)?;
+                tx.commit()?;
+            }
+            Err(e) => self.fail_file(f, &format!("it does not open: {e}"))?,
+        }
+        Ok(())
+    }
+
     /// Hands queued receipts to the node (SendReceipt, op 26).
     fn send_receipts(&mut self) -> Result<usize, Halt> {
         let queued: Vec<(i64, Vec<u8>)> = {
@@ -1899,9 +2410,6 @@ impl Client {
     }
 }
 
-/// A sealed variant to submit: msg_id, outbox id, submission, blobs.
-type PendingSubmission = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
-
 /// Mail waiting for its key: local id, entry, this device's DeliveryReceipt.
 type ReleasePending = (i64, Vec<u8>, Vec<u8>);
 
@@ -1948,11 +2456,13 @@ fn now_i(ms: u64) -> i64 {
 fn rank(state: &DeliveryState) -> u8 {
     match state {
         DeliveryState::Failed(_) => 0,
-        DeliveryState::Waiting => 1,
-        DeliveryState::Sent => 2,
-        DeliveryState::Accepted => 3,
-        DeliveryState::Delivered(_) => 4,
-        DeliveryState::Read => 5,
+        // Held is worse news than plain waiting: it is shown first.
+        DeliveryState::Held(_) => 1,
+        DeliveryState::Waiting => 2,
+        DeliveryState::Sent => 3,
+        DeliveryState::Accepted => 4,
+        DeliveryState::Delivered(_) => 5,
+        DeliveryState::Read => 6,
     }
 }
 
@@ -1993,6 +2503,116 @@ fn check_page(
     Ok(())
 }
 
+/// Chunks asked for in one ChunkGet.
+const FETCH_BATCH: usize = 8;
+
+/// Chunk sizes a file may be cut into (design §11.6: powers of two).
+const MIN_CHUNK_SIZE: u64 = 4 * 1024;
+const MAX_CHUNK_SIZE: u64 = 1024 * 1024;
+
+/// A received file (or long body) being fetched.
+struct FetchFile {
+    message_id: i64,
+    idx: i64,
+    root: [u8; 32],
+    count: u64,
+    chunk_size: u64,
+    long_body: bool,
+}
+
+/// Chunks of `root` not held whole yet, with the bytes held of each.
+fn missing_chunks(
+    conn: &rusqlite::Connection,
+    root: &[u8; 32],
+    count: u64,
+) -> Result<Vec<(u64, u64)>, ClientError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT idx, length(data), complete FROM blob_chunks WHERE root = ?1")?;
+    let held: Vec<(i64, i64, bool)> = stmt
+        .query_map([root.to_vec()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok((0..count)
+        .filter_map(|i| match held.iter().find(|h| h.0 == i as i64) {
+            Some((_, _, true)) => None,
+            Some((_, len, false)) => Some((i, u64::try_from(*len).unwrap_or(0))),
+            None => Some((i, 0)),
+        })
+        .collect())
+}
+
+/// Adds a fetched piece to its chunk. A piece that does not continue
+/// exactly where the held bytes end is ignored; a chunk that would grow
+/// past its longest possible size, or whose id does not check once
+/// whole, is dropped and fetched again.
+fn store_piece(
+    conn: &rusqlite::Connection,
+    f: &FetchFile,
+    ids: &[[u8; 32]],
+    piece: &ChunkPiece,
+) -> Result<(), ClientError> {
+    let Some(expected) = usize::try_from(piece.index).ok().and_then(|i| ids.get(i)) else {
+        return Ok(());
+    };
+    let held: Option<(Vec<u8>, bool)> = conn
+        .query_row(
+            "SELECT data, complete FROM blob_chunks WHERE root = ?1 AND idx = ?2",
+            params![f.root.to_vec(), now_i(piece.index)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut data = match held {
+        Some((_, true)) => return Ok(()),
+        Some((d, false)) => d,
+        None => Vec::new(),
+    };
+    if piece.offset != data.len() as u64 {
+        return Ok(());
+    }
+    data.extend_from_slice(&piece.data);
+    let max_len = f.chunk_size.saturating_add(16);
+    let drop_it = |conn: &rusqlite::Connection| {
+        conn.execute(
+            "DELETE FROM blob_chunks WHERE root = ?1 AND idx = ?2",
+            params![f.root.to_vec(), now_i(piece.index)],
+        )
+    };
+    if data.len() as u64 > max_len {
+        drop_it(conn)?;
+        return Ok(());
+    }
+    let whole = piece.last || data.len() as u64 == max_len;
+    if whole && chunk_id(&data) != *expected {
+        drop_it(conn)?;
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO blob_chunks (root, idx, data, complete) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (root, idx) DO UPDATE SET data = excluded.data, complete = excluded.complete",
+        params![f.root.to_vec(), now_i(piece.index), data, whole],
+    )?;
+    Ok(())
+}
+
+/// Bytes of `root`'s chunks held here, whole or not.
+fn held_bytes(conn: &rusqlite::Connection, root: &[u8; 32]) -> Result<i64, ClientError> {
+    Ok(conn.query_row(
+        "SELECT coalesce(sum(length(data)), 0) FROM blob_chunks WHERE root = ?1",
+        [root.to_vec()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Deletes the fetched chunks of `root` unless another file still waits
+/// on them.
+fn drop_chunks(tx: &Transaction<'_>, root: &[u8; 32]) -> Result<(), ClientError> {
+    tx.execute(
+        "DELETE FROM blob_chunks WHERE root = ?1 AND NOT EXISTS (
+             SELECT 1 FROM attachments WHERE root = ?1 AND data IS NULL AND failed = 0)",
+        [root.to_vec()],
+    )?;
+    Ok(())
+}
+
 fn index_message(tx: &Transaction<'_>, id: i64) -> Result<(), ClientError> {
     tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", [id])?;
     tx.execute(
@@ -2025,7 +2645,36 @@ fn store_opened(tx: &Transaction<'_>, id: i64, m: &OpenedMessage) -> Result<(), 
             m.uid.to_vec(),
         ],
     )?;
+    store_attachment_refs(tx, id, &m.attachments)?;
     index_message(tx, id)
+}
+
+/// Notes the files of an opened message (and its long body) for fetching.
+fn store_attachment_refs(
+    tx: &Transaction<'_>,
+    id: i64,
+    attachments: &[OpenedAttachment],
+) -> Result<(), ClientError> {
+    for (i, a) in attachments.iter().enumerate() {
+        tx.execute(
+            "INSERT OR IGNORE INTO attachments (message_id, idx, name, mime, size, long_body,
+                 reference, root, count, chunk_size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                i as i64,
+                a.name,
+                a.mime,
+                now_i(a.size),
+                a.long_body,
+                a.reference,
+                a.blob.root.to_vec(),
+                now_i(a.blob.count),
+                now_i(a.blob.chunk_size),
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
@@ -2091,9 +2740,10 @@ fn mark_submitted(
     receipt: &[u8],
 ) -> Result<(), ClientError> {
     tx.execute(
-        "UPDATE submissions SET state = 'submitted', receipt = ?2, last_error = NULL
+        "UPDATE submissions SET state = 'submitted', receipt = ?2, last_error = NULL, blobs = ?3
          WHERE msg_id = ?1 AND state IN ('sealed', 'failed')",
-        params![msg_id, receipt],
+        // The node holds the files now: the sealed copies here go.
+        params![msg_id, receipt, to_cbor(&Vec::<SealedBlob>::new())],
     )?;
     settle_outbox(tx, outbox_id)
 }
@@ -2269,6 +2919,7 @@ fn apply_sent_copy(
                         in_reply_to: m.in_reply_to,
                         read_receipt: m.read_receipt_requested,
                         created_ms: m.date_ms,
+                        attachments: Vec::new(),
                     })
                 ],
             )?;
@@ -2294,7 +2945,9 @@ fn apply_sent_copy(
                     to_cbor(&m),
                 ],
             )?;
-            index_message(tx, tx.last_insert_rowid())?;
+            let row = tx.last_insert_rowid();
+            store_attachment_refs(tx, row, &m.attachments)?;
+            index_message(tx, row)?;
             outbox_id
         }
     };

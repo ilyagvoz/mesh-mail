@@ -28,10 +28,10 @@ use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{Body, ObjectType, Seq, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::{
-    AcceptReceipt, BlobRef, Bounce, DeliveryReceipt, DeviceCert, Envelope, Grant, IncomingMail,
-    KeyBundle, NodeKeys, ReadReceipt, ReadStatus, ReceiptEnvelope, ReceiptItem, ReceiptItemKind,
-    ReleaseReceipt, SentCopy, Stamp, StampKind, Submission, SubmissionDest, SubmissionDests,
-    SubmissionReceipt, Submit, UserCert, UserCertKind, Which,
+    AcceptReceipt, AttachmentInfo, BlobRef, Bounce, DeliveryReceipt, DeviceCert, Envelope, Grant,
+    IncomingMail, KeyBundle, NodeKeys, ReadReceipt, ReadStatus, ReceiptEnvelope, ReceiptItem,
+    ReceiptItemKind, ReleaseReceipt, SentCopy, Stamp, StampKind, Submission, SubmissionDest,
+    SubmissionDests, SubmissionReceipt, Submit, UserCert, UserCertKind, Which,
 };
 use mm_crypto::sig::{self, PublicKey, Signer, SigningKey, Verified};
 use mm_crypto::{KemPublicKey, KemSecretKey, node as cnode, receipt as creceipt};
@@ -709,6 +709,10 @@ impl MailCore {
                 return Err(Refuse(status::NOT_ALLIED, "destination not allied".into()));
             }
         }
+        // Origin check 4 (§11.3): every attachment, the long body's
+        // included, is whole here and matches its manifest. Missing chunks
+        // are status 20: the device uploads the rest and submits again.
+        self.check_attachments_held(&submission.attachments, &dev.mailbox)?;
         // The device rebuilds these bodies from its sent copy (§11.3
         // "Rebuilding the Envelopes"): every Envelope at one hlc, the
         // SubmissionReceipt's envelope_hlc.
@@ -724,7 +728,7 @@ impl MailCore {
         .into_iter()
         .map(|e| self.sign(hlc, e))
         .collect::<Result<Vec<_>, _>>()?;
-        let dests_blob = self.put_dests(dests)?;
+        let dests_blob = self.put_dests(dests, &dev.mailbox)?;
         let receipt = self.sign(
             hlc,
             SubmissionReceipt {
@@ -909,9 +913,124 @@ impl MailCore {
         }
     }
 
+    /// Origin check 4 (§11.3) for a Submission's attachments, which a
+    /// device of `mailbox` uploaded with ChunkPut: each is complete here,
+    /// pinned for that mailbox (so its other devices can fetch it after
+    /// the Envelopes have left), with the chunk count and size the
+    /// Submission states.
+    fn check_attachments_held(
+        &self,
+        attachments: &[AttachmentInfo],
+        mailbox: &MailboxId,
+    ) -> Result<(), Refuse> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
+        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        for a in attachments {
+            let held = node.blob_state(&a.root).map_err(internal)?;
+            let mine = node.blob_pinned(&a.root, &mailbox.0).map_err(internal)?;
+            match held {
+                // Held, but not uploaded from this mailbox: uploading again
+                // would not help, so this is final.
+                Some(_) if !mine => {
+                    return Err(invalid("an attachment was not uploaded from this mailbox"));
+                }
+                Some(st) if st.complete() => {
+                    if (st.count, st.chunk_size) != (a.count, a.chunk_size) {
+                        return Err(invalid(
+                            "an attachment's chunk count or size differs from what was uploaded",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Refuse(
+                        status::CHUNKS_MISSING,
+                        "an attachment is not wholly uploaded yet".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ChunkPut (op 22): a device uploads a chunked object, a page of its
+    /// manifest and pieces of its chunks at a time, resuming at byte
+    /// offsets (design §11.6 items 4 and 5). The object is pinned for the
+    /// device's mailbox. Every answer says what is held, so a device that
+    /// lost its link asks again with an empty request and goes on from
+    /// there. An object held whole that the mailbox did not pin is "not
+    /// found": knowing a root gives no way in to someone else's file.
+    ///
+    /// Request `{0: root, 1: manifest page {0: start, 1: [chunk id]}
+    /// (until the manifest is whole), 2: [{0: index, 1: offset, 2: data,
+    /// 3: last}], 3: count, 4: chunk_size}`. The count and chunk size are
+    /// the uploader's word: the root fixes the ids and their count, and
+    /// the Submission that names the root must state the same (origin
+    /// check 4). Answer `{0: bitmap of chunks held whole, 1: manifest ids
+    /// held, 2: [{0: index, 1: bytes held}] of chunks begun, 3: complete}`.
+    fn chunk_put(&self, device: &Kid, body: &Value) -> Result<Value, Refuse> {
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
+        let dev = self
+            .store()
+            .device(device)?
+            .ok_or_else(|| Refuse(status::FORBIDDEN, "device not enrolled".into()))?;
+        let root: [u8; 32] = proto::fixed_at(body, 0, "root")?;
+        let object = mm_node::chunks::ChunkRef {
+            root,
+            count: proto::u64_at(body, 3, "chunk count")?,
+            chunk_size: proto::u64_at(body, 4, "chunk size")?,
+        };
+        let refused = |e: mm_node::NodeError| match e {
+            mm_node::NodeError::Item(e) => invalid(e),
+            mm_node::NodeError::Store(e) if e.0.contains("does not match its root") => invalid(e),
+            e => Refuse(status::INTERNAL, e.to_string()),
+        };
+        // An object held here that this mailbox did not upload (another's
+        // upload, or one fetched for another mailbox) is neither shown nor
+        // changed: the answer is the one for an unknown root, so a probe
+        // learns nothing.
+        let known = node.blob_state(&root).map_err(refused)?.is_some();
+        if known && !node.blob_pinned(&root, &dev.mailbox.0).map_err(refused)? {
+            return Ok(put_answer(&mm_node::BlobState::default()));
+        }
+        if let Some(page) = body.get(1).filter(|v| !matches!(v, Value::Null)) {
+            let start = proto::u64_at(page, 0, "manifest start")?;
+            let ids = proto::array_at(page, 1, "manifest ids")?
+                .iter()
+                .map(|v| {
+                    v.as_bytes()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .ok_or(proto::WireError("manifest id"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            node.put_manifest_page(&object, start, &ids)
+                .map_err(refused)?;
+            // Kept for this mailbox from its first page that passes.
+            node.pin_blob(&root, &dev.mailbox.0).map_err(refused)?;
+        }
+        if let Some(pieces) = body.get(2).and_then(Value::as_array) {
+            for p in pieces {
+                let index = proto::u64_at(p, 0, "piece index")?;
+                let offset = proto::u64_at(p, 1, "piece offset")?;
+                let data = proto::bytes_at(p, 2, "piece data")?;
+                let last = p.get(3).and_then(Value::as_bool).unwrap_or(false);
+                node.put_piece(&root, index, offset, &data, last)
+                    .map_err(refused)?;
+            }
+        }
+        let st = node.blob_state(&root).map_err(refused)?.unwrap_or_default();
+        Ok(put_answer(&st))
+    }
+
     /// Stores a Submission's destination list as a chunked blob, for the
-    /// sent copy (§12.1 kind 6).
-    fn put_dests(&self, dests: &[SubmissionDest]) -> Result<BlobRef, Refuse> {
+    /// sent copy (§12.1 kind 6), kept for the sender's mailbox, whose
+    /// devices fetch it.
+    fn put_dests(&self, dests: &[SubmissionDest], sender: &MailboxId) -> Result<BlobRef, Refuse> {
         let node = self
             .node
             .get()
@@ -919,6 +1038,7 @@ impl MailCore {
         let bytes = mm_core::cbor::encode(&SubmissionDest::list_value(dests));
         let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
         let r = node.put_blob(&bytes).map_err(internal)?;
+        node.pin_blob(&r.root, &sender.0).map_err(internal)?;
         Ok(BlobRef {
             root: r.root,
             count: r.count,
@@ -1215,6 +1335,25 @@ impl MailCore {
                             mailbox: Some(entry.mailbox),
                         });
                         entries.push(entry.mailbox);
+                    }
+                }
+            }
+            // The attachments' chunks are here (the node files an item
+            // only once they are): keep them for each mailbox the message
+            // was filed in, whose devices fetch them from here (§11.6
+            // item 6).
+            if !entries.is_empty() && !e.attachments.is_empty() {
+                let node = self
+                    .node
+                    .get()
+                    .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
+                // Best effort: the node has filed the item already, so a
+                // failure here is logged rather than undoing the filing.
+                for mb in &entries {
+                    for a in &e.attachments {
+                        if let Err(why) = node.pin_blob(&a.root, &mb.0) {
+                            tracing::warn!("keeping an attachment for a mailbox: {why}");
+                        }
                     }
                 }
             }
@@ -2210,6 +2349,7 @@ impl MailCore {
         match req.op {
             op::PULL => self.pull(&device, &req.body),
             op::ACK => Ok(Value::Null),
+            op::CHUNK_PUT => self.chunk_put(&device, &req.body),
             op::SUBMIT => self.submit(&device, &req.body),
             op::RELEASE => self.release(&device, &req.body),
             op::OPEN_RELEASE => self.open_release(&device, &req.body),
@@ -2404,6 +2544,15 @@ impl Service for MailCore {
             .contains(&peer.0)
     }
 
+    fn may_read_blob(&self, peer: &PeerId, root: &[u8; 32]) -> bool {
+        let Ok(Some(dev)) = self.store().device(&Kid(peer.0)) else {
+            return false;
+        };
+        self.node
+            .get()
+            .is_some_and(|n| n.blob_pinned(root, &dev.mailbox.0).unwrap_or(false))
+    }
+
     fn handle(&self, peer: PeerId, request: Request) -> BoxFuture<Response> {
         Box::pin(std::future::ready(self.handle_now(peer, &request)))
     }
@@ -2507,6 +2656,30 @@ impl DeviceGate for MailCore {
         }
         Ok(device_pk)
     }
+}
+
+/// ChunkPut's answer: what is held of an object.
+fn put_answer(st: &mm_node::BlobState) -> Value {
+    let mut bitmap = vec![0u8; st.count.div_ceil(8) as usize];
+    for i in &st.held {
+        if let Some(b) = bitmap.get_mut((i / 8) as usize) {
+            *b |= 0x80 >> (i % 8);
+        }
+    }
+    Value::map([
+        (0, Value::bytes(bitmap)),
+        (1, Value::Uint(st.manifest_have)),
+        (
+            2,
+            Value::Array(
+                st.partial
+                    .iter()
+                    .map(|(i, have)| Value::map([(0, Value::Uint(*i)), (1, Value::Uint(*have))]))
+                    .collect(),
+            ),
+        ),
+        (3, Value::Bool(st.complete())),
+    ])
 }
 
 /// The node's item codec over the real formats (design §20.1): Envelopes

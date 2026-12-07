@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -172,6 +172,49 @@ CREATE TABLE own_certs (
 ALTER TABLE messages ADD COLUMN first_release_ms INTEGER;
 ";
 
+/// Version 3: attachments (design §11.6).
+const SCHEMA_V3: &str = "
+-- A draft's files, as CBOR.
+ALTER TABLE drafts ADD COLUMN attachments BLOB;
+
+-- The files of a message, and the long body of received mail sent as
+-- message/x-mm1-body. For sent mail `data` is the file as attached. For
+-- received mail `reference` is what the crypto layer needs to decrypt it
+-- (it holds the file's key), and `data` stays null until every chunk is
+-- fetched and the file opens; a long body's text goes to messages.body.
+CREATE TABLE attachments (
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    long_body INTEGER NOT NULL DEFAULT 0,
+    reference BLOB,
+    root BLOB,
+    count INTEGER NOT NULL DEFAULT 0,
+    chunk_size INTEGER NOT NULL DEFAULT 0,
+    -- The chunk ids, once fetched and checked against the root.
+    manifest BLOB,
+    data BLOB,
+    -- Why it is not here yet (a fetch that may pass), or, with failed,
+    -- why it never will be.
+    note TEXT,
+    failed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, idx)
+);
+CREATE INDEX attachments_by_root ON attachments (root);
+
+-- Chunks of received attachments as they arrive, resumed at byte offsets
+-- after a cut (§11.6 item 5). A chunk is complete once its id checks.
+CREATE TABLE blob_chunks (
+    root BLOB NOT NULL,
+    idx INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (root, idx)
+);
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -252,12 +295,15 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 | 1 => {
+            0..=2 => {
                 let tx = self.conn.transaction()?;
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
                 }
-                tx.execute_batch(SCHEMA_V2)?;
+                if version <= 1 {
+                    tx.execute_batch(SCHEMA_V2)?;
+                }
+                tx.execute_batch(SCHEMA_V3)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -475,12 +521,156 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_older_database_gains_files_and_keeps_its_drafts() {
+        for from in [1, 2] {
+            let path = temp_db();
+            let key = DbKey::generate(&mut SeededRng::new(2));
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                    .unwrap();
+                conn.execute_batch(SCHEMA_V1).unwrap();
+                if from == 2 {
+                    conn.execute_batch(SCHEMA_V2).unwrap();
+                }
+                conn.execute_batch(&format!("PRAGMA user_version = {from};"))
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO drafts (to_line, cc_line, bcc_line, subject, body, read_receipt,
+                                         updated_ms)
+                     VALUES ('bob@south', '', '', 'kept', 'body', 0, 1)",
+                    [],
+                )
+                .unwrap();
+            }
+            let store = Store::open(&path, &key).unwrap();
+            let version: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION, "from {from}");
+            let (subject, files): (String, Option<Vec<u8>>) = store
+                .conn
+                .query_row("SELECT subject, attachments FROM drafts", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((subject.as_str(), files), ("kept", None), "from {from}");
+            for table in ["attachments", "blob_chunks", "own_certs"] {
+                let n: i64 = store
+                    .conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(n, 0, "from {from}");
+            }
+            drop(store);
+            // Opening again changes nothing.
+            drop(Store::open(&path, &key).unwrap());
+            remove_db(&path);
+        }
+    }
+
     pub(crate) fn remove_db(path: &Path) {
         for suffix in ["", "-wal", "-shm"] {
             let mut p = path.as_os_str().to_owned();
             p.push(suffix);
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+/// Bytes as one CBOR byte string, not an array of numbers.
+pub(crate) mod serde_bytes {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(b)
+    }
+
+    pub(crate) struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bytes")
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(b) = seq.next_element::<u8>()? {
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        d.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+/// A list of byte strings, each as one CBOR byte string.
+pub(crate) mod serde_bytes_list {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+
+    struct Item<'a>(&'a [u8]);
+
+    impl serde::Serialize for Item<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+
+    struct Owned(Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for Owned {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_byte_buf(super::serde_bytes::BytesVisitor)
+                .map(Owned)
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(list: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(list.len()))?;
+        for b in list {
+            seq.serialize_element(&Item(b))?;
+        }
+        seq.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+        struct ListVisitor;
+
+        impl<'de> Visitor<'de> for ListVisitor {
+            type Value = Vec<Vec<u8>>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of byte strings")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(Owned(b)) = seq.next_element::<Owned>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_seq(ListVisitor)
     }
 }
 

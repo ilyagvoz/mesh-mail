@@ -214,6 +214,15 @@ CREATE TABLE IF NOT EXISTS chunks (
     chunk_id BLOB PRIMARY KEY,
     data BLOB NOT NULL
 );
+-- Chunked objects kept for an owner (a mailbox that uploaded the object
+-- or had it filed), whatever items still reference them: garbage
+-- collection skips a pinned root, and a device may read only what its
+-- mailbox pinned.
+CREATE TABLE IF NOT EXISTS blob_pins (
+    root BLOB NOT NULL,
+    owner BLOB NOT NULL,
+    PRIMARY KEY (root, owner)
+);
 CREATE TABLE IF NOT EXISTS chunk_parts (
     root BLOB NOT NULL,
     idx INTEGER NOT NULL,
@@ -898,7 +907,8 @@ impl Store {
     /// Deletes a chunked object nothing references any more.
     fn gc_root(tx: &Transaction<'_>, root: &[u8]) -> Result<()> {
         let used: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM item_chunks WHERE root = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM item_chunks WHERE root = ?1)
+                 OR EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1)",
             [root],
             |r| r.get(0),
         )?;
@@ -1241,6 +1251,24 @@ impl Store {
             params![&object.root[..], object.chunk_size, object.count],
         )?;
         Ok(())
+    }
+
+    /// Keeps `root` for `owner` (see the `blob_pins` table).
+    pub fn pin_blob(&mut self, root: &Root, owner: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO blob_pins (root, owner) VALUES (?1, ?2)",
+            params![&root[..], owner],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `owner` pinned `root`.
+    pub fn blob_pinned(&self, root: &Root, owner: &[u8]) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1 AND owner = ?2)",
+            params![&root[..], owner],
+            |r| r.get(0),
+        )?)
     }
 
     /// The bytes of chunk `index` of `root`, if held.
@@ -2206,6 +2234,30 @@ mod tests {
         s.custody_received(&[eid], node("b"), 2, 100).unwrap();
         assert!(s.manifest(&root).unwrap().is_none());
         assert!(s.read_blob(&root).unwrap().is_none());
+    }
+
+    /// A file a device uploaded and pinned stays when the item that
+    /// carried it is handed on, and stays readable for its owners only.
+    #[test]
+    fn pinned_chunks_outlive_their_item() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (chunks, ids, object) = split_ref(&[7u8; 5000], 4096);
+        let root = object.root;
+        s.put_blob(&root, 4096, &ids, &chunks).unwrap();
+        s.pin_blob(&root, &[1; 16]).unwrap();
+        s.pin_blob(&root, &[1; 16]).unwrap();
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
+            .with_chunks(vec![object]);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
+            .unwrap();
+        s.claim(&[eid], node("b"), 1).unwrap();
+        s.custody_received(&[eid], node("b"), 2, 100).unwrap();
+        assert!(s.blob_complete(&root).unwrap());
+        assert_eq!(s.read_blob(&root).unwrap().unwrap(), vec![7u8; 5000]);
+        assert!(s.blob_pinned(&root, &[1; 16]).unwrap());
+        assert!(!s.blob_pinned(&root, &[2; 16]).unwrap());
     }
 
     #[test]

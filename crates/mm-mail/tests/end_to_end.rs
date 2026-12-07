@@ -136,6 +136,31 @@ fn device(
     home_addr: SocketAddr,
     dir: &Path,
 ) -> (Client, ClientDirectory) {
+    device_on(
+        rt,
+        mesh,
+        kits,
+        user,
+        name,
+        home_addr,
+        dir,
+        mm_net::link::LinkClass::Lan.settings(),
+        Duration::from_secs(10),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_on(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    kits: &[NodeKit],
+    user: &UserKit,
+    name: &str,
+    home_addr: SocketAddr,
+    dir: &Path,
+    link: mm_net::link::LinkSettings,
+    call_timeout: Duration,
+) -> (Client, ClientDirectory) {
     let address = format!("{}@{}", user.local, kits[user.home].name);
     let secrets = DeviceSecrets {
         address: address.clone(),
@@ -163,9 +188,9 @@ fn device(
                 home: kits[user.home].signing.kid(),
                 address: Arc::new(move || Some(home_addr)),
                 dial_timeout: Duration::from_secs(5),
-                call_timeout: Duration::from_secs(10),
+                call_timeout,
                 refresh: Duration::from_millis(500),
-                link: mm_net::link::LinkClass::Lan.settings(),
+                link,
             },
             7,
         )
@@ -446,6 +471,303 @@ fn acceptance_crosses_a_relay_sealed() {
             assert!(!contains(bytes, id), "a mailbox id in clear at n2");
         }
     }
+    for n in &nodes {
+        n.handle.shutdown();
+    }
+}
+
+/// Deterministic bytes that do not compress.
+fn noise(len: usize, mut x: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// Deterministic prose of about `len` bytes, varied enough that it stays
+/// well over the inline limit once compressed.
+fn prose(len: usize) -> String {
+    const WORDS: [&str; 16] = [
+        "mesh", "radio", "harbour", "relay", "north", "packet", "lantern", "quiet", "signal",
+        "ridge", "ferry", "copper", "window", "letter", "orchard", "tide",
+    ];
+    let bytes = noise(len, 0x9e37_79b9_7f4a_7c15);
+    let mut out = String::new();
+    let mut i = 0;
+    while out.len() < len {
+        let b = bytes[i % bytes.len()];
+        out.push_str(WORDS[usize::from(b & 15)]);
+        out.push_str(&format!("{}", b >> 4));
+        out.push(if i % 13 == 12 { '\n' } else { ' ' });
+        i += 1;
+    }
+    out
+}
+
+/// Cuts `a`-`b` for `outage` once `from -> to` has carried `after` more
+/// bytes than it had when this was called, so the cut lands mid-transfer.
+fn cut_mid_transfer(
+    net: &mm_testkit::FaultNet,
+    from: &'static str,
+    to: &'static str,
+    after: u64,
+    outage: Duration,
+) -> std::thread::JoinHandle<bool> {
+    let net = net.clone();
+    let base = net.stats(from, to).bytes_out;
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while net.stats(from, to).bytes_out < base + after {
+            if start.elapsed() > Duration::from_secs(120) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        net.note(format!("cut {from}-{to} mid-transfer"));
+        net.cut(from, to);
+        std::thread::sleep(outage);
+        net.restore(from, to);
+        true
+    })
+}
+
+/// A 100 KB file and a 20 KB body go from a client on one node to clients
+/// on two others, over slow, lossy, high-latency links that are cut in the
+/// middle of the upload and of a download. Both readers open the body and
+/// the file, every receipt comes back, and neither transfer starts over.
+#[test]
+fn attachment_and_long_body_over_poor_links() {
+    use mm_client::{Attachment, AttachmentState};
+    use mm_testkit::{FaultNet, LinkProfile, Seed, UdpRelay};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _g = rt.enter();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh files"));
+    let net = FaultNet::new(Seed(11));
+    let kits = [NodeKit::new("n1"), NodeKit::new("n2"), NodeKit::new("n3")];
+    let users = [
+        UserKit::new("a1", 0),
+        UserKit::new("b1", 1),
+        UserKit::new("c1", 2),
+    ];
+    let nodes: Vec<MailNode> = (0..3)
+        .map(|i| start(&rt, mesh, &kits, &users, i, tmp.path()))
+        .collect();
+    let addr = |i: usize| nodes[i].handle.local_addr().unwrap();
+
+    // Node to node: 256 kbit/s, 120 ms each way, 1% loss.
+    let backbone = LinkProfile::perfect()
+        .with_latency(Duration::from_millis(120))
+        .with_jitter(Duration::from_millis(20));
+    let backbone = LinkProfile {
+        bandwidth_bytes_per_sec: Some(32 * 1024),
+        loss: 0.01,
+        ..backbone
+    };
+    let mut relays = Vec::new();
+    for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+        net.set_profile_both(kits[a].name, kits[b].name, backbone);
+        let relay = UdpRelay::start(&net, kits[a].name, kits[b].name, Some(addr(b))).unwrap();
+        nodes[a]
+            .handle
+            .add_peer(PeerAddr {
+                id: PeerId(nodes[b].core.id().0),
+                name: kits[b].name.to_owned(),
+                addr: relay.local_addr(),
+                link_rate_kbps: None,
+            })
+            .unwrap();
+        relays.push(relay);
+    }
+
+    // Device to home node: 128 kbit/s, 300 ms each way, 2% loss.
+    let access = LinkProfile {
+        bandwidth_bytes_per_sec: Some(16 * 1024),
+        loss: 0.02,
+        ..LinkProfile::perfect()
+            .with_latency(Duration::from_millis(300))
+            .with_jitter(Duration::from_millis(50))
+    };
+    let mut clients = Vec::new();
+    for (i, dev) in ["A1", "B1", "C1"].into_iter().enumerate() {
+        net.set_profile_both(dev, kits[i].name, access);
+        let relay = UdpRelay::start(&net, dev, kits[i].name, Some(addr(i))).unwrap();
+        clients.push(device_on(
+            &rt,
+            mesh,
+            &kits,
+            &users[i],
+            dev,
+            relay.local_addr(),
+            tmp.path(),
+            mm_net::LinkClass::Constrained.settings(),
+            Duration::from_secs(8),
+        ));
+        relays.push(relay);
+    }
+    let mut it = clients.into_iter();
+    let (mut alice, _ad) = it.next().unwrap();
+    let (mut bob, _bd) = it.next().unwrap();
+    let (mut carol, _cd) = it.next().unwrap();
+
+    wait_for("enrolment", Duration::from_secs(60), || {
+        [&mut alice, &mut bob, &mut carol]
+            .into_iter()
+            .all(|c| c.sync_now().map(|r| r.error.is_none()).unwrap_or(false))
+    });
+    wait_for("the directory to converge", Duration::from_secs(60), || {
+        nodes.iter().all(|n| n.core.records().len() == 3)
+            && nodes[0].core.fingerprint() == nodes[1].core.fingerprint()
+            && nodes[0].core.fingerprint() == nodes[2].core.fingerprint()
+    });
+
+    let body = prose(20_000);
+    let file = noise(100_000, 0x1234_5678_9abc_def1);
+    let sent_id = alice
+        .send(&Draft {
+            to: "b1@n2".into(),
+            cc: "c1@n3".into(),
+            subject: "the survey, with its map".into(),
+            body: body.clone(),
+            read_receipt: true,
+            attachments: vec![Attachment {
+                name: "map.bin".into(),
+                mime: "application/octet-stream".into(),
+                data: file.clone(),
+            }],
+            ..Draft::default()
+        })
+        .unwrap();
+
+    // The upload: cut A1's link once most of it has gone, for longer than
+    // a call may wait, so the session drops and a new one resumes.
+    let upload_cut = cut_mid_transfer(&net, "A1", "n1", 90_000, Duration::from_secs(12));
+    let mut variants = Vec::new();
+    let mut alice_cut = 0;
+    wait_for(
+        "the server to sign for it",
+        Duration::from_secs(150),
+        || {
+            if alice.sync_now().is_ok_and(|r| r.error.is_some()) {
+                alice_cut += 1;
+            }
+            variants = alice.variants(sent_id).unwrap();
+            !variants.is_empty()
+                && alice
+                    .receipts(&variants[0])
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.kind == StatementKind::Submission)
+        },
+    );
+    assert!(upload_cut.join().unwrap(), "the upload was cut");
+    assert!(alice_cut > 0, "A1 saw its link drop");
+    let up = net.stats("A1", "n1").bytes_out;
+
+    // Bob's download is cut the same way; Carol's is not.
+    let bob_down = net.stats("n2", "B1").bytes_out;
+    let carol_down = net.stats("n3", "C1").bytes_out;
+    let download_cut = cut_mid_transfer(&net, "n2", "B1", 80_000, Duration::from_secs(12));
+    let mut bob_cut = 0;
+    for (who, client) in [("B1", &mut bob), ("C1", &mut carol)] {
+        let mut id = None;
+        wait_for(
+            &format!("the body and the file at {who}"),
+            Duration::from_secs(180),
+            || {
+                let _ = alice.sync_now();
+                if client.sync_now().is_ok_and(|r| r.error.is_some()) && who == "B1" {
+                    bob_cut += 1;
+                }
+                id = client
+                    .list(Folder::Inbox)
+                    .unwrap()
+                    .into_iter()
+                    .find(|m| !m.locked)
+                    .map(|m| m.id);
+                id.is_some_and(|id| {
+                    let d = client.message(id).unwrap();
+                    !d.body_pending
+                        && d.attachments.len() == 1
+                        && d.attachments[0].state == AttachmentState::Ready
+                })
+            },
+        );
+        let id = id.unwrap();
+        let detail = client.open_message(id).unwrap();
+        assert_eq!(detail.from, "a1@n1");
+        assert_eq!(detail.body, normalize_text(&body), "the long body at {who}");
+        assert_eq!(detail.signature, SignatureState::Verified);
+        assert_eq!(detail.attachments[0].name, "map.bin");
+        assert_eq!(detail.attachments[0].size, file.len() as u64);
+        let got = client.attachment(id, 0).unwrap();
+        assert!(got.data == file, "the file at {who} is the one sent");
+    }
+    assert!(download_cut.join().unwrap(), "B1's download was cut");
+    assert!(bob_cut > 0, "B1 saw its link drop");
+    let bob_down = net.stats("n2", "B1").bytes_out - bob_down;
+    let carol_down = net.stats("n3", "C1").bytes_out - carol_down;
+
+    // Every receipt comes back to Alice: hers from n1, and from each
+    // recipient's node and device.
+    let msg_id = variants[0];
+    wait_for("every receipt at A1", Duration::from_secs(120), || {
+        let _ = bob.sync_now();
+        let _ = carol.sync_now();
+        let _ = alice.sync_now();
+        let got = alice.receipts(&msg_id).unwrap();
+        let n = |k: StatementKind| got.iter().filter(|r| r.kind == k).count();
+        n(StatementKind::Submit) >= 1
+            && n(StatementKind::Submission) >= 1
+            && n(StatementKind::Accept) >= 2
+            && n(StatementKind::Delivery) >= 2
+            && n(StatementKind::Release) >= 2
+            && n(StatementKind::Read) >= 2
+    });
+    let sent = alice.message(sent_id).unwrap();
+    assert!(sent.problem.is_none(), "{:?}", sent.problem);
+    assert!(
+        sent.recipients
+            .iter()
+            .all(|r| r.state == mm_client::DeliveryState::Read),
+        "{:?}",
+        sent.recipients
+    );
+
+    // Resumed, not restarted: a restart would carry again all that went
+    // before the cut (90 KB up, 80 KB down). The sealed file and body come
+    // to about 115 KB; with the link's overhead and the piece lost at the
+    // cut, a resumed upload carries about 150 KB.
+    eprintln!("upload {up} B; downloads B1 {bob_down} B (cut), C1 {carol_down} B");
+    assert!(up < 185_000, "the upload carried {up} bytes");
+    assert!(
+        bob_down < carol_down + 60_000,
+        "B1's cut download carried {bob_down} bytes against C1's {carol_down}"
+    );
+
+    // Nothing of the file or the body is in clear on any node.
+    for node in ["n1", "n2", "n3"] {
+        for f in walk(&tmp.path().join(node)) {
+            let bytes = std::fs::read(&f).unwrap();
+            assert!(!contains(&bytes, &file[..64]), "file in {}", f.display());
+            assert!(
+                !contains(&bytes, &body.as_bytes()[..64]),
+                "body in {}",
+                f.display()
+            );
+        }
+    }
+    drop(relays);
     for n in &nodes {
         n.handle.shutdown();
     }

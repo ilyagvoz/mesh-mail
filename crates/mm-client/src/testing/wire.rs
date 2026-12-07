@@ -47,6 +47,21 @@ pub(crate) struct Msg {
     pub salt: [u8; 16],
     /// The same in every Bcc variant of one message.
     pub uid: [u8; 16],
+    #[serde(default)]
+    pub attachments: Vec<TestAttachment>,
+}
+
+/// A file the fake message carries by reference: its chunks travel as a
+/// blob, in clear (this is the insecure stand-in).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TestAttachment {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub root: [u8; 32],
+    pub count: u64,
+    pub chunk_size: u64,
+    pub long_body: bool,
 }
 
 /// A "sealed" message: the plaintext and the sender's fake signature.

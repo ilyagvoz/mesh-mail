@@ -20,10 +20,9 @@
 //! and each user's mailbox key (MEK, epoch 1) from the identity seed its
 //! devices share. A real enrolment hands the MEK between devices (§12.5).
 //!
-//! Not built yet, so declared nowhere: attachments (a draft's attachments
-//! are left out and logged; the content checks catch it), Bcc variants
-//! under one id (each Bcc variant has its own `msg_id`, §11.2), evidence,
-//! beacons, the joiner, rogues and the fault hooks.
+//! Not built yet, so declared nowhere: Bcc variants under one id (each
+//! Bcc variant has its own `msg_id`, §11.2), evidence, beacons, the joiner,
+//! rogues and the fault hooks.
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
@@ -780,12 +779,6 @@ impl DeviceLoop {
     }
 
     fn send(&mut self, d: &Draft) -> Result<MsgId, String> {
-        if !d.attachments.is_empty() {
-            tracing::warn!(
-                device = %self.secrets.device_name,
-                "attachments are not supported yet: sending the text only"
-            );
-        }
         let id = self
             .client
             .send(&mm_client::Draft {
@@ -798,6 +791,15 @@ impl DeviceLoop {
                 in_reply_to: None,
                 read_receipt: d.want_read_receipt,
                 updated_ms: now_ms(),
+                attachments: d
+                    .attachments
+                    .iter()
+                    .map(|(name, data)| mm_client::Attachment {
+                        name: name.clone(),
+                        mime: "application/octet-stream".into(),
+                        data: data.clone(),
+                    })
+                    .collect(),
             })
             .map_err(|e| e.to_string())?;
         // Sealed at once when every recipient's keys are held; otherwise
@@ -863,7 +865,14 @@ impl DeviceLoop {
                 visible_recipients: d.to.into_iter().chain(d.cc).collect(),
                 subject: d.subject,
                 body: d.body.into_bytes(),
-                attachments: vec![],
+                // Files fetched and opened so far (each arrives in chunks).
+                attachments: d
+                    .attachments
+                    .iter()
+                    .filter(|a| a.state == mm_client::AttachmentState::Ready)
+                    .filter_map(|a| self.client.attachment(s.id, a.index).ok())
+                    .map(|a| (a.name, a.data))
+                    .collect(),
                 decrypted: opened,
                 key_commit_ok: opened,
                 signature_ok: opened && verified,

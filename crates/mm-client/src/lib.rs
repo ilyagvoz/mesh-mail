@@ -41,18 +41,19 @@ pub use backoff::Backoff;
 pub use client::{CertState, Client, ClientParts, Connectivity, StoredReceipt, SyncReport};
 pub use clock::{Clock, OsRng, Rng, SystemClock};
 pub use crypto::{
-    CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto, OpenedMessage, OwnCert,
-    Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo, StatementKind,
+    BlobRef, CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto, OpenedAttachment,
+    OpenedMessage, OwnCert, Rejection, SealedBlob, SealedVariant, SignatureState, StatementInfo,
+    StatementKind, chunk_id, merkle_root,
 };
 pub use error::ClientError;
 pub use mm_core::MessageId;
 pub use node::{
-    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
-    PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
+    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
 };
 pub use params::Params;
 pub use types::{
-    Composed, DeliveryState, Draft, DraftId, Folder, LocalId, MailboxId, MessageDetail,
-    MessageSummary, Oid, OutboxState, RecipientStatus,
+    Attachment, AttachmentState, AttachmentSummary, Composed, DeliveryState, Draft, DraftId,
+    Folder, LocalId, MailboxId, MessageDetail, MessageSummary, Oid, OutboxState, RecipientStatus,
 };
 pub use vault::{DbKey, FileVault, KeyVault, MemoryVault, VaultError};

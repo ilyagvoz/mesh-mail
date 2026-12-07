@@ -82,6 +82,40 @@ pub trait Service: Send + Sync + 'static {
     fn node_session(&self, session: &Session) {
         let _ = session;
     }
+
+    /// Whether the device `peer` may read the chunked object `root` with
+    /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
+    /// The node serves those reads itself; one this refuses is answered
+    /// "not found", as for an object the node does not hold.
+    fn may_read_blob(&self, peer: &PeerId, root: &Root) -> bool {
+        let _ = (peer, root);
+        false
+    }
+}
+
+/// What a node holds of a chunked object a device is uploading (ChunkPut,
+/// op 22): how much of the manifest, which chunks, and the bytes held of
+/// each chunk still incomplete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlobState {
+    /// Chunk ids held, from index 0.
+    pub manifest_have: u64,
+    /// The manifest is whole and checked against the root.
+    pub manifest_complete: bool,
+    /// The chunk count and chunk size the manifest was begun with.
+    pub count: u64,
+    pub chunk_size: u64,
+    /// Indexes of chunks held whole.
+    pub held: Vec<u64>,
+    /// Chunks still missing, with the bytes already held of each.
+    pub partial: Vec<(u64, u64)>,
+}
+
+impl BlobState {
+    /// Every chunk is held and checked.
+    pub fn complete(&self) -> bool {
+        self.manifest_complete && self.partial.is_empty()
+    }
 }
 
 /// The system clock.
@@ -576,6 +610,75 @@ impl NodeHandle {
         let partial: u64 = missing.iter().map(|c| c.have).sum();
         let whole = m.have.saturating_sub(missing.len() as u64);
         Ok(whole * m.chunk_size + partial)
+    }
+
+    /// Adds a page of the manifest of `object`, which a device is
+    /// uploading (ChunkPut, op 22). Its count and chunk size are the
+    /// uploader's word until an item that names the root is checked
+    /// against them. On a page that completes the manifest the ids are
+    /// checked against the root; a mismatch discards it and is an error.
+    pub fn put_manifest_page(
+        &self,
+        object: &ChunkRef,
+        start: u64,
+        ids: &[[u8; 32]],
+    ) -> Result<(), NodeError> {
+        if !object.chunk_size.is_power_of_two()
+            || !(self.get()?.params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&object.chunk_size)
+            || object.count == 0
+            || object.count > self.get()?.params.max_message_bytes / object.chunk_size + 1
+        {
+            return Err(ItemError::Malformed("chunked object out of bounds".into()).into());
+        }
+        lock(&self.get()?.store).put_manifest_page(object, start, ids)?;
+        Ok(())
+    }
+
+    /// Adds a piece of chunk `index` of `root` at byte `offset` (see
+    /// [`Store::put_piece`]). Returns the bytes now held of the chunk, or
+    /// `None` if the piece was ignored.
+    pub fn put_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_piece(root, index, offset, data, last)?)
+    }
+
+    /// What is held of `root`, or `None` if nothing of it is.
+    pub fn blob_state(&self, root: &Root) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let missing = store.missing_chunks(root)?;
+        let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
+        let held = (0..m.have)
+            .filter(|i| !missing.iter().any(|c| c.index == *i))
+            .collect();
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Keeps `root` for `owner` (a mailbox), whatever items reference it:
+    /// it is not garbage-collected, and the owner's devices may read it.
+    pub fn pin_blob(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).pin_blob(root, owner)?)
+    }
+
+    /// Whether `owner` pinned `root`.
+    pub fn blob_pinned(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).blob_pinned(root, owner)?)
     }
 
     pub fn mailbox(&self, mailbox: &MailboxId) -> Result<Vec<FiledEntry>, NodeError> {
@@ -1889,6 +1992,55 @@ impl Inner {
         Ok(Response::ok(Value::map([(0, Value::Array(entries))])))
     }
 
+    /// A device's ChunkHave, ManifestGet or ChunkGet: served as for a
+    /// neighbour if the service lets this device read the object, else
+    /// "not found", as for an object not held, so a device learns nothing
+    /// of objects that are not its own.
+    async fn serve_device_read(&self, s: &Session, service: &dyn Service, req: IncomingRequest) {
+        let root = req.request.body.req_array_n::<32>(0);
+        let allowed = match &root {
+            Ok(root) => service.may_read_blob(&s.peer(), root),
+            Err(_) => {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+        };
+        if !allowed {
+            let _ = req.respond(&Response::error(status::NOT_FOUND)).await;
+            return;
+        }
+        if req.request.op == op::CHUNK_GET {
+            // A device asks for a batch at a time: at most this many
+            // chunks, each once, so one request cannot hold the store.
+            let want = req.request.body.get(1).and_then(Value::as_array);
+            let bounded = want.is_some_and(|w| {
+                let mut seen = HashSet::new();
+                w.len() <= DEVICE_CHUNK_GET_MAX
+                    && w.iter()
+                        .all(|e| seen.insert(e.get(0).and_then(Value::as_u64)))
+            });
+            if !bounded {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+            self.serve_chunk_get(s, req).await;
+            return;
+        }
+        let result = if req.request.op == op::MANIFEST_GET {
+            self.on_manifest_get(s, &req.request.body)
+        } else {
+            self.on_chunk_have(&req.request.body)
+        };
+        let resp = result.unwrap_or_else(|e| match e {
+            ServeError::Bad => Response::error(status::BAD_REQUEST),
+            ServeError::Internal(why) => {
+                tracing::warn!(node = %self.name, "device read failed: {why}");
+                Response::error(status::INTERNAL)
+            }
+        });
+        let _ = req.respond(&resp).await;
+    }
+
     /// ChunkGet streams pieces of at most `max_frame` − 1 KiB, each its own
     /// frame, so a cut loses at most one piece (design §8.5, §14.4).
     async fn serve_chunk_get(&self, s: &Session, mut req: IncomingRequest) {
@@ -1898,7 +2050,10 @@ impl Inner {
             return;
         };
         req.set_priority(prio::CHUNKS);
-        let piece = s.link().piece_size().max(1024) as u64;
+        // Key 2, when given, asks for smaller pieces: a device on a slow
+        // or broken link loses less to a cut.
+        let wanted = body.get(2).and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let piece = (s.link().piece_size() as u64).min(wanted).max(1024);
         for w in want {
             let Ok(index) = w.req_u64(0) else {
                 continue;
@@ -2811,6 +2966,15 @@ impl Inner {
     }
 }
 
+/// Most chunks a device may ask for in one ChunkGet.
+const DEVICE_CHUNK_GET_MAX: usize = 64;
+
+/// The reads of chunked objects a device may make (ops 8, 9 and 14),
+/// served by the node itself once the service allows them.
+fn is_blob_read(code: u64) -> bool {
+    matches!(code, op::CHUNK_HAVE | op::CHUNK_GET | op::MANIFEST_GET)
+}
+
 /// The operations the node serves itself.
 fn is_node_op(code: u64) -> bool {
     matches!(
@@ -2826,16 +2990,25 @@ fn is_node_op(code: u64) -> bool {
     )
 }
 
-/// Serves one device session: every request goes to the service.
+/// Serves one device session: every request goes to the service, bar
+/// the reads of chunked objects, which the node serves once the service
+/// allows them.
 async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
     let peer = s.peer();
     while let Ok(stream) = s.accept_stream().await {
         let service = service.clone();
         let timeout = inner.params.request_timeout;
+        let session = s.clone();
+        let node = inner.clone();
         inner.go(async move {
             let Ok(req) = stream.read(timeout).await else {
                 return;
             };
+            if is_blob_read(req.request.op) {
+                node.serve_device_read(&session, service.as_ref(), req)
+                    .await;
+                return;
+            }
             let resp = service.handle(peer, req.request.clone()).await;
             let _ = req.respond(&resp).await;
         });

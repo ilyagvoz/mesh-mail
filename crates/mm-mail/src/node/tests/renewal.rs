@@ -97,6 +97,7 @@ impl Fixture {
             in_reply_to: None,
             read_receipt: true,
             created_ms: now_ms(),
+            attachments: Vec::new(),
         };
         let keys = [DirectoryRecord {
             address: to.address.clone(),
