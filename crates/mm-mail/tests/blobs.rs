@@ -866,8 +866,10 @@ fn unsent_uploads_are_bounded_and_collected_after_their_grace_time() {
     let mesh = MeshId(seed("mesh blobs"));
     let clock = Arc::new(OffsetClock::default());
     let grace = Duration::from_secs(3600);
+    // Objects of at most 10 chunks of 16 KiB; room for two of them.
     let params = NodeParams {
-        upload_quota: 200_000,
+        max_message_bytes: 160_000,
+        upload_quota: 320_000,
         upload_grace: grace,
         ..NodeParams::default()
     };
@@ -888,27 +890,28 @@ fn unsent_uploads_are_bounded_and_collected_after_their_grace_time() {
     };
     let staged = |n1: &MailNode| n1.handle.staged_bytes(&mailbox("a1").0).unwrap();
 
-    // The laptop leaves a 120 KB upload unsent.
-    let left = blob_of(120_000, 11);
+    // What one chunk of 16 KiB may need: its bytes, tag and list entry.
+    let room = 16 * 1024 + 16 + 64;
+    // The laptop leaves a 155 KB upload (10 chunks) unsent: it takes its
+    // bytes and its list.
+    let left = blob_of(155_000, 11);
     laptop.node.put_blob(&left).unwrap();
-    assert_eq!(staged(&n1), 120_000);
-    // The quota is the mailbox's: the phone cannot begin 100 KB more (7
-    // chunks of 16 KiB, which may hold 114 800 bytes), and its chunk list
-    // is refused before any of its bytes are taken.
-    let more = blob_of(100_000, 12);
+    let left_takes = 155_000 + 10 * 64;
+    assert_eq!(staged(&n1), left_takes);
+    // The quota is the mailbox's: the phone cannot begin 150 KB more (10
+    // chunks), and its chunk list is refused before any of its bytes are
+    // taken.
+    let more = blob_of(150_000, 12);
+    assert!(left_takes + 10 * room > 320_000);
     assert_eq!(status(phone.node.put_blob(&more)), 13);
-    assert_eq!(staged(&n1), 120_000);
-    // 40 KB fit: the phone begins them, and sends one chunk of three.
-    let half = blob_of(40_000, 13);
-    let (_, have, whole) = raw_put(&mut phone.node, half.root, 0, &half.manifest(), 3).unwrap();
-    assert_eq!((have, whole), (3, false));
-    let (bitmap, whole) = raw_chunk(&mut phone.node, half.root, 0, &half.chunks[0], 3);
+    assert_eq!(staged(&n1), left_takes);
+    // 100 KB (7 chunks) fit: the phone begins them, and sends one chunk.
+    let half = blob_of(100_000, 13);
+    let (_, have, whole) = raw_put(&mut phone.node, half.root, 0, &half.manifest(), 7).unwrap();
+    assert_eq!((have, whole), (7, false));
+    let (bitmap, whole) = raw_chunk(&mut phone.node, half.root, 0, &half.chunks[0], 7);
     assert_eq!((bitmap, whole), (vec![0b1000_0000], false));
-    assert_eq!(
-        staged(&n1),
-        120_000 + 3 * (16 * 1024 + 16),
-        "its room is held"
-    );
+    assert_eq!(staged(&n1), left_takes + 7 * room, "its room is held");
     // Another mailbox has its own room.
     z.node.put_blob(&blob_of(150_000, 14)).unwrap();
 
@@ -945,14 +948,14 @@ fn unsent_uploads_are_bounded_and_collected_after_their_grace_time() {
     laptop.node.put_blob(&left).unwrap();
     assert_eq!(n1.handle.collect_stale_uploads().unwrap(), 0);
     assert_eq!(
-        fetch(&mut laptop.node, &left.root, 8).unwrap().len(),
-        120_000
+        fetch(&mut laptop.node, &left.root, 10).unwrap().len(),
+        155_000
     );
     clock.advance(grace / 2 + Duration::from_secs(1));
     assert_eq!(n1.handle.collect_stale_uploads().unwrap(), 3);
     assert_eq!(staged(&n1), 0);
     assert_eq!(status(laptop.node.manifest_page(&left.root, 0)), 5);
-    assert_eq!(status(fetch(&mut laptop.node, &left.root, 8)), 5);
+    assert_eq!(status(fetch(&mut laptop.node, &left.root, 10)), 5);
     assert_eq!(status(phone.node.manifest_page(&half.root, 0)), 5);
 
     // Now the message's file fits, and the message names it.

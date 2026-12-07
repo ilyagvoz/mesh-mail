@@ -1177,16 +1177,6 @@ impl MailCore {
                 return Ok(put_answer(&mm_node::BlobState::default()));
             }
         } else {
-            // A new upload's chunk list is refused before it is gathered
-            // when the room the upload may need is not left in the
-            // mailbox's quota: the device learns at once, and sends
-            // nothing more.
-            if page.is_some()
-                && !node.upload_staged(&root, &dev.mailbox.0).map_err(refused)?
-                && !node.upload_fits(&object, &dev.mailbox.0).map_err(refused)?
-            {
-                return Err(over_quota());
-            }
             // Not held yet: the chunk list is gathered here, apart from the
             // node's store, and goes there only whole and checked against
             // the root. Until then the answer says how much of the list is
@@ -1294,6 +1284,18 @@ impl MailCore {
             mm_node::NodeError::Item(e) => invalid(e),
             e => Refuse(status::INTERNAL, e.to_string()),
         })?;
+        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        // A new upload's chunk list is refused before it is gathered when
+        // the room the upload may need is not left in the mailbox's quota:
+        // the device learns at once, and sends nothing more.
+        if !node
+            .upload_staged(&object.root, &mailbox.0)
+            .map_err(internal)?
+            && !node.upload_fits(object, &mailbox.0).map_err(internal)?
+        {
+            lock(&self.uploads).remove(&(*mailbox, object.root));
+            return Err(over_quota());
+        }
         let key = (*mailbox, object.root);
         let mut uploads = lock(&self.uploads);
         let next = uploads.values().map(|u| u.order + 1).max().unwrap_or(0);

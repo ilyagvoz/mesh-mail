@@ -959,7 +959,7 @@ impl NodeHandle {
             &object.root,
             owner,
             upload_reserve(object),
-            inner.params.upload_quota,
+            upload_quota(&inner.params),
             now,
         )?)
     }
@@ -969,7 +969,7 @@ impl NodeHandle {
     pub fn upload_fits(&self, object: &ChunkRef, owner: &[u8]) -> Result<bool, NodeError> {
         let inner = self.get()?;
         let staged = lock(&inner.store).staged_bytes(owner)?;
-        Ok(staged.saturating_add(upload_reserve(object)) <= inner.params.upload_quota)
+        Ok(staged.saturating_add(upload_reserve(object)) <= upload_quota(&inner.params))
     }
 
     /// Bytes of `owner`'s `upload_quota` that its uploads no message names
@@ -1027,7 +1027,7 @@ impl NodeHandle {
             data,
             last,
             owner,
-            inner.params.upload_quota,
+            upload_quota(&inner.params),
             now,
         )?)
     }
@@ -3808,15 +3808,27 @@ async fn accept_loop(inner: Arc<Inner>) {
     }
 }
 
-/// What an upload of `object` may send: each chunk at its longest
-/// (`chunk_size` plus its tag), the most the node takes of one. Held for the
-/// upload until it is whole; an honest one sends less, and then takes only
-/// what it holds. A device that states a chunk size larger than it sends
-/// only holds more of its own mailbox's room.
+/// What an upload of `object` may need: each chunk at its longest
+/// (`chunk_size` plus its tag), the most the node takes of one, and its
+/// entry in the chunk list. Held for the upload until it is whole; then it
+/// takes what the object holds. A device that states a chunk size larger
+/// than it sends only holds more of its own mailbox's room.
 fn upload_reserve(object: &ChunkRef) -> u64 {
-    object
-        .count
-        .saturating_mul(object.chunk_size.saturating_add(chunks::CHUNK_TAG))
+    let per_chunk = object
+        .chunk_size
+        .saturating_add(chunks::CHUNK_TAG)
+        .saturating_add(crate::store::LIST_ENTRY_BYTES);
+    object.count.saturating_mul(per_chunk)
+}
+
+/// The `upload_quota` a node applies: as set, but never less than twice
+/// `max_message_bytes`, so a node whose message limit was raised and its
+/// quota forgotten does not refuse its largest messages for ever. The
+/// default leaves more, for padding, tags and rounding (§16.2).
+pub fn upload_quota(params: &NodeParams) -> u64 {
+    params
+        .upload_quota
+        .max(params.max_message_bytes.saturating_mul(2))
 }
 
 async fn housekeeping_loop(inner: Arc<Inner>) {
