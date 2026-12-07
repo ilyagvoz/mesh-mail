@@ -3924,6 +3924,46 @@ mod tests {
         assert_eq!(held, 0, "a receipt that counts is no longer kept aside");
     }
 
+    /// A certified read receipt that does not count yet is named as one on
+    /// its recipient's line, not as a server's receipt.
+    #[test]
+    fn a_certified_read_that_waits_is_named_as_one() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south"] {
+            node.add_user(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let va = MemoryVault::default();
+        let (mut a, seen) = open_with_directory(&node, &clock, "alice@north", &va);
+        seen.hide("bob@south");
+        let id = a
+            .send(&Draft {
+                to: "bob@south".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        let msg_id = a.variants(id).unwrap()[0];
+        node.file_device_statement(
+            "alice@north",
+            "bob@south",
+            StatementKind::CertifiedOpen,
+            &msg_id,
+        );
+        a.sync_now().unwrap();
+        let bob = a.message(id).unwrap().recipients.remove(0);
+        assert_eq!(
+            bob.not_counted,
+            vec![
+                "A certified read receipt does not count yet: the device that signed it is not \
+                 one of bob@south's devices that this computer knows"
+                    .to_owned()
+            ]
+        );
+    }
+
     /// A receipt that waits for the statement it names counts as soon as
     /// that statement counts, with no change to the directory: when both
     /// come in one pull, the first naming the second, and when both waited
