@@ -865,64 +865,123 @@ fn only_live_local_envelopes_must_be_filed_before_ok() {
     );
 }
 
+/// A Pull of any device, with the request every test here sends.
+fn pull(f: &Fixture, device: &Kid) {
+    let body = Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]);
+    f.core().pull(device, &body).unwrap();
+}
+
 /// The review of this mend: the device marks its send submitted once it
 /// reads the SubmissionReceipt in its log, so it does not repeat a Submit
-/// answered INTERNAL. Local mail neither try could file is filed on the
-/// next Pull instead, by any device, before the log is read.
+/// answered INTERNAL. Local mail neither try could file is filed on a
+/// later Pull instead, by any device, before the log is read; a Pull that
+/// fails to file it too keeps it for the next.
 #[test]
 fn a_pull_files_local_mail_the_submit_could_not() {
     let f = Fixture::new();
-    f.core().faults.file_envelope.store(2, Ordering::SeqCst);
+    // The node's handing over, Submit's second try and the first Pull.
+    f.core().faults.file_envelope.store(3, Ordering::SeqCst);
     let (_, submission) = f.seal();
     assert_eq!(
         Fixture::try_submit(f.core(), &f.alice.kid(), &submission),
         Err(status::INTERNAL)
     );
+    pull(&f, &f.alice.kid());
     assert!(f.log(&f.bob.mailbox(), kind::INCOMING).is_empty());
-    let pull = Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]);
-    f.core().pull(&f.alice.kid(), &pull).unwrap();
+    pull(&f, &f.alice.kid());
     assert_eq!(f.log(&f.bob.mailbox(), kind::INCOMING).len(), 1);
     // Later Pulls and the restart's pass file nothing more.
-    f.core().pull(&f.alice.kid(), &pull).unwrap();
+    pull(&f, &f.alice.kid());
     f.core().attach(f.node.handle.clone());
     assert_eq!(f.log(&f.bob.mailbox(), kind::INCOMING).len(), 1);
     assert_eq!(f.statements(ObjectType::AcceptReceipt), 1);
     assert_eq!(f.core().stats().envelopes_filed, 1);
-    assert!(super::lock(&f.core().unfiled_local).is_empty());
+    assert!(super::lock(&f.core().pending_local).is_empty());
 }
 
-/// The same after a restart whose pass could not file the mail either:
+/// The same when the node could not take the mail at all: Submit could
+/// not queue it, nor could the first Pull. The next Pull queues it, and
+/// the node files it.
+#[test]
+fn a_pull_queues_local_mail_the_submit_could_not() {
+    let f = Fixture::new();
+    f.core().faults.queue.store(2, Ordering::SeqCst);
+    let (_, submission) = f.seal();
+    assert_eq!(
+        Fixture::try_submit(f.core(), &f.alice.kid(), &submission),
+        Err(status::INTERNAL)
+    );
+    pull(&f, &f.alice.kid());
+    assert!(f.log(&f.bob.mailbox(), kind::INCOMING).is_empty());
+    pull(&f, &f.alice.kid());
+    assert_eq!(f.log(&f.bob.mailbox(), kind::INCOMING).len(), 1);
+    assert_eq!(f.statements(ObjectType::AcceptReceipt), 1);
+    assert!(super::lock(&f.core().pending_local).is_empty());
+}
+
+/// The same after a restart whose pass could not settle the mail either:
 /// one the node had filed alone (the process stopped before this service
-/// filed it), and one the node had never seen (the first Submit could not
-/// queue it). The next Pull files both.
+/// filed it), one the node had never seen and the pass could not file,
+/// and one the pass could not queue. The next Pull settles each.
 #[test]
 fn a_pull_files_local_mail_a_restart_could_not() {
-    let pull = Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]);
-    for never_queued in [false, true] {
+    for case in ["filed alone", "not filed", "not queued"] {
         let f = Fixture::new();
         let (_, submission) = f.seal();
-        if never_queued {
-            f.core().faults.queue.store(1, Ordering::SeqCst);
-        } else {
+        if case == "filed alone" {
             f.core().faults.file_envelope.store(2, Ordering::SeqCst);
+        } else {
+            f.core().faults.queue.store(1, Ordering::SeqCst);
         }
         assert_eq!(
             Fixture::try_submit(f.core(), &f.alice.kid(), &submission),
             Err(status::INTERNAL)
         );
         // A restart forgets what this process kept; its pass fails too.
-        super::lock(&f.core().unfiled_local).clear();
-        f.core().faults.file_envelope.store(1, Ordering::SeqCst);
+        super::lock(&f.core().pending_local).clear();
+        if case == "not queued" {
+            f.core().faults.queue.store(1, Ordering::SeqCst);
+        } else {
+            f.core().faults.file_envelope.store(1, Ordering::SeqCst);
+        }
         f.core().attach(f.node.handle.clone());
         assert!(f.log(&f.bob.mailbox(), kind::INCOMING).is_empty());
-        f.core().pull(&f.bob.kid(), &pull).unwrap();
+        pull(&f, &f.bob.kid());
         assert_eq!(
             f.log(&f.bob.mailbox(), kind::INCOMING).len(),
             1,
-            "left unfiled after a restart (never queued: {never_queued})"
+            "left unfiled after a restart ({case})"
         );
         assert_eq!(f.statements(ObjectType::AcceptReceipt), 1);
     }
+}
+
+/// An Envelope kept for the next Pull that has expired is let go.
+#[test]
+fn expired_mail_is_not_kept_for_the_next_pull() {
+    let f = Fixture::new();
+    f.send();
+    let stored = f.core().store().submission_envelopes().unwrap();
+    let limits = &f.core().limits;
+    let sent = SignedObject::decode(&stored[0], limits)
+        .unwrap()
+        .parse::<mm_core::types::Envelope>(limits)
+        .unwrap()
+        .body;
+    let core = f.core();
+    let expired = core
+        .sign(
+            core.tick(),
+            mm_core::types::Envelope {
+                msg_id: MessageId([6; 32]),
+                ttl: 1,
+                ..sent
+            },
+        )
+        .unwrap();
+    core.keep_pending(&[expired.to_bytes()]);
+    pull(&f, &f.alice.kid());
+    assert!(super::lock(&core.pending_local).is_empty());
 }
 
 /// Only mail this node originated is kept for the next Pull: another
@@ -951,7 +1010,7 @@ fn only_own_mail_is_kept_for_the_next_pull() {
     .unwrap();
     let eid = mm_node::item::ItemId(env.oid().0);
     assert_eq!(f.core().file_envelope(&eid, &env.to_bytes()), None);
-    assert!(super::lock(&f.core().unfiled_local).is_empty());
+    assert!(super::lock(&f.core().pending_local).is_empty());
 }
 
 /// Alice's real app, over a real link to the fixture's node.
@@ -1108,4 +1167,48 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
             delivery: Some(b"its receipt".to_vec()),
         })
     );
+}
+
+/// Mail for another node that Submit could not queue is kept until a Pull
+/// has queued it.
+#[test]
+fn mail_for_another_node_is_kept_until_queued() {
+    let f = Fixture::new();
+    f.send();
+    let stored = f.core().store().submission_envelopes().unwrap();
+    let limits = &f.core().limits;
+    let sent = SignedObject::decode(&stored[0], limits)
+        .unwrap()
+        .parse::<mm_core::types::Envelope>(limits)
+        .unwrap()
+        .body;
+    let core = f.core();
+    let elsewhere = core
+        .sign(
+            core.tick(),
+            mm_core::types::Envelope {
+                dest: Kid([9; 32]),
+                ..sent
+            },
+        )
+        .unwrap();
+    let eid = mm_node::item::ItemId(elsewhere.oid().0);
+    core.keep_pending(&[elsewhere.to_bytes()]);
+    core.faults.queue.store(1, Ordering::SeqCst);
+    pull(&f, &f.alice.kid());
+    assert!(matches!(
+        f.node.handle.lookup(&eid).unwrap(),
+        mm_node::Held::Unknown
+    ));
+    assert_eq!(
+        super::lock(&core.pending_local).len(),
+        1,
+        "dropped unqueued"
+    );
+    pull(&f, &f.alice.kid());
+    assert!(!matches!(
+        f.node.handle.lookup(&eid).unwrap(),
+        mm_node::Held::Unknown
+    ));
+    assert!(super::lock(&core.pending_local).is_empty());
 }
