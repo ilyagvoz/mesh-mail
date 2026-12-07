@@ -17,6 +17,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+#[cfg(feature = "fault-hooks")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -36,6 +38,7 @@ use tokio::sync::Notify;
 use crate::chunks::{self, ChunkRef, MAX_CHUNK_SIZE, Root};
 use crate::hook::SessionHook;
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
+use crate::meshtime::{self, MeshTime, NONCE_LEN, TimeResponse};
 use crate::params::NodeParams;
 use crate::router::StaticRouter;
 use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
@@ -82,6 +85,41 @@ pub trait Service: Send + Sync + 'static {
     /// A neighbour node's session came up (for mesh-state sync).
     fn node_session(&self, session: &Session) {
         let _ = session;
+    }
+
+    /// Whether the device `peer` may read the chunked object `root` with
+    /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
+    /// The node serves those reads itself; one this refuses is answered
+    /// "not found", as for an object the node does not hold. Asked only on
+    /// a session [`Self::is_device`] accepted as a device's.
+    fn may_read_blob(&self, peer: &PeerId, root: &Root) -> bool {
+        let _ = (peer, root);
+        false
+    }
+}
+
+/// What a node holds of a chunked object a device is uploading (ChunkPut,
+/// op 22): how much of the manifest, which chunks, and the bytes held of
+/// each chunk still incomplete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlobState {
+    /// Chunk ids held, from index 0.
+    pub manifest_have: u64,
+    /// The manifest is whole and checked against the root.
+    pub manifest_complete: bool,
+    /// The chunk count and chunk size the manifest was begun with.
+    pub count: u64,
+    pub chunk_size: u64,
+    /// Indexes of chunks held whole.
+    pub held: Vec<u64>,
+    /// Chunks still missing, with the bytes already held of each.
+    pub partial: Vec<(u64, u64)>,
+}
+
+impl BlobState {
+    /// Every chunk is held and checked.
+    pub fn complete(&self) -> bool {
+        self.manifest_complete && self.partial.is_empty()
     }
 }
 
@@ -135,6 +173,15 @@ pub struct NodeConfig {
     /// node fetches missing operator chain links, alerts on what it cannot
     /// settle, and prunes what the store does not keep (rows 23 and 33).
     pub trust: Option<NodeTrust>,
+    /// The node's mesh time (design §13.2). With one, the node dates
+    /// everything by it in place of the clock it is started with, answers
+    /// TimeSample (op 1) with it, signed when it has a signer, and samples
+    /// every neighbour at session start and every
+    /// [`NodeParams::time_sample_interval`]. Build it over that clock and
+    /// give the same one to whatever else of the node needs the time; its
+    /// [`MeshTime::admission_clock`] to the authenticator and the trust
+    /// store, so certificates are judged by mesh time and its state.
+    pub mesh_time: Option<Arc<MeshTime>>,
 }
 
 impl NodeConfig {
@@ -150,6 +197,7 @@ impl NodeConfig {
             routes: Vec::new(),
             seed: Rng::from_entropy().next_u64(),
             trust: None,
+            mesh_time: None,
         }
     }
 }
@@ -414,6 +462,19 @@ impl Peer {
         self.live().is_some() || self.pending.iter().any(|s| !s.is_closed())
     }
 
+    /// A session the peer has confirmed is up, or waits for a decision: a
+    /// running dial starts no fresh attempt (see [`Inner::dial_plan`]).
+    /// One the peer dialled counts only once the peer has acknowledged
+    /// this node's last sign-in frame (see [`Session::peer_confirmed`]):
+    /// on a flapping link the peer may never have finished signing in on
+    /// it, and gives it up only after its own sign-in times out.
+    fn held(&self) -> bool {
+        self.sessions
+            .iter()
+            .chain(&self.pending)
+            .any(|s| !s.is_closed() && s.peer_confirmed())
+    }
+
     /// Half the shortest contact window of the last 7 days (design §8.7).
     fn cap_hint(&self) -> Option<Duration> {
         let week = Duration::from_secs(7 * 24 * 3600);
@@ -456,11 +517,19 @@ struct Inner {
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+    /// Revocations by keys other than root keys held back by their pace
+    /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
+    /// deciding Revocations it is still owed.
+    revocation_backlog: Mutex<HashMap<NodeId, BTreeSet<trust::RevocationGroup>>>,
+    /// Mesh time, when the node keeps it (§13.2); then also `clock`.
+    time: Option<Arc<MeshTime>>,
     /// The catch-up pulls of each Ready session, by id (see
     /// [`Inner::catch_up_trust`]).
     catch_ups: Mutex<HashMap<u64, CatchUp>>,
     /// Signalled when a catch-up pull ends.
     catch_up_ended: Notify,
+    #[cfg(feature = "fault-hooks")]
+    faults: Faults,
 }
 
 /// The catch-up pulls of one session (design §7.3, row 37): one runs at a
@@ -475,6 +544,21 @@ struct CatchUp {
     running: bool,
     /// One more is wanted once it ends: a request came while it ran.
     again: bool,
+}
+
+/// The acceptance run's fault hooks (feature `fault-hooks`): a crash
+/// between commit and receipt, and a full disk.
+#[cfg(feature = "fault-hooks")]
+#[derive(Default)]
+struct Faults {
+    /// Crash once, after the next incoming mail item is committed and
+    /// before its acceptance or custody goes out.
+    crash_armed: AtomicBool,
+    crash_reached: AtomicBool,
+    /// Answer busy to every Offer and Transfer, as a node whose disk is
+    /// full: it cannot take anything in, and loses nothing.
+    disk_full: AtomicBool,
+    busy_answers: AtomicU64,
 }
 
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
@@ -594,7 +678,9 @@ impl Node {
         }
         endpoint.max_streams = p.max_streams;
         endpoint.auth_timeout_min = p.auth_timeout_min;
+        endpoint.refusals_per_minute = p.refusals_per_minute;
         endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
+        endpoint.refusal_block = p.refusal_block;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
@@ -606,6 +692,15 @@ impl Node {
         for (dest, via) in &config.routes {
             router.set_route(*dest, via.clone());
         }
+        // With mesh time, `pt` is the system clock plus the mesh offset
+        // (§13.1): the node reads that.
+        let clock = match &config.mesh_time {
+            Some(t) => {
+                t.set_name(&config.name);
+                t.clone() as Arc<dyn Clock>
+            }
+            None => clock,
+        };
         let inner = Arc::new(Inner {
             id: config.id,
             name: config.name.clone(),
@@ -629,8 +724,12 @@ impl Node {
             trust_ready_changed: Notify::new(),
             refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
+            revocation_backlog: Mutex::new(HashMap::new()),
+            time: config.mesh_time.clone(),
             catch_ups: Mutex::new(HashMap::new()),
             catch_up_ended: Notify::new(),
+            #[cfg(feature = "fault-hooks")]
+            faults: Faults::default(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -705,6 +804,144 @@ impl NodeHandle {
         Ok(whole * m.chunk_size + partial)
     }
 
+    /// Adds a page of the manifest of `object`, which a device is
+    /// uploading (ChunkPut, op 22). Its count and chunk size are the
+    /// uploader's word until an item that names the root is checked
+    /// against them. On a page that completes the manifest the ids are
+    /// checked against the root; a mismatch discards it and is an error.
+    /// Returns what is held of the manifest for `object`'s count: a page
+    /// that does not start where those ids end is ignored, so `complete`
+    /// says whether the ids were kept whole.
+    pub fn put_manifest_page(
+        &self,
+        object: &ChunkRef,
+        start: u64,
+        ids: &[[u8; 32]],
+    ) -> Result<store::ManifestInfo, NodeError> {
+        self.check_chunking(object)?;
+        Ok(lock(&self.get()?.store).put_manifest_page(object, start, ids)?)
+    }
+
+    /// Whether `object`'s chunking is one this node takes: a chunk size
+    /// that is a power of two within its bounds, and a count within
+    /// `max_message_bytes`.
+    pub fn check_chunking(&self, object: &ChunkRef) -> Result<(), NodeError> {
+        let params = &self.get()?.params;
+        if !object.chunk_size.is_power_of_two()
+            || !(params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&object.chunk_size)
+            || object.count == 0
+            || object.count > params.max_message_bytes / object.chunk_size + 1
+        {
+            return Err(ItemError::Malformed("chunked object out of bounds".into()).into());
+        }
+        Ok(())
+    }
+
+    /// Adds a piece of chunk `index` of `root` at byte `offset` (see
+    /// [`Store::put_piece`]). Returns the bytes now held of the chunk, or
+    /// `None` if the piece was ignored.
+    pub fn put_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_piece(root, index, offset, data, last)?)
+    }
+
+    /// What is held of `root`, or `None` if nothing of it is.
+    pub fn blob_state(&self, root: &Root) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let missing = store.missing_chunks(root)?;
+        let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
+        let held = (0..m.have)
+            .filter(|i| !missing.iter().any(|c| c.index == *i))
+            .collect();
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Keeps `root` for `owner` (a mailbox), whatever items reference it:
+    /// it is not garbage-collected, and the owner's devices may read it.
+    pub fn pin_blob(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).pin_blob(root, owner)?)
+    }
+
+    /// Whether `owner` pinned `root`.
+    pub fn blob_pinned(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).blob_pinned(root, owner)?)
+    }
+
+    /// Records that the mailbox `owner` is uploading `root`, whose chunk
+    /// list is whole and checked. The root is pinned for it only once it
+    /// has sent the bytes of every chunk ([`Self::finish_upload`]).
+    pub fn begin_upload(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).begin_upload(root, owner)?)
+    }
+
+    /// Whether `owner` is uploading `root` and has not finished.
+    pub fn blob_uploading(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).uploading(root, owner)?)
+    }
+
+    /// As [`Self::put_piece`], for `owner`'s upload: a chunk counts as
+    /// held for it only once its bytes came from it, even when the node
+    /// holds the chunk already for another object.
+    pub fn put_owned_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: &[u8],
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_owned_piece(root, index, offset, data, last, owner)?)
+    }
+
+    /// What `owner` has sent of `root` in its upload: as
+    /// [`Self::blob_state`], but a chunk is held only if its bytes came
+    /// from `owner`.
+    pub fn owned_blob_state(
+        &self,
+        root: &Root,
+        owner: &[u8],
+    ) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let crate::store::OwnedChunks { held, partial } = store.owned_chunks(root, owner)?;
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Pins `root` for `owner` once its upload is whole: the chunk list
+    /// checked and every chunk's bytes sent by `owner`. Returns whether
+    /// `root` is pinned for `owner` now.
+    pub fn finish_upload(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).finish_upload(root, owner)?)
+    }
+
     pub fn mailbox(&self, mailbox: &MailboxId) -> Result<Vec<FiledEntry>, NodeError> {
         Ok(lock(&self.get()?.store).mailbox(mailbox)?)
     }
@@ -752,6 +989,35 @@ impl NodeHandle {
 
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
+    }
+
+    /// Fault hook: crash once, after the next incoming mail item is
+    /// committed here and before its acceptance or custody goes out
+    /// (feature `fault-hooks`).
+    #[cfg(feature = "fault-hooks")]
+    pub fn arm_crash_after_commit(&self) -> Result<(), NodeError> {
+        self.get()?.faults.crash_armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Whether the node crashed at its armed crash point.
+    #[cfg(feature = "fault-hooks")]
+    pub fn crash_point_reached(&self) -> Result<bool, NodeError> {
+        Ok(self.get()?.faults.crash_reached.load(Ordering::SeqCst))
+    }
+
+    /// Fault hook: a full disk, or a freed one. While full the node
+    /// answers busy to every Offer and Transfer (feature `fault-hooks`).
+    #[cfg(feature = "fault-hooks")]
+    pub fn set_disk_full(&self, full: bool) -> Result<(), NodeError> {
+        self.get()?.faults.disk_full.store(full, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Times the node answered busy because its disk was full.
+    #[cfg(feature = "fault-hooks")]
+    pub fn busy_answers(&self) -> Result<u64, NodeError> {
+        Ok(self.get()?.faults.busy_answers.load(Ordering::SeqCst))
     }
 
     pub fn stats(&self) -> Result<NodeStats, NodeError> {
@@ -962,6 +1228,8 @@ impl Inner {
     /// or waits for a decision, as when the peer's own dial came through
     /// first: the two crossed sessions are settled by the tie-break, and
     /// on a slow link a spare attempt delays that until both time out.
+    /// Only a session the peer has confirmed counts (see [`Peer::held`]):
+    /// one whose sign-in the peer may still give up holds nothing back.
     fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
         let (rate, handshake, learned) =
@@ -992,7 +1260,7 @@ impl Inner {
                 move || {
                     inner
                         .upgrade()
-                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::held))
                 }
             })),
         };
@@ -1180,6 +1448,7 @@ impl Inner {
         let _ = self.store().requeue_handed_to(peer);
         if self.trust.is_none() {
             self.hooks_up(&s);
+            self.time_up(&s);
         }
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
@@ -1203,6 +1472,16 @@ impl Inner {
     fn hooks_up(&self, s: &Session) {
         for h in &self.hooks {
             h.session_up(s);
+        }
+    }
+
+    /// Starts sampling the neighbour's clock (§13.2), on a Ready session
+    /// of a node that keeps mesh time.
+    fn time_up(self: &Arc<Self>, s: &Session) {
+        if let Some(t) = &self.time
+            && self.params.time_sampling
+        {
+            self.go(time_loop(self.clone(), s.clone(), t.clone()));
         }
     }
 
@@ -1276,12 +1555,75 @@ impl Inner {
             add(&self.stats.items_filed, 1);
         }
         add(&self.stats.accepted, filing.accepted as u64);
-        if let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly)
-            && let Err(e) = self.submit_local(&back)
+        let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly) else {
+            self.acceptance_queued(&eid);
+            return;
+        };
+        #[cfg(feature = "fault-hooks")]
+        if filing.newly
+            && meta.kind == ItemKind::Mail
+            && meta.origin != self.id
+            && self.faults.crash_armed.swap(false, Ordering::SeqCst)
         {
-            // Not lost: the origin re-sends, and on_offer re-issues the
-            // acceptance for mail filed here.
-            tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
+            // The crash point: both stores have committed the mail, and
+            // nothing has queued or sent its acceptance or custody. The
+            // node stops talking at once; the run restarts it, and the
+            // restarted node sends the acceptance the filing noted unsent.
+            self.faults.crash_reached.store(true, Ordering::SeqCst);
+            self.transport.shutdown();
+            tracing::warn!(node = %self.name, "crash point reached: stopping");
+            return;
+        }
+        match self.submit_local(&back) {
+            Ok(_) => self.acceptance_queued(&eid),
+            // Not lost: it stays noted unsent, so housekeeping tries again,
+            // and on_offer re-issues it when the origin re-sends.
+            Err(e) => tracing::warn!(node = %self.name, "cannot queue acceptance: {e}"),
+        }
+    }
+
+    fn acceptance_queued(&self, eid: &ItemId) {
+        let done = self.store().acceptance_queued(eid);
+        if let Err(e) = done {
+            tracing::warn!(node = %self.name, "cannot note an acceptance queued: {e}");
+        }
+    }
+
+    /// Queues the acceptance of mail filed here that the filing noted
+    /// unsent and nothing has queued since: the node stopped between the
+    /// filing's commit and the queuing, or the queuing failed. Design §18.1:
+    /// what was committed and not sent is sent from the database. A filing
+    /// younger than ten ticks is still in hand and is left alone.
+    fn send_unsent_acceptances(&self, now: u64) {
+        let before = now.saturating_sub((self.params.tick * 10).as_millis() as u64);
+        let unsent = self.store().unsent_acceptances(before);
+        let unsent = match unsent {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(node = %self.name, "cannot read unsent acceptances: {e}");
+                return;
+            }
+        };
+        for eid in unsent {
+            let body = self.store().filed_body(&eid);
+            match body.map(|b| b.map(|b| (self.codec.parse(&b), b))) {
+                Ok(Some((Ok(meta), body))) => self.on_filed(eid, &body, &meta, Filing::default()),
+                // Expired, or not an item this node reads: nothing to send.
+                Ok(Some((Err(_), _)) | None) => self.acceptance_queued(&eid),
+                Err(e) => tracing::warn!(node = %self.name, "cannot read a filed item: {e}"),
+            }
+        }
+    }
+
+    /// The node has crashed at its crash point and does no more work.
+    fn crashed(&self) -> bool {
+        #[cfg(feature = "fault-hooks")]
+        {
+            self.faults.crash_reached.load(Ordering::SeqCst)
+        }
+        #[cfg(not(feature = "fault-hooks"))]
+        {
+            false
         }
     }
 
@@ -1299,7 +1641,12 @@ impl Inner {
         let Some(oldest) = oldest else {
             return Ok(false);
         };
-        let delay = self.params.custody_batch_delay.as_millis() as u64;
+        let delay = if s.link().class == mm_net::link::LinkClass::Severe {
+            self.params.custody_batch_delay_severe
+        } else {
+            self.params.custody_batch_delay
+        };
+        let delay = delay.as_millis() as u64;
         if self.now().saturating_sub(oldest) < delay {
             return Ok(false);
         }
@@ -1753,11 +2100,15 @@ impl Inner {
     // ----- serving a neighbour's requests -----
 
     fn dispatch(&self, peer: NodeId, s: &Session, req: &Request) -> Response {
+        #[cfg(feature = "fault-hooks")]
+        if matches!(req.op, op::OFFER | op::TRANSFER)
+            && self.faults.disk_full.load(Ordering::SeqCst)
+        {
+            add(&self.faults.busy_answers, 1);
+            return Response::busy(1_000);
+        }
         let result = match req.op {
-            op::TIME_SAMPLE => Ok(Response::ok(Value::map([
-                (0, req.body.get(0).cloned().unwrap_or(Value::Null)),
-                (1, Value::Uint(self.now())),
-            ]))),
+            op::TIME_SAMPLE => self.on_time_sample(&req.body),
             op::OFFER => self.on_offer(peer, &req.body),
             op::TRANSFER => self.on_transfer(peer, &req.body),
             op::CUSTODY => self.on_custody(peer, &req.body),
@@ -1776,6 +2127,21 @@ impl Inner {
     }
 
     /// A request for an operation the node does not serve itself.
+    /// TimeSample (op 1, §13.2): `{0: nonce bstr(16)}`, answered with a
+    /// TimeResponse.
+    fn on_time_sample(&self, body: &Value) -> Result<Response, ServeError> {
+        let nonce: [u8; NONCE_LEN] = body
+            .get(0)
+            .and_then(Value::as_bytes)
+            .and_then(|b| b.try_into().ok())
+            .ok_or(ServeError::Bad)?;
+        let answer = match &self.time {
+            Some(t) => t.respond(nonce),
+            None => meshtime::plain_response(self.clock.as_ref(), nonce),
+        };
+        Ok(Response::ok(answer.to_value()))
+    }
+
     fn serve_hook(&self, peer: NodeId, req: &Request) -> Response {
         match self.hook_for(req.op) {
             Some(h) => h.serve(peer, req),
@@ -1920,6 +2286,9 @@ impl Inner {
         let mut needs = Vec::new();
         let mut refused = Vec::new();
         for entry in body.req_array(0).map_err(|_| ServeError::Bad)? {
+            if self.crashed() {
+                return Err(ServeError::Internal("crashed".into()));
+            }
             let bytes = entry.req_bytes(0).map_err(|_| ServeError::Bad)?;
             let tm = entry.get(1).ok_or(ServeError::Bad)?;
             let path: Vec<NodeId> = tm
@@ -2138,6 +2507,55 @@ impl Inner {
         Ok(Response::ok(Value::map([(0, Value::Array(entries))])))
     }
 
+    /// A device's ChunkHave, ManifestGet or ChunkGet: served as for a
+    /// neighbour if the service lets this device read the object, else
+    /// "not found", as for an object not held, so a device learns nothing
+    /// of objects that are not its own.
+    async fn serve_device_read(&self, s: &Session, service: &dyn Service, req: IncomingRequest) {
+        let root = req.request.body.req_array_n::<32>(0);
+        let allowed = match &root {
+            Ok(root) => service.may_read_blob(&s.peer(), root),
+            Err(_) => {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+        };
+        if !allowed {
+            let _ = req.respond(&Response::error(status::NOT_FOUND)).await;
+            return;
+        }
+        if req.request.op == op::CHUNK_GET {
+            // A device asks for a batch at a time: at most this many
+            // chunks, each once, so one request cannot hold the store.
+            let want = req.request.body.get(1).and_then(Value::as_array);
+            let bounded = want.is_some_and(|w| {
+                let mut seen = HashSet::new();
+                w.len() <= DEVICE_CHUNK_GET_MAX
+                    && w.iter()
+                        .all(|e| seen.insert(e.get(0).and_then(Value::as_u64)))
+            });
+            if !bounded {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+            self.serve_chunk_get(s, req).await;
+            return;
+        }
+        let result = if req.request.op == op::MANIFEST_GET {
+            self.on_manifest_get(s, &req.request.body)
+        } else {
+            self.on_chunk_have(&req.request.body)
+        };
+        let resp = result.unwrap_or_else(|e| match e {
+            ServeError::Bad => Response::error(status::BAD_REQUEST),
+            ServeError::Internal(why) => {
+                tracing::warn!(node = %self.name, "device read failed: {why}");
+                Response::error(status::INTERNAL)
+            }
+        });
+        let _ = req.respond(&resp).await;
+    }
+
     /// ChunkGet streams pieces of at most `max_frame` − 1 KiB, each its own
     /// frame, so a cut loses at most one piece (design §8.5, §14.4).
     async fn serve_chunk_get(&self, s: &Session, mut req: IncomingRequest) {
@@ -2147,7 +2565,10 @@ impl Inner {
             return;
         };
         req.set_priority(prio::CHUNKS);
-        let piece = s.link().piece_size().max(1024) as u64;
+        // Key 2, when given, asks for smaller pieces: a device on a slow
+        // or broken link loses less to a cut.
+        let wanted = body.get(2).and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let piece = (s.link().piece_size() as u64).min(wanted).max(1024);
         for w in want {
             let Ok(index) = w.req_u64(0) else {
                 continue;
@@ -2407,8 +2828,10 @@ impl Inner {
     /// Endorsement can give a stored Revocation rule K's power), then send
     /// them on to every Ready peer still open but the one they came from
     /// (design §9.4 "Eager push"), so a peer the batch revokes is not sent
-    /// it; and when one may change which links are missing, ask for links
-    /// (row 23: "on storing an operator Revocation").
+    /// it, PeerRecords and Revocations by keys other than root keys at
+    /// their pace (rows 35 (c) and 40 (a)); and when one may change which
+    /// links are missing, ask for links (row 23: "on storing an operator
+    /// Revocation").
     fn after_trust_store(self: &Arc<Self>, stored: Vec<Oid>, from: Option<NodeId>) {
         let Some(nt) = &self.trust else {
             return;
@@ -2436,10 +2859,56 @@ impl Inner {
                 .into_iter()
                 .filter_map(|o| Some((o, nt.signer_of(&o)?)))
                 .collect();
-            for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
-                self.push_batch(&targets, &batch, true);
+            // So do Revocations by keys other than root keys, per (signer,
+            // subject) (row 40 (a)); a group held back goes later as what
+            // decides of it then.
+            let (revs, rest) = nt.paced_revocations(&rest);
+            if revs.is_empty() {
+                for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
+                    self.push_batch(&targets, &batch, true);
+                }
             }
+            let rest_set: HashSet<Oid> = rest.iter().copied().collect();
             for s in &targets {
+                if !revs.is_empty() {
+                    // The groups are taken out of what the peer is owed
+                    // before the pace is asked, and those it holds back put
+                    // back after, so a group another store or the flush owes
+                    // meanwhile stays owed.
+                    {
+                        let mut b = lock(&self.revocation_backlog);
+                        if let Some(owed) = b.get_mut(&s.peer()) {
+                            for (_, group) in &revs {
+                                owed.remove(group);
+                            }
+                        }
+                    }
+                    let (go, rowed) = nt.revocations_to_send(kid(s.peer()), slow_link(s), &revs);
+                    if !rowed.is_empty() {
+                        lock(&self.revocation_backlog)
+                            .entry(s.peer())
+                            .or_default()
+                            .extend(rowed);
+                    }
+                    // In stored order, the rest, and each group the pace lets
+                    // go, whole, as what decides of it now, where its first
+                    // Revocation was (a Revocation may so go before its
+                    // `last_good`, which the peer then asks for); sent again
+                    // until answered, like any revocation (§9.4).
+                    let at: HashMap<Oid, Vec<Oid>> =
+                        go.into_iter().map(|(first, _, d)| (first, d)).collect();
+                    let mut oids: Vec<Oid> = Vec::new();
+                    for o in &stored {
+                        if rest_set.contains(o) {
+                            oids.push(*o);
+                        } else if let Some(d) = at.get(o) {
+                            oids.extend(d);
+                        }
+                    }
+                    for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
+                        self.push_batch(std::slice::from_ref(s), &batch, true);
+                    }
+                }
                 let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
                 for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
@@ -2536,6 +3005,58 @@ impl Inner {
                 self.push_batch(std::slice::from_ref(s), &batch, false);
             }
         }
+    }
+
+    /// Sends each Ready peer, for each (signer, subject) group of
+    /// Revocations the pace held back, the group's held Revocations that
+    /// decide, once the pace allows (row 40 (a)).
+    fn flush_revocation_backlog(self: &Arc<Self>) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let ready: HashMap<NodeId, Session> = lock(&self.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(|s| (s.peer(), s.clone()))
+            .collect();
+        let owed: Vec<(NodeId, Vec<trust::RevocationGroup>)> = {
+            let mut b = lock(&self.revocation_backlog);
+            b.retain(|p, o| ready.contains_key(p) && !o.is_empty());
+            b.iter()
+                .map(|(p, o)| (*p, o.iter().copied().collect()))
+                .collect()
+        };
+        for (peer, groups) in owed {
+            let s = &ready[&peer];
+            let mut send = Vec::new();
+            for group in groups {
+                // Taken out first, so a group a store owes meanwhile stays
+                // owed; put back if the pace holds it back.
+                let taken = lock(&self.revocation_backlog)
+                    .get_mut(&peer)
+                    .is_some_and(|o| o.remove(&group));
+                if !taken {
+                    continue;
+                }
+                let (each, open) = nt.deciding_and_open(group);
+                if each.is_empty() && open.is_empty() {
+                    continue;
+                }
+                if nt.pace_revocation(kid(peer), group, slow_link(s)) {
+                    send.extend(nt.group_turn(kid(peer), group, each, open));
+                } else {
+                    lock(&self.revocation_backlog)
+                        .entry(peer)
+                        .or_default()
+                        .insert(group);
+                }
+            }
+            for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
+                self.push_batch(std::slice::from_ref(s), &batch, true);
+            }
+        }
+        let ready: HashSet<Kid> = ready.keys().map(|p| kid(*p)).collect();
+        nt.prune_revocation_paces(|p| ready.contains(p));
     }
 
     /// Closes the session of every peer the trust set no longer finds
@@ -2831,6 +3352,7 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     // The hooks hear of the session before the requests held for Ready
     // (op 13 among them) are let through.
     inner.hooks_up(&s);
+    inner.time_up(&s);
     lock(&inner.trust_ready).insert(s.id(), s.clone());
     inner.trust_ready_changed.notify_waiters();
     add(&inner.stats.sessions_ready, 1);
@@ -2846,6 +3368,73 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     inner.trust_wake.notify_one();
     inner.start_flow(s);
     inner.queue_changed.notify_waiters();
+}
+
+/// Samples one neighbour's clock (§13.2) while its session lasts: at once,
+/// then every `time_sample_interval` (jittered by a tenth either way), or
+/// after `time_sample_retry` when a sample is lost (a timeout, a cut
+/// link). An answer refused or not given (unsigned, forged, malformed, an
+/// error status) waits the full interval, so a neighbour that cannot
+/// answer is not asked every half minute. A sample travels at the
+/// priority of authentication, ahead of mail and chunks, so a busy link
+/// widens its interval less.
+async fn time_loop(inner: Arc<Inner>, s: Session, time: Arc<MeshTime>) {
+    let peer = s.peer();
+    loop {
+        if s.is_closed() {
+            return;
+        }
+        let result = sample_once(&inner, &s, &time).await;
+        let wait = match result {
+            Err(Sampled::Lost(why)) => {
+                tracing::debug!(node = %inner.name, %peer, "time sample lost: {why}");
+                inner.params.time_sample_retry
+            }
+            other => {
+                if let Err(Sampled::Refused(why)) = other {
+                    tracing::info!(node = %inner.name, %peer, "time sample refused: {why}");
+                }
+                let base = inner.params.time_sample_interval;
+                lock(&inner.rng).duration_between(base * 9 / 10, base * 11 / 10)
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = s.closed() => return,
+        }
+    }
+}
+
+/// Why a time sample gave nothing.
+enum Sampled {
+    /// The request or its answer did not get through: try again soon.
+    Lost(String),
+    /// The neighbour answered, but not with a usable time.
+    Refused(String),
+}
+
+async fn sample_once(inner: &Inner, s: &Session, time: &MeshTime) -> Result<(), Sampled> {
+    let mut nonce = [0u8; NONCE_LEN];
+    lock(&inner.rng).fill(&mut nonce);
+    let req = Request::new(
+        op::TIME_SAMPLE,
+        Value::map([(0, Value::bytes(nonce.to_vec()))]),
+    );
+    let sent_ms = time.system_ms();
+    let started = Instant::now();
+    let resp = s
+        .call(&req, prio::AUTH, inner.params.request_timeout)
+        .await
+        .map_err(|e| Sampled::Lost(e.to_string()))?;
+    let rtt = started.elapsed();
+    if resp.status != status::OK {
+        return Err(Sampled::Refused(format!("status {}", resp.status)));
+    }
+    let answer = TimeResponse::from_value(&resp.body)
+        .ok_or_else(|| Sampled::Refused("malformed time answer".into()))?;
+    time.add_sample(s.peer(), &nonce, answer, sent_ms, rtt)
+        .map(|_| ())
+        .map_err(|e| Sampled::Refused(e.to_string()))
 }
 
 /// Asks Ready peers for missing chain links, refreshes the chain alerts,
@@ -2936,9 +3525,14 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
     let mut last_rotation = Instant::now();
     loop {
         tokio::time::sleep(inner.params.tick).await;
+        if inner.crashed() {
+            return;
+        }
         inner.flush_record_backlog();
+        inner.flush_revocation_backlog();
         let now = inner.now();
         let mut changed = false;
+        inner.send_unsent_acceptances(now);
         {
             let mut store = inner.store();
             let codec = inner.codec.clone();
@@ -3190,6 +3784,11 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                 let resp = me.serve_trust(peer, &req.request);
                 let _ = req.respond(&resp).await;
             } else {
+                if req.request.op == op::TIME_SAMPLE {
+                    // A time answer waiting behind chunks would widen the
+                    // asker's interval by the wait (§13.2, row 39).
+                    req.set_priority(prio::AUTH);
+                }
                 if req.request.op == op::STATUS {
                     // Status calls are small and also serve as the
                     // duplicate-session probe: answer ahead of bulk sends,
@@ -3227,6 +3826,15 @@ impl Inner {
     }
 }
 
+/// Most chunks a device may ask for in one ChunkGet.
+const DEVICE_CHUNK_GET_MAX: usize = 64;
+
+/// The reads of chunked objects a device may make (ops 8, 9 and 14),
+/// served by the node itself once the service allows them.
+fn is_blob_read(code: u64) -> bool {
+    matches!(code, op::CHUNK_HAVE | op::CHUNK_GET | op::MANIFEST_GET)
+}
+
 /// The operations the node serves itself.
 fn is_node_op(code: u64) -> bool {
     matches!(
@@ -3242,16 +3850,25 @@ fn is_node_op(code: u64) -> bool {
     )
 }
 
-/// Serves one device session: every request goes to the service.
+/// Serves one device session: every request goes to the service, bar
+/// the reads of chunked objects, which the node serves once the service
+/// allows them.
 async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
     let peer = s.peer();
     while let Ok(stream) = s.accept_stream().await {
         let service = service.clone();
         let timeout = inner.params.request_timeout;
+        let session = s.clone();
+        let node = inner.clone();
         inner.go(async move {
             let Ok(req) = stream.read(timeout).await else {
                 return;
             };
+            if is_blob_read(req.request.op) {
+                node.serve_device_read(&session, service.as_ref(), req)
+                    .await;
+                return;
+            }
             let resp = service.handle(peer, req.request.clone()).await;
             let _ = req.respond(&resp).await;
         });
@@ -3483,11 +4100,95 @@ mod tests {
         assert!(!hold.held());
         // `a` dialled; this is `b`'s end of it.
         let (_dialled, accepted) = session_pair().await;
+        confirmed(&accepted).await;
         inner.register_session(accepted.clone());
         assert!(hold.held());
         accepted.close(close::NORMAL, b"");
         assert!(!hold.held());
         node.shutdown();
+    }
+
+    /// Waits until the peer has confirmed `s` (see
+    /// [`Session::peer_confirmed`]).
+    async fn confirmed(s: &Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.peer_confirmed() {
+            assert!(Instant::now() < deadline, "never confirmed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// On a flapping link, a session the peer dialled can be up here
+    /// while the peer never got this node's AuthAccept: the peer's
+    /// sign-in then times out and closes it with 0x18, which reaches this
+    /// node only once the link is back. Holding fresh attempts for it
+    /// cost the flapping link its speed. A dial holds only for a session
+    /// the peer has confirmed: here the AuthAccept takes 0.6 s to reach
+    /// the peer, and the hold starts only once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_only_for_a_session_the_peer_has_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+
+        let (sa, auth_a) = loopback("a");
+        let (sb, auth_b) = loopback("b");
+        let ta = Transport::new(sa, EndpointSettings::new(mm_net::ALPN), auth_a, 1).unwrap();
+        let tb =
+            Arc::new(Transport::new(sb, EndpointSettings::new(mm_net::ALPN), auth_b, 2).unwrap());
+        let via = slow_back_relay(tb.local_addr().unwrap(), Duration::from_millis(600)).await;
+        let dial = tokio::spawn(async move {
+            let s = ta
+                .dial(via, PeerId::for_test_name("b"), LinkClass::Lan.settings())
+                .await;
+            (s, ta)
+        });
+        let accepted = tb.admit(tb.incoming().await.unwrap()).await.unwrap();
+        inner.register_session(accepted.clone());
+        assert!(!accepted.is_closed());
+        assert!(!hold.held(), "the peer has not got the AuthAccept yet");
+        let (dialled, _ta) = dial.await.unwrap();
+        let _dialled = dialled.unwrap();
+        confirmed(&accepted).await;
+        assert!(hold.held());
+        node.shutdown();
+    }
+
+    /// A UDP relay to `peer` that passes the dialler's datagrams on at
+    /// once and the peer's after `back`.
+    async fn slow_back_relay(peer: SocketAddr, back: Duration) -> SocketAddr {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut dialler = None;
+            let mut buf = vec![0u8; 65_536];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let data = buf[..n].to_vec();
+                if from != peer {
+                    dialler = Some(from);
+                    let _ = socket.send_to(&data, peer).await;
+                } else if let Some(d) = dialler {
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(back).await;
+                        let _ = socket.send_to(&data, d).await;
+                    });
+                }
+            }
+        });
+        addr
     }
 
     /// A session the peer dialled measures the handshake too, and the

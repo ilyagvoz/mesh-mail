@@ -69,7 +69,10 @@ async fn connect(
     ));
     let accept = async {
         let conn = srv.accept().await.unwrap().await.unwrap();
-        let r = server.respond(&conn).await;
+        let r = server
+            .respond(&conn)
+            .await
+            .map(|r| Authenticated { peer: r.peer });
         if r.is_err() {
             conn.close(0x10u32.into(), b"");
         }

@@ -33,6 +33,7 @@ use crate::devauth::DeviceGate;
 use crate::proto::{self, NodeEntry};
 use crate::wiring::{self, MailNode, NodeSetup};
 
+mod cloned_device;
 mod self_mail;
 
 /// What a test injects into a [`MailCore`].
@@ -395,6 +396,7 @@ impl Fixture {
             read_receipt: true,
             certified_read: false,
             created_ms: now_ms(),
+            attachments: Vec::new(),
         };
         let keys = [DirectoryRecord {
             address: address.to_owned(),
@@ -1832,4 +1834,545 @@ fn mail_for_another_node_is_kept_until_queued() {
         mm_node::Held::Unknown
     ));
     assert!(super::lock(&core.pending_local).is_empty());
+}
+
+/// The core over this fixture's store again, as a restart opens it, with
+/// release key `release` at `epoch`.
+fn reopen(f: &Fixture, release: &str, epoch: u64) -> Arc<MailCore> {
+    let mut me = identity("n1", f.mesh);
+    me.release = KemSecretKey::from_bytes(seed(release));
+    me.release_epoch = epoch;
+    let accounts = ["alice", "bob"]
+        .map(|local| {
+            let (mailbox, uik) = user_keys(local);
+            Account {
+                local: local.into(),
+                mailbox,
+                uik_pk: uik.public_key().to_bytes(),
+            }
+        })
+        .to_vec();
+    let h = f._rt.handle().clone();
+    MailCore::open(
+        me,
+        accounts,
+        &f.tmp.path().join("n1"),
+        Arc::new(StaticTrust::new(vec![node_entry("n1")])),
+        f.clock.clone(),
+        Arc::new(move |fut| {
+            h.spawn(fut);
+        }),
+    )
+    .unwrap()
+}
+
+/// A restart keeps the node's records byte for byte at the same version:
+/// its peers replace a record only by a higher version, so a record that
+/// changed at the same version would never converge (design §9). New
+/// release keys raise the version, so peers take them.
+#[test]
+fn a_restart_keeps_the_records_and_new_keys_raise_their_version() {
+    let f = Fixture::new();
+    // This node's own records: alice's and bob's.
+    let own = |core: &MailCore| -> Vec<(String, u64, Vec<u8>)> {
+        let mut r = core.records();
+        r.retain(|(a, _, _)| a.ends_with("@n1"));
+        r
+    };
+    let before = own(f.core());
+    assert_eq!(before.len(), 2, "alice's and bob's");
+    assert_eq!(own(&reopen(&f, "release n1", 1)), before);
+    let rotated = own(&reopen(&f, "release n1 2", 2));
+    for (old, new) in before.iter().zip(&rotated) {
+        assert_eq!(old.0, new.0);
+        assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
+        assert_ne!(new.2, old.2, "{}: carries the new keys", new.0);
+    }
+    assert_eq!(own(&reopen(&f, "release n1 2", 2)), rotated);
+}
+
+/// One device request, as the node's service takes it.
+fn ask(f: &Fixture, device: &Kid, op: u64, body: Value) -> Result<Value, u64> {
+    f.core()
+        .device_request(*device, &mm_net::Request::new(op, body))
+        .map_err(|e| e.0)
+}
+
+/// A Pull from `seq` 0 of the log epoch the node gives `device`, with
+/// `extra` keys beside the usual ones; the entries as (kind, body).
+fn pull_on(f: &Fixture, device: &Kid, extra: Vec<(u64, Value)>) -> Vec<(u8, Vec<u8>)> {
+    let first = ask(
+        f,
+        device,
+        proto::op::PULL,
+        Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]),
+    )
+    .unwrap();
+    let epoch = proto::bytes_at(&first, 1, "epoch").unwrap();
+    let mut body = vec![
+        (0, Value::bytes(epoch)),
+        (1, Value::Uint(0)),
+        (2, Value::Uint(1 << 20)),
+        (3, Value::Uint(100)),
+    ];
+    body.extend(extra);
+    let r = ask(f, device, proto::op::PULL, Value::map(body)).unwrap();
+    proto::array_at(&r, 0, "entries")
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let w = proto::WireEntry::from_value(e).unwrap();
+            (w.kind, w.body)
+        })
+        .collect()
+}
+
+/// Design §12.1 (row 45): the device that submitted a message, pulling on
+/// from a state it holds, gets its Sent copy as `{0: msg_id}` when it asks
+/// (key 4), and its Submit and SubmissionReceipt as their index in key 6
+/// when it names the msg_id there. Unasked, or for another msg_id, they
+/// come whole; another device of the account always gets them whole.
+#[test]
+fn a_device_gets_its_own_submission_in_brief() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let alice = f.alice.kid();
+    let whole = pull_on(&f, &alice, vec![]);
+    // The Sent copy, Submit, SubmissionReceipt, and Bob's node's
+    // AcceptReceipt (Bob is on the same node).
+    let kinds: Vec<u8> = whole.iter().map(|e| e.0).collect();
+    assert_eq!(
+        kinds,
+        [
+            kind::SENT_COPY,
+            kind::STATEMENT,
+            kind::STATEMENT,
+            kind::STATEMENT
+        ]
+    );
+
+    let other = MessageId([7; 32]);
+    let brief = pull_on(
+        &f,
+        &alice,
+        vec![
+            (4, Value::Bool(true)),
+            (
+                6,
+                Value::Array(vec![Value::bytes(other.0), Value::bytes(msg_id.0)]),
+            ),
+        ],
+    );
+    assert_eq!(brief[0], (kind::SENT_COPY, proto::brief_sent_copy(&msg_id)));
+    assert_eq!(proto::read_brief_sent_copy(&brief[0].1), Some(msg_id));
+    assert_eq!(
+        brief[1..]
+            .iter()
+            .map(|e| proto::read_brief_own_statement(&e.1))
+            .collect::<Vec<_>>(),
+        [
+            Some((1, proto::OWN_SUBMIT)),
+            Some((1, proto::OWN_SUBMISSION_RECEIPT)),
+            None
+        ]
+    );
+    // Statements the device did not make come whole.
+    assert_eq!(brief[3], whole[3]);
+    // What the brief forms stand for is what the device already holds.
+    assert!(whole[1].1.len() > 200 && brief[1].1.len() < 10);
+    assert_eq!(proto::read_brief_own_statement(&whole[1].1), None);
+    assert_eq!(proto::read_brief_sent_copy(&whole[0].1), None);
+
+    // Another msg_id named: the statements come whole.
+    let unnamed = pull_on(
+        &f,
+        &alice,
+        vec![(6, Value::Array(vec![Value::bytes(other.0)]))],
+    );
+    assert_eq!(unnamed[1..], whole[1..]);
+    // Too many named: refused.
+    let many = (0..=proto::MAX_PULL_OWN)
+        .map(|i| Value::bytes([i as u8; 32]))
+        .collect();
+    let first = ask(
+        &f,
+        &alice,
+        proto::op::PULL,
+        Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]),
+    )
+    .unwrap();
+    let epoch = proto::bytes_at(&first, 1, "epoch").unwrap();
+    let refused = ask(
+        &f,
+        &alice,
+        proto::op::PULL,
+        Value::map([
+            (0, Value::bytes(epoch)),
+            (1, Value::Uint(0)),
+            (2, Value::Uint(1 << 20)),
+            (3, Value::Uint(100)),
+            (6, Value::Array(many)),
+        ]),
+    );
+    assert_eq!(refused.err(), Some(status::BAD_REQUEST));
+}
+
+/// Design §12.2 (row 45): a DeviceAck may ride in the Pull (key 5); one
+/// that is not a byte string is refused.
+#[test]
+fn a_pull_takes_a_device_ack_along() {
+    let f = Fixture::new();
+    let alice = f.alice.kid();
+    let body =
+        |ack: Value| Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100)), (5, ack)]);
+    assert!(
+        ask(
+            &f,
+            &alice,
+            proto::op::PULL,
+            body(Value::bytes(vec![1, 2, 3]))
+        )
+        .is_ok()
+    );
+    assert!(ask(&f, &alice, proto::op::PULL, body(Value::Uint(1))).is_err());
+}
+
+/// Design §12.9 (row 45): a lazy Lookup gets this node's own users with
+/// key 2 and the addresses it names, less the records whose digests it
+/// names in key 1; with neither, the whole directory, as before.
+#[test]
+fn a_lazy_lookup_leaves_out_what_the_device_holds() {
+    let f = Fixture::new();
+    let alice = f.alice.kid();
+    let lookup = |body: Value| -> Vec<Vec<u8>> {
+        let r = ask(&f, &alice, proto::op::LOOKUP, body).unwrap();
+        proto::array_at(&r, 0, "records")
+            .unwrap()
+            .iter()
+            .map(|v| v.as_bytes().unwrap().to_vec())
+            .collect()
+    };
+    let all = lookup(Value::map([(0, Value::Array(vec![]))]));
+    let home = lookup(Value::map([
+        (0, Value::Array(vec![])),
+        (2, Value::Bool(true)),
+    ]));
+    assert_eq!(home.len(), 2, "alice and bob are n1's users");
+    assert_eq!(home, all);
+    let digest = |m: &[u8]| Value::bytes(proto::record_digest(m));
+    let held = lookup(Value::map([
+        (0, Value::Array(vec![])),
+        (1, Value::Array(vec![digest(&home[0])])),
+        (2, Value::Bool(true)),
+    ]));
+    assert_eq!(held, home[1..]);
+    // Nothing changed: nothing comes.
+    let none = lookup(Value::map([
+        (0, Value::Array(vec![])),
+        (1, Value::Array(home.iter().map(|m| digest(m)).collect())),
+        (2, Value::Bool(true)),
+    ]));
+    assert!(none.is_empty());
+    // Too many digests: refused.
+    let many = (0..=proto::MAX_LOOKUP_HAVE)
+        .map(|i| Value::bytes((i as u64).to_le_bytes()))
+        .collect();
+    assert_eq!(
+        ask(
+            &f,
+            &alice,
+            proto::op::LOOKUP,
+            Value::map([(0, Value::Array(vec![])), (1, Value::Array(many))])
+        )
+        .err(),
+        Some(status::BAD_REQUEST)
+    );
+}
+
+/// Design §12.9 (row 45): a Lookup that names the trust feed the device
+/// holds (key 3) gets the feed along (key 1), or `true` when it is the
+/// same.
+#[test]
+fn an_unchanged_trust_feed_is_not_sent_again() {
+    let f = Fixture::new();
+    let alice = f.alice.kid();
+    let lookup = |feed: Option<Vec<u8>>| {
+        let mut body = vec![(0, Value::Array(vec![])), (2, Value::Bool(true))];
+        body.extend(feed.map(|d| (3, Value::bytes(d))));
+        ask(&f, &alice, proto::op::LOOKUP, Value::map(body)).unwrap()
+    };
+    assert_eq!(lookup(None).get(1), None, "not asked for");
+    let first = lookup(Some(vec![]));
+    let nodes = first.get(1).unwrap().clone();
+    assert!(!nodes.as_array().unwrap().is_empty());
+    assert_eq!(
+        nodes,
+        ask(&f, &alice, proto::op::GET_OBJECTS, Value::map([]))
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .clone()
+    );
+    let digest = proto::feed_digest(&nodes).to_vec();
+    assert_eq!(
+        lookup(Some(digest)).get(1),
+        Some(&Value::Bool(true)),
+        "unchanged"
+    );
+    assert_eq!(lookup(Some(vec![0; 8])).get(1), Some(&nodes));
+    assert_eq!(
+        ask(
+            &f,
+            &alice,
+            proto::op::LOOKUP,
+            Value::map([(0, Value::Array(vec![])), (3, Value::Uint(1))])
+        )
+        .err(),
+        Some(status::INVALID_OBJECT)
+    );
+}
+
+/// Each request an in-process link sent: its op, body, and the encoded
+/// size of the answer.
+type Sent = Arc<Mutex<Vec<(u64, Value, usize)>>>;
+
+/// Alice's link to the fixture's node over an in-process wire of `class`,
+/// refreshing on every pull, recording what it sends.
+fn alice_link(f: &Fixture, class: mm_net::link::LinkClass) -> (crate::client::QuicHomeNode, Sent) {
+    alice_link_with(f, class, ClientDirectory::new(f.mesh))
+}
+
+/// [`alice_link`] over `dir`.
+fn alice_link_with(
+    f: &Fixture,
+    class: mm_net::link::LinkClass,
+    dir: ClientDirectory,
+) -> (crate::client::QuicHomeNode, Sent) {
+    let core = f.core().clone();
+    let kid = f.alice.kid();
+    let sent: Sent = Arc::default();
+    let s = sent.clone();
+    let node: crate::client::InProcess = Box::new(move |req: &mm_net::Request| {
+        let r = core.handle_now(PeerId(kid.0), req);
+        s.lock()
+            .unwrap()
+            .push((req.op, req.body.clone(), r.body.encode().len()));
+        Some(r)
+    });
+    let cfg = crate::client::LinkConfig {
+        home: f.core().id(),
+        address: Arc::new(|| None),
+        dial_timeout: std::time::Duration::from_secs(1),
+        call_timeout: std::time::Duration::from_secs(1),
+        refresh: std::time::Duration::from_millis(0),
+        link: class.settings(),
+    };
+    let link = crate::client::QuicHomeNode::in_process(cfg, dir, node);
+    (link, sent)
+}
+
+fn pull_page(
+    link: &mut crate::client::QuicHomeNode,
+    state: Option<mm_client::SyncState>,
+) -> mm_client::PullPage {
+    use mm_client::HomeNode as _;
+    link.pull(&mm_client::PullRequest {
+        state,
+        max_bytes: 1 << 20,
+        max_items: 100,
+    })
+    .unwrap()
+}
+
+/// The last Pull body a link sent.
+fn last_pull(sent: &Sent) -> (Value, usize) {
+    let s = sent.lock().unwrap();
+    let (_, body, size) = s.iter().rev().find(|r| r.0 == proto::op::PULL).unwrap();
+    (body.clone(), *size)
+}
+
+/// Row 45, the device's half of §12.1's brief forms: after a Submit, the
+/// link names the msg_id in its next Pull, gets the Submit and the
+/// SubmissionReceipt in brief, and hands the client the same entries a
+/// whole pull gives. Once both came back, it names the msg_id no more.
+#[test]
+fn a_link_gets_its_own_statements_in_brief_and_expands_them() {
+    use mm_client::HomeNode as _;
+    let f = Fixture::new();
+    let (mut link, sent) = alice_link(&f, mm_net::link::LinkClass::Severe);
+    let start = pull_page(&mut link, None).state;
+    let (msg_id, submission) = f.seal();
+    link.submit(&submission).unwrap();
+    let brief = pull_page(&mut link, Some(start));
+    let (body, brief_size) = last_pull(&sent);
+    assert_eq!(
+        body.get(6).and_then(Value::as_array),
+        Some(&[Value::bytes(msg_id.0)][..])
+    );
+    // A fresh link pulls the same entries whole.
+    let (mut fresh, fresh_sent) = alice_link(&f, mm_net::link::LinkClass::Severe);
+    let whole = pull_page(&mut fresh, Some(start));
+    let (fresh_body, whole_size) = last_pull(&fresh_sent);
+    assert_eq!(fresh_body.get(6), None);
+    let statements = |p: &mm_client::PullPage| -> Vec<mm_client::EntryBody> {
+        p.entries
+            .iter()
+            .filter(|e| matches!(e.body, mm_client::EntryBody::Statement { .. }))
+            .map(|e| e.body.clone())
+            .collect()
+    };
+    assert_eq!(statements(&brief), statements(&whole));
+    assert_eq!(statements(&brief).len(), 3);
+    assert!(
+        brief_size + 500 < whole_size,
+        "brief answer {brief_size} B, whole {whole_size} B"
+    );
+    // Both came back: the next Pull names nothing.
+    pull_page(&mut link, Some(brief.state));
+    assert_eq!(last_pull(&sent).0.get(6), None);
+}
+
+/// Row 45, §12.9 as the device does it: on a severe link a refresh asks
+/// for its node's own users and names the records it holds, so the next
+/// refresh reads nothing it has, and the trust feed only once. On a LAN
+/// link it reads the whole directory each time, as before.
+#[test]
+fn a_lazy_refresh_reads_only_what_changed() {
+    let f = Fixture::new();
+    let (mut lazy, sent) = alice_link(&f, mm_net::link::LinkClass::Severe);
+    pull_page(&mut lazy, None);
+    pull_page(&mut lazy, None);
+    let calls = sent.lock().unwrap().clone();
+    let lookups: Vec<&(u64, Value, usize)> =
+        calls.iter().filter(|c| c.0 == proto::op::LOOKUP).collect();
+    assert!(
+        calls.iter().all(|c| c.0 != proto::op::GET_OBJECTS),
+        "the feed rides in the Lookup"
+    );
+    assert_eq!(lookups.len(), 2);
+    assert_eq!(lookups[0].1.get(2).and_then(Value::as_bool), Some(true));
+    assert_eq!(lookups[0].1.get(3), Some(&Value::bytes(Vec::new())));
+    assert_eq!(
+        lookups[1]
+            .1
+            .get(1)
+            .and_then(Value::as_array)
+            .map(<[Value]>::len),
+        Some(2)
+    );
+    assert_eq!(
+        lookups[1]
+            .1
+            .get(3)
+            .and_then(Value::as_bytes)
+            .map(<[u8]>::len),
+        Some(8)
+    );
+    assert!(
+        lookups[0].2 > 1000 && lookups[1].2 < 16,
+        "{} {}",
+        lookups[0].2,
+        lookups[1].2
+    );
+
+    let (mut full, sent) = alice_link(&f, mm_net::link::LinkClass::Lan);
+    pull_page(&mut full, None);
+    pull_page(&mut full, None);
+    let calls = sent.lock().unwrap().clone();
+    let sizes: Vec<usize> = calls
+        .iter()
+        .filter(|c| c.0 == proto::op::LOOKUP)
+        .map(|c| c.2)
+        .collect();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|s| *s > 1000), "{sizes:?}");
+}
+
+/// Row 45: an address a lookup did not find is not asked for at every
+/// pass that wants it, only again after the next timed refresh takes it.
+#[test]
+fn a_missed_address_waits_for_the_timed_refresh() {
+    let dir = ClientDirectory::new(MeshId([1; 32]));
+    let a = "nobody@n1".to_owned();
+    dir.want(&a);
+    assert!(dir.has_wanted());
+    assert_eq!(dir.take_wanted(), std::slice::from_ref(&a));
+    dir.missed([a.clone()]);
+    dir.want(&a);
+    assert!(!dir.has_wanted(), "asked again before the timed refresh");
+    assert_eq!(dir.take_missed(), std::slice::from_ref(&a));
+    dir.want(&a);
+    assert!(dir.has_wanted());
+}
+
+/// Row 45: records the client stored and handed back count as held in
+/// the first lazy refresh: their digests ride in the Lookup, the node
+/// leaves out those unchanged, and the link holds them once the feed has
+/// checked them. One that changed comes again from the node.
+#[test]
+fn stored_records_count_as_held_in_a_lazy_refresh() {
+    let f = Fixture::new();
+    let first_dir = ClientDirectory::new(f.mesh);
+    let (mut first, _) = alice_link_with(&f, mm_net::link::LinkClass::Severe, first_dir.clone());
+    first.refresh().unwrap();
+    let bob = f.bob.secrets.address.clone();
+    let alice = f.alice.secrets.address.clone();
+    let stored = first_dir.record(&bob).unwrap().material;
+
+    let dir = ClientDirectory::new(f.mesh);
+    let (mut link, sent) = alice_link_with(&f, mm_net::link::LinkClass::Severe, dir.clone());
+    dir.keep(&bob, stored.clone());
+    // A stale record of Alice's: its digest matches nothing.
+    dir.keep(&alice, b"stale".to_vec());
+    assert!(dir.record(&bob).is_none());
+    let got = link.refresh().unwrap();
+    let calls = sent.lock().unwrap().clone();
+    let (_, ask, _) = calls.iter().find(|c| c.0 == proto::op::LOOKUP).unwrap();
+    assert!(
+        ask.get(1)
+            .and_then(Value::as_array)
+            .unwrap()
+            .contains(&Value::bytes(proto::record_digest(&stored)))
+    );
+    let names: Vec<&str> = got.iter().map(|r| r.address.as_str()).collect();
+    assert_eq!(names, [alice.as_str()], "Bob's unchanged record not sent");
+    assert_eq!(dir.record(&bob).unwrap().material, stored);
+    assert!(dir.kept().is_empty());
+}
+
+/// Row 45: against a node that does not know Lookup key 3 (it sends no
+/// key 1), a refresh reads the trust feed with GetObjects as before, so
+/// the records it gets can still be checked.
+#[test]
+fn a_refresh_reads_the_feed_from_a_node_without_key_3() {
+    let f = Fixture::new();
+    let core = f.core().clone();
+    let kid = f.alice.kid();
+    let ops: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let o = ops.clone();
+    let node: crate::client::InProcess = Box::new(move |req: &mm_net::Request| {
+        o.lock().unwrap().push(req.op);
+        let mut r = core.handle_now(PeerId(kid.0), req);
+        if req.op == proto::op::LOOKUP
+            && let Value::Map(m) = &mut r.body
+        {
+            m.retain(|(k, _)| *k != Value::Uint(1));
+        }
+        Some(r)
+    });
+    let cfg = crate::client::LinkConfig {
+        home: f.core().id(),
+        address: Arc::new(|| None),
+        dial_timeout: std::time::Duration::from_secs(1),
+        call_timeout: std::time::Duration::from_secs(1),
+        refresh: std::time::Duration::from_secs(3600),
+        link: mm_net::link::LinkClass::Severe.settings(),
+    };
+    let mut link = crate::client::QuicHomeNode::in_process(cfg, ClientDirectory::new(f.mesh), node);
+    let records = link.refresh().unwrap();
+    assert_eq!(records.len(), 2, "both of n1's users, checked");
+    assert_eq!(
+        *ops.lock().unwrap(),
+        [proto::op::LOOKUP, proto::op::GET_OBJECTS]
+    );
 }

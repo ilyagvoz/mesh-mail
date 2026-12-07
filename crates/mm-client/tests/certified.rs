@@ -355,6 +355,13 @@ impl MailCrypto for Watched {
     ) -> Result<StatementInfo, CryptoError> {
         self.inner.open_capsule(msg_id, capsule, stamp)
     }
+    fn open_attachment(
+        &self,
+        reference: &[u8],
+        chunks: &[Vec<u8>],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.inner.open_attachment(reference, chunks)
+    }
     fn device_ack(
         &self,
         upto_seq: u64,

@@ -13,6 +13,10 @@ use mm_net::cbor::Value;
 pub mod op {
     /// Mesh-state delta between nodes (directory records, §9).
     pub const STATE_DELTA: u64 = 2;
+    /// Device reads of chunked objects, served by the node (`mm-node`).
+    pub const CHUNK_HAVE: u64 = 8;
+    pub const CHUNK_GET: u64 = 9;
+    pub const MANIFEST_GET: u64 = 14;
     /// The trust feed: the allied nodes' keys (§12.9).
     pub const GET_OBJECTS: u64 = 4;
     pub const PULL: u64 = 20;
@@ -142,6 +146,47 @@ pub fn statement_body(statement: &[u8], stamp: Option<&[u8]>) -> Vec<u8> {
     .encode()
 }
 
+/// A Sent copy (kind 6) in brief, as the node sends it to the device that
+/// submitted the message (design §12.1): `{0: msg_id}`.
+pub fn brief_sent_copy(msg_id: &MessageId) -> Vec<u8> {
+    Value::map([(0, Value::bytes(msg_id.0))]).encode()
+}
+
+/// The msg_id of a Sent copy in brief, or `None` for a whole one.
+pub fn read_brief_sent_copy(body: &[u8]) -> Option<MessageId> {
+    let v = Value::decode(body).ok()?;
+    match &v {
+        Value::Map(m) if m.len() == 1 => Some(MessageId(fixed_at(&v, 0, "msg_id").ok()?)),
+        _ => None,
+    }
+}
+
+/// Most msg_ids one Pull may name as the device's own submissions whose
+/// statements it holds (key 6).
+pub const MAX_PULL_OWN: usize = 16;
+
+/// The device's own Submit statement in brief (kind 2, design §12.1).
+pub const OWN_SUBMIT: u64 = 1;
+/// The node's SubmissionReceipt for the device's own submission, in brief.
+pub const OWN_SUBMISSION_RECEIPT: u64 = 2;
+
+/// A statement of the device's own submission in brief, as the node sends
+/// it to the device that submitted it and named it in Pull key 6:
+/// `{9: index into key 6, 10: OWN_SUBMIT or OWN_SUBMISSION_RECEIPT}`.
+pub fn brief_own_statement(index: usize, which: u64) -> Vec<u8> {
+    Value::map([(9, Value::Uint(index as u64)), (10, Value::Uint(which))]).encode()
+}
+
+/// The index and kind of a kind-2 body in brief, or `None` for a whole one.
+pub fn read_brief_own_statement(body: &[u8]) -> Option<(usize, u64)> {
+    let v = Value::decode(body).ok()?;
+    if v.get(0).is_some() {
+        return None;
+    }
+    let i = usize::try_from(v.get(9)?.as_u64()?).ok()?;
+    Some((i, v.get(10)?.as_u64()?))
+}
+
 /// Reads a kind-2 body.
 pub fn read_statement_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), WireError> {
     let v = Value::decode(body).map_err(|_| WireError("statement entry"))?;
@@ -166,6 +211,35 @@ pub fn read_capsule_body(body: &[u8]) -> Result<(MessageId, Vec<u8>, Vec<u8>), W
         bytes_at(&v, 1, "capsule")?,
         bytes_at(&v, 2, "capsule stamp")?,
     ))
+}
+
+/// Most record digests one Lookup may name as held (key 1): 1024 of
+/// them, about 10 KB, fit a severe link's 16 KiB frame.
+pub const MAX_LOOKUP_HAVE: usize = 1024;
+
+/// The digest of a trust feed's node list, as a device names the feed it
+/// holds (GetObjects key 2).
+pub fn feed_digest(nodes: &Value) -> [u8; 8] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"MM1-FEED\0")
+        .chain_update(nodes.encode())
+        .finalize()[..8]
+        .try_into()
+        .expect("8 bytes")
+}
+
+/// A directory record's digest in Lookup key 1 (design §12.9): the first
+/// 8 bytes of SHA-256 over the record's bytes as the node sent them. A
+/// device names the records it holds, and the node leaves those out.
+pub fn record_digest(material: &[u8]) -> [u8; 8] {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(b"MM1-DIRREC\0")
+        .chain_update(material)
+        .finalize()[..8]
+        .try_into()
+        .expect("8 bytes")
 }
 
 /// What a node knows of one address (Lookup, op 33): the user's

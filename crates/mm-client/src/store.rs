@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -211,6 +211,49 @@ ALTER TABLE drafts ADD COLUMN certified_read INTEGER NOT NULL DEFAULT 0;
 const OLD_CERTIFIED_NOTE: &str =
     "a certified message is waiting; this version cannot open certified mail yet";
 
+/// Version 5: attachments (design §11.6).
+const SCHEMA_V5: &str = "
+-- A draft's files, as CBOR.
+ALTER TABLE drafts ADD COLUMN attachments BLOB;
+
+-- The files of a message, and the long body of received mail sent as
+-- message/x-mm1-body. For sent mail `data` is the file as attached. For
+-- received mail `reference` is what the crypto layer needs to decrypt it
+-- (it holds the file's key), and `data` stays null until every chunk is
+-- fetched and the file opens; a long body's text goes to messages.body.
+CREATE TABLE attachments (
+    message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    long_body INTEGER NOT NULL DEFAULT 0,
+    reference BLOB,
+    root BLOB,
+    count INTEGER NOT NULL DEFAULT 0,
+    chunk_size INTEGER NOT NULL DEFAULT 0,
+    -- The chunk ids, once fetched and checked against the root.
+    manifest BLOB,
+    data BLOB,
+    -- Why it is not here yet (a fetch that may pass), or, with failed,
+    -- why it never will be.
+    note TEXT,
+    failed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, idx)
+);
+CREATE INDEX attachments_by_root ON attachments (root);
+
+-- Chunks of received attachments as they arrive, resumed at byte offsets
+-- after a cut (§11.6 item 5). A chunk is complete once its id checks.
+CREATE TABLE blob_chunks (
+    root BLOB NOT NULL,
+    idx INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (root, idx)
+);
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -291,8 +334,21 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=3 => {
+            0..=4 => {
                 let tx = self.conn.transaction()?;
+                // Builds of the attachments work made before it took
+                // version 5 wrote its tables as version 3 (with no home
+                // columns) or 4 (with no certified read). Such a database
+                // gets the versions it lacks, and not those tables again.
+                // Those builds were never released.
+                let has_files: bool = tx.query_row(
+                    "SELECT count(*) > 0 FROM sqlite_master
+                     WHERE type = 'table' AND name = 'attachments'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let files_early = has_files && version >= 3;
+                let version = if files_early { version - 1 } else { version };
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
                 }
@@ -302,15 +358,20 @@ impl Store {
                 if version <= 2 {
                     tx.execute_batch(SCHEMA_V3)?;
                 }
-                tx.execute_batch(SCHEMA_V4)?;
-                // Certified mail an older version set aside, before it
-                // signed anything for it, is checked again.
-                tx.execute(
-                    "UPDATE messages SET state = 'new', note = NULL
-                     WHERE folder = 'inbox' AND state = 'unavailable'
-                       AND delivery_receipt IS NULL AND note = ?1",
-                    [OLD_CERTIFIED_NOTE],
-                )?;
+                if version <= 3 {
+                    tx.execute_batch(SCHEMA_V4)?;
+                    // Certified mail an older version set aside, before it
+                    // signed anything for it, is checked again.
+                    tx.execute(
+                        "UPDATE messages SET state = 'new', note = NULL
+                         WHERE folder = 'inbox' AND state = 'unavailable'
+                           AND delivery_receipt IS NULL AND note = ?1",
+                        [OLD_CERTIFIED_NOTE],
+                    )?;
+                }
+                if !files_early {
+                    tx.execute_batch(SCHEMA_V5)?;
+                }
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -532,17 +593,70 @@ mod tests {
     /// its delivery receipt was already signed.
     type SetAside<'a> = (i64, &'a str, &'a str, bool);
 
-    /// A database written at `version` (2 or 3), as that version made it,
-    /// holding the `set_aside` messages, one receipt and one draft.
-    fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[SetAside<'_>]) {
+    /// How an older database was laid out.
+    #[derive(Clone, Copy, Debug)]
+    enum Old {
+        /// A released schema version, 1 to 4, as that version made it.
+        Released(i64),
+        /// An unreleased build of the attachments work from before it took
+        /// version 5: 3 is versions 1 and 2 with the files tables, 4 adds
+        /// the home columns. Neither has the certified-read columns.
+        EarlyFiles(i64),
+    }
+
+    impl Old {
+        fn version(self) -> i64 {
+            match self {
+                Old::Released(v) | Old::EarlyFiles(v) => v,
+            }
+        }
+
+        fn has_homes(self) -> bool {
+            match self {
+                Old::Released(v) => v >= 3,
+                Old::EarlyFiles(v) => v >= 4,
+            }
+        }
+    }
+
+    /// Every layout an older build may have left, oldest first.
+    const OLD_LAYOUTS: [Old; 6] = [
+        Old::Released(1),
+        Old::Released(2),
+        Old::Released(3),
+        Old::Released(4),
+        Old::EarlyFiles(3),
+        Old::EarlyFiles(4),
+    ];
+
+    /// A database as an older build wrote it, holding the `set_aside`
+    /// messages, one receipt and one draft (id 1, subject "kept").
+    fn seed_db(path: &Path, key: &DbKey, old: Old, set_aside: &[SetAside<'_>]) {
         sqlcipher_ready().unwrap();
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
             .unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
-        conn.execute_batch(SCHEMA_V2).unwrap();
-        if version >= 3 {
-            conn.execute_batch(SCHEMA_V3).unwrap();
+        let version = old.version();
+        if version >= 2 {
+            conn.execute_batch(SCHEMA_V2).unwrap();
+        }
+        match old {
+            Old::Released(_) => {
+                if version >= 3 {
+                    conn.execute_batch(SCHEMA_V3).unwrap();
+                }
+                if version >= 4 {
+                    conn.execute_batch(SCHEMA_V4).unwrap();
+                }
+            }
+            Old::EarlyFiles(_) => {
+                assert!(version >= 3);
+                conn.execute_batch(SCHEMA_V5).unwrap();
+                if version >= 4 {
+                    conn.execute_batch(SCHEMA_V3).unwrap();
+                }
+            }
         }
         conn.execute_batch(&format!("PRAGMA user_version = {version};"))
             .unwrap();
@@ -564,10 +678,15 @@ mod tests {
                  VALUES (1, 'bob@south', '', '', 'kept', '', 1, 0);",
         )
         .unwrap();
-        if version >= 3 {
+        if old.has_homes() {
             conn.execute_batch("UPDATE receipts SET home = x'0707';")
                 .unwrap();
         }
+    }
+
+    /// A database written at a released `version` (1 to 4).
+    fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[SetAside<'_>]) {
+        seed_db(path, key, Old::Released(version), set_aside);
     }
 
     fn user_version(store: &Store) -> i64 {
@@ -575,6 +694,50 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
+    }
+
+    /// Every column of every table and every index, as a set: column order
+    /// may differ with the order the versions came in, nothing else may.
+    fn layout(conn: &Connection) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut objects = conn
+            .prepare(
+                "SELECT type, name, tbl_name FROM sqlite_master
+                 WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'messages_fts_%'",
+            )
+            .unwrap();
+        let objects: Vec<(String, String, String)> = objects
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (kind, name, table) in objects {
+            out.insert(format!("{kind} {name} on {table}"));
+            if kind != "table" {
+                continue;
+            }
+            let mut cols = conn
+                .prepare(
+                    "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+                )
+                .unwrap();
+            let cols: Vec<String> = cols
+                .query_map([&name], |r| {
+                    Ok(format!(
+                        "{name}.{} {} notnull={} default={:?} pk={}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            out.extend(cols);
+        }
+        out
     }
 
     /// The columns version 4 adds are there and readable, and the draft
@@ -600,16 +763,214 @@ mod tests {
             .unwrap();
     }
 
+    /// Every older layout, released or not, opens at the current version
+    /// with exactly the tables, columns and indexes of a new database, keeps
+    /// its draft and receipt, and opens again unchanged.
+    #[test]
+    fn every_older_database_reaches_the_current_layout() {
+        let fresh = layout(
+            &Store::open_in_memory(&DbKey::generate(&mut SeededRng::new(1)))
+                .unwrap()
+                .conn,
+        );
+        for (n, old) in OLD_LAYOUTS.into_iter().enumerate() {
+            let path = temp_db();
+            let key = DbKey::generate(&mut SeededRng::new(20 + n as u64));
+            seed_db(&path, &key, old, &[]);
+            let store = Store::open(&path, &key).unwrap();
+            assert_eq!(user_version(&store), SCHEMA_VERSION, "{old:?}");
+            assert_eq!(layout(&store.conn), fresh, "{old:?}");
+            assert_certified_columns(&store);
+            let home: Option<Vec<u8>> = store
+                .conn
+                .query_row("SELECT home FROM receipts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(home, old.has_homes().then(|| vec![7, 7]), "{old:?}");
+            drop(store);
+            let store = Store::open(&path, &key).unwrap();
+            assert_eq!(layout(&store.conn), fresh, "{old:?}");
+            drop(store);
+            remove_db(&path);
+        }
+    }
+
+    #[test]
+    fn an_older_database_gains_files_and_keeps_its_drafts() {
+        for old in OLD_LAYOUTS {
+            let path = temp_db();
+            let key = DbKey::generate(&mut SeededRng::new(2));
+            seed_db(&path, &key, old, &[]);
+            let store = Store::open(&path, &key).unwrap();
+            assert_eq!(user_version(&store), SCHEMA_VERSION, "{old:?}");
+            let (subject, files): (String, Option<Vec<u8>>) = store
+                .conn
+                .query_row("SELECT subject, attachments FROM drafts", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((subject.as_str(), files), ("kept", None), "{old:?}");
+            for table in ["attachments", "blob_chunks", "own_certs"] {
+                let n: i64 = store
+                    .conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(n, 0, "{old:?}");
+            }
+            drop(store);
+            // Opening again changes nothing.
+            drop(Store::open(&path, &key).unwrap());
+            remove_db(&path);
+        }
+    }
+
+    /// A version 4 database from a build with certified read keeps its
+    /// certified state (grants, the signed open receipt, a draft that asks
+    /// for it) and gains the files tables, which then hold files.
+    #[test]
+    fn a_schema_4_database_keeps_certified_state_and_gains_files() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(11));
+        seed_old_db(&path, &key, 4, &[(1, "inbox", "", false)]);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                .unwrap();
+            conn.execute_batch(
+                "UPDATE messages SET state = 'opening', note = NULL, k2_grant = x'0a',
+                     k2_cert = x'0b', open_receipt = x'0c', open_claim_ms = 5 WHERE id = 1;
+                 UPDATE drafts SET certified_read = 1 WHERE id = 1;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        type Row = (String, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64);
+        let row: Row = store
+            .conn
+            .query_row(
+                "SELECT state, k2_grant, k2_cert, open_receipt, k3_grant, open_claim_ms
+                 FROM messages WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            ("opening".into(), vec![10], vec![11], vec![12], None, 5)
+        );
+        let (certified, files): (i64, Option<Vec<u8>>) = store
+            .conn
+            .query_row(
+                "SELECT certified_read, attachments FROM drafts WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((certified, files), (1, None));
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO attachments (message_id, idx, name, mime, size, root, data)
+                     VALUES (1, 0, 'a.txt', 'text/plain', 2, x'01', x'6869');
+                 INSERT INTO blob_chunks (root, idx, data) VALUES (x'01', 0, x'6869');",
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        let n: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM attachments WHERE root = x'01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// A database from an unreleased build of the attachments work keeps
+    /// the files it holds, and gains what it lacked.
+    #[test]
+    fn an_early_files_database_keeps_its_files() {
+        for old in [Old::EarlyFiles(3), Old::EarlyFiles(4)] {
+            let path = temp_db();
+            let key = DbKey::generate(&mut SeededRng::new(12));
+            seed_db(&path, &key, old, &[(1, "inbox", "", false)]);
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                    .unwrap();
+                conn.execute_batch(
+                    "INSERT INTO attachments (message_id, idx, name, mime, size, root, data)
+                         VALUES (1, 0, 'a.txt', 'text/plain', 2, x'01', x'6869');
+                     INSERT INTO blob_chunks (root, idx, data, complete)
+                         VALUES (x'01', 0, x'6869', 1);
+                     UPDATE drafts SET attachments = x'80' WHERE id = 1;",
+                )
+                .unwrap();
+            }
+            let store = Store::open(&path, &key).unwrap();
+            assert_eq!(user_version(&store), SCHEMA_VERSION, "{old:?}");
+            let (name, data): (String, Vec<u8>) = store
+                .conn
+                .query_row("SELECT name, data FROM attachments", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(
+                (name.as_str(), data.as_slice()),
+                ("a.txt", &b"hi"[..]),
+                "{old:?}"
+            );
+            let chunks: i64 = store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM blob_chunks WHERE complete = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(chunks, 1, "{old:?}");
+            let draft: Option<Vec<u8>> = store
+                .conn
+                .query_row("SELECT attachments FROM drafts WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(draft, Some(vec![0x80]), "{old:?}");
+            assert_certified_columns(&store);
+            drop(store);
+            remove_db(&path);
+        }
+    }
+
     /// Certified mail that schema version 2 or 3 set aside (it could not
     /// open it) is checked again after the upgrade; other unavailable mail
     /// stays as it was: another reason, a delivery receipt already signed,
-    /// or a sent message.
+    /// or a sent message. Unreleased builds with files and no certified
+    /// read set it aside too, and get the same.
     #[test]
     fn the_upgrade_checks_set_aside_certified_mail_again() {
-        for from in [2, 3] {
+        for from in [
+            Old::Released(2),
+            Old::Released(3),
+            Old::EarlyFiles(3),
+            Old::EarlyFiles(4),
+        ] {
             let path = temp_db();
             let key = DbKey::generate(&mut SeededRng::new(9));
-            seed_old_db(
+            seed_db(
                 &path,
                 &key,
                 from,
@@ -631,9 +992,9 @@ mod tests {
                     )
                     .unwrap()
             };
-            assert_eq!(state(1), ("new".into(), None), "from version {from}");
+            assert_eq!(state(1), ("new".into(), None), "from {from:?}");
             for kept in [2, 3, 4] {
-                assert_eq!(state(kept).0, "unavailable", "{kept} from version {from}");
+                assert_eq!(state(kept).0, "unavailable", "{kept} from {from:?}");
             }
             assert_eq!(user_version(&store), SCHEMA_VERSION);
             drop(store);
@@ -700,6 +1061,100 @@ mod tests {
             p.push(suffix);
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+/// Bytes as one CBOR byte string, not an array of numbers.
+pub(crate) mod serde_bytes {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(b)
+    }
+
+    pub(crate) struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bytes")
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(b) = seq.next_element::<u8>()? {
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        d.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+/// A list of byte strings, each as one CBOR byte string.
+pub(crate) mod serde_bytes_list {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+
+    struct Item<'a>(&'a [u8]);
+
+    impl serde::Serialize for Item<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+
+    struct Owned(Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for Owned {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_byte_buf(super::serde_bytes::BytesVisitor)
+                .map(Owned)
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(list: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(list.len()))?;
+        for b in list {
+            seq.serialize_element(&Item(b))?;
+        }
+        seq.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+        struct ListVisitor;
+
+        impl<'de> Visitor<'de> for ListVisitor {
+            type Value = Vec<Vec<u8>>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of byte strings")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(Owned(b)) = seq.next_element::<Owned>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_seq(ListVisitor)
     }
 }
 
