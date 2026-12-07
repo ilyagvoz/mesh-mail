@@ -224,11 +224,27 @@ impl ClientDirectory {
     }
 
     /// The user and device a device key belongs to.
+    ///
+    /// `None` if no record holds the key, and also if records of two users,
+    /// two (home node, mailbox) pairs, both hold it. A DeviceCert proves no
+    /// possession of its key, so any allied node can publish a user of its
+    /// own whose certificate carries another user's device key, and can
+    /// even copy that user's mailbox id, identity key and certificates
+    /// whole. Nothing then tells the true holder from the copy, so a
+    /// statement that key signed is credited to neither: never to the
+    /// first namesake in address order.
     pub fn device(&self, kid: &Kid) -> Option<(Record, DeviceIdentity)> {
         let i = self.lock();
-        i.records
-            .values()
-            .find_map(|r| r.device(kid).map(|d| (r.clone(), d.clone())))
+        let mut found: Option<(&Record, &DeviceIdentity)> = None;
+        for r in i.records.values() {
+            let Some(d) = r.device(kid) else { continue };
+            match found {
+                None => found = Some((r, d)),
+                Some((f, _)) if (f.home, f.mailbox) == (r.home, r.mailbox) => {}
+                Some(_) => return None,
+            }
+        }
+        found.map(|(r, d)| (r.clone(), d.clone()))
     }
 
     pub fn records(&self) -> Vec<Record> {

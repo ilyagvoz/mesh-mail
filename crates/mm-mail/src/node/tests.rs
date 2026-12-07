@@ -33,6 +33,7 @@ use crate::devauth::DeviceGate;
 use crate::proto::{self, NodeEntry};
 use crate::wiring::{self, MailNode, NodeSetup};
 
+mod cloned_device;
 mod self_mail;
 
 /// What a test injects into a [`MailCore`].
