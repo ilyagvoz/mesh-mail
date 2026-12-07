@@ -2426,6 +2426,45 @@ mod tests {
         assert!(!s.blob_pinned(&root, &[2; 16]).unwrap());
     }
 
+    /// A device upload under way stays when an item naming its root goes,
+    /// and a chunk counts for its uploader only once the uploader sent
+    /// its bytes, even if another object holds that chunk already.
+    #[test]
+    fn an_upload_under_way_counts_only_its_own_bytes() {
+        let mut s = Store::open_in_memory().unwrap();
+        let owner = [1u8; 16];
+        let (chunks, ids, object) = split_ref(&[7u8; 5000], 4096);
+        let root = object.root;
+        // Another object holds the first chunk already.
+        s.put_blob(&merkle_root(&ids[..1]), 4096, &ids[..1], &chunks[..1])
+            .unwrap();
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        s.begin_upload(&root, &owner).unwrap();
+        assert!(s.uploading(&root, &owner).unwrap());
+        assert!(s.owned_chunks(&root, &owner).unwrap().held.is_empty());
+        assert!(!s.finish_upload(&root, &owner).unwrap());
+        // An item naming the root comes and is handed on: the upload stays.
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
+            .with_chunks(vec![object]);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
+            .unwrap();
+        s.claim(&[eid], node("b"), 1).unwrap();
+        s.custody_received(&[eid], node("b"), 2, 100).unwrap();
+        assert!(s.manifest(&root).unwrap().is_some());
+        // Its bytes, from the uploader: then the root is pinned for it.
+        for (i, c) in chunks.iter().enumerate() {
+            s.put_owned_piece(&root, i as u64, 0, c, true, &owner)
+                .unwrap();
+        }
+        assert_eq!(s.owned_chunks(&root, &owner).unwrap().held, vec![0, 1]);
+        assert!(s.finish_upload(&root, &owner).unwrap());
+        assert!(s.blob_pinned(&root, &owner).unwrap());
+        assert!(!s.uploading(&root, &owner).unwrap());
+        assert!(s.owned_chunks(&root, &[2; 16]).unwrap().held.is_empty());
+    }
+
     #[test]
     fn survives_reopen() {
         let dir = tempfile::tempdir().unwrap();

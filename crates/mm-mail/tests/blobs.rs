@@ -287,6 +287,31 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
     assert_eq!(status(a.node.submit(&v.submission)), 20);
     a.node.put_blob(&v.blobs[0]).unwrap();
     assert_eq!(status(a.node.submit(&v.submission)), 20);
+    // The long body's chunk list alone, whole and checked, but none of
+    // its bytes: still to be uploaded, not final.
+    let body = &v.blobs[1];
+    let body_ids: Vec<[u8; 32]> = body.chunks.iter().map(|c| chunk_id(c)).collect();
+    a.node
+        .raw_call(
+            22,
+            Value::map([
+                (0, Value::bytes(body.root)),
+                (
+                    1,
+                    Value::map([
+                        (0, Value::Uint(0)),
+                        (
+                            1,
+                            Value::Array(body_ids.iter().map(|i| Value::bytes(*i)).collect()),
+                        ),
+                    ]),
+                ),
+                (3, Value::Uint(body_ids.len() as u64)),
+                (4, Value::Uint(body.chunk_size)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(status(a.node.submit(&v.submission)), 20);
     a.node.put_blob(&v.blobs[1]).unwrap();
     assert!(!a.node.submit(&v.submission).unwrap().is_empty());
 
