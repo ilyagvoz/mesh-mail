@@ -4364,9 +4364,9 @@ impl MissingLink {
     /// group, and so does the key's own honest Revocation of itself. So
     /// that they cannot push it back, the group's own key has every other
     /// place of its group: the thief's thousands of keys take one place
-    /// between two of its own, and its honest `last_good` is asked for at
-    /// about the group's place 2p, where p is its place in the key's own
-    /// turns of senders. The group's other keys come at most about twice
+    /// between two of its own, and its honest `last_good` is asked for by
+    /// the group's place 2p - 1, where p is its place in the key's own
+    /// turns of senders (both counted from 1). The group's other keys come at most about twice
     /// as late as they would without it, and only while its own key has
     /// links waiting.
     pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {

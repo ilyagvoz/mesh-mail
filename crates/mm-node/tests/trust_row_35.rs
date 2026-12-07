@@ -1773,8 +1773,8 @@ fn stolen_operator_keys_own_revocation(seed: u64, minted: usize) -> (usize, usiz
 /// back by the keys the thief mints under it (row 35 (e)): they share the
 /// key's group, but the key's own links take every other place of it. In
 /// turns by key, the key's own first, op2's honest `last_good` came after
-/// the thief's fake and all 24 minted keys' (place 25 of 26); now it comes
-/// third, after one of each. The full-size case is the slow test below.
+/// the thief's fake and all 24 minted keys' (place 25 of 26, counted
+/// from 0); now it comes at place 2, third, after one of each. The full-size case is the slow test below.
 #[test]
 fn a_stolen_operator_keys_minted_keys_do_not_push_back_its_own_revocation() {
     let (place, total, asked) = stolen_operator_keys_own_revocation(35_927, 24);
@@ -1787,8 +1787,9 @@ fn a_stolen_operator_keys_minted_keys_do_not_push_back_its_own_revocation() {
 /// `a_stolen_operator_keys_minted_keys_do_not_push_back_its_own_revocation`
 /// (row 35 (e)): 4095 minted keys and the thief's fake fill the thief
 /// peer's bound of waiting Revocations. In turns by key the honest
-/// `last_good` came at place 4096 of 4097, and was asked for only in the
-/// second fetch; now it is at place 2, asked for in the first, and stored.
+/// `last_good` came at place 4096 of 4097 (counted from 0), and was asked
+/// for only in the second fetch; now it is at place 2, asked for in the
+/// first, and stored.
 ///
 /// Slow (4095 keys minted, certified, endorsed and checked): run with
 /// `--features slow-tests`.

@@ -821,9 +821,10 @@ fn a_groups_own_key_takes_every_other_place() {
 /// and signs 100 more Revocations of 0x80 itself, each naming a made-up
 /// `last_good`, all sent from peer 0x10, which sorts ahead of the honest
 /// peer 0x20 that sent the key's honest Revocation of itself. In turns by
-/// key, own first, the honest `last_good` came at place 4096 of 4196,
-/// past the 4096 that a fetch round asks for, half of them in order; with
-/// the key's own links in every other place it comes at place 2.
+/// key, own first, the honest `last_good` came at place 4096 of 4196
+/// (counted from 0), past the 4096 that a fetch round asks for, half of
+/// them in order; with the key's own links in every other place it comes
+/// at place 2, third.
 #[test]
 fn a_stolen_keys_minted_keys_do_not_push_back_its_own_revocation() {
     let op = Kid([0x80; 32]);
@@ -857,4 +858,45 @@ fn a_stolen_keys_minted_keys_do_not_push_back_its_own_revocation() {
     assert_eq!(at, 2, "the honest last_good at place {at}");
     // The thief's first fake of the key, then its first minted key.
     assert_eq!(&order[..2], &[oid(0, 1), oid(1, 1)]);
+}
+
+/// The edges of a group's own key's every other place (design v1.4 row
+/// 35 (e)): a group whose own key alone has links keeps them in order, one
+/// whose own key has none takes its keys in turns as before, and an `oid`
+/// that the own key and another key of its group both wait for comes once,
+/// at the first place either lane reaches it.
+#[test]
+fn a_groups_own_key_lane_edges() {
+    let lg = |oid: u8, key: u8, by: u8| MissingLink {
+        vouchers: vec![Kid([by; 32])],
+        ..missing(oid, key, LinkKind::LastGood)
+    };
+    let order = |links: &[MissingLink]| -> Vec<u8> {
+        MissingLink::fetch_order(links)
+            .iter()
+            .map(|o| o.0[0])
+            .collect()
+    };
+    // Own key 9 alone.
+    assert_eq!(
+        order(&[lg(3, 9, 9), lg(1, 9, 9), lg(2, 9, 9)]),
+        vec![1, 2, 3]
+    );
+    // No own links: keys 5 and 6 in turns.
+    assert_eq!(
+        order(&[lg(10, 5, 9), lg(11, 5, 9), lg(20, 6, 9)]),
+        vec![10, 20, 11]
+    );
+    // Key 5 also waits for 2: the other keys' lane reaches it first, in
+    // the first turn, so the own key's next turn finds nothing new.
+    assert_eq!(
+        order(&[
+            lg(1, 9, 9),
+            lg(2, 9, 9),
+            lg(2, 5, 9),
+            lg(11, 5, 9),
+            lg(20, 6, 9),
+        ]),
+        vec![1, 2, 20, 11]
+    );
 }
