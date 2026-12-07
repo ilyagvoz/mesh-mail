@@ -1324,7 +1324,7 @@ impl MailCore {
             // them again; the origin files each once.
             self.resend_release_receipts(&m, d, &obj, &g)
                 .map_err(|e| (m, e))?;
-            return Ok((m, g));
+            return Ok((m, g.grant));
         }
         let row = self
             .store()
@@ -1364,10 +1364,20 @@ impl MailCore {
                 drop(st);
                 self.resend_release_receipts(&m, d, &obj, &g)
                     .map_err(|e| (m, e))?;
-                return Ok((m, g));
+                return Ok((m, g.grant));
             }
-            store::put_release(&tx, &m, &d.mailbox, device, Which::K2 as u8, &grant_bytes)
-                .map_err(|e| (m, e.into()))?;
+            // The DeliveryReceipt is kept with the grant: a repeat sends
+            // this one to the origin, whatever bytes the repeat carries.
+            store::put_release(
+                &tx,
+                &m,
+                &d.mailbox,
+                device,
+                Which::K2 as u8,
+                &grant_bytes,
+                &obj.to_bytes(),
+            )
+            .map_err(|e| (m, e.into()))?;
             tx.commit().map_err(|e| (m, e.into()))?;
         }
         lock(&self.stats).releases += 1;
@@ -1398,16 +1408,20 @@ impl MailCore {
 
     /// Sends a stored release's DeliveryReceipt and ReleaseReceipt to the
     /// origin again. The repeat's DeliveryReceipt must match the filing,
-    /// as a first release's must, and goes to the origin only if it is the
-    /// one the stored ReleaseReceipt answers: a receipt the device signed
-    /// again is not a second delivery.
+    /// as a first release's must. What goes to the origin is the stored
+    /// DeliveryReceipt, the one the stored ReleaseReceipt answers, so the
+    /// origin gets it even when the first send was lost and the device has
+    /// signed its receipt again since; a re-signed one is not a second
+    /// delivery, and is not sent. A row stored before the store kept the
+    /// DeliveryReceipt sends the repeat's only if it is the answered one.
     fn resend_release_receipts(
         &self,
         m: &MessageId,
         d: &DeliveryReceipt,
         delivery: &SignedObject,
-        grant_bytes: &[u8],
+        stored: &store::StoredRelease,
     ) -> Result<(), Refuse> {
+        let grant_bytes = &stored.grant;
         let row = self.store().escrow(m, &d.mailbox)?;
         let Some(row) = row else {
             return Ok(());
@@ -1433,8 +1447,10 @@ impl MailCore {
             mailbox: Some(d.mailbox),
         };
         let mut items = Vec::with_capacity(2);
-        if answers == delivery.oid() {
-            items.push(item(delivery.to_bytes()));
+        match &stored.delivery {
+            Some(original) => items.push(item(original.clone())),
+            None if answers == delivery.oid() => items.push(item(delivery.to_bytes())),
+            None => {}
         }
         items.push(item(grant.release.to_bytes()));
         self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
