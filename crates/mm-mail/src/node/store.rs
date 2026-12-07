@@ -101,7 +101,8 @@ pub struct NewEntry {
     pub mailbox: MailboxId,
     pub kind: u8,
     pub body: Vec<u8>,
-    /// Entries with the same dedup key in one mailbox are filed once.
+    /// Entries with the same dedup key in one mailbox are filed once,
+    /// whatever their kinds: keys of different kinds must never be equal.
     pub dedup: Vec<u8>,
 }
 

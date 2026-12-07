@@ -31,6 +31,8 @@ use crate::devauth::DeviceGate;
 use crate::proto::{self, NodeEntry};
 use crate::wiring::{self, MailNode, NodeSetup};
 
+mod self_mail;
+
 /// What a test injects into a [`MailCore`].
 #[derive(Default)]
 pub(super) struct Faults {

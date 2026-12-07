@@ -1178,16 +1178,25 @@ impl MailCore {
                             h2: filing.h2,
                             h3: filing.h3,
                         };
-                        store::append(
+                        let filed = store::append(
                             &tx,
                             &[NewEntry {
                                 mailbox: entry.mailbox,
                                 kind: kind::INCOMING,
                                 body: mm_core::cbor::encode(&incoming.to_value()),
-                                dedup: e.msg_id.0.to_vec(),
+                                dedup: incoming_dedup(&e.msg_id),
                             }],
                             hlc,
                         )?;
+                        // The AcceptReceipt names the seq the mail is filed
+                        // at. An entry already filed under its dedup key
+                        // would leave it naming no mail: file nothing then.
+                        if filed != [seq] {
+                            return Err(Refuse(
+                                status::INTERNAL,
+                                "incoming mail not filed at its accepted seq".into(),
+                            ));
+                        }
                         let row = EscrowRow {
                             eid: *eid,
                             accept_oid: accept.oid(),
@@ -2267,7 +2276,6 @@ fn keep_newest(
     }
 }
 
-/// The ReceiptEnvelopes stored for a filed Envelope, as one CBOR array.
 /// Of `certs`, the newest valid at `at_ms` (and at `delivered_ms`, if
 /// given): among those valid with no tolerance if any is, else among those
 /// valid within `tolerance` (design §11.4, "Which certificate a release
@@ -2301,6 +2309,19 @@ fn newest_valid(
     newest(rest.into_iter().filter(|c| valid(c, tolerance)).collect())
 }
 
+/// The dedup key of incoming mail (kind 1) in a mailbox's log. Not the
+/// bare msg_id: the sender's own sent copy (kind 6) is filed under that,
+/// and mail to oneself files both in one mailbox. Its 33 bytes match no
+/// other kind's 32-byte key. Rows from before this key keep the bare
+/// msg_id; the escrow row filed with each stops a second filing of them.
+fn incoming_dedup(msg_id: &MessageId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(33);
+    key.push(kind::INCOMING);
+    key.extend_from_slice(&msg_id.0);
+    key
+}
+
+/// The ReceiptEnvelopes stored for a filed Envelope, as one CBOR array.
 fn join_stored(envelopes: &[Vec<u8>]) -> Vec<u8> {
     mm_core::cbor::encode(&mm_core::cbor::Value::Array(
         envelopes
