@@ -1055,6 +1055,7 @@ fn p6_from_must_match_the_senders_records() {
                 .expect("the certificates and signature verify");
             assert_eq!(shown.user.uik_kid(), w.user_ref(A).uik, "{case}");
             assert_eq!(shown.user.cert.body().local, local, "{case}");
+            assert_eq!(shown.user.home, home, "{case}");
             let (rej, stamp) = w.reject_with(
                 &filed,
                 B,

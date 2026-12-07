@@ -501,23 +501,24 @@ impl CoreCrypto {
         };
         #[cfg(feature = "fault-hooks")]
         let cheats = crate::cheats::seal_cheats(&self.s.device.kid()).unwrap_or_default();
+        #[cfg_attr(not(feature = "fault-hooks"), allow(unused_mut))]
+        let mut from = user_ref(&own);
+        #[cfg(feature = "fault-hooks")]
+        if let Some(a) = &cheats.forge_from {
+            // A cheating sender names another user in `from`, in every
+            // variant, before any is signed.
+            from = user_ref(
+                &self
+                    .dir
+                    .record(a)
+                    .ok_or_else(|| err(format!("no keys for {a}, the address to forge")))?,
+            );
+        }
         let mut out = Vec::new();
         for (addrs, bcc) in plans {
-            #[cfg_attr(not(feature = "fault-hooks"), allow(unused_mut))]
-            let mut from = user_ref(&own);
-            #[cfg(feature = "fault-hooks")]
-            if let Some(a) = &cheats.forge_from {
-                // A cheating sender names another user in `from`.
-                from = user_ref(
-                    &self
-                        .dir
-                        .record(a)
-                        .ok_or_else(|| err(format!("no keys for {a}, to forge")))?,
-                );
-            }
             let msg = Message {
                 uid,
-                from,
+                from: from.clone(),
                 to: to.clone(),
                 cc: cc.clone(),
                 bcc,
