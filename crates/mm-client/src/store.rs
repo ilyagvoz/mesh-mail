@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -172,6 +172,34 @@ CREATE TABLE own_certs (
 ALTER TABLE messages ADD COLUMN first_release_ms INTEGER;
 ";
 
+/// Version 3: certified read (design §11.5) and its drafts.
+///
+/// A certified message moves awaiting_release -> certified (K2 held,
+/// waiting for the user) -> opening (the user opened it: the status-2
+/// receipt is signed and stored) -> open. The user may also open it before
+/// its K2 comes: the receipt is stored and the message goes straight to
+/// opening when K2 arrives.
+const SCHEMA_V3: &str = "
+-- The K2 grant of a certified message, kept until K3 comes.
+ALTER TABLE messages ADD COLUMN k2_grant BLOB;
+-- The oid of the own certificate that grant was sealed to (key 23): K3 is
+-- sealed to the same one, so its key is kept while K3 is pending.
+ALTER TABLE messages ADD COLUMN k2_cert BLOB;
+-- The status-2 ReadReceipt this device signed when the user opened it:
+-- signed once, stored before it is sent, sent again byte for byte.
+ALTER TABLE messages ADD COLUMN open_receipt BLOB;
+-- The K3 grant, stored as soon as it comes.
+ALTER TABLE messages ADD COLUMN k3_grant BLOB;
+-- When a connection started signing that receipt (see Client::open_certified).
+ALTER TABLE messages ADD COLUMN open_claim_ms INTEGER;
+ALTER TABLE drafts ADD COLUMN certified_read INTEGER NOT NULL DEFAULT 0;
+";
+
+/// What version 2 noted on certified mail it set aside; version 3 checks
+/// that mail again, from the start.
+const V2_CERTIFIED_NOTE: &str =
+    "a certified message is waiting; this version cannot open certified mail yet";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -252,12 +280,23 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0 | 1 => {
+            0..=2 => {
                 let tx = self.conn.transaction()?;
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
                 }
-                tx.execute_batch(SCHEMA_V2)?;
+                if version <= 1 {
+                    tx.execute_batch(SCHEMA_V2)?;
+                }
+                tx.execute_batch(SCHEMA_V3)?;
+                // Certified mail an older version set aside, before it
+                // signed anything for it, is checked again.
+                tx.execute(
+                    "UPDATE messages SET state = 'new', note = NULL
+                     WHERE folder = 'inbox' AND state = 'unavailable'
+                       AND delivery_receipt IS NULL AND note = ?1",
+                    [V2_CERTIFIED_NOTE],
+                )?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -473,6 +512,52 @@ mod tests {
         for handle in handles {
             handle.join().unwrap().unwrap();
         }
+    }
+
+    /// Certified mail that schema version 2 set aside (it could not open
+    /// it) is checked again after the upgrade; other unavailable mail
+    /// stays as it was.
+    #[test]
+    fn the_upgrade_checks_set_aside_certified_mail_again() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(9));
+        {
+            sqlcipher_ready().unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                .unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute_batch(SCHEMA_V2).unwrap();
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+            for (id, note) in [(1, V2_CERTIFIED_NOTE), (2, "your server could not release")] {
+                conn.execute(
+                    "INSERT INTO messages (id, msg_id, folder, state, note, incoming)
+                     VALUES (?1, ?2, 'inbox', 'unavailable', ?3, x'00')",
+                    params![id, vec![id as u8; 32], note],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path, &key).unwrap();
+        let state = |id: i64| -> (String, Option<String>) {
+            store
+                .conn
+                .query_row(
+                    "SELECT state, note FROM messages WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(state(1), ("new".into(), None));
+        assert_eq!(state(2).0, "unavailable");
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(store);
+        remove_db(&path);
     }
 
     pub(crate) fn remove_db(path: &Path) {

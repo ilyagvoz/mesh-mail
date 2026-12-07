@@ -6,6 +6,7 @@
 //!
 //! From the review of #26 (findings 1–5).
 
+mod certified;
 mod renewal;
 
 use std::net::UdpSocket;
@@ -389,6 +390,7 @@ impl Fixture {
             body: "one message".into(),
             in_reply_to: None,
             read_receipt: true,
+            certified_read: false,
             created_ms: now_ms(),
         };
         let keys = [DirectoryRecord {

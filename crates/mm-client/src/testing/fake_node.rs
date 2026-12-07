@@ -29,6 +29,7 @@ pub enum Op {
     PutBlob,
     Submit,
     Release,
+    OpenRelease,
     SendReceipt,
     Lookup,
     Ack,
@@ -84,6 +85,15 @@ struct State {
     tamper_next_wrap: bool,
     tamper_next_grant: bool,
     refuse_next_release: Option<u16>,
+    /// (msg_id, mailbox) whose K2 was released.
+    k2_released: HashSet<([u8; 32], [u8; 16])>,
+    /// (msg_id, mailbox) -> the K3 grant given, the same for every repeat.
+    k3_grants: HashMap<([u8; 32], [u8; 16]), Vec<u8>>,
+    /// Every OpenRelease request body, in order.
+    open_requests: Vec<Vec<u8>>,
+    tamper_next_k3: bool,
+    /// Messages that asked for certified read.
+    certified: HashSet<[u8; 32]>,
 }
 
 /// The fake node. Clones share state.
@@ -208,6 +218,17 @@ impl FakeNode {
         self.lock().refuse_next_release = Some(code);
     }
 
+    /// The next K3 grant does not match.
+    pub fn tamper_next_k3(&self) {
+        self.lock().tamper_next_k3 = true;
+    }
+
+    /// Every status-2 receipt OpenRelease was called with, in order
+    /// (repeats included).
+    pub fn open_requests(&self) -> Vec<Vec<u8>> {
+        self.lock().open_requests.clone()
+    }
+
     /// How many times `op` was called.
     pub fn calls(&self, op: Op) -> u32 {
         self.lock().calls.get(&op).copied().unwrap_or(0)
@@ -252,6 +273,31 @@ impl FakeNode {
         body: &str,
         read_receipt: bool,
     ) -> MessageId {
+        self.deliver(from, to, subject, body, read_receipt, false)
+    }
+
+    /// As [`deliver_from`](Self::deliver_from), asking for certified read
+    /// (design §11.5): the recipients' devices open it only after signing
+    /// that they do.
+    pub fn deliver_certified_from(
+        &self,
+        from: &str,
+        to: &[&str],
+        subject: &str,
+        body: &str,
+    ) -> MessageId {
+        self.deliver(from, to, subject, body, true, true)
+    }
+
+    fn deliver(
+        &self,
+        from: &str,
+        to: &[&str],
+        subject: &str,
+        body: &str,
+        read_receipt: bool,
+        certified: bool,
+    ) -> MessageId {
         let mut st = self.lock();
         st.clock_ms += 60_000;
         let msg = Msg {
@@ -264,6 +310,7 @@ impl FakeNode {
             date_ms: st.clock_ms,
             in_reply_to: None,
             read_receipt,
+            certified,
             salt: wire::sha(&[subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
                 .try_into()
                 .expect("16 bytes"),
@@ -387,6 +434,10 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
             NODE,
         );
         let wrap_ok = !std::mem::take(&mut st.tamper_next_wrap);
+        let certified = sub.sealed.decode().is_some_and(|m| m.certified);
+        if certified {
+            st.certified.insert(sub.msg_id);
+        }
         let entry = Entry {
             msg_id: sub.msg_id,
             mailbox: *mailbox,
@@ -399,7 +450,7 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
             address,
             EntryBody::IncomingMail(IncomingMail {
                 msg_id: MessageId(sub.msg_id),
-                k3_required: false,
+                k3_required: certified,
                 entry: to_cbor(&entry),
             }),
         );
@@ -415,7 +466,9 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
             .mailboxes
             .get(address)
             .is_some_and(|m| m.simulated_devices);
-        if simulated {
+        // Simulated devices sign for delivery, but never a certified open:
+        // that is a person's choice.
+        if simulated && !certified {
             let device = wire::device_kid(address);
             let dr = statement(
                 st,
@@ -645,7 +698,9 @@ impl HomeNode for FakeLink {
             let grant = to_cbor(&Grant {
                 msg_id: s.msg_id,
                 key_ok,
+                which: 2,
             });
+            st.k2_released.insert((s.msg_id, mine));
             if let Some(sender) = st.senders.get(&s.msg_id).cloned() {
                 let rr = statement(
                     &mut st,
@@ -678,6 +733,59 @@ impl HomeNode for FakeLink {
             });
         }
         finish(fault, out)
+    }
+
+    fn open_release(&mut self, read_receipt: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let (mut st, fault) = self.enter(Op::OpenRelease)?;
+        st.open_requests.push(read_receipt.to_vec());
+        let mine = mailbox_of(&self.address);
+        let refuse = |code: u16, detail: &str| NodeError::Status {
+            code,
+            detail: detail.into(),
+        };
+        let s = Statement::verify(read_receipt).ok_or_else(|| refuse(3, "bad signature"))?;
+        if s.kind != StatementKind::CertifiedOpen || s.mailbox != Some(mine) {
+            return Err(refuse(1, "not a status-2 receipt of this mailbox"));
+        }
+        let key = (s.msg_id, mine);
+        if let Some(g) = st.k3_grants.get(&key) {
+            let g = g.clone();
+            return finish(fault, g);
+        }
+        if !st.certified.contains(&s.msg_id) {
+            return Err(refuse(5, "not a certified message"));
+        }
+        if !st.k2_released.contains(&key) {
+            return Err(refuse(5, "K2 was not released to this device"));
+        }
+        let key_ok = !std::mem::take(&mut st.tamper_next_k3);
+        let grant = to_cbor(&Grant {
+            msg_id: s.msg_id,
+            key_ok,
+            which: 3,
+        });
+        st.k3_grants.insert(key, grant.clone());
+        if let Some(sender) = st.senders.get(&s.msg_id).cloned() {
+            let rr = statement(
+                &mut st,
+                StatementKind::Release,
+                s.msg_id,
+                Some(mine),
+                None,
+                NODE,
+            );
+            for statement in [read_receipt.to_vec(), rr] {
+                append(
+                    &mut st,
+                    &sender,
+                    EntryBody::Statement {
+                        statement,
+                        stamp: None,
+                    },
+                );
+            }
+        }
+        finish(fault, grant)
     }
 
     fn send_receipt(&mut self, receipt: &OutgoingReceipt) -> Result<Vec<u8>, NodeError> {

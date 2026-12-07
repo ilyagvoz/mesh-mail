@@ -27,10 +27,10 @@
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
-//! 31), but [`crate::sut::Part::DeviceRenewal`] is not declared: its check
-//! also needs certified read on the client (a draft's `certified_read`, and
-//! the certified open at display) and the evidence export and verifier
-//! with `grant_certs`.
+//! 31), and so is certified read (a draft's `certified_read`, and the
+//! certified open at display, design §11.5), but
+//! [`crate::sut::Part::DeviceRenewal`] is not declared: its check also
+//! needs the evidence export and verifier with `grant_certs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -797,6 +797,7 @@ impl DeviceLoop {
                 body: String::from_utf8_lossy(&d.body).into_owned(),
                 in_reply_to: None,
                 read_receipt: d.want_read_receipt,
+                certified_read: d.certified_read,
                 updated_ms: now_ms(),
             })
             .map_err(|e| e.to_string())?;
@@ -830,6 +831,13 @@ impl DeviceLoop {
             .ok_or("no such message in the inbox")?;
         let mut last = String::new();
         for _ in 0..10 {
+            // A certified message is opened first (design §11.5 step 2):
+            // the client signs its status-2 receipt once, however often
+            // this asks, and the sync passes below fetch K3.
+            let detail = self.client.message(id).map_err(|e| e.to_string())?;
+            if detail.certified == Some(mm_client::Certified::Waiting) {
+                self.client.open_certified(id).map_err(|e| e.to_string())?;
+            }
             match self.client.open_message(id) {
                 Ok(d) if d.locked_reason.is_none() => return Ok(()),
                 Ok(d) => last = d.locked_reason.unwrap_or_default(),
@@ -974,6 +982,13 @@ impl DeviceLoop {
                                 |d| has(&deliveries, &d),
                             )
                         }),
+                    ),
+                    StatementKind::CertifiedOpen => (
+                        ReceiptKind::ReadReceipt,
+                        Some(2),
+                        None,
+                        statement::<ReadReceipt>(&r.statement, &limits)
+                            .is_some_and(|x| x.delivery.is_some_and(|d| has(&deliveries, &d))),
                     ),
                     StatementKind::Declined => (
                         ReceiptKind::ReadReceipt,

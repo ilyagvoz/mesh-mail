@@ -96,6 +96,7 @@ impl Fixture {
             body: "open me".into(),
             in_reply_to: None,
             read_receipt: true,
+            certified_read: false,
             created_ms: now_ms(),
         };
         let keys = [DirectoryRecord {

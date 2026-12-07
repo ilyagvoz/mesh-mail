@@ -23,7 +23,7 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Font, Subscription, Task, Theme};
 use mm_client::{
-    Client, Connectivity, DeliveryState, Draft, DraftId, Folder, LocalId, MessageDetail,
+    Certified, Client, Connectivity, DeliveryState, Draft, DraftId, Folder, LocalId, MessageDetail,
     MessageSummary, Oid, OutboxState, SignatureState, SyncReport,
 };
 
@@ -96,6 +96,9 @@ pub struct Compose {
     pub subject: String,
     pub body: text_editor::Content,
     pub read_receipt: bool,
+    /// Certified read (design §11.5): recipients sign that they open it
+    /// before they can read it.
+    pub certified_read: bool,
     pub in_reply_to: Option<Oid>,
     pub error: Option<String>,
 }
@@ -110,6 +113,7 @@ impl Compose {
             subject: String::new(),
             body: text_editor::Content::new(),
             read_receipt: false,
+            certified_read: false,
             in_reply_to: None,
             error: None,
         }
@@ -124,6 +128,7 @@ impl Compose {
             subject: d.subject.clone(),
             body: text_editor::Content::with_text(&d.body),
             read_receipt: d.read_receipt,
+            certified_read: d.certified_read,
             in_reply_to: d.in_reply_to,
             error: None,
         }
@@ -145,6 +150,7 @@ impl Compose {
             body,
             in_reply_to: self.in_reply_to,
             read_receipt: self.read_receipt,
+            certified_read: self.certified_read,
             updated_ms: 0,
         }
     }
@@ -155,6 +161,9 @@ impl Compose {
 pub enum Message {
     ShowView(View),
     Select(LocalId),
+    /// The user opens a certified message: this signs the receipt the
+    /// sender gets (design §11.5).
+    OpenCertified(LocalId),
     SearchChanged(String),
     ClearSearch,
     NewMessage,
@@ -166,6 +175,7 @@ pub enum Message {
     ComposeSubject(String),
     ComposeBody(text_editor::Action),
     ComposeReadReceipt(bool),
+    ComposeCertified(bool),
     SaveDraft,
     Send,
     CloseCompose,
@@ -425,6 +435,24 @@ impl App {
                     Err(e) => self.status = format!("Could not open the message: {e}"),
                 }
             }
+            Message::OpenCertified(id) => {
+                self.selected = Some(id);
+                // Signed and kept on this computer at once; the key comes
+                // with the next sync that reaches the server.
+                let opened = self.client().open_certified(id);
+                match opened {
+                    Ok(_) => {
+                        self.status = if self.connectivity.is_online() {
+                            "Opening the certified message…".into()
+                        } else {
+                            "Your receipt is signed. The message opens when your server is reachable."
+                                .into()
+                        };
+                        task = self.start_sync(true);
+                    }
+                    Err(e) => self.status = format!("Could not open the message: {e}"),
+                }
+            }
             Message::SearchChanged(query) => self.search = query,
             Message::ClearSearch => self.search.clear(),
             Message::NewMessage => {
@@ -459,6 +487,7 @@ impl App {
             Message::ComposeSubject(v) => self.edit(|c| c.subject = v),
             Message::ComposeBody(action) => self.edit(|c| c.body.perform(action)),
             Message::ComposeReadReceipt(on) => self.edit(|c| c.read_receipt = on),
+            Message::ComposeCertified(on) => self.edit(|c| c.certified_read = on),
             Message::SaveDraft => {
                 if let Some(compose) = &self.compose {
                     let draft = compose.to_draft();
@@ -550,6 +579,7 @@ impl App {
                     }
                     Err(e) => self.status = format!("Sync failed: {e}"),
                 }
+                self.show_opened();
                 if !self.syncing
                     && let Some(now) = self.sync_again.take()
                 {
@@ -559,6 +589,31 @@ impl App {
         }
         self.refresh();
         task
+    }
+
+    /// A message on screen that a sync just made readable (a certified
+    /// message the user opened) is shown now: that is when its read
+    /// receipt is due (design §11.5).
+    fn show_opened(&mut self) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        let due = self.client().message(id).is_ok_and(|d| {
+            d.folder == Folder::Inbox
+                && d.locked_reason.is_none()
+                && d.read_receipt_requested
+                && !d.read_receipt_sent
+                && self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|shown| shown.id == id && shown.locked_reason.is_some())
+        });
+        if due {
+            let shown = self.client().open_message(id);
+            if let Err(e) = shown {
+                self.status = format!("Could not show the message: {e}");
+            }
+        }
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut Compose)) {
@@ -736,7 +791,9 @@ impl App {
                 .size(14)
                 .font(if m.seen { Font::DEFAULT } else { BOLD });
         let date = text(format::datetime(m.date_ms)).size(11);
-        let subject = if m.locked {
+        let subject = if m.certified == Some(Certified::Waiting) {
+            "(certified message)"
+        } else if m.locked {
             "(locked message)"
         } else if m.subject.is_empty() {
             "(no subject)"
@@ -863,6 +920,13 @@ impl App {
         }
         if let Some(why) = &d.locked_reason {
             page = page.push(text(why.as_str()).style(text::warning));
+            if d.certified == Some(Certified::Waiting) {
+                page = page.push(
+                    button("Open and sign a receipt")
+                        .on_press(Message::OpenCertified(d.id))
+                        .style(button::primary),
+                );
+            }
         } else {
             page = page
                 .push(rule::horizontal(1))
@@ -907,6 +971,9 @@ impl App {
             checkbox(c.read_receipt)
                 .label("Ask for a read receipt")
                 .on_toggle(Message::ComposeReadReceipt),
+            checkbox(c.certified_read)
+                .label("Certified: recipients must sign that they open it before they can read it")
+                .on_toggle(Message::ComposeCertified),
         ]
         .spacing(8);
         if let Some(error) = &c.error {
