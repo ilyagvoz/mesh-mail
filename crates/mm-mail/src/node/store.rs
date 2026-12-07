@@ -338,35 +338,15 @@ impl MailStore {
     }
 
     pub fn submission(&self, submit: &Oid) -> Result<Option<StoredSubmission>> {
-        let row: Option<(Vec<u8>, Vec<u8>)> = self
-            .conn
-            .query_row(
-                "SELECT receipt, envelopes FROM submissions WHERE submit_oid = ?1",
-                [&submit.0[..]],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        Ok(row.map(|(receipt, envs)| (receipt, split_blobs(&envs))))
+        submission(&self.conn, submit)
     }
 
     pub fn origin_of(&self, msg_id: &MessageId) -> Result<Option<(MailboxId, Kid)>> {
-        self.conn
-            .query_row(
-                "SELECT mailbox, device FROM origin_msgs WHERE msg_id = ?1",
-                [&msg_id.0[..]],
-                |r| Ok((MailboxId(arr(r.get(0)?)?), Kid(arr(r.get(1)?)?))),
-            )
-            .optional()
+        origin_of(&self.conn, msg_id)
     }
 
     pub fn filed_envelope(&self, eid: &Oid) -> Result<Option<Vec<u8>>> {
-        self.conn
-            .query_row(
-                "SELECT receipt FROM filed_envelopes WHERE eid = ?1",
-                [&eid.0[..]],
-                |r| r.get(0),
-            )
-            .optional()
+        filed_envelope(&self.conn, eid)
     }
 
     // ----- destination -----
@@ -402,24 +382,11 @@ impl MailStore {
         device: &Kid,
         which: u8,
     ) -> Result<Option<Vec<u8>>> {
-        self.conn
-            .query_row(
-                "SELECT grant_bytes FROM releases WHERE msg_id = ?1 AND mailbox = ?2
-                 AND device = ?3 AND which = ?4",
-                params![&msg_id.0[..], &mailbox.0[..], &device.0[..], which],
-                |r| r.get(0),
-            )
-            .optional()
+        release(&self.conn, msg_id, mailbox, device, which)
     }
 
     pub fn stamp(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        self.conn
-            .query_row(
-                "SELECT stamp FROM stamps WHERE digest = ?1",
-                [&digest[..]],
-                |r| r.get(0),
-            )
-            .optional()
+        stamp(&self.conn, digest)
     }
 
     /// Every filing, in order: `(msg_id, mailbox)`.
@@ -432,6 +399,69 @@ impl MailStore {
         })?;
         rows.collect()
     }
+}
+
+// Reads that also run inside a transaction (a `Transaction` derefs to its
+// `Connection`), so a check and the write it guards are one atomic step
+// under the store's lock.
+
+/// A stored submission, by its Submit's oid.
+pub fn submission(conn: &Connection, submit: &Oid) -> Result<Option<StoredSubmission>> {
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT receipt, envelopes FROM submissions WHERE submit_oid = ?1",
+            [&submit.0[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(receipt, envs)| (receipt, split_blobs(&envs))))
+}
+
+/// The sender's mailbox and device of a message this node originated.
+pub fn origin_of(conn: &Connection, msg_id: &MessageId) -> Result<Option<(MailboxId, Kid)>> {
+    conn.query_row(
+        "SELECT mailbox, device FROM origin_msgs WHERE msg_id = ?1",
+        [&msg_id.0[..]],
+        |r| Ok((MailboxId(arr(r.get(0)?)?), Kid(arr(r.get(1)?)?))),
+    )
+    .optional()
+}
+
+/// The stored ReceiptEnvelopes of an Envelope filed here.
+pub fn filed_envelope(conn: &Connection, eid: &Oid) -> Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT receipt FROM filed_envelopes WHERE eid = ?1",
+        [&eid.0[..]],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// A stored release's grant.
+pub fn release(
+    conn: &Connection,
+    msg_id: &MessageId,
+    mailbox: &MailboxId,
+    device: &Kid,
+    which: u8,
+) -> Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT grant_bytes FROM releases WHERE msg_id = ?1 AND mailbox = ?2
+         AND device = ?3 AND which = ?4",
+        params![&msg_id.0[..], &mailbox.0[..], &device.0[..], which],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// A stored Stamp, by the stamped bytes' digest.
+pub fn stamp(conn: &Connection, digest: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT stamp FROM stamps WHERE digest = ?1",
+        [&digest[..]],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 /// Appends entries to mailbox logs inside a transaction; entries already
