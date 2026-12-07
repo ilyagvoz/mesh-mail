@@ -101,6 +101,13 @@ pub struct NodeParams {
     /// bookmark keeps what was pulled, so an honest log larger than this
     /// finishes over the next sessions.
     pub trust_sync_max_pages: usize,
+    /// A dial starts fresh attempts while it makes no progress (see
+    /// `mm_net::Transport::dial_with`), but never sooner than this after
+    /// the last.
+    pub redial_min_wait: Duration,
+    /// While the peer stays silent, the wait between fresh attempts
+    /// doubles after every attempt, up to this.
+    pub redial_max_wait: Duration,
 }
 
 impl Default for NodeParams {
@@ -139,6 +146,8 @@ impl Default for NodeParams {
             trust_prune_interval: Duration::from_secs(60 * 60),
             trust_page_bytes: 12 * 1024,
             trust_sync_max_pages: 16 * 1024,
+            redial_min_wait: Duration::from_millis(500),
+            redial_max_wait: Duration::from_secs(60),
         }
     }
 }

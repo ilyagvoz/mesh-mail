@@ -27,8 +27,8 @@ use mm_net::rng::Rng;
 use mm_net::rpc::{close, op, prio, status};
 use mm_net::session::{AdmitError, CallError, TransportError};
 use mm_net::{
-    Authenticator, EndpointSettings, IncomingRequest, LinkClass, LinkSettings, NodeId, PeerId,
-    Request, Response, Session, Transport,
+    Authenticator, EndpointSettings, Hold, IncomingRequest, LinkClass, LinkSettings, NodeId,
+    PeerId, Redial, Request, Response, Session, Transport,
 };
 use tokio::sync::Notify;
 
@@ -200,6 +200,8 @@ pub enum NodeError {
     Trust(TrustError),
     /// The node runs without a trust store.
     NoTrust,
+    /// `NodeConfig::id` is not the id the authenticator proves.
+    IdMismatch,
 }
 
 impl fmt::Display for NodeError {
@@ -212,6 +214,9 @@ impl fmt::Display for NodeError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Trust(e) => write!(f, "{e}"),
             Self::NoTrust => f.write_str("the node has no trust store"),
+            Self::IdMismatch => {
+                f.write_str("the configured node id is not the one the authenticator proves")
+            }
         }
     }
 }
@@ -335,10 +340,11 @@ struct Peer {
     addr: Option<SocketAddr>,
     link_rate_kbps: Option<u64>,
     sessions: Vec<Session>,
-    /// Sessions this node dialled, or was dialled on, while another with a
-    /// different dialler was held, when the peer has the lower id: they
-    /// wait for the peer's decision (see [`Inner::judge`]).
-    deferred: Vec<Session>,
+    /// New sessions that arrived while one with the other dialler was
+    /// held, and wait: for the peer's decision when the peer has the lower
+    /// id, or for this node's probe of the held one (see
+    /// [`Inner::judge`]).
+    pending: Vec<Session>,
     backoff: Backoff,
     /// Failures counted before the current session came up: restored, plus
     /// one, if it does not last (see [`Peer::session_ended`]).
@@ -349,6 +355,14 @@ struct Peer {
     /// Recent contact windows: when each ended and how long it lasted.
     contacts: VecDeque<(Instant, Duration)>,
     dialer: bool,
+    /// How long the QUIC handshake took on the last session with the
+    /// peer, whichever end dialled: what a dial expects (see
+    /// [`Inner::dial_plan`]).
+    handshake: Option<Duration>,
+    /// How long one connection attempt keeps the link to the peer busy,
+    /// as the last session with it showed (see [`Peer::learn_airtime`]),
+    /// with that session's id.
+    airtime: Option<(u64, Duration)>,
 }
 
 impl Peer {
@@ -358,7 +372,7 @@ impl Peer {
             addr: None,
             link_rate_kbps: None,
             sessions: Vec::new(),
-            deferred: Vec::new(),
+            pending: Vec::new(),
             backoff: Backoff::new(params.backoff_base, params.backoff_cap),
             failures_at_up: 0,
             credit: params.max_queue_bytes,
@@ -366,6 +380,8 @@ impl Peer {
             pull_wake: Arc::new(Notify::new()),
             contacts: VecDeque::new(),
             dialer: false,
+            handshake: None,
+            airtime: None,
         }
     }
 
@@ -386,9 +402,10 @@ impl Peer {
     /// `stable` with no other session left is no successful contact: the
     /// failures counted before it come back, plus one, so a peer that
     /// authenticates and then drops each time is not redialled at once.
-    /// True if the backoff changed.
+    /// A session waiting to replace it counts as one left: the node
+    /// closed the old one for it. True if the backoff changed.
     fn session_ended(&mut self, lived: Duration, stable: Duration) -> bool {
-        if lived >= stable || self.live().is_some() {
+        if lived >= stable || self.busy() {
             return false;
         }
         self.backoff
@@ -397,9 +414,34 @@ impl Peer {
         true
     }
 
-    /// A session is up, or one waits for the peer's decision: no dial.
+    /// Learns from session `id`, whose handshake took `handshake` and
+    /// whose round trip is now `rtt`, how long one connection attempt
+    /// keeps the link busy: the difference. Both include the link's
+    /// delay, but the handshake also carries a full-size datagram each
+    /// way, while the round trips of a quiet session are of small
+    /// packets. On a link whose bandwidth is the bottleneck the
+    /// difference is about the airtime of the two datagrams; elsewhere it
+    /// is about nothing. The round trip only falls as a session settles,
+    /// so the largest value a session gives is kept, until a newer
+    /// session's replaces it. A handshake that `lost` packets also took
+    /// the wait for their resending: it tells nothing of the link's
+    /// bandwidth, and teaches nothing.
+    fn learn_airtime(&mut self, id: u64, handshake: Duration, rtt: Duration, lost: bool) {
+        if lost {
+            return;
+        }
+        let est = handshake.saturating_sub(rtt);
+        self.airtime = Some(match self.airtime {
+            Some((old, a)) if old == id => (id, a.max(est)),
+            // An older session, closing after a newer one came up.
+            Some((old, a)) if old > id => (old, a),
+            _ => (id, est),
+        });
+    }
+
+    /// A session is up, or one waits for a decision: no dial.
     fn busy(&self) -> bool {
-        self.live().is_some() || self.deferred.iter().any(|s| !s.is_closed())
+        self.live().is_some() || self.pending.iter().any(|s| !s.is_closed())
     }
 
     /// Half the shortest contact window of the last 7 days (design §8.7).
@@ -441,6 +483,16 @@ struct Inner {
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+}
+
+/// How long one connection attempt keeps a link of `rate_kbps` busy: a
+/// full-size datagram each way (a QUIC Initial and the peer's answer),
+/// nothing if the rate is not known.
+fn attempt_airtime(rate_kbps: Option<u64>) -> Duration {
+    const BITS: u64 = 2 * 1200 * 8;
+    rate_kbps
+        .filter(|&r| r > 0)
+        .map_or(Duration::ZERO, |r| Duration::from_millis(BITS / r))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -495,6 +547,12 @@ impl Node {
         spawn: Spawner,
         service: Option<Arc<dyn Service>>,
     ) -> Result<NodeHandle, NodeError> {
+        // The session tie-break compares this id with the peer's proven
+        // one, and the peer compares the id this node proves: were they
+        // different, the two ends would judge by different orders.
+        if config.id != auth.local_id() {
+            return Err(NodeError::IdMismatch);
+        }
         std::fs::create_dir_all(&config.data_dir).map_err(NodeError::Io)?;
         let store = Store::open(&config.data_dir.join("node.db"))?;
         let p = &config.params;
@@ -783,6 +841,11 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).held_receipts()?)
     }
 
+    /// Items in each state (see [`crate::store::Store::state_counts`]).
+    pub fn state_counts(&self) -> Result<[u64; 5], NodeError> {
+        Ok(lock(&self.get()?.store).state_counts()?)
+    }
+
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
     }
@@ -826,8 +889,8 @@ impl NodeHandle {
         if let Err(w) = wait {
             tokio::time::sleep(w).await;
         }
-        let link = inner.dial_link(peer.id);
-        let limit = link.idle_timeout + inner.params.auth_timeout_min.max(link.initial_rtt * 4);
+        let link = inner.dial_plan(peer.id).0;
+        let limit = inner.dial_limit(&link);
         match tokio::time::timeout(limit, inner.transport.dial(peer.addr, peer.id, link)).await {
             Ok(Ok(s)) => {
                 inner.register_session(s);
@@ -967,23 +1030,86 @@ impl Inner {
             .is_some_and(|l| l.id() == s.id())
     }
 
-    /// The link settings to dial a peer with: its class from what is
-    /// remembered, the node's overrides, and its remembered RTT.
-    fn dial_link(&self, peer: NodeId) -> LinkSettings {
+    /// How to dial a peer: the link settings (its class from what is
+    /// remembered, the node's overrides, and its remembered RTT), and when
+    /// to start fresh attempts.
+    ///
+    /// A handshake is expected to take what the last one with the peer
+    /// took, whichever end dialled (see [`Transport::dial_with`] for how a
+    /// dial times its fresh attempts by it). On an intermittent link an
+    /// attempt then gets through within about one and a half handshakes
+    /// of the link coming back, where QUIC's own retransmission would wait
+    /// three round trips and then double. Without one (first contact) the
+    /// dial goes by the first handshake it measures itself: a remembered
+    /// round trip alone says nothing of the link's bandwidth.
+    ///
+    /// On a slow link fresh attempts at that pace would crowd each other
+    /// out, and the round trips a handshake measures do not show it, as
+    /// each packet's time on the wire is in them. So attempts keep to an
+    /// eighth of the link's rate where the operator gave it, and else to
+    /// an eighth of what the last session showed one attempt to take (see
+    /// [`Peer::learn_airtime`]); and no fresh attempt joins an
+    /// authentication that still hears from the peer.
+    ///
+    /// Nor does a fresh attempt start while a session with the peer is up
+    /// or waits for a decision, as when the peer's own dial came through
+    /// first: the two crossed sessions are settled by the tie-break, and
+    /// on a slow link a spare attempt delays that until both time out.
+    fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
-        let rate = lock(&self.peers).get(&peer).and_then(|p| p.link_rate_kbps);
+        let (rate, handshake, learned) =
+            lock(&self.peers)
+                .get(&peer)
+                .map_or((None, None, Duration::ZERO), |p| {
+                    let learned = p.airtime.map_or(Duration::ZERO, |(_, a)| a);
+                    (p.link_rate_kbps, p.handshake, learned)
+                });
         let srtt = row.srtt_ms.map(Duration::from_millis);
         let class = LinkClass::classify(&mm_net::LinkEstimate {
             srtt,
             bw_kbps: rate,
             loss: None,
         });
-        class.settings().adjusted(&self.params.link, srtt)
+        let link = class.settings().adjusted(&self.params.link, srtt);
+        let expected = handshake.map(|h| h.max(link.initial_rtt));
+        let redial = Redial {
+            handshake: expected,
+            min_wait: self
+                .params
+                .redial_min_wait
+                .max(attempt_airtime(rate).max(learned) * 8),
+            max_wait: self.params.redial_max_wait,
+            give_up: self.dial_limit(&link),
+            hold: Some(Hold::new({
+                let inner = Arc::downgrade(self);
+                move || {
+                    inner
+                        .upgrade()
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                }
+            })),
+        };
+        (link, redial)
+    }
+
+    /// How long one dial may take before it counts as failed: the idle
+    /// timeout plus the authentication timeout.
+    fn dial_limit(&self, link: &LinkSettings) -> Duration {
+        link.idle_timeout
+            + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
+    }
+
+    /// See [`Peer::learn_airtime`].
+    fn learn_airtime(&self, s: &Session) {
+        if let Some(p) = lock(&self.peers).get_mut(&s.peer()) {
+            p.learn_airtime(s.id(), s.handshake_time(), s.rtt(), s.handshake_lost());
+        }
     }
 
     /// Re-classifies a session from live measurements (design §14.1) and
     /// remembers the RTT for the next dial.
     fn reclassify(&self, s: &Session) {
+        self.learn_airtime(s);
         let mut est = s.estimate();
         let (rate, backoff) = lock(&self.peers)
             .get(&s.peer())
@@ -1081,12 +1207,22 @@ impl Inner {
             self.go(device_loop(self.clone(), service.clone(), s));
             return;
         }
+        let dialler = self.initiator(&s);
         let (losers, dial_wake) = {
             let mut peers = lock(&self.peers);
             let p = peers
                 .entry(peer)
                 .or_insert_with(|| Peer::new(peer.to_string(), &self.params));
             p.sessions.retain(|e| !e.is_closed());
+            p.pending.retain(|e| !e.is_closed());
+            // Between sessions of one dialler the newer wins, also over
+            // one still waiting for a decision: otherwise two waiting
+            // sessions of one dialler could be decided in either order,
+            // and this end could keep the one the dialler gave up.
+            let superseded: Vec<Session> = p
+                .pending
+                .extract_if(.., |e| e.id() < s.id() && self.initiator(e) == dialler)
+                .collect();
             let held = p.sessions.iter().find_map(|e| match self.judge(&s, e) {
                 Verdict::Replace => None,
                 v => Some((v, e.clone())),
@@ -1096,19 +1232,27 @@ impl Inner {
                     drop(peers);
                     tracing::debug!(node = %self.name, %peer, "duplicate session refused");
                     s.close(close::DUPLICATE_SESSION, b"");
-                } else if verdict == Verdict::Defer {
-                    p.deferred.retain(|e| !e.is_closed());
-                    p.deferred.push(s.clone());
-                    drop(peers);
-                    self.go(defer_to_peer(self.clone(), s, old));
                 } else {
+                    if !p.pending.iter().any(|e| e.id() == s.id()) {
+                        p.pending.push(s.clone());
+                    }
                     drop(peers);
-                    self.go(probe_then_register(self.clone(), s, old));
+                    tracing::debug!(node = %self.name, %peer, ?verdict, "session waits");
+                    if verdict == Verdict::Defer {
+                        self.go(defer_to_peer(self.clone(), s, old));
+                    } else {
+                        self.go(probe_then_register(self.clone(), s, old));
+                    }
+                }
+                for l in superseded {
+                    l.close(close::DUPLICATE_SESSION, b"");
                 }
                 return;
             }
             p.session_up();
-            let losers = std::mem::take(&mut p.sessions);
+            p.handshake = Some(s.handshake_time());
+            let mut losers = std::mem::take(&mut p.sessions);
+            losers.extend(superseded);
             p.sessions.push(s.clone());
             p.credit = self.params.max_queue_bytes;
             (losers, p.dial_wake.clone())
@@ -1117,7 +1261,14 @@ impl Inner {
             l.close(close::DUPLICATE_SESSION, b"");
         }
         add(&self.stats.sessions_opened, 1);
-        tracing::debug!(node = %self.name, %peer, outbound = s.initiated_by_us(), "session up");
+        tracing::debug!(
+            node = %self.name,
+            %peer,
+            outbound = s.initiated_by_us(),
+            handshake = ?s.handshake_time(),
+            rtt = ?s.rtt(),
+            "session up"
+        );
         self.reclassify(&s);
         let _ = self.store().requeue_handed_to(peer);
         if self.trust.is_none() {
@@ -2183,6 +2334,22 @@ impl Inner {
         req.finish();
     }
 
+    /// `s` has been decided, registered or closed: it no longer waits.
+    /// Only now: until then, no redial, and a close of the session it
+    /// replaces is no failed contact.
+    fn done_waiting(&self, s: &Session) {
+        let wake = {
+            let mut peers = lock(&self.peers);
+            peers.get_mut(&s.peer()).map(|p| {
+                p.pending.retain(|e| e.id() != s.id());
+                p.dial_wake.clone()
+            })
+        };
+        if let Some(w) = wake {
+            w.notify_one();
+        }
+    }
+
     fn dial_failed(&self, peer: NodeId) {
         add(&self.stats.dial_failures, 1);
         let failures = {
@@ -2498,7 +2665,7 @@ impl Inner {
         };
         let live: Vec<Session> = lock(&self.peers)
             .values()
-            .flat_map(|p| p.sessions.iter().chain(&p.deferred))
+            .flat_map(|p| p.sessions.iter().chain(&p.pending))
             .filter(|s| !s.is_closed())
             .cloned()
             .collect();
@@ -2839,6 +3006,7 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
         };
         if !first {
             let delay = backoff.delay(&mut lock(&inner.rng), cap_hint);
+            tracing::debug!(node = %inner.name, %peer, ?delay, "redial after backoff");
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => {}
@@ -2864,9 +3032,13 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
                 Err(w) => tokio::time::sleep(w).await,
             }
         }
-        let link = inner.dial_link(peer);
-        let limit = link.idle_timeout + inner.params.auth_timeout_min.max(link.initial_rtt * 4);
-        match tokio::time::timeout(limit, inner.transport.dial(addr, peer, link)).await {
+        let (link, redial) = inner.dial_plan(peer);
+        // The dial gives up by itself once the peer has been silent for
+        // the limit, and starts no attempt after three times it. The outer
+        // limit only guards against a dial that never returns.
+        let limit = inner.dial_limit(&link) * 5;
+        let dial = inner.transport.dial_with(addr, peer, link, Some(redial));
+        match tokio::time::timeout(limit, dial).await {
             Ok(Ok(s)) => inner.register_session(s),
             Ok(Err(e)) => {
                 tracing::debug!(node = %inner.name, %peer, "dial failed: {e}");
@@ -2896,18 +3068,23 @@ async fn probe_then_register(inner: Arc<Inner>, new: Session, old: Session) {
     let req = Request::new(op::STATUS, Value::map([(0, Value::Array(Vec::new()))]));
     let timeout = inner.probe_timeout(&old);
     let alive = tokio::select! {
-        r = old.call(&req, prio::AUTH, timeout) => r.is_ok(),
+        r = old.call(&req, prio::AUTH, timeout) => Some(r.is_ok()),
         // Closed by the peer meanwhile: nothing to decide.
-        _ = new.closed() => return,
+        _ = new.closed() => None,
     };
-    if alive && !old.is_closed() {
-        tracing::debug!(node = %inner.name, peer = %new.peer(), "duplicate session refused");
-        new.close(close::DUPLICATE_SESSION, b"");
-    } else {
-        tracing::debug!(node = %inner.name, peer = %new.peer(), "held session did not answer; replacing it");
-        old.close(close::DUPLICATE_SESSION, b"");
-        inner.register_session_after(new, true);
+    match alive {
+        Some(true) if !old.is_closed() => {
+            tracing::debug!(node = %inner.name, peer = %new.peer(), "duplicate session refused");
+            new.close(close::DUPLICATE_SESSION, b"");
+        }
+        Some(_) => {
+            tracing::debug!(node = %inner.name, peer = %new.peer(), "held session did not answer; replacing it");
+            old.close(close::DUPLICATE_SESSION, b"");
+            inner.register_session_after(new.clone(), true);
+        }
+        None => {}
     }
+    inner.done_waiting(&new);
 }
 
 /// `new`, our own dial, arrived while `old`, dialled by the peer, is held.
@@ -2932,22 +3109,13 @@ async fn defer_to_peer(inner: Arc<Inner>, new: Session, old: Session) {
     } else {
         new.close(close::DUPLICATE_SESSION, b"");
     }
-    // Only now: until `new` is registered or closed, no redial.
-    let wake = {
-        let mut peers = lock(&inner.peers);
-        peers.get_mut(&new.peer()).map(|p| {
-            p.deferred.retain(|e| e.id() != new.id());
-            p.dial_wake.clone()
-        })
-    };
-    if let Some(w) = wake {
-        w.notify_one();
-    }
+    inner.done_waiting(&new);
 }
 
 async fn watch_close(inner: Arc<Inner>, s: Session) {
     let reason = s.closed().await;
     add(&inner.stats.sessions_closed, 1);
+    inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
@@ -3221,5 +3389,218 @@ mod tests {
         p.session_up();
         assert!(p.session_ended(Duration::from_secs(1), stable));
         assert_eq!(p.backoff.failures(), 1);
+    }
+
+    fn loopback(name: &str) -> (std::net::UdpSocket, Arc<mm_net::SharedSecretTrust>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let me = PeerId::for_test_name(name);
+        (
+            socket,
+            Arc::new(mm_net::SharedSecretTrust::new(me, [1; 32], [2; 32])),
+        )
+    }
+
+    /// A session dialled over loopback, and the other end's.
+    async fn session_pair() -> (Session, Session) {
+        let (sa, auth_a) = loopback("a");
+        let (sb, auth_b) = loopback("b");
+        let addr_b = sb.local_addr().unwrap();
+        let ta = Transport::new(sa, EndpointSettings::new(mm_net::ALPN), auth_a, 1).unwrap();
+        let tb =
+            Arc::new(Transport::new(sb, EndpointSettings::new(mm_net::ALPN), auth_b, 2).unwrap());
+        let accept = tokio::spawn({
+            let tb = tb.clone();
+            async move { tb.admit(tb.incoming().await.unwrap()).await.unwrap() }
+        });
+        let dialled = ta
+            .dial(
+                addr_b,
+                PeerId::for_test_name("b"),
+                LinkClass::Lan.settings(),
+            )
+            .await
+            .unwrap();
+        (dialled, accept.await.unwrap())
+    }
+
+    /// Tester's note on #21: the old session's close, while the session
+    /// that replaces it waited on the peer's decision or this node's
+    /// probe, raced that session's registration, and could count a failed
+    /// contact the node had caused itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_while_a_session_waits_to_replace_it_is_no_failure() {
+        let (waiting, _other_end) = session_pair().await;
+        let params = NodeParams::for_tests();
+        let mut p = Peer::new("p".into(), &params);
+        p.backoff.record_failure();
+        p.session_up();
+        p.pending.push(waiting.clone());
+        assert!(!p.session_ended(Duration::from_secs(1), Duration::from_secs(30)));
+        assert_eq!(p.backoff.failures(), 0);
+        // Once it no longer waits, a short contact counts again.
+        waiting.close(close::NORMAL, b"");
+        assert!(p.session_ended(Duration::from_secs(1), Duration::from_secs(30)));
+        assert_eq!(p.backoff.failures(), 2);
+    }
+
+    /// Tester's note on #21: the node's id must be the one its
+    /// authenticator proves, or the two ends judge sessions by different
+    /// orders.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_id_is_not_the_proven_one_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth_b) = loopback("b");
+        let config = NodeConfig::new("a", PeerId::for_test_name("a"), dir.path());
+        let r = Node::start(
+            config,
+            socket,
+            auth_b,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        );
+        assert!(matches!(r, Err(NodeError::IdMismatch)), "{r:?}");
+    }
+
+    /// Tester's second look at #35: two crossed dials on a slow lossy
+    /// link, where this node's dial kept starting fresh attempts after
+    /// the peer's dial had come through, until both sessions closed. A
+    /// dial holds its fresh attempts while a session with the peer is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_fresh_attempts_while_a_session_with_the_peer_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+        assert!(!hold.held());
+        // `a` dialled; this is `b`'s end of it.
+        let (_dialled, accepted) = session_pair().await;
+        inner.register_session(accepted.clone());
+        assert!(hold.held());
+        accepted.close(close::NORMAL, b"");
+        assert!(!hold.held());
+        node.shutdown();
+    }
+
+    /// A session the peer dialled measures the handshake too, and the
+    /// next dial expects it: on a slow link the first session is often
+    /// the peer's, and without it every dial would start blind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_the_peer_dialled_gives_the_next_dial_its_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        assert_eq!(inner.dial_plan(a).1.handshake, None);
+        // `a` dialled; this is `b`'s end of it.
+        let (_dialled, accepted) = session_pair().await;
+        assert!(!accepted.initiated_by_us());
+        inner.register_session(accepted.clone());
+        let stored = lock(&inner.peers).get(&a).and_then(|p| p.handshake);
+        assert_eq!(stored, Some(accepted.handshake_time()));
+        assert!(inner.dial_plan(a).1.handshake.is_some());
+        node.shutdown();
+    }
+
+    /// Fresh attempts (see [`Inner::dial_plan`]) need a measured
+    /// handshake, not a remembered round trip, and keep to an eighth of a
+    /// link whose rate is known, or else of what the last session showed
+    /// an attempt to take.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_attempts_need_a_measured_handshake_and_keep_to_the_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("a");
+        let config = NodeConfig::new("a", PeerId::for_test_name("a"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let b = PeerId::for_test_name("b");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(b, Peer::new("b".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(3000),
+            backoff: 0,
+        };
+        inner.store().save_peer(b, row).unwrap();
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.handshake, None, "a round trip alone starts none");
+        assert_eq!(r.min_wait, params.redial_min_wait);
+
+        let h = Duration::from_millis(3100);
+        lock(&inner.peers).get_mut(&b).unwrap().handshake = Some(h);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.handshake, Some(h));
+        assert_eq!(r.min_wait, params.redial_min_wait);
+
+        // 9 kbit/s: an attempt's two datagrams take 2.1 s.
+        lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, Duration::from_millis(8 * 2133));
+
+        // No rate: a session whose handshake took 2.6 s, and whose round
+        // trip came down to 0.7 s as it settled, showed 1.9 s.
+        let ms = Duration::from_millis;
+        {
+            let mut peers = lock(&inner.peers);
+            let p = peers.get_mut(&b).unwrap();
+            p.link_rate_kbps = None;
+            for rtt in [2500, 700, 900] {
+                p.learn_airtime(7, ms(2600), ms(rtt), false);
+            }
+        }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, ms(8 * 1900));
+        // A rate known as well: the longer of the two.
+        lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, ms(8 * 2133));
+        // The next session's measure replaces it, smaller or not; the
+        // older one, closing after it, does not come back.
+        {
+            let mut peers = lock(&inner.peers);
+            let p = peers.get_mut(&b).unwrap();
+            p.link_rate_kbps = None;
+            p.learn_airtime(8, ms(300), ms(280), false);
+            p.learn_airtime(7, ms(2600), ms(700), false);
+        }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        // A handshake that lost packets teaches nothing: its time holds
+        // the wait for their resending.
+        lock(&inner.peers)
+            .get_mut(&b)
+            .unwrap()
+            .learn_airtime(9, ms(5000), ms(300), true);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        node.shutdown();
     }
 }
