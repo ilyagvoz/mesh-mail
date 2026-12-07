@@ -20,11 +20,14 @@ mod common;
 
 use common::*;
 use mm_admission::auth::Creds;
+use mm_admission::ids::{Kid, Oid};
 use mm_admission::mint::{self, Chain};
 use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
-use mm_admission::trust::{HELD_BACK, NodeStatus, STRUCK_BY_ITS_OPERATOR, TrustSet};
+use mm_admission::trust::{
+    HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, TrustSet,
+};
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
 const TAU: u64 = T0 + 60 * DAY;
@@ -651,4 +654,44 @@ fn fix_a_revocation_by_the_certs_own_signer_behind_a_gap_holds_it_back() {
     assert!(held_back(&st), "{st:?}");
     fetch_links(&mut t, &full);
     assert_eq!(t.judge(TAU, SYNCED).node(&n6.kid()), struck);
+}
+
+fn missing(oid: u8, key: u8, kind: LinkKind) -> MissingLink {
+    MissingLink {
+        oid: Oid([oid; 32]),
+        key: Kid([key; 32]),
+        last_good: Oid([oid; 32]),
+        undecided: vec![],
+        kind,
+    }
+}
+
+/// The order links are asked for in (design v1.4 row 35 (e)): in turns,
+/// each turn the next walk link of each key, then the next `last_good` of
+/// each key that its Revocation of itself waits for, whatever their
+/// `oid`s; a key's own in `oid` order; no `oid` twice. So neither key 1's
+/// made-up `last_good`s nor key 8's many walk links hold back another
+/// key's first link.
+#[test]
+fn links_are_asked_for_one_key_in_turn_walk_links_first() {
+    use LinkKind::{LastGood, Walk};
+    let links = vec![
+        // Key 1 names three made-up `last_good`s that sort lowest.
+        missing(1, 1, LastGood),
+        missing(2, 1, LastGood),
+        missing(3, 1, LastGood),
+        // Key 2's own `last_good`, and one it shares with a walk link.
+        missing(90, 2, LastGood),
+        missing(200, 2, LastGood),
+        // Walk links of two revoked keys, sorting above all of them.
+        missing(201, 9, Walk),
+        missing(200, 8, Walk),
+        missing(202, 8, Walk),
+        missing(203, 8, Walk),
+    ];
+    let order: Vec<u8> = MissingLink::fetch_order(&links)
+        .iter()
+        .map(|o| o.0[0])
+        .collect();
+    assert_eq!(order, vec![200, 201, 1, 90, 202, 2, 203, 3]);
 }
