@@ -3165,7 +3165,7 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let hooked = me.is_hooked(req.request.op);
             // One wait for both steps below, half the request timeout, so
             // the answer reaches the asker within its own.
-            let deadline = tokio::time::Instant::now() + me.params.request_timeout / 2;
+            let deadline = tokio::time::Instant::now() + me.params.sync_hold();
             // Design §9.4: items flow only once the trust sync with this
             // peer is done; a peer that holds it up gets nothing. Hooked
             // ops (discovery's op 13, §7.3) wait too: a key taken before

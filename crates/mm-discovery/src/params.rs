@@ -58,7 +58,12 @@ pub struct DiscoveryParams {
     pub review_interval: Duration,
     /// How often discovery's own loop wakes (key rotation, trust changes).
     pub tick: Duration,
-    /// Timeout of an op-13 call.
+    /// Timeout of an op-13 call. It must be above the peer's hold of an
+    /// op 13 that waits for the trust sync (half the node's
+    /// `request_timeout`, §7.3), or a BUSY answer arrives after the call
+    /// gave up and counts toward `key_sends` as no answer; a mail node's
+    /// wiring raises it to the node's own `request_timeout`
+    /// (`mm-mail`'s `op13_timeout`).
     pub request_timeout: Duration,
     /// Wait before an op-13 call that got no answer is sent again on the
     /// same session; it doubles each time, up to `key_resend_max`.
