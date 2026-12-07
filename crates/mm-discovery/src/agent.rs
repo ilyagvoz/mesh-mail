@@ -680,9 +680,11 @@ impl Discovery {
     /// any check is dropped silently.
     pub fn on_datagram(self: &Arc<Self>, from: SocketAddr, datagram: &[u8]) {
         add(&self.counters.datagrams_heard);
-        let Some(stated) = joiner::stated_epoch(datagram) else {
+        // Only what looks like a beacon is read on (§7.2); the epoch it
+        // states decides nothing here.
+        if joiner::stated_epoch(datagram).is_none() {
             return;
-        };
+        }
         let now_ms = self.now_ms();
         let (trust, mut st) = self.lock_with_trust();
         self.refresh_allied(&trust, &mut st, false);
@@ -693,14 +695,14 @@ impl Discovery {
             .map(|r| r.listening(now_ms, &self.config.params))
             .unwrap_or_default();
         if beacon::tag_verifies(datagram, from.ip(), &keys).is_none() {
-            // §7.6: a joiner whose key is stale may try its kit contacts
-            // at the address of a beacon it cannot verify. A beacon at our
-            // own epoch counts too: a kit exported in one half of a split
-            // mesh can hold that epoch with the key that lost (§7.3 keeps
-            // the greater hash), and stating any epoch costs a sender
-            // nothing, so the bound gives no protection either way.
-            let ours = st.ring.as_ref().map_or(0, KeyRing::epoch);
-            if !st.joined && stated >= ours {
+            // §7.6 (row 42): until its first contact, a joiner may try its
+            // kit contacts at the address of any beacon it cannot verify,
+            // whatever epoch that beacon states. Its kit's key may be the
+            // one that lost in a split mesh (same epoch, smaller hash), newer
+            // than a LAN node that has not caught up, or held over the cap;
+            // and stating an epoch costs a sender nothing, so comparing it
+            // gives no protection. The per-address bound does (§7.6).
+            if !st.joined {
                 // Only the port changes: a link-local sender keeps its
                 // interface scope.
                 let mut addr = from;
