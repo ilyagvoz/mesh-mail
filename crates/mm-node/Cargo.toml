@@ -24,6 +24,8 @@ workspace = true
 # Slow suites run on request only, never in CI (see CLAUDE.md):
 #   cargo test --workspace --locked --features slow-tests
 slow-tests = []
+# The acceptance run's fault hooks (a crash point, a full disk), only for it.
+fault-hooks = []
 
 [[test]]
 name = "auth"

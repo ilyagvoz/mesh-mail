@@ -491,6 +491,8 @@ impl CoreCrypto {
             mailbox: self.s.mailbox,
             mek: mek.public(),
         };
+        #[cfg(feature = "fault-hooks")]
+        let cheats = crate::cheats::seal_cheats(&self.s.device.kid()).unwrap_or_default();
         let mut out = Vec::new();
         for (addrs, bcc) in plans {
             let msg = Message {
@@ -536,7 +538,8 @@ impl CoreCrypto {
                 }
             }
             let sm = self.sign_device(msg, counter)?;
-            let sealed = seal::seal_message(
+            #[cfg_attr(not(feature = "fault-hooks"), allow(unused_mut))]
+            let mut sealed = seal::seal_message(
                 &mut OsRng,
                 &self.mesh(),
                 &sm,
@@ -550,6 +553,24 @@ impl CoreCrypto {
                 self.limits(),
             )
             .map_err(err)?;
+            #[cfg(feature = "fault-hooks")]
+            {
+                let tamper: Vec<_> = cheats
+                    .entries
+                    .iter()
+                    .filter(|(a, _)| addrs.contains(a))
+                    .map(|(a, c)| rec(a).map(|r| (r.mailbox, r.home, *c)))
+                    .collect::<Result<_, _>>()?;
+                crate::cheats::tamper_lists(
+                    &mut sealed,
+                    &tamper,
+                    &recipients,
+                    &dests,
+                    &self.mesh(),
+                    self.limits(),
+                )
+                .map_err(err)?;
+            }
             let submit = seal::submit_for(&sealed, &[], 1, ttl, self.limits()).map_err(err)?;
             let submit = self.sign_device(submit, counter)?;
             let submission =
@@ -643,6 +664,8 @@ impl MailCrypto for CoreCrypto {
         let dir = self.sender_directory();
         let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
+        #[cfg(feature = "fault-hooks")]
+        crate::cheats::note_release(&self.s.device.kid(), &mail.msg_id, &g.release);
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),
@@ -696,6 +719,26 @@ impl MailCrypto for CoreCrypto {
         delivery_receipt: &[u8],
         counter: &mut dyn DeviceCounter,
     ) -> Result<OutgoingReceipt, CryptoError> {
+        #[cfg(feature = "fault-hooks")]
+        if let Some((code, release)) = crate::cheats::take_lie(&self.s.device.kid(), &mail.msg_id) {
+            // A lying device: a status-3 rejection of a message it opened.
+            let entry = self.entry(mail)?;
+            let dobj = SignedObject::decode(delivery_receipt, self.limits()).map_err(err)?;
+            let r = receipt::rejection(
+                mail.msg_id,
+                entry.accept.oid(),
+                Some(dobj.oid()),
+                None,
+                code,
+                vec![release],
+            )
+            .map_err(err)?;
+            return Ok(OutgoingReceipt {
+                msg_id: mail.msg_id,
+                capsule: None,
+                clear: Some(self.sign_device(r, counter)?.to_bytes()),
+            });
+        }
         let Some(sender) = self.dir.record(&opened.from) else {
             self.dir.want(&opened.from);
             return Err(err("the sender's keys are not known yet"));

@@ -4,6 +4,7 @@
 
 mod crypto;
 mod directory;
+pub mod evidence;
 mod link;
 
 pub use crypto::{CoreCrypto, DeviceSecrets, device_name, normalize_text};

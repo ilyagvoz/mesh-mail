@@ -217,6 +217,8 @@ struct Abuse {
     refusals: HashMap<Source, VecDeque<Instant>>,
     blocked: HashMap<Source, Instant>,
     last_prune: Option<Instant>,
+    /// Times a host (not one address) was blocked.
+    hosts_blocked: u64,
 }
 
 /// Above this many sources the tables are swept for stale entries, at most
@@ -266,6 +268,9 @@ impl Abuse {
             if times.len() > bound {
                 times.clear();
                 self.blocked.insert(src, now + settings.refusal_block);
+                if matches!(src, Source::Host(_)) {
+                    self.hosts_blocked += 1;
+                }
             }
         }
         self.sweep(now);
@@ -367,6 +372,11 @@ impl Transport {
 
     pub fn settings(&self) -> &EndpointSettings {
         &self.settings
+    }
+
+    /// Times the per-host refusal bound blocked a host (design §8.3).
+    pub fn hosts_blocked(&self) -> u64 {
+        lock(&self.abuse).hosts_blocked
     }
 
     /// Replaces the ephemeral server certificate (every 24 h, design §8.1).
@@ -789,6 +799,7 @@ mod tests {
         let later = start + Duration::from_secs(5);
         let new_port = SocketAddr::from(([198, 51, 100, 7], 50_000));
         assert!(abuse.is_blocked(new_port, later), "the host is blocked");
+        assert_eq!(abuse.hosts_blocked, 1, "one host block counted");
         // Another host is not.
         let other = SocketAddr::from(([198, 51, 100, 8], 50_000));
         assert!(!abuse.is_blocked(other, later));
@@ -812,6 +823,10 @@ mod tests {
         // A neighbour behind the same NAT, on another port, is still served.
         let neighbour = SocketAddr::from(([198, 51, 100, 9], 4001));
         assert!(!abuse.is_blocked(neighbour, now));
+        assert_eq!(
+            abuse.hosts_blocked, 0,
+            "an address block is not a host block"
+        );
     }
 
     #[test]

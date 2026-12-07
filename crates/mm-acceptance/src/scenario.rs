@@ -172,11 +172,39 @@ impl ExpMsg {
         self.rcpts.iter().filter(|r| !r.junk)
     }
 
-    /// How many Envelopes its Submission makes: one per destination node
-    /// (design §11.3 step 6; no list here is large enough to split).
+    /// How many Envelopes its Submissions make: one per destination node
+    /// (design §11.3 step 6; no list here is large enough to split) for the
+    /// visible variant (To and Cc), and one for each Bcc recipient's own
+    /// variant (design §11.2: each is sealed and submitted on its own).
     fn envelopes(&self) -> u32 {
-        let homes: BTreeSet<&str> = self.rcpts.iter().map(|r| r.home.as_str()).collect();
+        let bcc = self.rcpts.iter().filter(|r| self.is_bcc(r)).count() as u32;
+        self.visible_envelopes() + bcc
+    }
+
+    /// How many Envelopes the variant sealed to `r` makes: those its
+    /// evidence file carries.
+    fn envelopes_for(&self, r: &ExpRcpt) -> u32 {
+        if self.is_bcc(r) {
+            1
+        } else {
+            self.visible_envelopes()
+        }
+    }
+
+    fn visible_envelopes(&self) -> u32 {
+        let homes: BTreeSet<&str> = self
+            .rcpts
+            .iter()
+            .filter(|r| !self.is_bcc(r))
+            .map(|r| r.home.as_str())
+            .collect();
         homes.len() as u32
+    }
+
+    /// `r` is only in Bcc, so it gets a variant of its own.
+    fn is_bcc(&self, r: &ExpRcpt) -> bool {
+        let d = &self.draft;
+        d.bcc.contains(&r.addr) && !d.to.contains(&r.addr) && !d.cc.contains(&r.addr)
     }
 
     fn involves_node(&self, node: &str, homes: &BTreeMap<String, String>) -> bool {
@@ -1498,7 +1526,7 @@ impl Run {
                                 m.label, r.user
                             ));
                         } else if let Err(e) =
-                            check_bundle_complete(&v, envelopes).and_then(|()| more(m, &v))
+                            check_bundle_complete(&v, m.envelopes_for(r)).and_then(|()| more(m, &v))
                         {
                             p.push(format!("{}, for {}: {e}", m.label, r.user));
                         }
@@ -1613,23 +1641,32 @@ impl Run {
         })
     }
 
-    /// Poll the device until message `msg` shows in its inbox, or fail at
-    /// `deadline`.
-    async fn wait_shown(
+    /// Poll the device until message `msg` shows opened in its inbox (its
+    /// key released and its commitment checked), or fail at `deadline`. A
+    /// message shows before it opens: its key comes in a release after it.
+    async fn wait_opened(
         &self,
         dev: &str,
         msg: &MsgId,
         label: &str,
         deadline: Instant,
     ) -> Result<Received, String> {
+        let mut shown = false;
         loop {
             if let Ok(v) = self.inspect_client(dev).await
                 && let Some(x) = v.inbox.iter().find(|x| &x.msg == msg)
             {
-                return Ok(x.clone());
+                if x.decrypted && x.key_commit_ok {
+                    return Ok(x.clone());
+                }
+                shown = true;
             }
             if Instant::now() >= deadline {
-                return Err(format!("{label}: the message never showed on {dev}"));
+                return Err(if shown {
+                    format!("{label}: {dev} could not open it")
+                } else {
+                    format!("{label}: the message never showed on {dev}")
+                });
             }
             sleep(POLL).await;
         }
@@ -1686,15 +1723,9 @@ impl Run {
                 )
                 .await?;
             let deadline = Instant::now() + self.bound(heal_bound(std::slice::from_ref(&m)));
-            let x = self
-                .wait_shown(&m.rcpts[0].devices[0], &m.id, &m.label, deadline)
-                .await?;
-            if !(x.decrypted && x.key_commit_ok) {
-                return Err(format!(
-                    "{}: {} could not open it, so it has no genuine release",
-                    m.label, m.rcpts[0].devices[0]
-                ));
-            }
+            self.wait_opened(&m.rcpts[0].devices[0], &m.id, &m.label, deadline)
+                .await
+                .map_err(|e| format!("{e}, so it has no genuine release"))?;
             Some(m.id)
         } else {
             None
@@ -1742,12 +1773,9 @@ impl Run {
         let within = |e: String| format!("{label}: {e} within {}s", bound.as_secs());
         if cheat.lies() {
             // The device lies only about a message it holds and could open.
-            let x = self.wait_shown(&dev, &m.id, label, deadline).await?;
-            if !(x.decrypted && x.key_commit_ok) {
-                return Err(format!(
-                    "{label}: {dev} could not open it, so it has nothing to lie about"
-                ));
-            }
+            self.wait_opened(&dev, &m.id, label, deadline)
+                .await
+                .map_err(|e| format!("{e}, so it has nothing to lie about"))?;
             let spec = &self.clients[&dev];
             let lied = match (cheat, &other) {
                 (Cheat::FalseCode4, _) => {
