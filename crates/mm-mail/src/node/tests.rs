@@ -716,6 +716,56 @@ fn a_repeat_release_files_only_the_answered_delivery_receipt() {
     assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
 }
 
+/// The same for a release stored before its DeliveryReceipt was kept with
+/// it (#40): with no stored receipt, a repeat sends only the one the
+/// stored ReleaseReceipt answers, never a re-signed one.
+#[test]
+fn a_repeat_of_an_old_release_files_only_the_answered_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let first = f.delivery_receipt(&msg_id);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &first).unwrap();
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    // What a database from before the upgrade holds: no receipt kept.
+    let db = rusqlite::Connection::open(f._tmp.path().join("n1").join("mail.db")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        db.execute("UPDATE releases SET delivery = NULL", [])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(
+        f.core()
+            .store()
+            .release(
+                &msg_id,
+                &f.bob.mailbox(),
+                &f.bob.kid(),
+                super::Which::K2 as u8
+            )
+            .unwrap()
+            .unwrap()
+            .delivery
+            .is_none()
+    );
+
+    let again = f.delivery_receipt(&msg_id);
+    assert_ne!(first, again);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &again),
+        Ok(grant.clone())
+    );
+    assert_eq!(
+        f.statements(ObjectType::DeliveryReceipt),
+        1,
+        "a re-signed DeliveryReceipt was filed as a second delivery"
+    );
+    assert_eq!(Fixture::release(f.core(), &f.bob.kid(), &first), Ok(grant));
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
 /// Finding 5, SendReceipt: a stored Stamp is found by the bytes' digest;
 /// a repeat that names another message gets no Stamp.
 #[test]
