@@ -1315,8 +1315,13 @@ fn save_to_downloads(a: &Attachment) -> std::io::Result<std::path::PathBuf> {
         {
             Ok(mut f) => {
                 use std::io::Write as _;
-                f.write_all(&a.data)?;
-                f.sync_all()?;
+                let written = f.write_all(&a.data).and_then(|()| f.sync_all());
+                drop(f);
+                // A cut-off file must not stay behind under the real name.
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
