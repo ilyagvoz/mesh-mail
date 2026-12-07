@@ -70,6 +70,11 @@ impl Hlc {
         })
     }
 
+    /// The milliseconds of the last HLC used (or the restart point).
+    pub fn last_ms(&self) -> u64 {
+        ms(self.last)
+    }
+
     /// The clock's milliseconds now, without using a value: the greater of
     /// the last HLC used and the wall clock.
     #[cfg(test)]

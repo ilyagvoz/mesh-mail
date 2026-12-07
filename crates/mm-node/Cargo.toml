@@ -43,6 +43,11 @@ required-features = ["slow-tests"]
 name = "trust_mesh"
 required-features = ["slow-tests"]
 
+# Mesh time over slow, lossy and intermittent links (a minute or two).
+[[test]]
+name = "mesh_time"
+required-features = ["slow-tests"]
+
 [dev-dependencies]
 mm-testkit.workspace = true
 tempfile = "3.27.0"
