@@ -332,6 +332,23 @@ impl Index {
         self.stmts.insert(oid, Arc::new(s));
         oid
     }
+
+    /// Deletes a Revocation outside any chain that row 35 (d) displaced.
+    fn remove_unchained_revocation(&mut self, oid: &Oid) {
+        let Some(s) = self.stmts.get(oid) else { return };
+        let Body::Revocation(r) = &s.body else { return };
+        if s.header.chain.is_some() {
+            return;
+        }
+        if let Some(v) = self.revocations.get_mut(&r.subject) {
+            v.retain(|o| o != oid);
+            if v.is_empty() {
+                self.revocations.remove(&r.subject);
+            }
+        }
+        self.stmts.remove(oid);
+        self.order.retain(|o| o != oid);
+    }
 }
 
 /// Read access over one or two indexes.
@@ -694,6 +711,9 @@ pub struct TrustSet {
     /// Bytes each peer sent that count against its `peer_junk_budget`
     /// and that this set found (row 35 (f)), until the node takes them.
     junk: Vec<(NodeId, u64)>,
+    /// Revocations row 35 (d) displaced, deleted from this set, until the
+    /// node takes them ([`Self::take_displaced`]).
+    displaced: Vec<Oid>,
 }
 
 /// Whether `e` is an Endorsement that can vouch for a NodeCert of `node`:
@@ -732,6 +752,7 @@ impl TrustSet {
             waiting_per_peer: HashMap::new(),
             now: None,
             junk: Vec::new(),
+            displaced: Vec::new(),
         };
         let key = View {
             layers: [Some(&t.index), None],
@@ -834,6 +855,49 @@ impl TrustSet {
         std::mem::take(&mut self.junk)
     }
 
+    /// Takes the Revocations this set deleted since the last call because
+    /// a better one of the same signer and subject displaced them (row 35
+    /// (d): "one it displaces is deleted"), so a store that keeps them on
+    /// disk deletes them too. Only Revocations outside any chain are
+    /// deleted: an operator's stay as links of its chain (row 23).
+    pub fn take_displaced(&mut self) -> Vec<Oid> {
+        std::mem::take(&mut self.displaced)
+    }
+
+    /// Row 35 (d): after storing Revocation `oid` from a peer, deletes the
+    /// Revocations of its group, outside any chain, that no longer decide.
+    fn displace(&mut self, oid: &Oid) {
+        let Some(s) = self.index.stmts.get(oid).cloned() else {
+            return;
+        };
+        let Body::Revocation(r) = &s.body else { return };
+        let view = self.view();
+        if view.root_key(&s.header.signer).is_some() {
+            return;
+        }
+        let group: Vec<&Statement> = view
+            .revocations(&r.subject)
+            .into_iter()
+            .filter(|x| {
+                x.header.signer == s.header.signer
+                    && matches!(&x.body, Body::Revocation(xr) if xr.subject_kind == r.subject_kind)
+            })
+            .collect();
+        if group.len() < 2 {
+            return;
+        }
+        let keep = deciding_of_group(&view, &group);
+        let gone: Vec<Oid> = group
+            .iter()
+            .filter(|x| x.header.chain.is_none() && !keep.contains(&x.oid()))
+            .map(|x| x.oid())
+            .collect();
+        for o in gone {
+            self.index.remove_unchained_revocation(&o);
+            self.displaced.push(o);
+        }
+    }
+
     fn admit(&mut self, obj: SignedObject, from: Source) -> Result<Admit> {
         if self.index.stmts.contains_key(&obj.oid()) {
             return Ok(Admit::Done(Inserted::Duplicate));
@@ -864,6 +928,10 @@ impl TrustSet {
                 }
                 let t = s.obj.object_type();
                 let oid = self.index.add(s);
+                // What the node itself or a kit brings is stored as it is.
+                if t == ObjectType::Revocation && from.peer().is_some() {
+                    self.displace(&oid);
+                }
                 Ok(Admit::Done(Inserted::Stored {
                     oid,
                     t,
@@ -2764,7 +2832,9 @@ fn revocation_decides(view: &View<'_>, s: &Statement) -> bool {
 ///   walk passes through (the highest on each branch), one with it (lowest
 ///   `oid`). With them every statement of the key counts, is undecided or
 ///   is excluded as with all of them. One whose `last_good` is not held
-///   here, or not the key's own statement, is kept: its place is unknown;
+///   here is kept: its place is unknown. Of those whose `last_good` is
+///   held but no chain statement of the key, which place nothing, one
+///   (lowest `oid`);
 /// - of any other, the one lowest in the signer's chain, if it has one, and
 ///   the one with the earliest day of `effective`, a day before the
 ///   subject's first held certificate counting as that day (ties: lowest
@@ -2782,6 +2852,7 @@ fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
     if r0.subject_kind == revoke::OPERATOR && r0.subject == signer {
         // (cseq of `last_good`, `last_good`, the Revocation).
         let mut placed: Vec<(u64, Oid, Oid)> = Vec::new();
+        let mut foreign: Option<Oid> = None;
         for s in group {
             let Body::Revocation(r) = &s.body else {
                 continue;
@@ -2793,10 +2864,20 @@ fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
                 .and_then(|g| g.header.chain.map(|c| (c.cseq, g.oid())));
             match at {
                 Some((c, lg)) => placed.push((c, lg, s.oid())),
+                // A `last_good` held but not a chain statement of the key
+                // places nothing: of those, one (lowest `oid`), so they
+                // cannot grow without bound.
+                None if r.last_good.is_some_and(|lg| view.get(&lg).is_some()) => {
+                    foreign = Some(foreign.map_or(s.oid(), |f| f.min(s.oid())));
+                }
+                // Not held here: its place is unknown.
                 None => {
                     keep.insert(s.oid());
                 }
             }
+        }
+        if let Some(f) = foreign {
+            keep.insert(f);
         }
         if let Some(low) = placed.iter().min() {
             keep.insert(low.2);

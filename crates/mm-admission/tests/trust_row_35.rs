@@ -902,6 +902,57 @@ fn d_an_operator_keys_revocations_are_bounded() {
     );
 }
 
+/// Review finding: an operator key's Revocations of itself whose
+/// `last_good` names another key's statement place nothing; however they
+/// arrive, at most one of them decides and is kept. A node's own
+/// Revocations of itself, sent best last so each displaces the one
+/// before, leave one stored: the displaced are deleted (row 35 (d)).
+#[test]
+fn d_revocations_that_place_nothing_or_are_displaced_do_not_pile_up() {
+    let mut m = Mesh::new(35_035);
+    let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+    at_t0(&mut t);
+    let from = peer(&m, "n1");
+    let far = T0 + 50 * 365 * DAY;
+    let before = t.kept_links(far).len();
+    let foreign = m.genesis.oid();
+    let o4 = m.ops.get_mut("op4").unwrap();
+    let key = SigningKey::from_seed(&o4.key.to_seed());
+    let mut chain = o4.chain.clone();
+    let mut revs: Vec<SignedObject> = (0..50u64)
+        .map(|i| op_self_revocation(&key, &mut chain, &m, foreign, hlc(T0 + DAY) + i))
+        .collect();
+    // Best last: highest oid first.
+    revs.sort_by_key(|r| std::cmp::Reverse(r.oid()));
+    for r in &revs {
+        let _ = t.insert_from(r.clone(), from);
+    }
+    let kept = revs
+        .iter()
+        .filter(|r| t.kept_as_link(&r.oid(), far))
+        .count();
+    assert!(kept <= 1, "{kept}");
+    assert!(t.kept_links(far).len() <= before + 1);
+    // A node's own, unchained: one stays stored.
+    let k = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
+    let mut own: Vec<SignedObject> = (0..50u64)
+        .map(|i| self_revocation(&k, &m, T0, T0 + i))
+        .collect();
+    own.sort_by_key(|r| std::cmp::Reverse(r.oid()));
+    let from3 = peer(&m, "n3");
+    let mut stored = 0;
+    for r in &own {
+        if t.insert_from(r.clone(), from3).unwrap().is_stored() {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, own.len(), "each one is better than the last");
+    assert_eq!(own.iter().filter(|r| t.contains(&r.oid())).count(), 1);
+    assert!(t.contains(&own.last().unwrap().oid()));
+    let gone = t.take_displaced();
+    assert_eq!(gone.len(), own.len() - 1);
+}
+
 /// An operator key's Revocations of itself: the lowest `last_good` and the
 /// highest on the chain decide, whatever the order; one between them is
 /// refused, and the verdict on every statement is as with all of them.
