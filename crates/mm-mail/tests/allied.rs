@@ -345,11 +345,12 @@ async fn a_joiner_finds_a_mail_server_by_beacon_gets_the_key_and_a_rogue_is_refu
     assert!(!n2.mesh.nodes().iter().any(|n| n.id == rogue_id.0));
     assert_eq!(n2.mail.handle.stats().unwrap().hosts_blocked, 0);
     transport.shutdown();
-    // Stopping a node stops its discovery: no more beacons.
+    // Stopping a node stops its discovery: no more beacons. A running N2
+    // beacons every 200 ms (±20%), so half a second would hear two.
     n2.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let sent = n2.discovery.stats().beacons_sent;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         n2.discovery.stats().beacons_sent,
         sent,

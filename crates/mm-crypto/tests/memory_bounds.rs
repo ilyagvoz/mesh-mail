@@ -123,9 +123,11 @@ fn short_hostile_mail_cannot_make_the_recipient_allocate_much() {
     //    2.4 KB mail. Text must now be stream-safe, so these are refused
     //    before that check.
     let acute = [0xcc, 0x81];
-    let text = |starter: u8, run: usize| {
+    // A text string of about `len` bytes: `starter` and `run` marks, again
+    // and again.
+    let text_of = |starter: u8, run: usize, len: usize| {
         let per = 1 + 2 * run;
-        let count = (n - 5) / per;
+        let count = (len - 5) / per;
         // One starter and its run, then that unit `count` times, built by
         // `repeat`: byte by byte, an unoptimised build spends seconds here.
         let mut unit = vec![starter];
@@ -136,6 +138,7 @@ fn short_hostile_mail_cannot_make_the_recipient_allocate_much() {
         b.extend_from_slice(&unit.repeat(count));
         b
     };
+    let text = |starter: u8, run: usize| text_of(starter, run, n);
     let one_run = (n - 6) / 2;
     for (what, plain) in [
         ("one NFC run", text(b'b', one_run)),
@@ -152,14 +155,22 @@ fn short_hostile_mail_cannot_make_the_recipient_allocate_much() {
         drop(sm);
     }
     // Stream-safe runs of 30 are accepted text, and the NFC check stays
-    // small: the decoder requests about one copy of the text.
-    let plain = text(b'b', mm_core::cbor::MAX_NONSTARTERS);
+    // small: the decoder requests about one copy of the text. The checks
+    // read all of an accepted text, which takes an unoptimised build some
+    // seconds at the message limit, so CI reads 2 MiB and the slow suite
+    // the limit: what is requested grows with the text either way.
+    let len = if cfg!(feature = "slow-tests") {
+        n
+    } else {
+        2 * MIB
+    };
+    let plain = text_of(b'b', mm_core::cbor::MAX_NONSTARTERS, len);
     let (_, sm) = through_the_body(&plain, &limits);
     drop(plain);
     let (res, bytes) = requested(|| SignedObject::decode_message(&sm, &limits));
     assert!(res.is_err(), "text is no SignedObject");
     assert!(
-        bytes <= 2 * n,
+        bytes <= 2 * len,
         "stream-safe text made the decoder request {bytes} bytes"
     );
 }

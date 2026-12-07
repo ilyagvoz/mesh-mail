@@ -356,6 +356,11 @@ struct Index {
     lifts: HashMap<Kid, Vec<Oid>>,
     node_keys: HashMap<NodeId, Vec<Oid>>,
     peer_records: HashMap<NodeId, Oid>,
+    /// Each NodeCert's node key, parsed once when it is added, by the
+    /// NodeCert's oid: every NodeKeys, PeerRecord and Revocation a node
+    /// signs is checked under it, and parsing a key costs a point
+    /// decompression. NodeCerts never leave an index.
+    node_pks: HashMap<Oid, PublicKey>,
     /// Kit key 9 (design v1.4 row 33 (c)): subjects whose Revocations the
     /// kit left out, held back until the first trust sync.
     withheld: BTreeSet<Kid>,
@@ -375,7 +380,12 @@ impl Index {
                 .entry(crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk))
                 .or_default()
                 .push(oid),
-            Body::NodeCert(n) => self.node_certs.entry(n.node_id()).or_default().push(oid),
+            Body::NodeCert(n) => {
+                if let Ok(pk) = PublicKey::from_bytes(&n.node_pk) {
+                    self.node_pks.insert(oid, pk);
+                }
+                self.node_certs.entry(n.node_id()).or_default().push(oid);
+            }
             Body::Endorsement(e) => self.endorsements.entry(e.subject).or_default().push(oid),
             Body::Revocation(r) => self.revocations.entry(r.subject).or_default().push(oid),
             Body::SuspensionVote(v) => self.votes.entry(v.subject).or_default().push(oid),
@@ -629,9 +639,10 @@ impl<'a> View<'a> {
         self.node_certs(node)
             .into_iter()
             .find_map(|s| match &s.body {
-                Body::NodeCert(n) if self.anchored(&s.oid()) => {
-                    PublicKey::from_bytes(&n.node_pk).ok()
-                }
+                Body::NodeCert(n) if self.anchored(&s.oid()) => self
+                    .layers()
+                    .find_map(|l| l.node_pks.get(&s.oid()).copied())
+                    .or_else(|| PublicKey::from_bytes(&n.node_pk).ok()),
                 _ => None,
             })
     }
@@ -1403,8 +1414,12 @@ impl TrustSet {
             );
             return Ok(());
         }
-        if self.pending.iter().any(|h| h.obj.oid() == oid) {
-            return Ok(());
+        // A plain loop: this runs on every object held, over every peer's
+        // entries.
+        for h in &self.pending {
+            if h.obj.oid() == oid {
+                return Ok(());
+            }
         }
         let endorses = (obj.object_type() == ObjectType::Endorsement)
             .then(|| Statement::parse(obj.clone(), Some(&self.mesh)).ok())
@@ -1420,37 +1435,36 @@ impl TrustSet {
             from,
             bytes,
         });
-        match from.peer() {
-            // Row 35 (f): per sending peer, its own oldest first.
-            Some(peer) => loop {
-                let mine: Vec<usize> = self
-                    .pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| h.from.peer() == Some(peer))
-                    .map(|(i, _)| i)
-                    .collect();
-                let total: usize = mine.iter().map(|i| self.pending[*i].bytes).sum();
-                if mine.len() <= MAX_PENDING_PER_PEER && total <= MAX_PENDING_BYTES_PER_PEER {
-                    break;
-                }
-                self.drop_pending(mine[0]);
-            },
-            None => loop {
-                let mine: Vec<usize> = self
-                    .pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| h.from.peer().is_none())
-                    .map(|(i, _)| i)
-                    .collect();
-                if mine.len() <= MAX_PENDING {
-                    break;
-                }
-                self.drop_pending(mine[0]);
-            },
+        // Row 35 (f): per sending peer, its own oldest first; what came
+        // from no peer is bounded as one.
+        let peer = from.peer();
+        loop {
+            let (count, total, oldest) = self.pending_of(peer);
+            let over = match peer {
+                Some(_) => count > MAX_PENDING_PER_PEER || total > MAX_PENDING_BYTES_PER_PEER,
+                None => count > MAX_PENDING,
+            };
+            match oldest {
+                Some(i) if over => self.drop_pending(i),
+                _ => break,
+            }
         }
         Ok(())
+    }
+
+    /// How many pending entries came from `peer` (`None`: from no peer),
+    /// their bytes, and the index of the oldest. One plain pass: this runs
+    /// on every object held, over every peer's entries.
+    fn pending_of(&self, peer: Option<NodeId>) -> (usize, usize, Option<usize>) {
+        let (mut count, mut total, mut oldest) = (0, 0, None);
+        for (i, h) in self.pending.iter().enumerate() {
+            if h.from.peer() == peer {
+                count += 1;
+                total += h.bytes;
+                oldest.get_or_insert(i);
+            }
+        }
+        (count, total, oldest)
     }
 
     /// The signers of the pending Endorsements that name NodeCert `cert`,

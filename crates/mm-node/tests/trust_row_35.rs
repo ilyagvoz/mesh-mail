@@ -7,6 +7,7 @@
 
 #[path = "../../mm-admission/tests/common/mod.rs"]
 mod common;
+mod trust_common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +35,7 @@ fn clock(nt: &NodeTrust, at: u64, state: ClockState) -> Arc<AtomicU64> {
 }
 
 fn open(m: &Mesh) -> (tempfile::TempDir, NodeTrust) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     (dir, nt)
 }
@@ -258,7 +259,7 @@ fn a_node_a_day_ahead_counts_no_honest_peer_as_junk() {
     let n1 = m.nodes["n1"].key.kid();
     let n3 = m.nodes["n3"].key.kid();
     // N3, a day ahead and loose: the others' NodeKeys and records.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let ahead = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
     clock(
         &ahead,
@@ -509,7 +510,7 @@ fn a_clock_that_moves_back_lengthens_no_cut_off_and_stalls_no_pace() {
 #[test]
 fn displaced_revocations_leave_the_log() {
     let m = Mesh::new(35_910);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let k = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
     let mut own: Vec<SignedObject> = (0..20u64)
         .map(|i| {
@@ -598,7 +599,7 @@ fn the_pruner_covers_nodekeys_and_peer_records() {
 #[test]
 fn an_endorsements_subject_is_fetched_and_stored() {
     let m = Mesh::new(35_908);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3"])).unwrap();
     clock(&nt, T0, ClockState::Synced);
     let n4 = &m.nodes["n4"];
@@ -812,12 +813,11 @@ fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
 fn fake_last_goods(m: &Mesh, nt: &NodeTrust, n: &str, tag: u8, count: usize) -> usize {
     let k = &m.nodes[n].key;
     let kid = k.kid();
-    let mut waiting = 0;
-    for i in 0..count {
+    let mint_one = |i: usize| {
         let mut lg = [0u8; 32];
         lg[27] = tag;
         lg[28..].copy_from_slice(&(i as u32 + 1).to_be_bytes());
-        let rv = mint::revoke_self(
+        mint::revoke_self(
             k,
             m.mesh,
             Revocation {
@@ -830,7 +830,27 @@ fn fake_last_goods(m: &Mesh, nt: &NodeTrust, n: &str, tag: u8, count: usize) -> 
             },
             hlc(T0) + 10 + i as u64,
         )
-        .unwrap();
+        .unwrap()
+    };
+    // Signing thousands of Revocations is the test's own set-up: it is
+    // spread over the CPUs. They are sent one by one, in order.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = count.div_ceil(threads).max(1);
+    let revocations: Vec<SignedObject> = std::thread::scope(|s| {
+        let parts: Vec<_> = (0..count)
+            .step_by(per)
+            .map(|from| {
+                s.spawn(move || {
+                    (from..count.min(from + per))
+                        .map(mint_one)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    let mut waiting = 0;
+    for rv in revocations {
         if matches!(nt.insert_from(rv, Source::Peer(kid)), Ok(v) if v.is_empty()) {
             waiting += 1;
         }
@@ -916,7 +936,17 @@ fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
 /// `last_good` an honest node's Revocation of itself waits for (row 35
 /// (e)): each key takes one place in each turn, so the honest one is asked
 /// for in the first round, though its `oid` sorts after all 8192.
+///
+/// Slow (8192 Revocations signed and checked): run with `--features
+/// slow-tests`. In CI the turns are the unit test
+/// `links_are_asked_for_one_key_in_turn_walk_links_first` (mm-admission's
+/// chain_links), and that the node itself asks for `last_good`s in those
+/// turns is `two_keys_made_up_last_goods_are_asked_in_turns`.
 #[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: run with --features slow-tests"
+)]
 fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
     let m = Mesh::new(35_918);
     let (_d, nt) = open(&m);
@@ -961,6 +991,55 @@ fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
         async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
     }));
     assert!(stored.contains(&good.oid()), "{}", stored.len());
+    assert!(nt.contains(&good.oid()));
+}
+
+/// The node asks in per-key turns with few made-up `last_good`s too (row
+/// 35 (e)): the honest key's `last_good`, whose `oid` sorts after the six
+/// made-up ones of two other keys, is in the first turn of the first ask.
+/// The quick CI check that the node uses `MissingLink::fetch_order`; the
+/// full-size case is the slow test above.
+#[test]
+fn two_keys_made_up_last_goods_are_asked_in_turns() {
+    let m = Mesh::new(35_918);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n2"].key.kid();
+    let n1 = &m.nodes["n1"].key;
+    let good = record(n1, &m, 7, false, T0);
+    let rv = mint::revoke_self(
+        n1,
+        m.mesh,
+        Revocation {
+            subject: n1.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    assert!(nt.insert_from(rv, Source::Peer(honest)).unwrap().is_empty());
+    for (n, tag) in [("n3", 1), ("n4", 2)] {
+        assert_eq!(fake_last_goods(&m, &nt, n, tag, 3), 3);
+    }
+    // In `oid` order the honest `last_good` comes after all six.
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(details.iter().position(|d| d.oid == good.oid()), Some(6));
+    let first = std::sync::Mutex::new(None::<Vec<Oid>>);
+    let peers = vec![(honest, ())];
+    let g = good.clone();
+    futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |_, ids| {
+        first.lock().unwrap().get_or_insert(ids.clone());
+        let give = ids.contains(&g.oid());
+        let c = g.clone();
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    let first = first.lock().unwrap().clone().unwrap();
+    let at = first.iter().position(|o| *o == good.oid()).unwrap();
+    assert!(at < 3, "honest last_good asked at {at} of {}", first.len());
     assert!(nt.contains(&good.oid()));
 }
 
@@ -1094,7 +1173,7 @@ fn a_key_thiefs_fake_last_goods_do_not_hide_the_keys_own_revocation() {
 #[test]
 fn a_thief_that_sends_the_honest_revocation_first_takes_no_turn_from_it() {
     let m = Mesh::new(35_920);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     clock(&nt, T0, ClockState::Synced);
     let kid = |n: &str| m.nodes[n].key.kid();
@@ -1191,7 +1270,7 @@ fn a_last_good_past_the_round_is_asked_for_within_a_few_rounds() {
 #[test]
 fn a_dropped_waiting_revocation_leaves_no_rows() {
     let m = Mesh::new(35_923);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = trust_common::tempdir();
     let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
     clock(&nt, T0, ClockState::Synced);
     let kid = |n: &str| m.nodes[n].key.kid();
