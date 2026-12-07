@@ -43,6 +43,12 @@ pub struct Rejection {
     pub receipt: Vec<u8>,
     /// A short explanation for the user.
     pub detail: String,
+    /// The sender's address as its verified certificates give it, when the
+    /// message decrypted and its certificates and signature verified, so
+    /// that only its `from` (code 8) or its recipients (code 10) failed.
+    /// The device shows the message as from this address, unverified,
+    /// never from the Message's own `from` text (§11.4 checks 5 and 7).
+    pub sender: Option<String>,
 }
 
 /// Why an incoming message was not accepted or opened.

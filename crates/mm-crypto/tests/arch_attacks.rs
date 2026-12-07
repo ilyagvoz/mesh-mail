@@ -1048,6 +1048,13 @@ fn p6_from_must_match_the_senders_records() {
             assert_eq!(opened, Ok(()), "{case}");
         } else {
             assert_eq!(opened, Err(RejectCode::SenderCertInvalid), "{case}");
+            // Shown as unverified from the sender its certificates prove,
+            // never from the `from` it claims (§11.4 checks 5 and 7).
+            let shown = w
+                .rejected_sender(&filed, B, 0, &delivered, &k2)
+                .expect("the certificates and signature verify");
+            assert_eq!(shown.user.uik_kid(), w.user_ref(A).uik, "{case}");
+            assert_eq!(shown.user.cert.body().local, local, "{case}");
             let (rej, stamp) = w.reject_with(
                 &filed,
                 B,

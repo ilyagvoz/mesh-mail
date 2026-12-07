@@ -294,6 +294,55 @@ impl Opened {
     }
 }
 
+/// Decrypts a message with its key halves (§11.4 decryption steps 1–3):
+/// `kw` (code 5), `key_commit` (6) and the body (7).
+fn decrypt<K>(
+    ctx: &DeviceContext<K>,
+    entry: &IncomingMail,
+    accepted: &Accepted,
+    k2: &[u8; 32],
+    k3: Option<&[u8; 32]>,
+) -> Result<SignedObject, RejectCode> {
+    let msg_id = accepted.msg_id();
+    if entry.k3_required && k3.is_none() {
+        return Err(RejectCode::GrantMismatch);
+    }
+    let k3 = if entry.k3_required { k3 } else { None };
+    let kwk = wrap::kw_key(&msg_id, &ctx.mailbox, &accepted.k1, k2, k3);
+    let cek = wrap::open_kw(&kwk, &msg_id, &ctx.mailbox, &entry.kw)
+        .map_err(|_| RejectCode::KwDoesNotOpen)?;
+    body::open_body(
+        &cek,
+        &entry.body_salt,
+        &entry.key_commit,
+        &entry.sealed_body,
+        &ctx.limits,
+    )
+    .map_err(|e| match e {
+        BodyError::KeyCommit => RejectCode::KeyCommitMismatch,
+        BodyError::Content(_) => RejectCode::BodyInvalid,
+    })
+}
+
+/// Who sent a message that [`open_mail`] rejected, as its certificates
+/// prove it: `Some` only when it decrypts and its certificates and
+/// signature verify, so that only its `from` (code 8) or its recipients
+/// (code 10) failed. The device shows the message as unverified, from this
+/// sender, never from the Message's `from` text (design §11.4 checks 5 and
+/// 7).
+pub fn rejected_sender<K>(
+    ctx: &DeviceContext<K>,
+    entry: &IncomingMail,
+    accepted: &Accepted,
+    k2: &[u8; 32],
+    k3: Option<&[u8; 32]>,
+    dir: &dyn Directory,
+) -> Option<SenderInfo> {
+    let sm = decrypt(ctx, entry, accepted, k2, k3).ok()?;
+    let envelope_hlc = accepted.accept.body().envelope_hlc;
+    trust::verify_signer(&sm, &ctx.mesh, envelope_hlc, dir, &ctx.limits).ok()
+}
+
 /// Decrypts and checks a message with its key halves (§11.4 decryption
 /// steps 1–5): `kw` (code 5), `key_commit` (6), the body (7), the sender
 /// (7, 8, 9), `from` (8) and that this user is a recipient (10): some
@@ -309,25 +358,7 @@ pub fn open_mail<K>(
     k3: Option<&[u8; 32]>,
     dir: &dyn Directory,
 ) -> Result<Opened, RejectCode> {
-    let msg_id = accepted.msg_id();
-    if entry.k3_required && k3.is_none() {
-        return Err(RejectCode::GrantMismatch);
-    }
-    let k3 = if entry.k3_required { k3 } else { None };
-    let kwk = wrap::kw_key(&msg_id, &ctx.mailbox, &accepted.k1, k2, k3);
-    let cek = wrap::open_kw(&kwk, &msg_id, &ctx.mailbox, &entry.kw)
-        .map_err(|_| RejectCode::KwDoesNotOpen)?;
-    let sm = body::open_body(
-        &cek,
-        &entry.body_salt,
-        &entry.key_commit,
-        &entry.sealed_body,
-        &ctx.limits,
-    )
-    .map_err(|e| match e {
-        BodyError::KeyCommit => RejectCode::KeyCommitMismatch,
-        BodyError::Content(_) => RejectCode::BodyInvalid,
-    })?;
+    let sm = decrypt(ctx, entry, accepted, k2, k3)?;
     let envelope_hlc = accepted.accept.body().envelope_hlc;
     let sender = trust::verify_sender(&sm, &ctx.mesh, envelope_hlc, dir, &ctx.limits).map_err(
         |f| match f {

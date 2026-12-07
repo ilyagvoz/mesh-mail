@@ -322,6 +322,7 @@ impl CoreCrypto {
                 code: code as u8,
                 receipt: obj.to_bytes(),
                 detail: reject_detail(code).to_owned(),
+                sender: None,
             }),
             Err(e) => IncomingError::Local(e),
         }
@@ -354,6 +355,13 @@ impl CoreCrypto {
             signature,
             sender_cert: Some(mm_client::Oid(m.device_cert.oid().0)),
         }
+    }
+
+    /// A user's address as its verified UserCert gives it: its `local`,
+    /// "@", and the name of the node that signed it (§11.4 check 5).
+    fn address_of(&self, user: &trust::UserIdentity) -> Option<String> {
+        let name = self.dir.node_name(&user.home)?;
+        Some(format!("{}@{name}", user.cert.body().local))
     }
 
     /// A device key from the directory, with the record it belongs to (this
@@ -495,9 +503,21 @@ impl CoreCrypto {
         let cheats = crate::cheats::seal_cheats(&self.s.device.kid()).unwrap_or_default();
         let mut out = Vec::new();
         for (addrs, bcc) in plans {
+            #[cfg_attr(not(feature = "fault-hooks"), allow(unused_mut))]
+            let mut from = user_ref(&own);
+            #[cfg(feature = "fault-hooks")]
+            if let Some(a) = &cheats.forge_from {
+                // A cheating sender names another user in `from`.
+                from = user_ref(
+                    &self
+                        .dir
+                        .record(a)
+                        .ok_or_else(|| err(format!("no keys for {a}, to forge")))?,
+                );
+            }
             let msg = Message {
                 uid,
-                from: user_ref(&own),
+                from,
                 to: to.clone(),
                 cc: cc.clone(),
                 bcc,
@@ -561,9 +581,20 @@ impl CoreCrypto {
                     .filter(|(a, _)| addrs.contains(a))
                     .map(|(a, c)| rec(a).map(|r| (r.mailbox, r.home, *c)))
                     .collect::<Result<_, _>>()?;
+                let mut meks = Vec::new();
+                for (a, keys) in cheats.meks.iter().filter(|(a, _)| addrs.contains(a)) {
+                    let mailbox = rec(a)?.mailbox;
+                    for k in keys {
+                        meks.push((
+                            mailbox,
+                            mm_crypto::KemPublicKey::from_slice(k).map_err(err)?,
+                        ));
+                    }
+                }
                 crate::cheats::tamper_lists(
                     &mut sealed,
                     &tamper,
+                    &meks,
                     &recipients,
                     &dests,
                     &self.mesh(),
@@ -662,8 +693,22 @@ impl MailCrypto for CoreCrypto {
                 )
             })?;
         let dir = self.sender_directory();
-        let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
-            .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
+        let opened =
+            open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir).map_err(|c| {
+                let rejected = self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter);
+                // Shown from the sender its certificates prove, when they do
+                // (only `from` or the recipients failed), never from the
+                // Message's `from` text (§11.4 checks 5 and 7).
+                match rejected {
+                    IncomingError::Rejected(mut r) => {
+                        r.sender =
+                            open::rejected_sender(&ctx, &entry, &accepted, &k2.key, None, &dir)
+                                .and_then(|s| self.address_of(&s.user));
+                        IncomingError::Rejected(r)
+                    }
+                    other => other,
+                }
+            })?;
         #[cfg(feature = "fault-hooks")]
         crate::cheats::note_release(&self.s.device.kid(), &mail.msg_id, &g.release);
         Ok(self.opened(
