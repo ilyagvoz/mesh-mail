@@ -83,11 +83,15 @@ fn a_full_outbox_drains_once_after_a_long_cut() {
     node.add_user("alice@north");
     node.simulate_devices("bob@south");
     let clock = ManualClock::new(T0);
-    let alice = Device::new("alice@north", &clock);
+    let mut alice = Device::new("alice@north", &clock);
+    // A pass pulls at most this many pages: with four, pulling the log of
+    // 400 messages back still takes a dozen passes, so paging across passes
+    // stays covered at the smaller count.
+    alice.params.pull_pages_per_pass = 4;
     let mut a = alice.open(&node);
     a.add_directory_records(&[bob]).unwrap();
     node.set_reachable(false);
-    // A sync pass submits every sealed item that is due, so the drain does
+    // A sync pass submits every sealed item that is due, so submitting does
     // not depend on the count: in CI 400 (four of the syncs made while cut
     // off), in the slow suite the review probe's 1500. `OUTBOX_SENDS` sets
     // it.

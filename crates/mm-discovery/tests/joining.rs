@@ -142,9 +142,12 @@ async fn rogues_with_a_stolen_kit_are_refused_and_without_the_key_read_no_beacon
     let net = Net::new(53, LinkProfile::perfect());
     genesis(&net).await;
     let n2r = net.running("N2").unwrap();
+    // (c) goes first: its wait counts N2's refusals, and a late refusal of
+    // (d)'s redial would count towards it. (d)'s wait also needs its own
+    // failed dial.
     for (v, name) in [
-        (RogueVariant::StolenKitAndDiscoveryKey, "Rd"),
         (RogueVariant::StolenKit, "Rc"),
+        (RogueVariant::StolenKitAndDiscoveryKey, "Rd"),
     ] {
         let refused_before = n2r.handle.stats().unwrap().auth_refusals;
         net.add(name, net.rogue_boot(v), Opts::joiner());
@@ -165,8 +168,9 @@ async fn rogues_with_a_stolen_kit_are_refused_and_without_the_key_read_no_beacon
         } else {
             // It tries its three kit contacts at the beacon's address, one
             // at a time: wait until N2 has refused all three, then give a
-            // fourth past the bound time to start. That the bound then
-            // holds for 30 minutes is the unit test
+            // fourth past the bound time to start (beacons come every 100
+            // ms, attempts 150 ms apart). That the bound then holds for 30
+            // minutes is the unit test
             // `at_most_eight_attempts_one_per_contact_then_thirty_minutes_off`.
             net.wait(
                 secs(20),
@@ -174,7 +178,7 @@ async fn rogues_with_a_stolen_kit_are_refused_and_without_the_key_read_no_beacon
                 || n2r.handle.stats().unwrap().auth_refusals >= refused_before + 3,
             )
             .await;
-            tokio::time::sleep(ms(600)).await;
+            tokio::time::sleep(ms(400)).await;
         }
         let st = r.disc.stats();
         if v.has_discovery_key() {

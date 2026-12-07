@@ -76,16 +76,16 @@ pub fn plan(seed: u64) -> Plan {
     }
 }
 
-/// Discovery timers for tests: beacons every 200 ms, quick reviews.
+/// Discovery timers for tests: beacons every 100 ms, quick reviews.
 pub fn fast_params() -> DiscoveryParams {
     DiscoveryParams {
-        beacon_fast: ms(200),
+        beacon_fast: ms(100),
         beacon_fast_for: secs(600),
         beacon_slow: ms(400),
         beacon_redial: secs(2),
         allied_refresh: ms(500),
         rotation_jitter: ms(300),
-        stale_gap: ms(300),
+        stale_gap: ms(150),
         contact_fallback: ms(300),
         review_interval: secs(2),
         tick: ms(100),
