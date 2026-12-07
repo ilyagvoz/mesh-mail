@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use mm_admission::auth::{Creds, Initiator};
 use mm_admission::beacon::{self, DiscKey};
-use mm_admission::net::{read_raw_frame, write_raw_frame};
+use mm_admission::net::write_raw_frame;
 use mm_admission::rng::OsRng;
 use mm_admission::sig::SigningKey;
 use mm_admission::{DialTarget, MeshId};
@@ -28,7 +28,7 @@ use mm_net::auth::{
     AuthError, Authenticated, Authenticator, BoxFuture, EXPORTER_INITIATOR, EXPORTER_RESPONDER,
     MAX_AUTH_FRAME,
 };
-use mm_net::{EndpointSettings, LinkClass, PeerId, Transport};
+use mm_net::{EndpointSettings, LinkClass, PeerId, Transport, varint};
 use mm_testkit::{NodeCtx, Proto};
 use quinn::Connection;
 
@@ -112,6 +112,15 @@ async fn close_code(conn: &Connection) -> Option<u64> {
     }
 }
 
+/// Whether `got` starts with one whole raw frame (a varint length, then
+/// that many bytes) within [`MAX_AUTH_FRAME`].
+fn whole_frame(got: &[u8]) -> bool {
+    match varint::decode(got) {
+        Some((len, head)) => len <= MAX_AUTH_FRAME as u64 && got.len() >= head + len as usize,
+        None => false,
+    }
+}
+
 impl Authenticator for RogueAuth {
     fn local_id(&self) -> PeerId {
         PeerId(mm_admission::sig::Signer::kid(&self.identity).0)
@@ -146,29 +155,32 @@ impl Authenticator for RogueAuth {
                 .map_err(|e| AuthError::Connection(e.to_string()))?;
             write_raw_frame(&mut send, &bytes).await?;
             let _ = send.finish();
-            match read_raw_frame(&mut recv, MAX_AUTH_FRAME).await {
-                Ok(accept) => {
-                    // An AuthAccept: the node took the rogue for allied.
-                    {
-                        let mut seen = lock(&self.seen);
-                        seen.auth_accepted = true;
-                        seen.app_bytes += accept.len() as u64;
+            // Count every byte the node sends on the auth stream, a partial
+            // or malformed frame included, until it closes the stream or
+            // the connection. Once a whole frame is in (an AuthAccept: the
+            // node took the rogue for allied), wait at most a moment more.
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let read = if whole_frame(&got) {
+                    match tokio::time::timeout(Duration::from_secs(2), recv.read(&mut buf)).await {
+                        Ok(r) => r,
+                        Err(_) => break,
                     }
-                    // Count whatever else arrives before the close.
-                    let mut buf = vec![0u8; 4096];
-                    while let Ok(Ok(Some(n))) =
-                        tokio::time::timeout(Duration::from_secs(2), recv.read(&mut buf)).await
-                    {
-                        lock(&self.seen).app_bytes += n as u64;
-                    }
-                    Err(AuthError::Refused("a rogue does not finish".into()))
-                }
-                Err(e) => {
-                    let code = close_code(conn).await;
-                    lock(&self.seen).close_code = code;
-                    Err(e)
-                }
+                } else {
+                    recv.read(&mut buf).await
+                };
+                let Ok(Some(n)) = read else { break };
+                got.extend_from_slice(&buf[..n]);
+                lock(&self.seen).app_bytes += n as u64;
             }
+            if whole_frame(&got) {
+                lock(&self.seen).auth_accepted = true;
+                return Err(AuthError::Refused("a rogue does not finish".into()));
+            }
+            let code = close_code(conn).await;
+            lock(&self.seen).close_code = code;
+            Err(AuthError::Refused("no AuthAccept".into()))
         })
     }
 
@@ -299,5 +311,24 @@ impl RogueImpl for MailRogues {
             .get(&spec.name)
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_frame_needs_its_length_and_every_byte() {
+        let mut frame = Vec::new();
+        varint::encode(3, &mut frame);
+        frame.extend_from_slice(b"abc");
+        assert!(whole_frame(&frame));
+        assert!(!whole_frame(&frame[..frame.len() - 1]));
+        assert!(!whole_frame(&[]));
+        let mut huge = Vec::new();
+        varint::encode(MAX_AUTH_FRAME as u64 + 1, &mut huge);
+        huge.resize(huge.len() + MAX_AUTH_FRAME + 1, 0);
+        assert!(!whole_frame(&huge));
     }
 }
