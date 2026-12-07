@@ -263,6 +263,13 @@ pub fn start_allied_node_with_time(
         time,
         spawn.clone(),
     )?;
+    // Hello key 2 (§8.4, §14.6): the rate at which this node receives from
+    // the peer, from the node's own estimate. It reads only a leaf lock of
+    // the node's, as the responder asks while the trust set is locked.
+    let rates = node.handle.clone();
+    auth.set_link_rate(Arc::new(move |peer: &Kid| {
+        rates.rate_to_state(&mm_net::PeerId(peer.0))
+    }));
 
     if !setup.advertise.is_empty() {
         let now = (setup.clock)().0;

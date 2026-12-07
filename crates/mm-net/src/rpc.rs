@@ -15,6 +15,8 @@ pub mod op {
     /// Hands on the discovery key (design §7.3).
     pub const DISCOVERY_KEY: u64 = 13;
     pub const MANIFEST_GET: u64 = 14;
+    /// Asks for an answer of `size` zero bytes, to time it (design §14.6).
+    pub const LINK_PROBE: u64 = 15;
 }
 
 /// Response status codes (design §8.5).

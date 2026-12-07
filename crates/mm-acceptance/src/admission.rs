@@ -720,6 +720,7 @@ mod tests {
             tau_ms: NOW,
             clock: ClockState::Synced,
             hello: hello(),
+            link_rate: None,
         };
         let mut rng = SeededRng::new(7);
         let target = |kit: &JoinKit| {
@@ -795,6 +796,7 @@ mod tests {
             tau_ms: NOW,
             clock: ClockState::Synced,
             hello: hello(),
+            link_rate: None,
         };
         // R5 learned the target's keys as an allied node would (from a
         // PeerRecord or the target's own view of itself).

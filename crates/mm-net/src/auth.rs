@@ -63,6 +63,19 @@ impl std::error::Error for AuthError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Authenticated {
     pub peer: PeerId,
+    /// The rate the peer stated in its Hello (key 2 `bw_kbps`, design
+    /// §8.4, §14.6): the rate at which it receives from this side.
+    pub stated_kbps: Option<u64>,
+}
+
+impl Authenticated {
+    /// A peer that stated no rate.
+    pub fn new(peer: PeerId) -> Self {
+        Self {
+            peer,
+            stated_kbps: None,
+        }
+    }
 }
 
 /// What [`Authenticator::respond`] gives back: who the initiator proved
@@ -81,6 +94,9 @@ pub struct Authenticated {
 pub struct Responded {
     pub peer: PeerId,
     pub last: Option<SendStream>,
+    /// The rate the initiator stated in its Hello (key 2 `bw_kbps`,
+    /// §8.4, §14.6), as in [`Authenticated::stated_kbps`].
+    pub stated_kbps: Option<u64>,
 }
 
 impl From<Authenticated> for Responded {
@@ -88,6 +104,7 @@ impl From<Authenticated> for Responded {
         Self {
             peer: a.peer,
             last: None,
+            stated_kbps: a.stated_kbps,
         }
     }
 }
@@ -264,7 +281,7 @@ impl Authenticator for SharedSecretTrust {
             ) {
                 return Err(refused("responder proof does not verify"));
             }
-            Ok(Authenticated { peer: expected })
+            Ok(Authenticated::new(expected))
         })
     }
 
@@ -317,6 +334,7 @@ impl Authenticator for SharedSecretTrust {
             Ok(Responded {
                 peer: PeerId(initiator),
                 last: Some(send),
+                stated_kbps: None,
             })
         })
     }
