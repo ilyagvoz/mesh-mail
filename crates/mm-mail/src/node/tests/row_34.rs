@@ -1,0 +1,533 @@
+//! Design v1.4 row 34 on the node and the device.
+//!
+//! (c) A NodeKeys release key that may not be published is refused where
+//! the record is checked, so no sender holds a release key it cannot seal a
+//! recipient list to, and a release key is read in its record's own suite,
+//! never in another. In suite 1 that is a 32-byte X25519 key of small
+//! order; with the `suite2` feature, an X-Wing key whose X25519 part has
+//! small order too.
+//!
+//! (a) Mailbox ids are unique only per node: what the device keeps and
+//! judges per recipient is keyed by (home node, mailbox), never by the
+//! mailbox alone.
+
+use mm_core::types::NodeKeys;
+use mm_crypto::KemSecretKey;
+
+use super::super::{release_key_of, sign_with};
+use super::*;
+use crate::proto::Material;
+
+/// X25519 points of small order, canonical and not (u = 0, u = 1, a point
+/// of order 8, u = p + 1, and u = 1 with the top bit set).
+fn small_order_points() -> Vec<[u8; 32]> {
+    let hex32 = |s: &str| -> [u8; 32] {
+        let b: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        b.try_into().unwrap()
+    };
+    let mut one_top = [0u8; 32];
+    one_top[0] = 1;
+    one_top[31] = 0x80;
+    vec![
+        [0; 32],
+        hex32("0100000000000000000000000000000000000000000000000000000000000000"),
+        hex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+        hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        one_top,
+    ]
+}
+
+/// Carol's record as n2 publishes it, with n2's NodeKeys replaced by one
+/// n2 signed for `release_pk` in `suite` at `epoch`.
+fn carol_with_keys(f: &Fixture, suite: u64, epoch: u64, release_pk: &[u8]) -> Material {
+    let remote = f.remote.as_ref().expect("a fixture with n2");
+    let mut m = Material::decode(&remote.carol.2).unwrap();
+    let n2 = identity("n2", f.mesh);
+    let now = now_ms();
+    m.node_keys = sign_with(
+        &n2.signing,
+        &f.mesh,
+        now << 16,
+        NodeKeys {
+            epoch,
+            suite,
+            handshake_pk: n2.signing.public_key().to_bytes().to_vec(),
+            release_pk: release_pk.to_vec(),
+            not_before: now - 1000,
+            not_after: now + 1_000_000,
+            bundle_pk: release_pk.to_vec(),
+        },
+    )
+    .unwrap()
+    .to_bytes();
+    m
+}
+
+fn n2_id(f: &Fixture) -> NodeId {
+    identity("n2", f.mesh).id()
+}
+
+/// The release key n1 holds for n2, if any: (epoch, key).
+fn learned(f: &Fixture) -> Option<(u64, [u8; 32])> {
+    f.core()
+        .release_keys
+        .read()
+        .unwrap()
+        .get(&n2_id(f))
+        .map(|(e, k)| (*e, k.0))
+}
+
+/// A device's directory that knows n1 and n2.
+fn device_directory(f: &Fixture) -> ClientDirectory {
+    let dir = ClientDirectory::new(f.mesh);
+    dir.set_nodes(&[node_entry("n1"), node_entry("n2")]);
+    dir
+}
+
+#[test]
+fn a_release_key_of_small_order_is_refused_by_the_node() {
+    let f = Fixture::with_remote();
+    assert_eq!(learned(&f), None, "n1 has not heard of n2's keys yet");
+    for point in small_order_points() {
+        let m = carol_with_keys(&f, 1, 5, &point);
+        assert!(
+            f.core().check_material(&m).is_err(),
+            "a record with release key {point:02x?} was accepted"
+        );
+        assert!(
+            f.core().absorb(&[(7, m.encode())]).is_empty(),
+            "a record with release key {point:02x?} was passed on"
+        );
+        assert_eq!(learned(&f), None, "release key {point:02x?} was learned");
+    }
+    // An honest key in the same record is learned, exactly as given.
+    let honest = KemSecretKey::from_bytes(seed("n2 honest release")).public_key();
+    let m = carol_with_keys(&f, 1, 5, &honest.0);
+    assert_eq!(f.core().absorb(&[(7, m.encode())]).len(), 1);
+    assert_eq!(learned(&f), Some((5, honest.0)));
+}
+
+/// A stored record is read again at start: a small-order key in one stored
+/// before the check is not learned then either.
+#[test]
+fn a_stored_release_key_of_small_order_is_not_learned_at_start() {
+    let f = Fixture::with_remote();
+    let limits = f.core().limits;
+    for point in small_order_points() {
+        let m = carol_with_keys(&f, 1, 5, &point);
+        assert!(release_key_of(&m.node_keys, &limits).is_none());
+    }
+    let honest = KemSecretKey::from_bytes(seed("n2 honest release")).public_key();
+    let m = carol_with_keys(&f, 1, 5, &honest.0);
+    let (node, epoch, key) = release_key_of(&m.node_keys, &limits).unwrap();
+    assert_eq!((node, epoch, key.0), (n2_id(&f), 5, honest.0));
+}
+
+/// A 32-byte key in a NodeKeys record of suite 2 is not an X25519 key: the
+/// node never takes it for n2's suite-1 release key.
+#[test]
+fn a_release_key_is_read_in_its_records_suite() {
+    let f = Fixture::with_remote();
+    let honest = KemSecretKey::from_bytes(seed("n2 honest release")).public_key();
+    let m = carol_with_keys(&f, 2, 5, &honest.0);
+    // Without the suite-2 build the record's other parts still count; with
+    // it, the record's suite-2 key is malformed and the record is refused.
+    let _ = f.core().absorb(&[(7, m.encode())]);
+    assert_eq!(learned(&f), None);
+    assert!(release_key_of(&m.node_keys, &f.core().limits).is_none());
+}
+
+#[test]
+fn a_device_refuses_a_record_whose_release_key_has_small_order() {
+    let f = Fixture::with_remote();
+    let dir = device_directory(&f);
+    for point in small_order_points() {
+        let m = carol_with_keys(&f, 1, 5, &point);
+        assert!(
+            dir.add(&m.encode()).is_err(),
+            "a record with release key {point:02x?} was kept"
+        );
+    }
+    // A key of another suite, even of 32 bytes, is never read as X25519.
+    let honest = KemSecretKey::from_bytes(seed("n2 honest release")).public_key();
+    assert!(
+        dir.add(&carol_with_keys(&f, 2, 5, &honest.0).encode())
+            .is_err()
+    );
+    assert!(dir.records().is_empty());
+    let r = dir
+        .add(&carol_with_keys(&f, 1, 5, &honest.0).encode())
+        .unwrap();
+    assert_eq!((r.release_epoch, r.release_pk), (5, honest));
+}
+
+/// A mailbox key, too, is read in its KeyBundle's own suite: a 32-byte key
+/// in a bundle of another suite (one the format leaves open, like 3) is not
+/// an X25519 key this app may seal to. (A suite-2 bundle of 32 bytes is
+/// already refused by its format's key length.)
+#[test]
+fn a_device_reads_a_mailbox_key_in_its_bundles_suite() {
+    let f = Fixture::with_remote();
+    let dir = device_directory(&f);
+    let honest = KemSecretKey::from_bytes(seed("n2 honest release")).public_key();
+    let mut m = carol_with_keys(&f, 1, 5, &honest.0);
+    let (_, uik) = user_keys("carol");
+    let now = now_ms();
+    let bundle = |suite| {
+        sign_with(
+            &uik,
+            &f.mesh,
+            now << 16,
+            mm_core::types::KeyBundle {
+                epoch: 2,
+                suite,
+                mek_pk: KemSecretKey::from_bytes(seed("carol mek 2"))
+                    .public_key()
+                    .0
+                    .to_vec(),
+                not_before: now - 1000,
+                not_after: now + 1_000_000,
+            },
+        )
+        .unwrap()
+        .to_bytes()
+    };
+    for suite in [2, 3] {
+        m.key_bundle = bundle(suite);
+        assert!(dir.add(&m.encode()).is_err(), "suite {suite}");
+    }
+    m.key_bundle = bundle(1);
+    assert_eq!(dir.add(&m.encode()).unwrap().mek_epoch, 2);
+}
+
+/// With suite 2 built: an X-Wing release key whose X25519 part has small
+/// order is refused by the node and by the device; an honest one passes
+/// the node's check, but neither takes it for a suite-1 key.
+#[cfg(feature = "suite2")]
+#[test]
+fn a_suite_2_release_key_that_cannot_be_sealed_to_is_refused() {
+    use mm_crypto::suite::suite2::XWingSecretKey;
+    let f = Fixture::with_remote();
+    let dir = device_directory(&f);
+    let honest = XWingSecretKey::generate(&mut mm_crypto::OsRng)
+        .public_key()
+        .as_bytes()
+        .to_vec();
+    for point in small_order_points() {
+        let mut bad = honest.clone();
+        let at = bad.len() - 32;
+        bad[at..].copy_from_slice(&point);
+        let m = carol_with_keys(&f, 2, 5, &bad);
+        assert!(f.core().check_material(&m).is_err());
+        assert!(f.core().absorb(&[(7, m.encode())]).is_empty());
+        assert!(dir.add(&m.encode()).is_err());
+    }
+    let m = carol_with_keys(&f, 2, 5, &honest);
+    assert!(f.core().check_material(&m).is_ok());
+    assert_eq!(learned(&f), None, "a suite-2 key is not a suite-1 one");
+    assert!(dir.add(&m.encode()).is_err(), "this app seals in suite 1");
+}
+
+/// Alice's namesake on n2: a user of n2 whose mailbox id is the one Alice
+/// has on n1 (mailbox ids are unique only per node), with her record.
+fn alice_on_n2(f: &Fixture) -> (Arc<DeviceSecrets>, Material) {
+    let n2 = identity("n2", f.mesh);
+    let (mailbox, _) = user_keys("alice");
+    let secrets = Arc::new(DeviceSecrets {
+        address: "alice@n2".into(),
+        mailbox,
+        home: n2.id(),
+        uik: SigningKey::from_seed(&seed("uik alice@n2")),
+        device: SigningKey::from_seed(&seed("device alice@n2")),
+        device_kem: KemSecretKey::from_bytes(seed("device kem alice@n2")),
+        device_name: "the other Alice's phone".into(),
+        primary: true,
+        meks: vec![MailboxKey {
+            epoch: 1,
+            secret: KemSecretKey::from_bytes(seed("mek alice@n2")),
+        }],
+    });
+    let (cert, bundle) = secrets.enrolment(&f.mesh, now_ms());
+    let user_cert = sign_with(
+        &n2.signing,
+        &f.mesh,
+        now_ms() << 16,
+        mm_core::types::UserCert {
+            local: "alice".into(),
+            mailbox,
+            uik_pk: secrets.uik.public_key().to_bytes(),
+            prev: None,
+            kind: mm_core::types::UserCertKind::NewAccount,
+            rot_sig: None,
+            moved: None,
+        },
+    )
+    .unwrap();
+    let carol = Material::decode(&f.remote.as_ref().unwrap().carol.2).unwrap();
+    let material = Material {
+        address: "alice@n2".into(),
+        mailbox,
+        user_cert: user_cert.to_bytes(),
+        device_certs: vec![cert.to_bytes()],
+        key_bundle: bundle.to_bytes(),
+        node_keys: carol.node_keys,
+    };
+    (secrets, material)
+}
+
+/// A statement signed by a node.
+fn node_says<B: mm_core::object::Body>(f: &Fixture, node: &str, body: B) -> Vec<u8> {
+    sign_with(
+        &identity(node, f.mesh).signing,
+        &f.mesh,
+        now_ms() << 16,
+        body,
+    )
+    .unwrap()
+    .to_bytes()
+}
+
+/// A statement signed by a device.
+fn device_says<B: mm_core::object::Body>(f: &Fixture, device: &SigningKey, body: B) -> Vec<u8> {
+    let st = Statement::new(
+        f.mesh,
+        device.kid(),
+        now_ms() << 16,
+        Seq::Device { dseq: 1 },
+        body,
+    );
+    sig::sign(device, &st).unwrap().to_bytes()
+}
+
+/// Design v1.4 row 34 (a): the sender's device judges and files each
+/// statement for the recipient (home node, mailbox), never the mailbox
+/// alone. With Alice on n1 and her namesake on n2 both in Bob's directory,
+/// n2 signs for its own Alice; a statement by either Alice's device counts
+/// for that Alice's home; and n2 still cannot sign for a mailbox that only
+/// n1 holds.
+#[test]
+fn statements_about_namesakes_count_for_their_own_home() {
+    let f = Fixture::with_remote();
+    let (n1, n2) = (identity("n1", f.mesh).id(), n2_id(&f));
+    let (twin, twin_material) = alice_on_n2(&f);
+    let dir = device_directory(&f);
+    for m in f.core().lookup(&[]) {
+        dir.add(&m).unwrap();
+    }
+    dir.add(&twin_material.encode()).unwrap();
+    let bob = CoreCrypto::new(
+        f.bob.secrets.clone(),
+        f.bob.secrets.enrolment(&f.mesh, now_ms()).0,
+        dir,
+        Box::new(mm_client::SystemClock),
+    );
+    let alice = f.alice.mailbox();
+    assert_eq!(twin.mailbox, alice, "namesakes share one mailbox id");
+
+    let accept = |node: &str, mailbox: MailboxId| {
+        node_says(
+            &f,
+            node,
+            mm_core::types::AcceptReceipt {
+                eid: Oid([1; 32]),
+                msg_id: MessageId([7; 32]),
+                mailbox,
+                wrap_hash: [2; 32],
+                origin: n1,
+                envelope_hlc: 1,
+                mailbox_seq: 1,
+            },
+        )
+    };
+    let info = |bytes: &[u8]| bob.verify_statement(bytes, None);
+    let home = |bytes: &[u8]| {
+        let i = info(bytes).unwrap();
+        (i.home, i.mailbox.map(|m| m.0))
+    };
+    // Each node signs for its own Alice, and the statement says which.
+    assert_eq!(home(&accept("n2", alice)), (Some(n2.0), Some(alice.0)));
+    assert_eq!(home(&accept("n1", alice)), (Some(n1.0), Some(alice.0)));
+    // A mailbox only n1 holds is not n2's to sign for.
+    assert!(info(&accept("n2", f.bob.mailbox())).is_err());
+    let release = |node: &str, mailbox: MailboxId| {
+        node_says(
+            &f,
+            node,
+            mm_core::types::ReleaseReceipt {
+                predecessor: Oid([3; 32]),
+                msg_id: MessageId([7; 32]),
+                mailbox,
+                device: twin.device.kid(),
+                wrap_hash: [2; 32],
+                grant_hash: [8; 32],
+                which: mm_core::types::Which::K2,
+                cert: twin.enrolment(&f.mesh, now_ms()).0,
+            },
+        )
+    };
+    assert_eq!(home(&release("n2", alice)), (Some(n2.0), Some(alice.0)));
+    assert!(info(&release("n2", f.bob.mailbox())).is_err());
+    // A bounce naming a mailbox is its signer's, the destination's: n2's
+    // bounce of Bob's mailbox id is about a mailbox on n2, never Bob's.
+    let bounce = |node: &str, mailbox: MailboxId| {
+        node_says(
+            &f,
+            node,
+            mm_core::types::Bounce {
+                msg_id: MessageId([7; 32]),
+                eid: Oid([1; 32]),
+                mailbox: Some(mailbox),
+                reason: 2,
+                detail: Default::default(),
+            },
+        )
+    };
+    assert_eq!(home(&bounce("n2", alice)), (Some(n2.0), Some(alice.0)));
+    assert_eq!(
+        home(&bounce("n2", f.bob.mailbox())),
+        (Some(n2.0), Some(f.bob.mailbox().0))
+    );
+
+    // A device's receipt is about its own user's (home node, mailbox).
+    let delivery = |device: &SigningKey| {
+        device_says(
+            &f,
+            device,
+            DeliveryReceipt {
+                msg_id: MessageId([7; 32]),
+                accept: Oid([3; 32]),
+                mailbox: alice,
+                wrap_hash: [2; 32],
+                nonce: [4; 16],
+            },
+        )
+    };
+    assert_eq!(home(&delivery(&twin.device)), (Some(n2.0), Some(alice.0)));
+    assert_eq!(
+        home(&delivery(&f.alice.secrets.device)),
+        (Some(n1.0), Some(alice.0))
+    );
+}
+
+/// A Submit counts as the user's own only from a device of the user's own
+/// (home node, mailbox): the namesake's device on n2 is a stranger to
+/// Alice on n1, though their mailbox ids are one.
+#[test]
+fn a_namesakes_submit_is_not_taken_for_an_own_device() {
+    let f = Fixture::with_remote();
+    let (twin, twin_material) = alice_on_n2(&f);
+    let dir = device_directory(&f);
+    for m in f.core().lookup(&[]) {
+        dir.add(&m).unwrap();
+    }
+    dir.add(&twin_material.encode()).unwrap();
+    let alice = CoreCrypto::new(
+        f.alice.secrets.clone(),
+        f.alice.secrets.enrolment(&f.mesh, now_ms()).0,
+        dir,
+        Box::new(mm_client::SystemClock),
+    );
+    let submit = |device: &SigningKey| {
+        device_says(
+            &f,
+            device,
+            mm_core::types::Submit {
+                msg_id: MessageId([9; 32]),
+                dests: vec![identity("n1", f.mesh).id()],
+                rcpt_count: 1,
+                rcpt_digest: [5; 32],
+                size: 1,
+                attachments: vec![],
+                prio: 1,
+                ttl: now_ms() + 1_000_000,
+                lists: [6; 32],
+            },
+        )
+    };
+    assert!(
+        alice
+            .verify_statement(&submit(&f.alice.secrets.device), None)
+            .is_ok()
+    );
+    let err = alice
+        .verify_statement(&submit(&twin.device), None)
+        .unwrap_err();
+    assert!(err.to_string().contains("another user's device"), "{err}");
+}
+
+/// Row 34 (c) on the node for the other published keys: a KeyBundle or
+/// DeviceCert whose KEM key has small order is refused when the node checks
+/// a record from another node, and when its own user publishes it, so it
+/// never reaches a sender's directory.
+#[test]
+fn the_node_refuses_small_order_keys_in_certificates() {
+    let f = Fixture::with_remote();
+    let now = now_ms();
+    let point = small_order_points()[2];
+
+    // A record from n2 with Carol's bundle or device key of small order.
+    let (_, carol_uik) = user_keys("carol");
+    let carol = Material::decode(&f.remote.as_ref().unwrap().carol.2).unwrap();
+    let bundle = |uik: &SigningKey, key: &[u8]| {
+        sign_with(
+            uik,
+            &f.mesh,
+            now << 16,
+            mm_core::types::KeyBundle {
+                epoch: 2,
+                suite: 1,
+                mek_pk: key.to_vec(),
+                not_before: now - 1000,
+                not_after: now + 1_000_000,
+            },
+        )
+        .unwrap()
+    };
+    let device_cert = |uik: &SigningKey, mailbox: MailboxId, key: &[u8]| {
+        sign_with(
+            uik,
+            &f.mesh,
+            now << 16,
+            mm_core::types::DeviceCert {
+                device_pk: SigningKey::from_seed(&seed("a device"))
+                    .public_key()
+                    .to_bytes(),
+                kem_pk: key.to_vec(),
+                name: "a device".into(),
+                primary: false,
+                not_before: now - 1000,
+                not_after: now + 1_000_000,
+                mailbox,
+                suite: 1,
+            },
+        )
+        .unwrap()
+    };
+    let mut m = carol.clone();
+    m.key_bundle = bundle(&carol_uik, &point).to_bytes();
+    assert!(f.core().check_material(&m).is_err());
+    let mut m = carol.clone();
+    m.device_certs
+        .push(device_cert(&carol_uik, carol.mailbox, &point).to_bytes());
+    assert!(f.core().check_material(&m).is_err());
+    assert!(f.core().check_material(&carol).is_ok());
+
+    // Alice's own devices publishing to n1.
+    let (_, alice_uik) = user_keys("alice");
+    let honest = KemSecretKey::from_bytes(seed("a device kem")).public_key();
+    let cert = device_cert(&alice_uik, f.alice.mailbox(), &honest.0);
+    assert!(
+        f.core()
+            .admit_device(&cert, Some(&bundle(&alice_uik, &point)))
+            .is_err()
+    );
+    let bad_cert = device_cert(&alice_uik, f.alice.mailbox(), &point);
+    assert!(f.core().admit_device(&bad_cert, None).is_err());
+    assert!(
+        f.core()
+            .admit_device(&cert, Some(&bundle(&alice_uik, &honest.0)))
+            .is_ok()
+    );
+}

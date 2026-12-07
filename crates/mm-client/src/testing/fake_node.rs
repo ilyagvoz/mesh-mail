@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::wire::{self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, mailbox_of};
+use super::wire::{
+    self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, home_of, mailbox_of,
+};
 use crate::crypto::StatementKind;
 use crate::node::{
     DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
@@ -21,6 +23,10 @@ use crate::types::MailboxId;
 use mm_core::MessageId;
 
 const NODE: &str = "fake-node";
+
+/// One recipient of one message: (msg_id, home node, mailbox). Mailbox ids
+/// are unique only per node (design v1.4 row 34 (a)).
+type Filed = ([u8; 32], [u8; 32], [u8; 16]);
 
 /// The node operations, for fault injection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,8 +77,8 @@ struct State {
     clock_ms: u64,
     receipts: HashMap<[u8; 32], Vec<u8>>,
     blobs: HashSet<[u8; 32]>,
-    /// (msg_id, mailbox) -> times filed.
-    filed: HashMap<([u8; 32], [u8; 16]), u32>,
+    /// (msg_id, home node, mailbox) -> times filed.
+    filed: HashMap<Filed, u32>,
     /// msg_id -> sender address.
     senders: HashMap<[u8; 32], String>,
     faults: HashMap<Op, Vec<Fault>>,
@@ -126,6 +132,12 @@ impl FakeNode {
             simulated_devices: false,
         });
         record(address)
+    }
+
+    /// Closes a mailbox: mail for it bounces from now on (senders that
+    /// looked it up before still seal to it).
+    pub fn remove_user(&self, address: &str) {
+        self.lock().mailboxes.remove(address);
     }
 
     /// A device's link to this node.
@@ -218,15 +230,19 @@ impl FakeNode {
     pub fn times_filed(&self, msg_id: &MessageId, address: &str) -> u32 {
         self.lock()
             .filed
-            .get(&(msg_id.0, mailbox_of(address)))
+            .get(&(msg_id.0, home_of(address), mailbox_of(address)))
             .copied()
             .unwrap_or(0)
     }
 
     /// Distinct messages filed for a user.
     pub fn filed_for(&self, address: &str) -> usize {
-        let mb = mailbox_of(address);
-        self.lock().filed.keys().filter(|(_, m)| *m == mb).count()
+        let key = (home_of(address), mailbox_of(address));
+        self.lock()
+            .filed
+            .keys()
+            .filter(|(_, h, m)| (*h, *m) == key)
+            .count()
     }
 
     /// The highest seq a user's device acknowledged.
@@ -316,16 +332,26 @@ fn append(st: &mut State, address: &str, body: EntryBody) {
     }
 }
 
+/// A statement by `signer`, about the recipient `about` if it names one.
 fn statement(
     st: &mut State,
     kind: StatementKind,
     msg_id: [u8; 32],
-    mailbox: Option<[u8; 16]>,
+    about: Option<&str>,
     device: Option<[u8; 32]>,
     signer: &str,
 ) -> Vec<u8> {
     st.clock_ms += 1;
-    Statement::sign(signer, kind, msg_id, mailbox, device, st.clock_ms, 0)
+    Statement::sign(
+        signer,
+        kind,
+        msg_id,
+        about.map(mailbox_of),
+        about.map(home_of),
+        device,
+        st.clock_ms,
+        0,
+    )
 }
 
 /// What the origin and destination nodes do with a submission (§11.3,
@@ -354,12 +380,13 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
         },
     );
     for (address, mailbox) in &sub.recipients {
+        let about = Some(address.as_str());
         if !st.mailboxes.contains_key(address) {
             let bounce = statement(
                 st,
                 StatementKind::Bounce { reason: 2 },
                 sub.msg_id,
-                Some(*mailbox),
+                about,
                 None,
                 NODE,
             );
@@ -373,19 +400,15 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
             );
             continue;
         }
-        let count = st.filed.entry((sub.msg_id, *mailbox)).or_insert(0);
+        let count = st
+            .filed
+            .entry((sub.msg_id, home_of(address), *mailbox))
+            .or_insert(0);
         *count += 1;
         if *count > 1 {
             continue;
         }
-        let accept = statement(
-            st,
-            StatementKind::Accept,
-            sub.msg_id,
-            Some(*mailbox),
-            None,
-            NODE,
-        );
+        let accept = statement(st, StatementKind::Accept, sub.msg_id, about, None, NODE);
         let wrap_ok = !std::mem::take(&mut st.tamper_next_wrap);
         let entry = Entry {
             msg_id: sub.msg_id,
@@ -421,18 +444,11 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
                 st,
                 StatementKind::Delivery,
                 sub.msg_id,
-                Some(*mailbox),
+                about,
                 Some(device),
                 address,
             );
-            let rr = statement(
-                st,
-                StatementKind::Release,
-                sub.msg_id,
-                Some(*mailbox),
-                None,
-                NODE,
-            );
+            let rr = statement(st, StatementKind::Release, sub.msg_id, about, None, NODE);
             append(
                 st,
                 sender,
@@ -455,18 +471,11 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
                     st,
                     StatementKind::Read,
                     sub.msg_id,
-                    Some(*mailbox),
+                    about,
                     Some(device),
                     address,
                 );
-                let stamp = statement(
-                    st,
-                    StatementKind::Release,
-                    sub.msg_id,
-                    Some(*mailbox),
-                    None,
-                    NODE,
-                );
+                let stamp = statement(st, StatementKind::Release, sub.msg_id, about, None, NODE);
                 append(
                     st,
                     sender,
@@ -624,9 +633,11 @@ impl HomeNode for FakeLink {
             };
             let msg_id = MessageId(s.msg_id);
             let mine = mailbox_of(&self.address);
+            let home = home_of(&self.address);
             if s.kind != StatementKind::Delivery
                 || s.mailbox != Some(mine)
-                || !st.filed.contains_key(&(s.msg_id, mine))
+                || s.home != Some(home)
+                || !st.filed.contains_key(&(s.msg_id, home, mine))
             {
                 out.push(ReleaseOutcome {
                     msg_id,
@@ -651,7 +662,7 @@ impl HomeNode for FakeLink {
                     &mut st,
                     StatementKind::Release,
                     s.msg_id,
-                    Some(mine),
+                    Some(self.address.as_str()),
                     None,
                     NODE,
                 );
@@ -682,12 +693,11 @@ impl HomeNode for FakeLink {
 
     fn send_receipt(&mut self, receipt: &OutgoingReceipt) -> Result<Vec<u8>, NodeError> {
         let (mut st, fault) = self.enter(Op::SendReceipt)?;
-        let mine = mailbox_of(&self.address);
         let stamp = statement(
             &mut st,
             StatementKind::Release,
             receipt.msg_id.0,
-            Some(mine),
+            Some(self.address.as_str()),
             None,
             NODE,
         );

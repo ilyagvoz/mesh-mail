@@ -14,6 +14,10 @@ workspace = true
 # Slow suites run on request only, never in CI (see CLAUDE.md):
 #   cargo test --workspace --locked --features slow-tests
 slow-tests = []
+# Suite 2 (post-quantum), off by default as in mm-crypto. CI builds default
+# features only; run the suite-2 tests locally:
+#   cargo test -p mm-mail --locked --features suite2
+suite2 = ["mm-crypto/suite2"]
 
 [[test]]
 name = "end_to_end"

@@ -7,6 +7,7 @@
 //! From the review of #26 (findings 1–5).
 
 mod renewal;
+mod row_34;
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
