@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS escrow(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
     k3 BLOB, origin BLOB NOT NULL, PRIMARY KEY(msg_id, mailbox));
 CREATE TABLE IF NOT EXISTS releases(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
     device BLOB NOT NULL, which INTEGER NOT NULL, grant_bytes BLOB NOT NULL,
-    PRIMARY KEY(msg_id, mailbox, device, which));
+    delivery BLOB, PRIMARY KEY(msg_id, mailbox, device, which));
 CREATE TABLE IF NOT EXISTS stamps(digest BLOB PRIMARY KEY, stamp BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS filings(n INTEGER PRIMARY KEY AUTOINCREMENT, msg_id BLOB NOT NULL,
     mailbox BLOB NOT NULL);
@@ -63,6 +63,15 @@ pub type RawEntry = (u64, u8, u64, Vec<u8>);
 
 /// A stored submission: its receipt and its Envelopes.
 pub type StoredSubmission = (Vec<u8>, Vec<Vec<u8>>);
+
+/// A stored release: its grant, and the DeliveryReceipt that its
+/// ReleaseReceipt answers. `delivery` is `None` only in rows stored before
+/// the store kept it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredRelease {
+    pub grant: Vec<u8>,
+    pub delivery: Option<Vec<u8>>,
+}
 
 /// One escrow row (design §11.4 step 3).
 #[derive(Clone, Debug)]
@@ -100,11 +109,23 @@ pub struct MailStore {
 
 impl MailStore {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
+        // Schema and migration in one transaction, as the node's store:
+        // a crash leaves the old schema or the new one.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        let has_delivery: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('releases') WHERE name = 'delivery')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_delivery {
+            tx.execute_batch("ALTER TABLE releases ADD COLUMN delivery BLOB")?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -381,7 +402,7 @@ impl MailStore {
         mailbox: &MailboxId,
         device: &Kid,
         which: u8,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<StoredRelease>> {
         release(&self.conn, msg_id, mailbox, device, which)
     }
 
@@ -437,19 +458,24 @@ pub fn filed_envelope(conn: &Connection, eid: &Oid) -> Result<Option<Vec<u8>>> {
     .optional()
 }
 
-/// A stored release's grant.
+/// A stored release: its grant and the DeliveryReceipt it answers.
 pub fn release(
     conn: &Connection,
     msg_id: &MessageId,
     mailbox: &MailboxId,
     device: &Kid,
     which: u8,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<StoredRelease>> {
     conn.query_row(
-        "SELECT grant_bytes FROM releases WHERE msg_id = ?1 AND mailbox = ?2
+        "SELECT grant_bytes, delivery FROM releases WHERE msg_id = ?1 AND mailbox = ?2
          AND device = ?3 AND which = ?4",
         params![&msg_id.0[..], &mailbox.0[..], &device.0[..], which],
-        |r| r.get(0),
+        |r| {
+            Ok(StoredRelease {
+                grant: r.get(0)?,
+                delivery: r.get(1)?,
+            })
+        },
     )
     .optional()
 }
@@ -612,11 +638,19 @@ pub fn put_release(
     device: &Kid,
     which: u8,
     grant: &[u8],
+    delivery: &[u8],
 ) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO releases(msg_id, mailbox, device, which, grant_bytes)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![&msg_id.0[..], &mailbox.0[..], &device.0[..], which, grant],
+        "INSERT OR IGNORE INTO releases(msg_id, mailbox, device, which, grant_bytes, delivery)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            &msg_id.0[..],
+            &mailbox.0[..],
+            &device.0[..],
+            which,
+            grant,
+            delivery
+        ],
     )?;
     Ok(())
 }
