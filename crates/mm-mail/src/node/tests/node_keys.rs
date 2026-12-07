@@ -131,3 +131,46 @@ fn a_running_node_renews_its_keys_before_their_end() {
     }
     assert_eq!(own(&reopen(&f, "release n1", 1)), renewed);
 }
+
+/// A renewal that fails while the node runs leaves the old keys at the old
+/// versions, is not tried again at once (each read of a record would), and
+/// goes through once the wait is over.
+#[test]
+fn a_failed_renewal_leaves_neither_and_waits_before_it_tries_again() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_SAVE.with(|x| x.set(true));
+    assert_eq!(own(f.core()), before, "failed: the old records");
+    assert_eq!(
+        kept(&f),
+        (keys.clone(), versions.clone()),
+        "neither is left"
+    );
+    assert_eq!(own(f.core()), before, "not tried again at once");
+    f.clock.advance(super::super::RENEW_RETRY_MS as i64);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys);
+    one_up(&versions, &new_versions);
+    for (old, new) in before.iter().zip(&renewed) {
+        assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
+    }
+}
+
+/// Keys whose window has not begun (the mesh's clock stepped back past
+/// their `not_before`) are renewed while the node runs, as a start would
+/// not reuse them.
+#[test]
+fn a_running_node_renews_keys_whose_window_has_not_begun() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    f.clock.advance(-2 * DAY_MS as i64);
+    let renewed = own(f.core());
+    let (new_keys, _) = kept(&f);
+    assert!(node_keys(&new_keys).not_before <= f.clock.now());
+    for (old, new) in before.iter().zip(&renewed) {
+        assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
+    }
+}

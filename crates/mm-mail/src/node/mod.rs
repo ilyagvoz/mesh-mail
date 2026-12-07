@@ -189,12 +189,13 @@ pub struct MailCore {
     devices: RwLock<HashSet<[u8; 32]>>,
     /// Live sessions to neighbour nodes, for flooding directory records.
     sessions: Mutex<Vec<Session>>,
-    /// This node's signed NodeKeys (its release key), and their
-    /// `not_after`. Signed anew once fewer than [`NODE_KEYS_MARGIN_MS`]
-    /// remain, so a node left running never publishes keys near their end.
-    node_keys: RwLock<(Vec<u8>, u64)>,
-    /// Held while NodeKeys are renewed, so two callers renew once.
-    renewing: Mutex<()>,
+    /// This node's signed NodeKeys (its release key) and their window.
+    /// Signed anew once [`NODE_KEYS_MARGIN_MS`] or less remain, so a node
+    /// left running never publishes keys near or past their end.
+    node_keys: RwLock<HeldKeys>,
+    /// Held while NodeKeys are renewed, so two callers renew once: the
+    /// time before which a renewal that failed is not tried again.
+    renewing: Mutex<u64>,
     /// Each node's newest release key seen in a checked record (and this
     /// node's own), for sealing ReceiptEnvelopes to it (§11.7).
     release_keys: RwLock<HashMap<NodeId, (u64, KemPublicKey)>>,
@@ -288,7 +289,7 @@ impl MailCore {
                 b
             }
         };
-        let node_keys_end = not_after_of(&node_keys, &limits).ok_or("kept NodeKeys unreadable")?;
+        let node_keys = HeldKeys::new(node_keys, &limits).ok_or("kept NodeKeys unreadable")?;
         for a in &accounts {
             if store
                 .user_cert(&a.mailbox)
@@ -354,8 +355,8 @@ impl MailCore {
             node: OnceLock::new(),
             devices: RwLock::new(devices),
             sessions: Mutex::new(Vec::new()),
-            node_keys: RwLock::new((node_keys, node_keys_end)),
-            renewing: Mutex::new(()),
+            node_keys: RwLock::new(node_keys),
+            renewing: Mutex::new(0),
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
             pending_local: Mutex::new(HashMap::new()),
@@ -561,33 +562,41 @@ impl MailCore {
 
     // ----- directory -----
 
-    /// Signs new NodeKeys once the held ones have [`NODE_KEYS_MARGIN_MS`]
-    /// or less left, the margin within which a start would not reuse them
-    /// either; saves them with every local record's version raised, in one
+    /// Signs new NodeKeys once the held ones would not be reused at a
+    /// start either ([`NODE_KEYS_MARGIN_MS`] or less left, or not begun);
+    /// saves them with every local record's version raised, in one
     /// transaction, and sends the records to the neighbours. Runs before
     /// any local record is read, so a node left running never publishes
-    /// keys near or past their end.
+    /// keys near or past their end. After a failure it waits
+    /// [`RENEW_RETRY_MS`] before it tries again.
     fn renew_node_keys(&self) {
         let now = self.clock.now_ms();
-        if keys_fresh(now, read(&self.node_keys).1) {
+        if read(&self.node_keys).serve(now) {
             return;
         }
         let renewed = {
-            let _one = lock(&self.renewing);
-            if keys_fresh(now, read(&self.node_keys).1) {
+            let mut retry_at = lock(&self.renewing);
+            if read(&self.node_keys).serve(now) || now < *retry_at {
                 return;
             }
-            self.tick()
+            let renewed = self
+                .tick()
                 .and_then(|hlc| sign_node_keys(&self.me, hlc, now).map_err(invalid))
                 .and_then(|keys| {
-                    let end = not_after_of(&keys, &self.limits)
+                    let held = HeldKeys::new(keys, &self.limits)
                         .ok_or_else(|| invalid("new NodeKeys unreadable"))?;
                     let bump: Vec<MailboxId> = self.accounts.keys().copied().collect();
                     let mut store = self.store();
-                    store.save_node_keys(NODE_KEYS, &keys, &bump)?;
-                    *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = (keys, end);
+                    store.save_node_keys(NODE_KEYS, &held.bytes, &bump)?;
+                    *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = held;
                     Ok(())
-                })
+                });
+            // A failure (a full disk, say) is not tried again at every
+            // read of a record, which a device's Lookups could repeat.
+            if renewed.is_err() {
+                *retry_at = now + RENEW_RETRY_MS;
+            }
+            renewed
         };
         match renewed {
             Ok(()) => {
@@ -619,7 +628,7 @@ impl MailCore {
         // Read under the store's lock, which a renewal holds while it saves
         // new keys with their versions: a record never pairs a new version
         // with the old keys.
-        let node_keys = read(&self.node_keys).0.clone();
+        let node_keys = read(&self.node_keys).bytes.clone();
         let Some(address) = self.address(mailbox) else {
             return Ok(None);
         };
@@ -3304,10 +3313,40 @@ const NODE_KEYS: &str = "node_keys";
 /// at a start, and are renewed while the node runs.
 const NODE_KEYS_MARGIN_MS: u64 = 30 * DAY_MS;
 
-/// Whether NodeKeys that end at `not_after` still have more than the
-/// margin left at `now`.
-fn keys_fresh(now: u64, not_after: u64) -> bool {
-    now + NODE_KEYS_MARGIN_MS < not_after
+/// How long a running node waits after a failed renewal of its NodeKeys
+/// before it tries again.
+const RENEW_RETRY_MS: u64 = 60_000;
+
+/// Whether NodeKeys valid from `not_before` to `not_after` serve at `now`:
+/// they have begun, and more than the margin is left.
+fn window_serves(now: u64, not_before: u64, not_after: u64) -> bool {
+    not_before <= now && now + NODE_KEYS_MARGIN_MS < not_after
+}
+
+/// This node's signed NodeKeys as the running core holds them.
+#[derive(Debug)]
+struct HeldKeys {
+    bytes: Vec<u8>,
+    not_before: u64,
+    not_after: u64,
+}
+
+impl HeldKeys {
+    /// NodeKeys this node signed, with their window.
+    fn new(bytes: Vec<u8>, limits: &Limits) -> Option<Self> {
+        let obj = SignedObject::decode(&bytes, limits).ok()?;
+        let k = obj.parse::<NodeKeys>(limits).ok()?.body;
+        Some(Self {
+            not_before: k.not_before,
+            not_after: k.not_after,
+            bytes,
+        })
+    }
+
+    /// Whether they serve at `now`, as kept keys must at a start.
+    fn serve(&self, now: u64) -> bool {
+        window_serves(now, self.not_before, self.not_after)
+    }
 }
 
 /// This node's NodeKeys for its current keys and release epoch, valid from
@@ -3334,12 +3373,6 @@ fn sign_node_keys(
     .to_bytes())
 }
 
-/// The `not_after` of NodeKeys this node signed.
-fn not_after_of(bytes: &[u8], limits: &Limits) -> Option<u64> {
-    let obj = SignedObject::decode(bytes, limits).ok()?;
-    Some(obj.parse::<NodeKeys>(limits).ok()?.body.not_after)
-}
-
 /// Whether kept NodeKeys still serve: this node signed them for its current
 /// keys and release epoch, and they stay valid for more than 30 days.
 fn node_keys_hold(bytes: &[u8], me: &NodeIdentity, now: u64, limits: &Limits) -> bool {
@@ -3356,8 +3389,7 @@ fn node_keys_hold(bytes: &[u8], me: &NodeIdentity, now: u64, limits: &Limits) ->
         && k.handshake_pk == me.signing.public_key().to_bytes().to_vec()
         && k.release_pk == release
         && k.bundle_pk == release
-        && k.not_before <= now
-        && keys_fresh(now, k.not_after)
+        && window_serves(now, k.not_before, k.not_after)
 }
 
 fn sign_with<B: Body>(

@@ -620,10 +620,15 @@ impl MailStore {
 /// Raises a mailbox's directory record version by one (from 0 if it has
 /// none); the new version. Runs alone or inside a transaction.
 fn bump_version(conn: &Connection, mailbox: &MailboxId) -> Result<u64> {
-    conn.query_row(
+    // `execute`, not a `RETURNING` row: outside a transaction it reports a
+    // failed commit, which a dropped row reader would not.
+    conn.execute(
         "INSERT INTO versions(mailbox, version) VALUES (?1, 1)
-         ON CONFLICT(mailbox) DO UPDATE SET version = version + 1
-         RETURNING version",
+         ON CONFLICT(mailbox) DO UPDATE SET version = version + 1",
+        [&mailbox.0[..]],
+    )?;
+    conn.query_row(
+        "SELECT version FROM versions WHERE mailbox = ?1",
         [&mailbox.0[..]],
         |r| r.get(0),
     )
