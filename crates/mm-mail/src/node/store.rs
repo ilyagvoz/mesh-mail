@@ -71,9 +71,10 @@ pub type RawEntry = (u64, u8, u64, Vec<u8>);
 /// A stored submission: its receipt and its Envelopes.
 pub type StoredSubmission = (Vec<u8>, Vec<Vec<u8>>);
 
-/// A stored release: its grant, and the DeliveryReceipt that its
-/// ReleaseReceipt answers. `delivery` is `None` only in rows stored before
-/// the store kept it.
+/// A stored release: its grant, and the receipt that its ReleaseReceipt
+/// answers: the DeliveryReceipt for K2, the status-2 ReadReceipt for K3.
+/// `delivery` is `None` only in K2 rows stored before the store kept it; a
+/// K3 row stored before it kept the ReadReceipt holds the DeliveryReceipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredRelease {
     pub grant: Vec<u8>,
@@ -534,6 +535,20 @@ impl MailStore {
             .unwrap();
     }
 
+    /// Replaces a release's stored grant (a test's stand-in for a row that
+    /// no longer reads).
+    #[cfg(test)]
+    pub fn set_release_grant(&self, key: &ReleaseKey, grant: &[u8]) {
+        let (m, mailbox, device, which) = key;
+        self.conn
+            .execute(
+                "UPDATE releases SET grant_bytes = ?5 WHERE msg_id = ?1 AND mailbox = ?2
+                 AND device = ?3 AND which = ?4",
+                params![&m.0[..], &mailbox.0[..], &device.0[..], which, grant],
+            )
+            .unwrap();
+    }
+
     /// Drops a release's DeliveryReceipt, as rows stored before the store
     /// kept it have none.
     #[cfg(test)]
@@ -556,6 +571,18 @@ impl MailStore {
             "UPDATE releases SET delivery = ?5 WHERE msg_id = ?1 AND mailbox = ?2
              AND device = ?3 AND which = ?4 AND delivery IS NULL",
             params![&m.0[..], &mailbox.0[..], &device.0[..], which, delivery],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps `answer` as the receipt a release answers, in place of the
+    /// one its row keeps (a K3 row from before holds the DeliveryReceipt).
+    pub fn put_release_answer(&self, key: &ReleaseKey, answer: &[u8]) -> Result<()> {
+        let (m, mailbox, device, which) = key;
+        self.conn.execute(
+            "UPDATE releases SET delivery = ?5 WHERE msg_id = ?1 AND mailbox = ?2
+             AND device = ?3 AND which = ?4",
+            params![&m.0[..], &mailbox.0[..], &device.0[..], which, answer],
         )?;
         Ok(())
     }

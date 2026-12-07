@@ -41,8 +41,10 @@ pub struct NodeParams {
     /// `retry_bucket`: dials per second and burst (§8.7).
     pub retry_rate: f64,
     pub retry_burst: u32,
-    /// `custody_batch_delay` (§10.4, Charter 43).
+    /// `custody_batch_delay` (§10.4, Charter 43), and its value on severe
+    /// links, where each CustodyReceipt saved is a round trip.
     pub custody_batch_delay: Duration,
+    pub custody_batch_delay_severe: Duration,
     /// Re-offer an item handed to a neighbour that sent no custody in
     /// this long (the neighbour answers "have" if it holds it).
     pub custody_wait: Duration,
@@ -139,6 +141,17 @@ pub struct NodeParams {
     pub time_sample_interval: Duration,
     /// A sample that failed (timeout, lost link) is tried again after this.
     pub time_sample_retry: Duration,
+    /// `link_est_life` (§16.2, row 44): how long a peer's rate estimate,
+    /// and the rate it last stated, stand without a newer one.
+    pub link_est_life: Duration,
+    /// `probe_answer_gap`: at most one LinkProbe (op 15) answered per
+    /// session in this time.
+    pub probe_answer_gap: Duration,
+    /// `probe_retry`: the least wait between two LinkProbes to one peer,
+    /// at first. It doubles after each probe up to `probe_retry_max`
+    /// (24 h), and returns to this once an estimate has stood that long.
+    pub probe_retry: Duration,
+    pub probe_retry_max: Duration,
 }
 
 impl Default for NodeParams {
@@ -157,6 +170,7 @@ impl Default for NodeParams {
             retry_rate: 10.0,
             retry_burst: 50,
             custody_batch_delay: Duration::from_secs(2),
+            custody_batch_delay_severe: Duration::from_secs(10),
             custody_wait: Duration::from_secs(10 * 60),
             e2e_timeout: Duration::from_secs(60 * 60),
             spray_budget: 2,
@@ -188,6 +202,10 @@ impl Default for NodeParams {
             time_sampling: true,
             time_sample_interval: Duration::from_secs(10 * 60),
             time_sample_retry: Duration::from_secs(30),
+            link_est_life: Duration::from_secs(7 * 24 * 3600),
+            probe_answer_gap: Duration::from_secs(10 * 60),
+            probe_retry: Duration::from_secs(10 * 60),
+            probe_retry_max: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -208,6 +226,7 @@ impl NodeParams {
             backoff_cap: Duration::from_secs(2),
             retry_rate: 50.0,
             custody_batch_delay: Duration::from_millis(100),
+            custody_batch_delay_severe: Duration::from_millis(500),
             custody_wait: Duration::from_secs(20),
             e2e_timeout: Duration::from_secs(40),
             request_timeout: Duration::from_secs(15),
@@ -216,6 +235,10 @@ impl NodeParams {
             dup_window: Duration::from_secs(3),
             trust_check_interval: Duration::from_secs(2),
             trust_prune_interval: Duration::from_secs(5),
+            // A probe-only session's sample waits for a second; with these
+            // a test link gets its estimate within a minute.
+            probe_answer_gap: Duration::from_secs(5),
+            probe_retry: Duration::from_secs(5),
             ..Self::default()
         }
     }
@@ -228,6 +251,26 @@ impl NodeParams {
         match kind {
             Some(ItemKind::Receipt) => self.max_queue_bytes,
             _ => self.max_queue_bytes - self.max_queue_bytes / 16,
+        }
+    }
+
+    /// How long a request that must wait for the session's trust sync (an
+    /// item op, or a hooked op such as discovery's op 13) is held at most
+    /// before the node answers 11 (BUSY): half `request_timeout`, so the
+    /// answer reaches an asker that waits as long as this node would
+    /// (design §7.3, §9.4). An asker that waits no longer than this takes
+    /// the BUSY for no answer; discovery's op-13 timeout is therefore
+    /// never below `request_timeout` (`mm-mail`'s `op13_timeout`).
+    pub fn sync_hold(&self) -> Duration {
+        self.request_timeout / 2
+    }
+
+    /// The timers of the link rate estimate (§14.6).
+    pub fn rate_timers(&self) -> crate::rate::RateTimers {
+        crate::rate::RateTimers {
+            life: self.link_est_life,
+            probe_retry: self.probe_retry,
+            probe_retry_max: self.probe_retry_max,
         }
     }
 

@@ -13,6 +13,7 @@
 //! - [`trust`]: the trust store kept on disk, its sync, chain-link
 //!   fetches, alerts and pruner (design §9; v1.4 rows 23 and 33).
 //! - [`router`]: next-hop choice.
+//! - [`rate`]: each peer link's rate estimate (design §14.6, row 44).
 //! - [`params`]: every timer and limit, with the design's defaults.
 
 // A lock guard in a match or if-let head lives through the arms, which may
@@ -25,6 +26,7 @@ pub mod item;
 pub mod meshtime;
 pub mod node;
 pub mod params;
+pub mod rate;
 pub mod router;
 pub mod store;
 pub mod trust;
@@ -33,8 +35,8 @@ pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
 pub use meshtime::{MeshTime, TimeReport, TimeState};
 pub use node::{
-    BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, REFUSAL_LOG,
-    RefusalLog, Service, Spawner, SystemClock, tokio_spawner,
+    BlobState, BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr,
+    REFUSAL_LOG, RefusalLog, Service, Spawner, SystemClock, tokio_spawner,
 };
 pub use params::NodeParams;
 pub use store::{FiledEntry, Filing, Held, ItemView, Store};

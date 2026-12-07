@@ -507,6 +507,7 @@ fn initiator_refuses_an_impostor_responder() {
         tau_ms: T0,
         clock: SYNCED,
         hello: hello(3),
+        link_rate: None,
     };
     assert!(
         resp3.respond(&bytes, &[1; 32], &[2; 32], &mut rng).is_err(),

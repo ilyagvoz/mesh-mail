@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::wire::{
     self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, home_of, mailbox_of,
 };
-use crate::crypto::StatementKind;
+use crate::crypto::{SealedBlob, StatementKind, merkle_root};
 use crate::node::{
-    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
-    PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
+    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
 };
 use crate::store::{from_cbor, to_cbor};
 use crate::types::MailboxId;
@@ -33,8 +33,11 @@ type Filed = ([u8; 32], [u8; 32], [u8; 16]);
 pub enum Op {
     Pull,
     PutBlob,
+    /// ManifestGet and ChunkGet.
+    GetChunks,
     Submit,
     Release,
+    OpenRelease,
     SendReceipt,
     Lookup,
     Ack,
@@ -76,7 +79,19 @@ struct State {
     reachable: bool,
     clock_ms: u64,
     receipts: HashMap<[u8; 32], Vec<u8>>,
-    blobs: HashSet<[u8; 32]>,
+    /// Uploaded blobs by root: their chunks.
+    blobs: HashMap<[u8; 32], Vec<Vec<u8>>>,
+    /// Upload calls that stop after this many chunks (resumable uploads).
+    chunks_before_cut: Option<u32>,
+    /// Fetched pieces served before the link drops (resumable fetches).
+    pieces_before_cut: Option<u32>,
+    /// Blob chunks taken in uploads, and pieces served in fetches, in all.
+    chunks_taken: u32,
+    pieces_served: u32,
+    /// The next chunk list served has its first id altered.
+    tamper_next_manifest: bool,
+    /// Every piece served has its first byte altered.
+    corrupt_pieces: bool,
     /// (msg_id, home node, mailbox) -> times filed.
     filed: HashMap<Filed, u32>,
     /// msg_id -> sender address.
@@ -90,6 +105,17 @@ struct State {
     tamper_next_wrap: bool,
     tamper_next_grant: bool,
     refuse_next_release: Option<u16>,
+    /// (msg_id, home node, mailbox) whose K2 was released: mailbox ids
+    /// are unique only per node, so namesakes on two nodes are two keys.
+    k2_released: HashSet<Filed>,
+    /// (msg_id, home node, mailbox) -> the K3 grant given, the same for
+    /// every repeat.
+    k3_grants: HashMap<Filed, Vec<u8>>,
+    /// Every OpenRelease request body, in order.
+    open_requests: Vec<Vec<u8>>,
+    tamper_next_k3: bool,
+    /// Messages that asked for certified read.
+    certified: HashSet<[u8; 32]>,
 }
 
 /// The fake node. Clones share state.
@@ -168,6 +194,36 @@ impl FakeNode {
         }
     }
 
+    /// Files in `to`'s log a statement of kind `kind` about `msg_id` that
+    /// `signer`'s device signs about its own mailbox, as if it had come
+    /// through the mesh, and returns its bytes. For tests.
+    pub fn file_device_statement(
+        &self,
+        to: &str,
+        signer: &str,
+        kind: StatementKind,
+        msg_id: &MessageId,
+    ) -> Vec<u8> {
+        let mut st = self.lock();
+        let bytes = statement(
+            &mut st,
+            kind,
+            msg_id.0,
+            Some(signer),
+            Some(wire::device_kid(signer)),
+            signer,
+        );
+        append(
+            &mut st,
+            to,
+            EntryBody::Statement {
+                statement: bytes.clone(),
+                stamp: None,
+            },
+        );
+        bytes
+    }
+
     /// Queues a fault for the next call of `op`.
     pub fn inject(&self, op: Op, fault: Fault) {
         self.lock().faults.entry(op).or_default().push(fault);
@@ -176,6 +232,41 @@ impl FakeNode {
     /// Lets `n` more pulls through, then cuts every link.
     pub fn cut_after_pulls(&self, n: u32) {
         self.lock().pulls_before_cut = Some(n);
+    }
+
+    /// The link drops once this many more blob chunks are uploaded.
+    pub fn cut_after_chunks(&self, n: u32) {
+        self.lock().chunks_before_cut = Some(n);
+    }
+
+    /// The link drops once this many more fetched pieces are served.
+    pub fn cut_after_pieces(&self, n: u32) {
+        self.lock().pieces_before_cut = Some(n);
+    }
+
+    /// Alter (or stop altering) the first byte of every piece served.
+    pub fn corrupt_pieces(&self, on: bool) {
+        self.lock().corrupt_pieces = on;
+    }
+
+    /// The next page of a blob's chunk list has its first id altered.
+    pub fn tamper_next_manifest(&self) {
+        self.lock().tamper_next_manifest = true;
+    }
+
+    /// Blob chunks taken in uploads so far, repeats included.
+    pub fn chunks_taken(&self) -> u32 {
+        self.lock().chunks_taken
+    }
+
+    /// Pieces served in fetches so far, repeats included.
+    pub fn pieces_served(&self) -> u32 {
+        self.lock().pieces_served
+    }
+
+    /// Chunks the node holds of a blob.
+    pub fn blob_chunks(&self, root: &[u8; 32]) -> usize {
+        self.lock().blobs.get(root).map_or(0, Vec::len)
     }
 
     /// Discards the log of `address` below its end and starts a new epoch,
@@ -218,6 +309,17 @@ impl FakeNode {
     /// The next DeliveryReceipt released is refused with this status.
     pub fn refuse_next_release(&self, code: u16) {
         self.lock().refuse_next_release = Some(code);
+    }
+
+    /// The next K3 grant does not match.
+    pub fn tamper_next_k3(&self) {
+        self.lock().tamper_next_k3 = true;
+    }
+
+    /// Every status-2 receipt OpenRelease was called with, in order
+    /// (repeats included).
+    pub fn open_requests(&self) -> Vec<Vec<u8>> {
+        self.lock().open_requests.clone()
     }
 
     /// How many times `op` was called.
@@ -268,6 +370,31 @@ impl FakeNode {
         body: &str,
         read_receipt: bool,
     ) -> MessageId {
+        self.deliver(from, to, subject, body, read_receipt, false)
+    }
+
+    /// As [`deliver_from`](Self::deliver_from), asking for certified read
+    /// (design §11.5): the recipients' devices open it only after signing
+    /// that they do.
+    pub fn deliver_certified_from(
+        &self,
+        from: &str,
+        to: &[&str],
+        subject: &str,
+        body: &str,
+    ) -> MessageId {
+        self.deliver(from, to, subject, body, true, true)
+    }
+
+    fn deliver(
+        &self,
+        from: &str,
+        to: &[&str],
+        subject: &str,
+        body: &str,
+        read_receipt: bool,
+        certified: bool,
+    ) -> MessageId {
         let mut st = self.lock();
         st.clock_ms += 60_000;
         let msg = Msg {
@@ -280,12 +407,14 @@ impl FakeNode {
             date_ms: st.clock_ms,
             in_reply_to: None,
             read_receipt,
+            certified,
             salt: wire::sha(&[subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
                 .try_into()
                 .expect("16 bytes"),
             uid: wire::sha(&[b"uid", subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
                 .try_into()
                 .expect("16 bytes"),
+            attachments: Vec::new(),
         };
         let sealed = Sealed::new(&msg, 0);
         let submission = Submission {
@@ -410,6 +539,10 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
         }
         let accept = statement(st, StatementKind::Accept, sub.msg_id, about, None, NODE);
         let wrap_ok = !std::mem::take(&mut st.tamper_next_wrap);
+        let certified = sub.sealed.decode().is_some_and(|m| m.certified);
+        if certified {
+            st.certified.insert(sub.msg_id);
+        }
         let entry = Entry {
             msg_id: sub.msg_id,
             mailbox: *mailbox,
@@ -422,7 +555,7 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
             address,
             EntryBody::IncomingMail(IncomingMail {
                 msg_id: MessageId(sub.msg_id),
-                k3_required: false,
+                k3_required: certified,
                 entry: to_cbor(&entry),
             }),
         );
@@ -438,7 +571,9 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
             .mailboxes
             .get(address)
             .is_some_and(|m| m.simulated_devices);
-        if simulated {
+        // Simulated devices sign for delivery, but never a certified open:
+        // that is a person's choice.
+        if simulated && !certified {
             let device = wire::device_kid(address);
             let dr = statement(
                 st,
@@ -592,9 +727,98 @@ impl HomeNode for FakeLink {
         finish(fault, page)
     }
 
-    fn put_blob(&mut self, root: &[u8; 32], _data: &[u8]) -> Result<(), NodeError> {
+    fn put_blob(&mut self, blob: &SealedBlob) -> Result<(), NodeError> {
         let (mut st, fault) = self.enter(Op::PutBlob)?;
-        st.blobs.insert(*root);
+        if merkle_root(&blob.manifest()) != blob.root {
+            return Err(NodeError::Status {
+                code: 8,
+                detail: "manifest does not match its root".into(),
+            });
+        }
+        // Resumes: only the chunks not held yet are sent.
+        let held = st.blobs.get(&blob.root).map_or(0, Vec::len);
+        for chunk in &blob.chunks[held.min(blob.chunks.len())..] {
+            if let Some(n) = st.chunks_before_cut {
+                if n == 0 {
+                    st.chunks_before_cut = None;
+                    return Err(NodeError::Unreachable("the link dropped mid-upload".into()));
+                }
+                st.chunks_before_cut = Some(n - 1);
+            }
+            st.chunks_taken += 1;
+            st.blobs.entry(blob.root).or_default().push(chunk.clone());
+        }
+        finish(fault, ())
+    }
+
+    fn manifest_page(&mut self, root: &[u8; 32], start: u64) -> Result<ManifestPage, NodeError> {
+        let (mut st, fault) = self.enter(Op::GetChunks)?;
+        let tamper = std::mem::take(&mut st.tamper_next_manifest);
+        let Some(chunks) = st.blobs.get(root) else {
+            return Err(NodeError::Status {
+                code: 5,
+                detail: "not found".into(),
+            });
+        };
+        let mut ids: Vec<[u8; 32]> = chunks
+            .iter()
+            .skip(usize::try_from(start).unwrap_or(usize::MAX))
+            .take(64)
+            .map(|c| crate::crypto::chunk_id(c))
+            .collect();
+        if tamper && let Some(first) = ids.first_mut() {
+            first[0] ^= 1;
+        }
+        let total = chunks.len() as u64;
+        finish(fault, ManifestPage { ids, total })
+    }
+
+    fn get_chunks(
+        &mut self,
+        root: &[u8; 32],
+        want: &[(u64, u64)],
+        on_piece: &mut dyn FnMut(ChunkPiece),
+    ) -> Result<(), NodeError> {
+        let (mut st, fault) = self.enter(Op::GetChunks)?;
+        let Some(chunks) = st.blobs.get(root).cloned() else {
+            return Err(NodeError::Status {
+                code: 5,
+                detail: "not found".into(),
+            });
+        };
+        for &(index, offset) in want {
+            let Some(chunk) = usize::try_from(index).ok().and_then(|i| chunks.get(i)) else {
+                continue;
+            };
+            let mut off = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(chunk.len());
+            loop {
+                if let Some(n) = st.pieces_before_cut {
+                    if n == 0 {
+                        st.pieces_before_cut = None;
+                        return Err(NodeError::Unreachable("the link dropped mid-fetch".into()));
+                    }
+                    st.pieces_before_cut = Some(n - 1);
+                }
+                let end = (off + 4096).min(chunk.len());
+                st.pieces_served += 1;
+                let mut data = chunk[off..end].to_vec();
+                if st.corrupt_pieces {
+                    data[0] ^= 1;
+                }
+                on_piece(ChunkPiece {
+                    index,
+                    offset: off as u64,
+                    data,
+                    last: end == chunk.len(),
+                });
+                off = end;
+                if off >= chunk.len() {
+                    break;
+                }
+            }
+        }
         finish(fault, ())
     }
 
@@ -610,7 +834,14 @@ impl HomeNode for FakeLink {
                 detail: "msg_id does not recompute".into(),
             });
         }
-        if let Some(missing) = sub.blobs.iter().find(|b| !st.blobs.contains(*b)) {
+        let whole = |root: &[u8; 32]| {
+            st.blobs.get(root).is_some_and(|chunks| {
+                let ids: Vec<[u8; 32]> =
+                    chunks.iter().map(|c| crate::crypto::chunk_id(c)).collect();
+                merkle_root(&ids) == *root
+            })
+        };
+        if let Some(missing) = sub.blobs.iter().find(|b| !whole(b)) {
             return Err(NodeError::Status {
                 code: 20,
                 detail: format!("chunks missing for {:02x}{:02x}…", missing[0], missing[1]),
@@ -656,7 +887,9 @@ impl HomeNode for FakeLink {
             let grant = to_cbor(&Grant {
                 msg_id: s.msg_id,
                 key_ok,
+                which: 2,
             });
+            st.k2_released.insert((s.msg_id, home, mine));
             if let Some(sender) = st.senders.get(&s.msg_id).cloned() {
                 let rr = statement(
                     &mut st,
@@ -689,6 +922,62 @@ impl HomeNode for FakeLink {
             });
         }
         finish(fault, out)
+    }
+
+    fn open_release(&mut self, read_receipt: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let (mut st, fault) = self.enter(Op::OpenRelease)?;
+        st.open_requests.push(read_receipt.to_vec());
+        let mine = mailbox_of(&self.address);
+        let refuse = |code: u16, detail: &str| NodeError::Status {
+            code,
+            detail: detail.into(),
+        };
+        let s = Statement::verify(read_receipt).ok_or_else(|| refuse(3, "bad signature"))?;
+        if s.kind != StatementKind::CertifiedOpen
+            || s.mailbox != Some(mine)
+            || s.home != Some(home_of(&self.address))
+        {
+            return Err(refuse(1, "not a status-2 receipt of this mailbox"));
+        }
+        let key = (s.msg_id, home_of(&self.address), mine);
+        if let Some(g) = st.k3_grants.get(&key) {
+            let g = g.clone();
+            return finish(fault, g);
+        }
+        if !st.certified.contains(&s.msg_id) {
+            return Err(refuse(5, "not a certified message"));
+        }
+        if !st.k2_released.contains(&key) {
+            return Err(refuse(5, "K2 was not released to this device"));
+        }
+        let key_ok = !std::mem::take(&mut st.tamper_next_k3);
+        let grant = to_cbor(&Grant {
+            msg_id: s.msg_id,
+            key_ok,
+            which: 3,
+        });
+        st.k3_grants.insert(key, grant.clone());
+        if let Some(sender) = st.senders.get(&s.msg_id).cloned() {
+            let rr = statement(
+                &mut st,
+                StatementKind::Release,
+                s.msg_id,
+                Some(self.address.as_str()),
+                None,
+                NODE,
+            );
+            for statement in [read_receipt.to_vec(), rr] {
+                append(
+                    &mut st,
+                    &sender,
+                    EntryBody::Statement {
+                        statement,
+                        stamp: None,
+                    },
+                );
+            }
+        }
+        finish(fault, grant)
     }
 
     fn send_receipt(&mut self, receipt: &OutgoingReceipt) -> Result<Vec<u8>, NodeError> {

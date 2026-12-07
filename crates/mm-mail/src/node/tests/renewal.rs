@@ -40,7 +40,7 @@ impl Fixture {
             .collect()
     }
 
-    fn open_release(core: &MailCore, device: &Kid, read: &[u8]) -> Result<Vec<u8>, u64> {
+    pub(super) fn open_release(core: &MailCore, device: &Kid, read: &[u8]) -> Result<Vec<u8>, u64> {
         core.open_release(device, &Value::map([(0, Value::bytes(read.to_vec()))]))
             .map(|v| proto::bytes_at(&v, 0, "grant").unwrap())
             .map_err(|e| e.0)
@@ -80,7 +80,7 @@ impl Fixture {
     }
 
     /// Alice's certified-read message to Bob, submitted.
-    fn send_certified(&self) -> MessageId {
+    pub(super) fn send_certified(&self) -> MessageId {
         let to = &self.bob.secrets;
         let material = self
             .core()
@@ -96,7 +96,9 @@ impl Fixture {
             body: "open me".into(),
             in_reply_to: None,
             read_receipt: true,
+            certified_read: false,
             created_ms: now_ms(),
+            attachments: Vec::new(),
         };
         let keys = [DirectoryRecord {
             address: to.address.clone(),
@@ -114,7 +116,7 @@ impl Fixture {
     }
 
     /// The entry filed for Bob for `msg_id`.
-    fn bob_entry(&self, msg_id: &MessageId) -> IncomingMail {
+    pub(super) fn bob_entry(&self, msg_id: &MessageId) -> IncomingMail {
         let l = self.core().limits;
         self.log(&self.bob.mailbox(), kind::INCOMING)
             .into_iter()
@@ -137,7 +139,7 @@ impl Fixture {
     }
 
     /// Bob's DeliveryReceipt for `msg_id`, whatever its entry says of K3.
-    fn delivery_for(&self, msg_id: &MessageId) -> Vec<u8> {
+    pub(super) fn delivery_for(&self, msg_id: &MessageId) -> Vec<u8> {
         let entry = self.bob_entry(msg_id);
         let mail = mm_client::IncomingMail {
             msg_id: *msg_id,
@@ -201,7 +203,7 @@ impl Fixture {
     }
 
     /// Bob's device signs a statement.
-    fn bob_signs<B: Body>(&self, body: B) -> SignedObject {
+    pub(super) fn bob_signs<B: Body>(&self, body: B) -> SignedObject {
         let device = &self.bob.secrets.device;
         let dseq = self.bob.counter.lock().unwrap().next_dseq().unwrap();
         sig::sign(
@@ -818,6 +820,9 @@ struct LinkControl {
     fake_publish: Option<Vec<u64>>,
     /// Op 28 calls that reached the node or the fake.
     publishes: u32,
+    /// Answer this many more Lookups with no record (a record not found
+    /// yet).
+    hide_lookups: u32,
 }
 
 /// Bob's client over an in-process link to the fixture's node, with its
@@ -827,6 +832,27 @@ fn bob_client(
     clock: Arc<TestClock>,
     vault: &MemoryVault,
 ) -> (Client, Arc<Mutex<LinkControl>>) {
+    bob_client_on(f, clock, vault, mm_net::link::LinkClass::Lan)
+}
+
+/// [`bob_client`] over a link of `class`.
+fn bob_client_on(
+    f: &Fixture,
+    clock: Arc<TestClock>,
+    vault: &MemoryVault,
+    class: mm_net::link::LinkClass,
+) -> (Client, Arc<Mutex<LinkControl>>) {
+    let (client, control, _) = bob_client_with_dir(f, clock, vault, class);
+    (client, control)
+}
+
+/// [`bob_client_on`], with the directory its link and crypto share.
+fn bob_client_with_dir(
+    f: &Fixture,
+    clock: Arc<TestClock>,
+    vault: &MemoryVault,
+    class: mm_net::link::LinkClass,
+) -> (Client, Arc<Mutex<LinkControl>>, ClientDirectory) {
     let control = Arc::new(Mutex::new(LinkControl::default()));
     let core = f.core().clone();
     let kid = f.bob.kid();
@@ -845,7 +871,15 @@ fn bob_client(
                 )])));
             }
         }
-        let r = core.handle_now(PeerId(kid.0), req);
+        let mut r = core.handle_now(PeerId(kid.0), req);
+        if req.op == proto::op::LOOKUP && c.hide_lookups > 0 {
+            c.hide_lookups -= 1;
+            // The records are left out; the trust feed still comes.
+            if let Value::Map(m) = &mut r.body {
+                m.retain(|(k, _)| *k != Value::Uint(0));
+                m.insert(0, (Value::Uint(0), Value::Array(vec![])));
+            }
+        }
         if req.op == proto::op::RELEASE && std::mem::take(&mut c.lose_release_answer) {
             return None;
         }
@@ -858,7 +892,7 @@ fn bob_client(
         dial_timeout: std::time::Duration::from_secs(1),
         call_timeout: std::time::Duration::from_secs(1),
         refresh: std::time::Duration::from_millis(0),
-        link: mm_net::link::LinkClass::Lan.settings(),
+        link: class.settings(),
     };
     let (cert, _) = f.bob.secrets.enrolment(&f.mesh, f.bob_issued());
     let crypto = CoreCrypto::new(
@@ -872,7 +906,7 @@ fn bob_client(
         &f.bob.secrets.address,
         vault,
         ClientParts {
-            node: Box::new(QuicHomeNode::in_process(cfg, dir, node)),
+            node: Box::new(QuicHomeNode::in_process(cfg, dir.clone(), node)),
             crypto: Box::new(crypto),
             clock: Box::new(SharedClock(clock)),
             rng: Box::new(mm_client::OsRng),
@@ -880,7 +914,7 @@ fn bob_client(
         },
     )
     .unwrap();
-    (client, control)
+    (client, control, dir)
 }
 
 /// The message Bob's client holds for `msg_id`: "Open" or why it is
@@ -1206,4 +1240,64 @@ fn a_node_whose_clock_is_behind_takes_a_renewal_at_once() {
     let m = f.send();
     let g = Fixture::release(f.core(), &f.bob.kid(), &f.delivery_for(&m)).unwrap();
     assert_eq!(cert_of(&g).0, renewal.oid.0);
+}
+
+/// Row 45: a device on a slow link holds only the records it needs, so
+/// the sender's may be missing when a message that asks for a read
+/// receipt is shown. Showing it then neither fails nor loses the receipt:
+/// the device looks the sender up and sends the receipt at a later sync.
+#[test]
+fn a_read_receipt_waits_for_the_senders_record() {
+    let f = Fixture::new();
+    let clock = Arc::new(TestClock::default());
+    let vault = MemoryVault::default();
+    let (mut client, link) = bob_client_on(&f, clock, &vault, mm_net::link::LinkClass::Severe);
+    // Every Lookup until the message is shown finds nothing.
+    link.lock().unwrap().hide_lookups = u32::MAX;
+    let m = f.send();
+    client.sync_now().unwrap();
+    let id = client
+        .list(mm_client::Folder::Inbox)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.msg_id == Some(m))
+        .unwrap()
+        .id;
+    let shown = client.open_message(id).unwrap();
+    assert!(shown.read_receipt_requested);
+    assert!(!shown.read_receipt_sent, "made without the sender's record");
+    link.lock().unwrap().hide_lookups = 0;
+    client.sync_now().unwrap();
+    assert!(client.message(id).unwrap().read_receipt_sent);
+    assert_eq!(f.log(&f.alice.mailbox(), kind::READ_CAPSULE).len(), 1);
+}
+
+/// Row 45: a device on a slow link keeps only the records it needs, and
+/// its link starts each run with none. The records the client stored for
+/// the people it mailed are handed back at start and checked once the
+/// trust feed is here, so receipts from those people's devices still
+/// verify after a restart (a record of another node's user, which this
+/// device's own node would not send).
+#[test]
+fn a_restarted_client_still_knows_its_recipients() {
+    let f = Fixture::with_remote();
+    let clock = Arc::new(TestClock::default());
+    let vault = MemoryVault::default();
+    let (carol, mailbox, material) = f.remote.as_ref().unwrap().carol.clone();
+    let severe = mm_net::link::LinkClass::Severe;
+    {
+        let (mut client, _, _) = bob_client_with_dir(&f, clock.clone(), &vault, severe);
+        client
+            .add_directory_records(&[mm_client::DirectoryRecord {
+                address: carol.clone(),
+                mailbox: mm_client::MailboxId(mailbox.0),
+                material,
+            }])
+            .unwrap();
+    }
+    let (mut client, _, dir) = bob_client_with_dir(&f, clock, &vault, severe);
+    assert!(dir.record(&carol).is_none(), "checked only with the feed");
+    client.sync_now().unwrap();
+    let held = dir.record(&carol).expect("Carol's stored record is held");
+    assert_eq!(held.devices.len(), 1);
 }

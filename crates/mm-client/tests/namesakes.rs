@@ -8,7 +8,7 @@ mod common;
 
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, ManualClock};
-use mm_client::{Client, DeliveryState, Draft, Folder, LocalId};
+use mm_client::{Client, DeliveryState, Draft, Folder, LocalId, StatementKind};
 
 fn state(a: &Client, id: LocalId, address: &str) -> DeliveryState {
     a.message(id)
@@ -120,4 +120,54 @@ fn a_namesakes_bounce_fails_only_that_namesake() {
         state(&a, id, "bob@west")
     );
     assert_eq!(state(&a, id, "bob@south"), DeliveryState::Accepted);
+}
+
+/// Certified read (design §11.5) for two namesakes: each opens with its own
+/// grants, and the sender holds each one's signed open under its own home.
+#[test]
+fn namesakes_each_open_certified_mail_for_themselves() {
+    let node = FakeNode::new();
+    for user in ["alice@north", "bob@south", "bob@east"] {
+        node.add_user(user);
+    }
+    let clock = ManualClock::new(T0);
+    let (alice, south, east) = (
+        Device::new("alice@north", &clock),
+        Device::new("bob@south", &clock),
+        Device::new("bob@east", &clock),
+    );
+    let (mut a, mut s, mut e) = (alice.open(&node), south.open(&node), east.open(&node));
+    let id = a
+        .send(&Draft {
+            certified_read: true,
+            ..draft("bob@south, bob@east", "Two Bobs", "Each of you signs.")
+        })
+        .unwrap();
+    settle(&mut a);
+    let m = a.message(id).unwrap().msg_id.unwrap();
+    for bob in [&mut s, &mut e] {
+        settle(bob);
+        let inbox = bob.list(Folder::Inbox).unwrap();
+        assert_eq!(inbox.len(), 1);
+        bob.open_certified(inbox[0].id).unwrap();
+        settle(bob);
+        let d = bob.open_message(inbox[0].id).unwrap();
+        assert_eq!(d.body, "Each of you signs.");
+        settle(bob);
+    }
+    assert_eq!(node.open_requests().len(), 2);
+    settle(&mut a);
+    let mut homes: Vec<_> = a
+        .receipts(&m)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.kind == StatementKind::CertifiedOpen)
+        .map(|r| r.home)
+        .collect();
+    homes.sort();
+    homes.dedup();
+    assert_eq!(homes.len(), 2, "{homes:?}");
+    assert!(homes.iter().all(Option::is_some), "{homes:?}");
+    assert_eq!(state(&a, id, "bob@south"), DeliveryState::Read);
+    assert_eq!(state(&a, id, "bob@east"), DeliveryState::Read);
 }

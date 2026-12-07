@@ -345,11 +345,12 @@ async fn a_joiner_finds_a_mail_server_by_beacon_gets_the_key_and_a_rogue_is_refu
     assert!(!n2.mesh.nodes().iter().any(|n| n.id == rogue_id.0));
     assert_eq!(n2.mail.handle.stats().unwrap().hosts_blocked, 0);
     transport.shutdown();
-    // Stopping a node stops its discovery: no more beacons.
+    // Stopping a node stops its discovery: no more beacons. A running N2
+    // beacons every 200 ms (±20%), so half a second would hear two.
     n2.shutdown();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let sent = n2.discovery.stats().beacons_sent;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         n2.discovery.stats().beacons_sent,
         sent,
@@ -422,4 +423,58 @@ async fn a_mail_server_blocks_a_host_past_its_per_host_refusal_bound() {
     .await;
     assert_eq!(n2.mail.handle.refusals().unwrap().total(), 3);
     n2.shutdown();
+}
+
+/// A mail server keeps its discovery state in its data directory (§18.1):
+/// restarted from a kit whose key is older than the one it held, it keeps
+/// the newer key, which the kit's key would otherwise replace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_server_keeps_its_discovery_key_across_a_restart() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let kit = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    assert_eq!(kit.kit.disc_key.as_ref().map(|k| k.epoch), Some(1));
+    let mut newer = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    newer.kit.disc_key = Some(DiscKey::generate(2, &mut mm_admission::rng::OsRng));
+
+    let n2 = start(&newer, None, None, dir.path(), false);
+    assert_eq!(n2.discovery.epoch(), 2);
+    assert!(dir.path().join(mm_discovery::store::FILE_NAME).exists());
+    n2.shutdown();
+    drop(n2);
+
+    let n2 = start(&kit, None, None, dir.path(), false);
+    assert_eq!(
+        n2.discovery.epoch(),
+        2,
+        "the stored key, not the kit's older one"
+    );
+    n2.shutdown();
+
+    // A fresh data directory starts on the kit's key.
+    let fresh = tempfile::tempdir().unwrap();
+    let n2 = start(&kit, None, None, fresh.path(), false);
+    assert_eq!(n2.discovery.epoch(), 1);
+    n2.shutdown();
+}
+
+/// Design §7.3: a mail server's discovery waits for an op-13 answer longer
+/// than a peer holds the op 13 for its trust sync (half the node's request
+/// timeout), so a BUSY is not taken for no answer. Here discovery asks for
+/// 10 s against the node's 60 s, whose hold is 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_servers_op13_calls_outwait_a_peers_hold() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let boot = NodeBootstrap::decode(&founding.nodes["N1"]).unwrap();
+    let params = NodeParams {
+        request_timeout: Duration::from_secs(60),
+        ..NodeParams::for_tests()
+    };
+    assert_eq!(fast().request_timeout, Duration::from_secs(10));
+    let n1 = start_with(&boot, None, None, dir.path(), false, params.clone());
+    let t = n1.discovery.params().request_timeout;
+    n1.shutdown();
+    assert!(t > params.sync_hold(), "{t:?} vs {:?}", params.sync_hold());
+    assert_eq!(t, params.request_timeout);
 }

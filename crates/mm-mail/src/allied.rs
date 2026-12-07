@@ -98,6 +98,8 @@ impl MeshTrust for TrustSetMesh {
 pub struct AlliedSetup {
     pub accounts: Vec<Account>,
     pub params: NodeParams,
+    /// Discovery's timers. Its `request_timeout` is raised to at least
+    /// `params.request_timeout` (see [`op13_timeout`]).
     pub discovery: DiscoveryParams,
     pub seed: u64,
     /// The time admission judges at, with the clock's state (§13.3).
@@ -117,6 +119,20 @@ pub struct AlliedSetup {
     /// originates none (in the acceptance harness every peer sits behind a
     /// per-viewer relay, so no address is worth signing).
     pub advertise: Vec<PeerAddr>,
+}
+
+/// The timeout discovery gives its op-13 calls on a node with `node`'s
+/// parameters: `configured`, raised to at least the node's own
+/// `request_timeout`. A peer holds an op 13 that waits for the trust sync
+/// for up to [`NodeParams::sync_hold`], half that, before it answers 11
+/// (BUSY); the other half is left for the request and the answer to cross
+/// a slow link, as the node allows its own askers. A shorter timeout would
+/// take a BUSY that is on its way for no answer, which counts toward
+/// discovery's `key_sends` (6), after which the key is no longer offered on
+/// that session (design §7.3). The rule assumes the mesh's nodes share a
+/// `request_timeout`, as they do by default.
+pub fn op13_timeout(node: &NodeParams, configured: std::time::Duration) -> std::time::Duration {
+    configured.max(node.request_timeout)
 }
 
 /// A running allied mail node and its parts.
@@ -212,13 +228,22 @@ pub fn start_allied_node_with_time(
 
     let mut dc = DiscoveryConfig::new(my_id);
     dc.params = setup.discovery;
+    dc.params.request_timeout = op13_timeout(&setup.params, dc.params.request_timeout);
     dc.contacts = mm_discovery::joiner::kit_contacts(&boot.kit);
     dc.joining = setup.joining;
-    // The kit's key on every start, for now: once discovery keeps its key
-    // ring and planned rotation on disk (`Discovery::open` with
-    // `data_dir`), this call switches to it so a restart drops no key
-    // change.
-    let disc = Discovery::new(dc, boot.kit.disc_key.clone(), set, setup.clock.clone());
+    // The key ring, planned rotation and revocations acted on are kept in
+    // `data_dir` (§18.1), so a restart drops no key change; the kit's key
+    // is used only on a first start, or when it is newer and within the
+    // epoch cap (§7.3). A state that cannot be read or stored stops the
+    // start.
+    let disc = Discovery::open(
+        dc,
+        boot.kit.disc_key.clone(),
+        set,
+        setup.clock.clone(),
+        data_dir,
+    )
+    .map_err(|e| format!("discovery store: {e}"))?;
     auth.set_hello(mm_discovery::hello_source(&disc));
 
     let mesh_id = me.mesh;
@@ -238,6 +263,13 @@ pub fn start_allied_node_with_time(
         time,
         spawn.clone(),
     )?;
+    // Hello key 2 (§8.4, §14.6): the rate at which this node receives from
+    // the peer, from the node's own estimate. It reads only a leaf lock of
+    // the node's, as the responder asks while the trust set is locked.
+    let rates = node.handle.clone();
+    auth.set_link_rate(Arc::new(move |peer: &Kid| {
+        rates.rate_to_state(&mm_net::PeerId(peer.0))
+    }));
 
     if !setup.advertise.is_empty() {
         let now = (setup.clock)().0;
@@ -293,4 +325,55 @@ pub fn start_allied_node_with_time(
         mesh,
         stop: Arc::new(stop),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn node(request_timeout: Duration) -> NodeParams {
+        NodeParams {
+            request_timeout,
+            ..NodeParams::default()
+        }
+    }
+
+    /// Design §7.3: an op-13 call waits longer than the peer holds an op
+    /// 13 for its trust sync, for every pair of settings, so a BUSY answer
+    /// is never taken for no answer.
+    #[test]
+    fn an_op13_call_outwaits_the_peers_hold() {
+        let ms = Duration::from_millis;
+        let values = [
+            1, 2, 499, 1_000, 7_500, 10_000, 15_000, 30_000, 60_000, 300_000,
+        ];
+        for n in values {
+            for d in values.iter().copied().chain([0]) {
+                let node = node(ms(n));
+                // The rule leans on the hold being at most half.
+                assert!(node.sync_hold() * 2 <= node.request_timeout, "{n}");
+                let t = op13_timeout(&node, ms(d));
+                assert!(
+                    t > node.sync_hold(),
+                    "node {n} ms, discovery {d} ms: {t:?} vs hold {:?}",
+                    node.sync_hold()
+                );
+                assert!(t >= node.request_timeout && t >= ms(d), "{n} {d} {t:?}");
+            }
+        }
+    }
+
+    /// The defaults, the test timers and the acceptance run's former pair
+    /// (30 s against the node's 60 s, exactly the hold).
+    #[test]
+    fn the_known_pairs_are_raised_where_they_fall_short() {
+        let secs = Duration::from_secs;
+        let d = DiscoveryParams::default().request_timeout;
+        assert_eq!(op13_timeout(&NodeParams::default(), d), secs(60));
+        assert_eq!(op13_timeout(&NodeParams::default(), secs(30)), secs(60));
+        assert_eq!(op13_timeout(&NodeParams::for_tests(), secs(10)), secs(15));
+        assert_eq!(op13_timeout(&node(secs(2)), secs(10)), secs(10));
+    }
 }

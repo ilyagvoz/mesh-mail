@@ -25,6 +25,53 @@ impl fmt::Debug for Oid {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 pub struct MailboxId(pub [u8; 16]);
 
+/// A file attached to a message.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// The file's name, as shown.
+    pub name: String,
+    /// Its media type, such as `application/pdf`.
+    pub mime: String,
+    #[serde(with = "crate::store::serde_bytes")]
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attachment")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("bytes", &self.data.len())
+            .finish()
+    }
+}
+
+/// Where one attachment of a message stands on this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentState {
+    /// Held here: [`crate::Client::attachment`] returns it.
+    Ready,
+    /// Being fetched from the home node, resumably; so many of its
+    /// encrypted chunks are here.
+    Fetching { chunks_held: u64, chunks: u64 },
+    /// It cannot be fetched or opened; the text says why.
+    Failed(String),
+}
+
+/// One attachment of a message, for the reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentSummary {
+    /// Its position among the message's files.
+    pub index: u32,
+    pub name: String,
+    pub mime: String,
+    /// Plaintext bytes.
+    pub size: u64,
+    pub state: AttachmentState,
+    /// Why the last fetch did not finish, when it may still pass.
+    pub note: Option<String>,
+}
+
 /// A message as the user wrote it, before sealing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Composed {
@@ -39,8 +86,16 @@ pub struct Composed {
     pub in_reply_to: Option<Oid>,
     /// Ask recipients' devices for a read receipt.
     pub read_receipt: bool,
+    /// Certified read (design §11.5): a recipient's device cannot open the
+    /// message until it has signed, and its home node has filed, a receipt
+    /// saying that it opens it.
+    #[serde(default)]
+    pub certified_read: bool,
     /// Local time the user pressed Send, ms since the epoch.
     pub created_ms: u64,
+    /// Files, sent encrypted in chunks (§11.6).
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 impl Composed {
@@ -71,7 +126,10 @@ pub struct Draft {
     pub body: String,
     pub in_reply_to: Option<Oid>,
     pub read_receipt: bool,
+    /// Ask for certified read (see [`Composed::certified_read`]).
+    pub certified_read: bool,
     pub updated_ms: u64,
+    pub attachments: Vec<Attachment>,
 }
 
 /// Where a message is listed.
@@ -112,6 +170,9 @@ pub enum DeliveryState {
     Read,
     /// A device or node refused it; the text says why.
     Failed(String),
+    /// Still on this computer, held up by something other than the link;
+    /// the text says what (it is tried again with each sync).
+    Held(String),
 }
 
 impl fmt::Display for DeliveryState {
@@ -124,6 +185,7 @@ impl fmt::Display for DeliveryState {
             Self::Delivered(n) => write!(f, "delivered to {n} of their devices"),
             Self::Read => f.write_str("read"),
             Self::Failed(why) => write!(f, "failed: {why}"),
+            Self::Held(why) => write!(f, "not sent yet: {why}"),
         }
     }
 }
@@ -133,6 +195,9 @@ impl fmt::Display for DeliveryState {
 pub struct RecipientStatus {
     pub address: String,
     pub state: DeliveryState,
+    /// Receipts about this recipient that this device holds and does not
+    /// count, each as a line for the user saying why (design v1.4 row 38).
+    pub not_counted: Vec<String>,
 }
 
 /// The local id of a message on this device. Stable for the life of the
@@ -159,6 +224,25 @@ pub struct MessageSummary {
     pub signature: SignatureState,
     /// For sent mail: the least advanced recipient state.
     pub delivery: Option<DeliveryState>,
+    /// How many files it carries (a long body sent as one is not counted).
+    pub attachments: usize,
+    /// Received mail that asked for certified read: where its open stands.
+    pub certified: Option<Certified>,
+}
+
+/// Where a received certified-read message (design §11.5) stands on this
+/// device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Certified {
+    /// Not opened. Opening it is the user's choice
+    /// ([`crate::Client::open_certified`]): it signs a receipt for the
+    /// sender saying that this device opens it, and needs the home node.
+    Waiting,
+    /// The user opened it and the receipt is signed; its key comes when
+    /// the home node answers.
+    Opening,
+    /// Opened.
+    Opened,
 }
 
 /// Everything the reader shows for one message.
@@ -178,6 +262,8 @@ pub struct MessageDetail {
     pub signature: SignatureState,
     /// Why a received message is not readable yet, if it is not.
     pub locked_reason: Option<String>,
+    /// Received mail that asked for certified read: where its open stands.
+    pub certified: Option<Certified>,
     /// A warning about an opened message, such as that the user's server
     /// sealed its key to an older certificate of this device after it had
     /// accepted a newer one (design §11.4).
@@ -186,5 +272,17 @@ pub struct MessageDetail {
     pub read_receipt_sent: bool,
     /// For sent mail: one line per recipient.
     pub recipients: Vec<RecipientStatus>,
+    /// For sent mail: receipts this device holds and does not count that
+    /// name no one recipient, each as a line saying why (design v1.4 row
+    /// 38). Those that name one are on its [`RecipientStatus`].
+    pub not_counted: Vec<String>,
     pub outbox: Option<OutboxState>,
+    /// For mail still on this computer: why it has not left yet, when
+    /// something other than the link holds it.
+    pub problem: Option<String>,
+    /// The message's files.
+    pub attachments: Vec<AttachmentSummary>,
+    /// The body was long, so it travels like an attachment, and is not
+    /// here yet: `body` is empty until it is.
+    pub body_pending: bool,
 }
