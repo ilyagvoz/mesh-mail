@@ -2232,6 +2232,120 @@ impl TrustSet {
         (each, open)
     }
 
+    /// Row 40 (e): whether held Revocation `oid`, by `signer` of `subject`,
+    /// decides now and is placed (kept, not open, row 40 (d)).
+    pub fn decides_placed(&self, signer: &Kid, subject: &Kid, oid: &Oid) -> bool {
+        self.deciding_and_open(signer, subject).0.contains(oid)
+    }
+
+    /// Whether `rev` is an operator key's Revocation of itself, by a key
+    /// other than a root key: the kind a node keeps aside when its own
+    /// operator's tool signed it (row 40 (e)), so it is never lost.
+    pub fn is_own_revocation_kind(&self, rev: &SignedObject) -> bool {
+        let Ok(s) = Statement::parse(rev.clone(), Some(&self.mesh)) else {
+            return false;
+        };
+        matches!(&s.body, Body::Revocation(r)
+            if r.subject_kind == revoke::OPERATOR && r.subject == s.header.signer)
+            && self.view().root_key(&s.header.signer).is_none()
+    }
+
+    /// Row 40 (e): whether `rev`, an operator key's Revocation of itself
+    /// that its own tool signed and that this set does not hold now (a
+    /// sweep deleted it, row 40 (c); one that waits counts as not held),
+    /// would be stored from a peer and decide now, placed: its signature
+    /// verifies, its `last_good` is held and is no key's Revocation of
+    /// itself, it lies above no other of the key's on its branch (b), row
+    /// 35 (d) keeps it among the key's Revocations of itself and it is not
+    /// open (d), and it sits below the highest `last_good` of the root's
+    /// Revocations of the key. `last_good`, the tool's own statement that
+    /// `rev` names, is taken as held when this set no longer holds it (the
+    /// tool stores it again with `rev`). False while the root's
+    /// Revocations of the key decide which of its statements count (row
+    /// 33): the key's own then play no part, and need not go again.
+    ///
+    /// One that would be kept only as open is not: it is open when its own
+    /// walk, or the lowest one's, stops at a link this set does not hold,
+    /// which a prune that dropped those links makes so (they come back as
+    /// links it fetches, and cut it again), not a later Revocation. It
+    /// reads only what this set holds, as a peer's intake does, so what it
+    /// says matches what a sweep makes of `rev` once stored: one placed
+    /// here is not freed by the next sweep unless a later Revocation
+    /// changes what is kept.
+    pub fn would_decide_again(&self, rev: &SignedObject, last_good: Option<&SignedObject>) -> bool {
+        let oid = rev.oid();
+        if self.contains(&oid) {
+            return false;
+        }
+        if rev.body().len() > self.params_now().max_object_bytes as usize {
+            return false;
+        }
+        let Ok(s) = Statement::parse(rev.clone(), Some(&self.mesh)) else {
+            return false;
+        };
+        let Body::Revocation(r) = &s.body else {
+            return false;
+        };
+        let key = s.header.signer;
+        if r.subject_kind != revoke::OPERATOR || r.subject != key {
+            return false;
+        }
+        let base = self.view();
+        if base.root_key(&key).is_some() {
+            return false;
+        }
+        // The tool's own statement that `rev` names, when this set no
+        // longer holds it: verified under the key, as intake would.
+        let mut extra = Index::default();
+        if let (Some(lg), Some(g)) = (r.last_good, last_good)
+            && g.oid() == lg
+            && !self.contains(&lg)
+            && let Ok(gs) = Statement::parse(g.clone(), Some(&self.mesh))
+            && gs.header.signer == key
+            && let Ok(Some(k)) = base.signer_key(&gs, &self.mesh)
+            && gs.obj.verify(&k).is_ok()
+        {
+            extra.add(gs);
+        }
+        let view = View {
+            layers: [Some(&self.index), Some(&extra)],
+        };
+        match view.signer_key(&s, &self.mesh) {
+            Ok(Some(k)) if s.obj.verify(&k).is_ok() => {}
+            _ => return false,
+        }
+        if let Some(lg) = r.last_good {
+            match view.get(&lg) {
+                // A peer would hold it waiting for its `last_good`.
+                None => return false,
+                Some(g)
+                    if matches!(&g.body, Body::Revocation(gr)
+                        if gr.subject_kind == revoke::OPERATOR && gr.subject == g.header.signer) =>
+                {
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
+        if lies_above_another(&view, &s) || !revocation_placed(&view, &s) {
+            return false;
+        }
+        if self.above_root_last_good(&s) {
+            return false;
+        }
+        if view
+            .revocations(&key)
+            .iter()
+            .any(|x| view.root_key(&x.header.signer).is_some())
+        {
+            let j = Judge::new(view, self.mesh, u64::MAX, ClockState::Synced);
+            if j.deciding(&key).1 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The `oid` of the newest PeerRecord of `node`.
     pub fn peer_record_oid(&self, node: &NodeId) -> Option<Oid> {
         self.index.peer_records.get(node).copied()
@@ -3648,6 +3762,26 @@ fn revocation_decides(view: &View<'_>, s: &Statement) -> bool {
         .collect();
     group.push(s);
     deciding_of_group(view, &group).contains(&s.oid())
+}
+
+/// Row 40 (e): as [`revocation_decides`], and not open (row 40 (d)).
+fn revocation_placed(view: &View<'_>, s: &Statement) -> bool {
+    let Body::Revocation(r) = &s.body else {
+        return false;
+    };
+    let signer = s.header.signer;
+    let mut group: Vec<&Statement> = view
+        .revocations(&r.subject)
+        .into_iter()
+        .filter(|x| {
+            x.header.signer == signer
+                && x.oid() != s.oid()
+                && matches!(&x.body, Body::Revocation(xr) if xr.subject_kind == r.subject_kind)
+        })
+        .collect();
+    group.push(s);
+    let (keep, open) = deciding_and_open(view, &group);
+    keep.contains(&s.oid()) && !open.contains(&s.oid())
 }
 
 /// Row 35 (d): of one key's Revocations of one subject (`group`, that key

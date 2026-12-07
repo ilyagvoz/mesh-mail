@@ -1227,11 +1227,14 @@ impl NodeHandle {
     /// Stores one of the operator's own statements (a Revocation, say):
     /// kept on disk, pushed to every Ready peer (design §9.4 "Eager
     /// push"), and acted on like one that arrived by sync. Returns the oids
-    /// newly stored.
+    /// newly stored. An operator key's Revocation of itself is also kept
+    /// aside for good, and stored and sent again whenever it would decide
+    /// again after a sweep deleted it (design v1.4 row 40 (e),
+    /// [`NodeTrust::insert_own`]).
     pub fn insert_trust(&self, obj: SignedObject) -> Result<Vec<Oid>, NodeError> {
         let inner = self.get()?;
         let nt = inner.trust.clone().ok_or(NodeError::NoTrust)?;
-        let stored = nt.insert(obj)?;
+        let stored = nt.insert_own(obj)?;
         inner.after_trust_store(stored.clone(), None);
         Ok(stored)
     }
@@ -3211,7 +3214,8 @@ impl Inner {
                 nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
             }
         }
-        if standing {
+        // An own Revocation that decides again waits to go (row 40 (e)).
+        if standing || nt.has_unannounced() {
             self.trust_wake.notify_one();
         }
     }

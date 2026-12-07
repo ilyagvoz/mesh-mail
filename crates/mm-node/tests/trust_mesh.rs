@@ -1385,3 +1385,77 @@ async fn revocations_go_on_at_the_pace() {
     tr3.shutdown();
     n1.stop();
 }
+
+/// Design v1.4 row 40 (e) between real nodes: op1's tool revokes op1's key
+/// through n1, which sends the Revocation to n2. A thief of the key, as
+/// n3, sends n2 its lowest Revocation of op1 and three heads that join
+/// lower ([`common::own_again`]): n2 deletes the honest one, sends the
+/// thief's on to n1 at the group's pace, and n1 deletes it too, but keeps
+/// it aside. Once the thief's lower one comes the same way, the honest one
+/// decides again: n1 stores it again and sends it to n2, which takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_revocation_deleted_everywhere_goes_again_once_it_decides_again() {
+    // `peer_record_min_interval` of 1.5 s, so a turn the pace holds back
+    // comes within the test.
+    let m = Mesh::new_with(40_951, vec![(39, mm_admission::cbor::Value::Uint(1_500))]);
+    let s = common::own_again(&m);
+    let honest = s.honest.oid();
+    let dir = tempfile::tempdir().unwrap();
+    let initial = || {
+        let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
+        for x in &s.stmts {
+            assert!(t.insert(x.clone()).unwrap().is_stored());
+        }
+        t
+    };
+    let n1 = start(&m, "n1", &dir.path().join("n1"), initial(), vec![]);
+    let n2 = start(
+        &m,
+        "n2",
+        &dir.path().join("n2"),
+        initial(),
+        vec![n1.addr(&m, "n1")],
+    );
+    let (h1, h2) = (n1.handle.clone(), n2.handle.clone());
+    let (t1, t2) = (h1.trust().unwrap(), h2.trust().unwrap());
+    let (p1, p2, p3) = (peer_id(&m, "n1"), peer_id(&m, "n2"), peer_id(&m, "n3"));
+    wait_for("n1 and n2 ready", || {
+        h1.trust_ready().unwrap().contains(&p2) && h2.trust_ready().unwrap().contains(&p1)
+    })
+    .await;
+    h1.insert_trust(s.honest.clone()).unwrap();
+    wait_for("n2 holds the honest one", || t2.contains(&honest)).await;
+    let (tr3, s3) = dial(&m, "n3", "n2", h2.local_addr().unwrap())
+        .await
+        .expect("n3 is allied");
+    let server3 = fake(&s3, |_| async { page(vec![], ([3; 8], 0), false) });
+    wait_for("n2 ready with n3", || {
+        h2.trust_ready().unwrap().contains(&p3)
+    })
+    .await;
+    let put = |o: &SignedObject| {
+        let req = mm_node::trust::put_request(&[o.encode()]);
+        let s3 = s3.clone();
+        async move {
+            let resp = s3
+                .call(&req, prio::AUTH, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(resp.is_ok());
+        }
+    };
+    for r in std::iter::once(&s.low).chain(&s.heads) {
+        put(r).await;
+    }
+    wait_for("n2 deleted it", || !t2.contains(&honest)).await;
+    wait_for("n1 deleted it too", || !t1.contains(&honest)).await;
+    assert_eq!(t1.own_revocations(), vec![honest], "kept aside on n1");
+    assert!(t2.own_revocations().is_empty());
+    put(&s.lower).await;
+    wait_for("n1 stores it again", || t1.contains(&honest)).await;
+    wait_for("n2 takes it again from n1", || t2.contains(&honest)).await;
+    server3.abort();
+    tr3.shutdown();
+    n1.stop();
+    n2.stop();
+}
