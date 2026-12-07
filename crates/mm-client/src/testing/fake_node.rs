@@ -83,6 +83,7 @@ struct State {
     next_epoch: u8,
     tamper_next_wrap: bool,
     tamper_next_grant: bool,
+    refuse_next_release: Option<u16>,
 }
 
 /// The fake node. Clones share state.
@@ -200,6 +201,11 @@ impl FakeNode {
     /// The next release grants a key that does not match.
     pub fn tamper_next_grant(&self) {
         self.lock().tamper_next_grant = true;
+    }
+
+    /// The next DeliveryReceipt released is refused with this status.
+    pub fn refuse_next_release(&self, code: u16) {
+        self.lock().refuse_next_release = Some(code);
     }
 
     /// How many times `op` was called.
@@ -625,6 +631,13 @@ impl HomeNode for FakeLink {
                 out.push(ReleaseOutcome {
                     msg_id,
                     result: Err(5),
+                });
+                continue;
+            }
+            if let Some(code) = st.refuse_next_release.take() {
+                out.push(ReleaseOutcome {
+                    msg_id,
+                    result: Err(code),
                 });
                 continue;
             }
