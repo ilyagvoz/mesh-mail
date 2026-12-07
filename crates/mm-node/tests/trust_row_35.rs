@@ -1,0 +1,1002 @@
+//! Design v1.4 row 35 in the node's trust store: the junk budget per peer
+//! (§9.4, (f)), the pace of PeerRecords on every link (§7.1, (c)), the
+//! pruner over every class (§9.1), Endorsement subjects fetched and stored
+//! as asked for ((a)), and the waiting rows bounded per sender as the set
+//! bounds them. With a node a day ahead (§19.3 step 7) nothing honest
+//! counts as junk.
+
+#[path = "../../mm-admission/tests/common/mod.rs"]
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use common::{DAY, Mesh, T0, hlc};
+use mm_admission::cbor::Value;
+use mm_admission::ids::Oid;
+use mm_admission::mint::{self, Chain};
+use mm_admission::object::{PeerAddr, PeerRecord, Revocation, SignedObject, revoke};
+use mm_admission::sig::{Signer, SigningKey};
+use mm_admission::trust::{
+    ClockState, LinkKind, MAX_PENDING_PER_PEER, MAX_PENDING_REVOCATIONS_PER_PEER, Source,
+};
+use mm_node::trust::{
+    CUT_OFF_MS, NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS,
+};
+
+/// A clock the test moves.
+fn clock(nt: &NodeTrust, at: u64, state: ClockState) -> Arc<AtomicU64> {
+    let now = Arc::new(AtomicU64::new(at));
+    let c = now.clone();
+    nt.set_clock(Arc::new(move || (c.load(Ordering::SeqCst), state)));
+    now
+}
+
+fn open(m: &Mesh) -> (tempfile::TempDir, NodeTrust) {
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    (dir, nt)
+}
+
+fn link(fill: u8) -> Value {
+    Value::map([
+        (0, Value::bytes(vec![fill; 32])),
+        (1, Value::Bool(true)),
+        (2, Value::Uint(80)),
+        (3, Value::Uint(5)),
+        (4, Value::Uint(9600)),
+        (5, Value::Uint(990)),
+        (6, Value::Uint(30)),
+        (7, Value::Uint(T0)),
+        (8, Value::bytes(vec![0; 50])),
+    ])
+}
+
+/// A PeerRecord of `k`'s node at the largest counts (about 4.4 KB), or a
+/// small one.
+fn record(k: &SigningKey, m: &Mesh, seq: u64, large: bool, at: u64) -> SignedObject {
+    let (addrs, links, sw) = if large { (16, 32, 64) } else { (1, 1, 4) };
+    mint::peer_record(
+        k,
+        m.mesh,
+        PeerRecord {
+            seq,
+            addrs: (0..addrs)
+                .map(|i| PeerAddr {
+                    ip: vec![0x20 + i as u8; 16],
+                    port: 47700,
+                    kind: 2,
+                })
+                .collect(),
+            links: (0..links).map(|i| link(i as u8)).collect(),
+            queue: None,
+            time: None,
+            disc_epoch: 1,
+            sw: "m".repeat(sw),
+            elog: None,
+        },
+        hlc(at),
+    )
+    .unwrap()
+}
+
+/// Bytes that are no object at all.
+fn garbage(i: u32) -> Vec<u8> {
+    let mut b = vec![0xff; 1000];
+    b[..4].copy_from_slice(&i.to_be_bytes());
+    b
+}
+
+/// A valid object whose signature no longer verifies.
+fn bad_signature(m: &Mesh, seq: u64) -> SignedObject {
+    let o = record(&m.nodes["n1"].key, m, 10_000 + seq, false, T0);
+    let mut sig = [0u8; 64];
+    sig[0] = seq as u8;
+    SignedObject::from_parts(o.object_type(), o.body().to_vec(), sig)
+}
+
+// ---------------------------------------------------------------------------
+// The junk budget (§9.4, row 35 (f)).
+// ---------------------------------------------------------------------------
+
+/// Objects refused on their content alone count against the peer that
+/// sent them; past 64 KiB within the hour it is cut off for 10 min and
+/// reported, and the other peers are not.
+#[test]
+fn junk_past_the_budget_cuts_the_peer_off_for_ten_minutes() {
+    let m = Mesh::new(35_901);
+    let (_d, nt) = open(&m);
+    let now = clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let q = m.nodes["n2"].key.kid();
+    let n = (PEER_JUNK_BUDGET / 1000) as u32;
+    for i in 0..n {
+        assert!(nt.insert_bytes(&garbage(i), Source::Peer(p)).is_err());
+    }
+    assert!(!nt.cut_off(&p), "{n} KB is within the budget");
+    // A bad signature counts too, and passes it.
+    for s in 0..20 {
+        assert!(
+            nt.insert_from(bad_signature(&m, s), Source::Peer(p))
+                .is_err()
+        );
+    }
+    assert!(nt.cut_off(&p));
+    assert_eq!(nt.alerts().cut_off, vec![p]);
+    assert!(!nt.cut_off(&q));
+    // An answer it gave when asked counts alike.
+    for i in 0..n + 2 {
+        let _ = nt.insert_bytes(&garbage(i), Source::Asked(q));
+    }
+    assert!(nt.cut_off(&q));
+    // Ten minutes on it is no longer refused.
+    now.store(T0 + CUT_OFF_MS, Ordering::SeqCst);
+    assert!(!nt.cut_off(&p));
+    assert!(nt.alerts().cut_off.is_empty());
+}
+
+/// The budget counts over an hour: the same junk spread over more than an
+/// hour never cuts a peer off.
+#[test]
+fn junk_counts_over_an_hour() {
+    let m = Mesh::new(35_902);
+    let (_d, nt) = open(&m);
+    let now = clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    for i in 0..200u32 {
+        now.store(T0 + u64::from(i) * 60_000, Ordering::SeqCst);
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(p));
+    }
+    assert!(!nt.cut_off(&p));
+}
+
+/// A refusal that reads τ or what the receiver holds never counts: NodeKeys
+/// dead at τ, NodeKeys out of spacing, stale PeerRecords, duplicates.
+#[test]
+fn refusals_that_read_the_clock_or_the_store_never_count() {
+    let m = Mesh::new(35_903);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let k = &m.nodes["n1"].key;
+    // Dead NodeKeys, 400 of them (about 110 KB).
+    for e in 0..400u64 {
+        let dead = mint::node_keys(
+            k,
+            m.mesh,
+            1000 + e,
+            [e as u8; 32],
+            (T0 - 90 * DAY, T0 - 60 * DAY),
+            hlc(T0),
+        )
+        .unwrap();
+        assert!(nt.insert_from(dead, Source::Peer(p)).is_err());
+    }
+    // A stale PeerRecord, again and again, and a duplicate.
+    let newer = record(k, &m, 50, true, T0);
+    nt.insert_from(newer.clone(), Source::Peer(p)).unwrap();
+    for _ in 0..40 {
+        assert!(
+            nt.insert_from(record(k, &m, 10, true, T0), Source::Peer(p))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            nt.insert_from(newer.clone(), Source::Peer(p))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(!nt.cut_off(&p));
+}
+
+/// §19.3 step 7: N3's clock a day ahead. N3 takes in what the others
+/// send, and they take in N3's own records dated a day ahead, with nothing
+/// counted as junk either way.
+#[test]
+fn a_node_a_day_ahead_counts_no_honest_peer_as_junk() {
+    let m = Mesh::new(35_904);
+    let n1 = m.nodes["n1"].key.kid();
+    let n3 = m.nodes["n3"].key.kid();
+    // N3, a day ahead and loose: the others' NodeKeys and records.
+    let dir = tempfile::tempdir().unwrap();
+    let ahead = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
+    clock(
+        &ahead,
+        T0 + DAY,
+        ClockState::Loose {
+            half_width_ms: 3_600_000,
+        },
+    );
+    for o in m.trust(&["n1", "n2", "n4"]).stored_objects() {
+        let _ = ahead.insert_from(o.clone(), Source::Peer(n1));
+    }
+    let r1 = record(&m.nodes["n1"].key, &m, 1_000, true, T0);
+    assert!(!ahead.insert_from(r1, Source::Peer(n1)).unwrap().is_empty());
+    assert!(!ahead.cut_off(&n1));
+    // N1 at T0: N3's record and NodeKeys dated a day ahead.
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let k3 = &m.nodes["n3"].key;
+    for seq in 1..=4 {
+        let r = record(k3, &m, 1_000 + seq, true, T0 + DAY);
+        assert!(!nt.insert_from(r, Source::Peer(n3)).unwrap().is_empty());
+    }
+    let keys = mint::node_keys(
+        k3,
+        m.mesh,
+        77,
+        [7; 32],
+        (T0 + DAY, T0 + 31 * DAY),
+        hlc(T0 + DAY),
+    )
+    .unwrap();
+    assert!(!nt.insert_from(keys, Source::Peer(n3)).unwrap().is_empty());
+    assert!(!nt.cut_off(&n3));
+    assert!(nt.alerts().cut_off.is_empty());
+}
+
+/// A peer's own PeerRecords beyond `peer_record_pace` count against it:
+/// four at once, then one a minute are free; past that each counts, and
+/// at the largest size about 15 put it past the budget. The same records
+/// forwarded by another peer never count.
+#[test]
+fn own_peer_records_beyond_the_pace_count_against_their_sender() {
+    let m = Mesh::new(35_905);
+    let k = &m.nodes["n1"].key;
+    let p = k.kid();
+    let q = m.nodes["n2"].key.kid();
+    let records: Vec<SignedObject> = (1..=40)
+        .map(|s| record(k, &m, 1_000 + s, true, T0))
+        .collect();
+    let len = records[0].encode().len() as u64;
+    assert!((4_000..=4_608).contains(&len), "{len}");
+    // Forwarded by q at once: free.
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    for r in &records {
+        assert!(
+            !nt.insert_from(r.clone(), Source::Peer(q))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(!nt.cut_off(&q));
+    // From p itself, a minute apart: free.
+    let (_d, nt) = open(&m);
+    let now = clock(&nt, T0, ClockState::Synced);
+    for (i, r) in records.iter().enumerate() {
+        now.store(T0 + i as u64 * 60_000, Ordering::SeqCst);
+        nt.insert_from(r.clone(), Source::Peer(p)).unwrap();
+    }
+    assert!(!nt.cut_off(&p));
+    // From p at once: four free, then each counts.
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let free = PEER_RECORD_BURST as usize;
+    let over = (PEER_JUNK_BUDGET / len) as usize;
+    for r in &records[..free + over] {
+        nt.insert_from(r.clone(), Source::Peer(p)).unwrap();
+    }
+    assert!(!nt.cut_off(&p), "{over} beyond the pace fit the budget");
+    // Sent again, or older ones, they count for nothing: duplicates and
+    // stale records read what this node holds.
+    for r in &records[..free + over] {
+        assert!(
+            nt.insert_from(r.clone(), Source::Peer(p))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(!nt.cut_off(&p));
+    nt.insert_from(records[free + over].clone(), Source::Peer(p))
+        .unwrap();
+    assert!(nt.cut_off(&p));
+}
+
+// ---------------------------------------------------------------------------
+// The pace of PeerRecords this node sends (§7.1, row 35 (c)).
+// ---------------------------------------------------------------------------
+
+/// Four at once per origin and peer, then one per `peer_record_min_interval`
+/// (60 s) on L and W links, one per 5 min on C and S links; each origin
+/// and each peer has its own.
+#[test]
+fn records_go_to_each_peer_at_the_pace() {
+    let m = Mesh::new(35_906);
+    let (_d, nt) = open(&m);
+    let now = clock(&nt, T0, ClockState::Synced);
+    let to = m.nodes["n2"].key.kid();
+    let other = m.nodes["n3"].key.kid();
+    let origin = m.nodes["n1"].key.kid();
+    for _ in 0..PEER_RECORD_BURST {
+        assert!(nt.pace_record(to, origin, false));
+    }
+    assert!(!nt.pace_record(to, origin, false));
+    assert!(nt.pace_record(other, origin, false), "another peer");
+    assert!(nt.pace_record(to, other, false), "another origin");
+    now.store(T0 + 59_999, Ordering::SeqCst);
+    assert!(!nt.pace_record(to, origin, false));
+    now.store(T0 + 60_000, Ordering::SeqCst);
+    assert!(nt.pace_record(to, origin, false));
+    assert!(!nt.pace_record(to, origin, false));
+    // On a C or S link.
+    let slow = m.nodes["n4"].key.kid();
+    for _ in 0..PEER_RECORD_BURST {
+        assert!(nt.pace_record(slow, origin, true));
+    }
+    now.store(T0 + 60_000 + 60_000, Ordering::SeqCst);
+    assert!(!nt.pace_record(slow, origin, true));
+    now.store(T0 + 60_000 + PEER_RECORD_SLOW_INTERVAL_MS, Ordering::SeqCst);
+    assert!(nt.pace_record(slow, origin, true));
+    // What the pace held back goes as the newest held.
+    let r = record(&m.nodes["n1"].key, &m, 9, false, T0);
+    nt.insert(r.clone()).unwrap();
+    assert_eq!(nt.peer_record_of(&origin), Some(r.oid()));
+}
+
+/// Two PeerRecords of one origin arriving at once (row 35 (c), "always the
+/// newest it holds"): a send picked for the first after the second was
+/// stored goes as the second, and clears what was owed of that origin.
+#[test]
+fn a_record_superseded_before_the_send_goes_as_the_newest() {
+    let m = Mesh::new(35_915);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let to = m.nodes["n2"].key.kid();
+    let origin = m.nodes["n1"].key.kid();
+    let k = &m.nodes["n1"].key;
+    let r1 = record(k, &m, 101, false, T0);
+    let r2 = record(k, &m, 102, false, T0 + 1);
+    assert_eq!(
+        nt.insert_from(r1.clone(), Source::Peer(to)).unwrap(),
+        vec![r1.oid()]
+    );
+    // The batch to send is built with r1; r2 is stored before it goes.
+    let records = vec![(r1.oid(), origin)];
+    nt.insert_from(r2.clone(), Source::Peer(m.nodes["n3"].key.kid()))
+        .unwrap();
+    assert!(!nt.contains(&r1.oid()));
+    let (send, owed) = nt.records_to_send(to, false, &records);
+    assert_eq!(send, vec![(r2.oid(), origin)]);
+    assert!(owed.is_empty());
+    let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
+    assert_eq!(nt.encoded(&oids), vec![r2.encode()]);
+    let mut backlog = std::collections::BTreeSet::from([origin]);
+    nt.settle_owed(&send, owed, &mut backlog);
+    assert!(backlog.is_empty(), "the newest went out: nothing owed");
+}
+
+/// A record superseded after its send was picked, before it was encoded,
+/// leaves its origin owed, so the backlog sends the newest (row 35 (c));
+/// what the pace held back is owed too.
+#[test]
+fn a_record_superseded_after_the_send_was_picked_stays_owed() {
+    let m = Mesh::new(35_916);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let to = m.nodes["n2"].key.kid();
+    let origin = m.nodes["n1"].key.kid();
+    let other = m.nodes["n3"].key.kid();
+    let k = &m.nodes["n1"].key;
+    let r1 = record(k, &m, 101, false, T0);
+    let r2 = record(k, &m, 102, false, T0 + 1);
+    let o1 = record(&m.nodes["n3"].key, &m, 101, false, T0);
+    nt.insert_from(r1.clone(), Source::Peer(to)).unwrap();
+    nt.insert_from(o1.clone(), Source::Peer(to)).unwrap();
+    for _ in 0..PEER_RECORD_BURST {
+        assert!(nt.pace_record(to, other, false));
+    }
+    let (send, owed) = nt.records_to_send(to, false, &[(r1.oid(), origin), (o1.oid(), other)]);
+    assert_eq!(send, vec![(r1.oid(), origin)]);
+    assert_eq!(owed, vec![other], "the pace held n3's back");
+    nt.insert_from(r2.clone(), Source::Peer(to)).unwrap();
+    let mut backlog = std::collections::BTreeSet::new();
+    nt.settle_owed(&send, owed, &mut backlog);
+    assert_eq!(
+        backlog,
+        std::collections::BTreeSet::from([origin, other]),
+        "r1 went out superseded: n1 is still owed its newest"
+    );
+}
+
+/// A clock that moved back (a node that ran a day ahead, §19.3 step 7, and
+/// was set right) neither keeps a peer cut off past 10 min of the clock
+/// now, nor stalls the pace, nor counts junk "in the future" against it.
+#[test]
+fn a_clock_that_moves_back_lengthens_no_cut_off_and_stalls_no_pace() {
+    let m = Mesh::new(35_909);
+    let (_d, nt) = open(&m);
+    let now = clock(&nt, T0 + DAY, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let n = (PEER_JUNK_BUDGET / 1000) as u32 + 2;
+    for i in 0..n {
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(p));
+    }
+    assert!(nt.cut_off(&p));
+    // Junk just within the budget, a day ahead; then the clock goes back.
+    let q = m.nodes["n2"].key.kid();
+    for i in 0..n - 4 {
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(q));
+    }
+    assert!(!nt.cut_off(&q));
+    now.store(T0, Ordering::SeqCst);
+    assert!(!nt.cut_off(&p), "a cut-off ends with the clock set back");
+    for i in 0..10 {
+        let _ = nt.insert_bytes(&garbage(i), Source::Peer(q));
+    }
+    assert!(
+        !nt.cut_off(&q),
+        "what was counted a day ahead counts no more"
+    );
+    // The pace: used up a day ahead, it holds at most a burst after.
+    let (to, origin) = (m.nodes["n3"].key.kid(), m.nodes["n4"].key.kid());
+    now.store(T0 + DAY, Ordering::SeqCst);
+    for _ in 0..PEER_RECORD_BURST {
+        assert!(nt.pace_record(to, origin, false));
+    }
+    now.store(T0, Ordering::SeqCst);
+    assert!(!nt.pace_record(to, origin, false));
+    now.store(T0 + 60_000, Ordering::SeqCst);
+    assert!(
+        nt.pace_record(to, origin, false),
+        "one interval on, one goes"
+    );
+}
+
+/// Row 35 (d): a Revocation that a better one of the same signer and
+/// subject displaces is deleted from the log too, so a restart does not
+/// bring it back, and is not passed on.
+#[test]
+fn displaced_revocations_leave_the_log() {
+    let m = Mesh::new(35_910);
+    let dir = tempfile::tempdir().unwrap();
+    let k = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
+    let mut own: Vec<SignedObject> = (0..20u64)
+        .map(|i| {
+            mint::revoke_self(
+                &k,
+                m.mesh,
+                Revocation {
+                    subject: k.kid(),
+                    subject_kind: revoke::NODE,
+                    reason: revoke::COMPROMISE,
+                    effective: T0,
+                    last_good: None,
+                    evidence: vec![],
+                },
+                hlc(T0 + i),
+            )
+            .unwrap()
+        })
+        .collect();
+    // Best last: each one displaces the one before.
+    own.sort_by_key(|r| std::cmp::Reverse(r.oid()));
+    let from = Source::Peer(m.nodes["n3"].key.kid());
+    {
+        let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+        clock(&nt, T0, ClockState::Synced);
+        for r in &own {
+            let stored = nt.insert_from(r.clone(), from).unwrap();
+            assert_eq!(stored, vec![r.oid()], "each is stored and passed on");
+        }
+        let held = own.iter().filter(|r| nt.object_type(&r.oid()).is_some());
+        assert_eq!(held.count(), 1);
+    }
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let held: Vec<Oid> = own
+        .iter()
+        .map(SignedObject::oid)
+        .filter(|o| nt.object_type(o).is_some())
+        .collect();
+    assert_eq!(held, vec![own.last().unwrap().oid()]);
+}
+
+// ---------------------------------------------------------------------------
+// The pruner over every class (§9.1, row 35).
+// ---------------------------------------------------------------------------
+
+/// The pruner deletes NodeKeys past their life and PeerRecords of nodes
+/// whose NodeCert is no longer kept, from the set and the log.
+#[test]
+fn the_pruner_covers_nodekeys_and_peer_records() {
+    let m = Mesh::new(35_907);
+    let (dir, nt) = open(&m);
+    let k = &m.nodes["n1"].key;
+    let keys = mint::node_keys(
+        k,
+        m.mesh,
+        5,
+        [5; 32],
+        (T0 + 10 * DAY, T0 + 40 * DAY),
+        hlc(T0),
+    )
+    .unwrap();
+    let rec = record(k, &m, 3, false, T0);
+    nt.insert(keys.clone()).unwrap();
+    nt.insert(rec.clone()).unwrap();
+    nt.prune(T0).unwrap();
+    assert!(nt.contains(&keys.oid()) && nt.contains(&rec.oid()));
+    // Past the NodeKeys' life and overlap: gone.
+    nt.prune(T0 + 100 * DAY).unwrap();
+    assert!(!nt.contains(&keys.oid()));
+    assert!(nt.contains(&rec.oid()), "n1's NodeCert is still kept");
+    // Past n1's NodeCert's life: its PeerRecord goes with it.
+    nt.prune(T0 + 5000 * DAY).unwrap();
+    assert!(!nt.contains(&rec.oid()));
+    // And from the log: a restart does not bring them back.
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
+    assert!(!nt.contains(&keys.oid()) && !nt.contains(&rec.oid()));
+}
+
+// ---------------------------------------------------------------------------
+// Endorsement subjects, fetched as asked for (row 35 (a)).
+// ---------------------------------------------------------------------------
+
+/// A stored Endorsement whose NodeCert is not held: the fetch loop asks a
+/// Ready peer for it and stores the answer as asked for.
+#[test]
+fn an_endorsements_subject_is_fetched_and_stored() {
+    let m = Mesh::new(35_908);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3"])).unwrap();
+    clock(&nt, T0, ClockState::Synced);
+    let n4 = &m.nodes["n4"];
+    let p = m.nodes["n1"].key.kid();
+    nt.insert_from(n4.endorsements[0].clone(), Source::Peer(p))
+        .unwrap();
+    assert!(nt.contains(&n4.endorsements[0].oid()));
+    assert!(!nt.contains(&n4.cert.oid()));
+    let cert = n4.cert.clone();
+    let asked = std::sync::Mutex::new(Vec::<Oid>::new());
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        asked.lock().unwrap().extend(ids.iter().copied());
+        let want = ids.contains(&cert.oid());
+        let c = cert.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(asked.lock().unwrap().contains(&n4.cert.oid()));
+    assert!(stored.contains(&n4.cert.oid()));
+    assert!(nt.contains(&n4.cert.oid()));
+}
+
+/// A NodeCert the node asked for by oid, as a missing link of its
+/// operator's chain, is stored though no Endorsement names it (row 35 (a)).
+#[test]
+fn an_asked_for_chain_link_is_stored_though_unendorsed() {
+    let mut m = Mesh::new(35_911);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let (k1, k2) = (
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+    );
+    // op1 certifies j1 (endorsed by nobody), then endorses j2: j1's
+    // NodeCert is the link before that Endorsement in op1's chain.
+    let c1 = m.cert_for(&k1, "j1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let c2 = m.cert_for(&k2, "j2", "op2", (T0, T0 + 300 * DAY), hlc(T0));
+    let e = m.endorse("op1", &c2, hlc(T0) + 1);
+    assert!(
+        nt.insert_from(c2.clone(), Source::Peer(p))
+            .unwrap()
+            .is_empty()
+    );
+    let stored = nt.insert_from(e.clone(), Source::Peer(p)).unwrap();
+    assert!(stored.contains(&e.oid()) && stored.contains(&c2.oid()));
+    assert!(!nt.contains(&c1.oid()));
+    // op1 revokes itself with that Endorsement as its last good statement:
+    // the walk down from it needs j1's NodeCert.
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let r = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: Some(e.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 2,
+    )
+    .unwrap();
+    nt.insert_from(r, Source::Peer(p)).unwrap();
+    let link = c1.clone();
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        let want = ids.contains(&link.oid());
+        let c = link.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&c1.oid()), "{stored:?}");
+    assert!(nt.contains(&c1.oid()));
+}
+
+/// Endorsement subjects never crowd a chain link out of the fetch: op1
+/// endorses 300 NodeCerts that no peer holds, each with an `oid` below the
+/// link's, and its Revocation of itself needs a link of its chain; the
+/// link is asked for first, and stored.
+#[test]
+fn a_chain_link_is_fetched_before_endorsement_subjects() {
+    let mut m = Mesh::new(35_913);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let k1 = SigningKey::generate(&mut m.rng);
+    let c1 = m.cert_for(&k1, "j1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let mut last = None;
+    let mut endorsed = 0;
+    for i in 0..5000u64 {
+        if endorsed == 300 {
+            break;
+        }
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&k, &m.mesh, &o.kid(), "junk", &mut m.rng);
+        let c = mint::node_cert(
+            &o,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "junk",
+            3,
+            (T0, T0 + 300 * DAY),
+            None,
+            hlc(T0) + i,
+        )
+        .unwrap();
+        if c.oid() > c1.oid() {
+            continue;
+        }
+        let e = m.endorse("op1", &c, hlc(T0) + 1 + i);
+        assert!(
+            !nt.insert_from(e.clone(), Source::Peer(p))
+                .unwrap()
+                .is_empty()
+        );
+        last = Some(e.oid());
+        endorsed += 1;
+    }
+    assert_eq!(endorsed, 300);
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let r = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: last,
+            evidence: vec![],
+        },
+        hlc(T0) + 1000,
+    )
+    .unwrap();
+    nt.insert_from(r, Source::Peer(p)).unwrap();
+    assert_eq!(nt.read().missing_subjects(T0).len(), 300);
+    let link = c1.clone();
+    let asks = std::sync::Mutex::new(Vec::<Vec<Oid>>::new());
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        asks.lock().unwrap().push(ids.clone());
+        let want = ids.contains(&link.oid());
+        let c = link.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&c1.oid()), "{}", stored.len());
+    // Asked first, ahead of the 300 subjects whose `oid`s sort below it:
+    // sorted with them, it would be 301st.
+    let asks = asks.into_inner().unwrap();
+    assert_eq!(asks[0].first(), Some(&c1.oid()), "{} asks", asks.len());
+}
+
+/// An Endorsement subject past the first GetObjects is still asked for in
+/// the same round (row 35 (a)): op1 endorses 300 NodeCerts that no peer
+/// holds and one, with the highest `oid`, that the peer holds. Asked only
+/// 256 at a time with one GetObjects a peer a round, that round would
+/// bring nothing, end the fetch, and never ask for the one held.
+#[test]
+fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
+    let mut m = Mesh::new(35_914);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    let mut certs: Vec<SignedObject> = (0..301u64)
+        .map(|i| {
+            let o = SigningKey::generate(&mut m.rng);
+            let k = SigningKey::generate(&mut m.rng);
+            let req = mint::join_request(&k, &m.mesh, &o.kid(), "j", &mut m.rng);
+            mint::node_cert(
+                &o,
+                &mut Chain::new(),
+                m.mesh,
+                &req,
+                "j",
+                3,
+                (T0, T0 + 300 * DAY),
+                None,
+                hlc(T0) + i,
+            )
+            .unwrap()
+        })
+        .collect();
+    certs.sort_by_key(SignedObject::oid);
+    for (i, c) in certs.iter().enumerate() {
+        let e = m.endorse("op1", c, hlc(T0) + 1 + i as u64);
+        assert!(!nt.insert_from(e, Source::Peer(p)).unwrap().is_empty());
+    }
+    let held = certs.last().unwrap().clone();
+    assert_eq!(nt.read().missing_subjects(T0).len(), 301);
+    let asked = std::sync::Mutex::new(std::collections::BTreeSet::<Oid>::new());
+    let gets = std::sync::atomic::AtomicUsize::new(0);
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(p, ())], |_, ids| {
+        gets.fetch_add(1, Ordering::SeqCst);
+        asked.lock().unwrap().extend(ids.iter().copied());
+        let want = ids.contains(&held.oid());
+        let c = held.clone();
+        async move { Some(if want { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&held.oid()), "{}", stored.len());
+    assert!(nt.contains(&held.oid()));
+    assert_eq!(asked.into_inner().unwrap().len(), 301);
+    // Round one: 256 and 45; round two: the 300 still missing, 256 and 44.
+    assert_eq!(gets.load(Ordering::SeqCst), 4);
+}
+
+/// `n`'s waiting Revocations of itself, each naming a made-up `last_good`
+/// with a low `oid` that no peer holds, sent by `n` itself as far as its
+/// per-peer bound lets it. Returns how many wait.
+fn fake_last_goods(m: &Mesh, nt: &NodeTrust, n: &str, tag: u8, count: usize) -> usize {
+    let k = &m.nodes[n].key;
+    let kid = k.kid();
+    let mut waiting = 0;
+    for i in 0..count {
+        let mut lg = [0u8; 32];
+        lg[27] = tag;
+        lg[28..].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+        let rv = mint::revoke_self(
+            k,
+            m.mesh,
+            Revocation {
+                subject: kid,
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(Oid(lg)),
+                evidence: vec![],
+            },
+            hlc(T0) + 10 + i as u64,
+        )
+        .unwrap();
+        if matches!(nt.insert_from(rv, Source::Peer(kid)), Ok(v) if v.is_empty()) {
+            waiting += 1;
+        }
+    }
+    waiting
+}
+
+/// One allied peer (or a thief of one node key) cannot keep a real chain
+/// link from being fetched (row 35 (e)): its 4096 waiting Revocations of
+/// itself name made-up `last_good`s that sort below the link. Asked for in
+/// `oid` order, the link was 4097th, past the 4096 a peer is asked for in a
+/// round, so no peer was ever asked for it, an honest one that holds it
+/// included.
+#[test]
+fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
+    let mut m = Mesh::new(35_917);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n1"].key.kid();
+    let rogue = m.nodes["n4"].key.kid();
+    let (k1, k2) = (
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+    );
+    let c1 = m.cert_for(&k1, "j1", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let c2 = m.cert_for(&k2, "j2", "op2", (T0, T0 + 300 * DAY), hlc(T0));
+    let e = m.endorse("op1", &c2, hlc(T0) + 1);
+    nt.insert_from(c2.clone(), Source::Peer(honest)).unwrap();
+    nt.insert_from(e.clone(), Source::Peer(honest)).unwrap();
+    let op1 = m.ops.get_mut("op1").unwrap();
+    let r = mint::revoke_chained(
+        &op1.key,
+        &mut op1.chain,
+        m.mesh,
+        Revocation {
+            subject: op1.key.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::RETIRED,
+            effective: T0,
+            last_good: Some(e.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 2,
+    )
+    .unwrap();
+    nt.insert_from(r, Source::Peer(honest)).unwrap();
+    let waiting = fake_last_goods(&m, &nt, "n4", 0, MAX_PENDING_REVOCATIONS_PER_PEER + 100);
+    assert_eq!(waiting, MAX_PENDING_REVOCATIONS_PER_PEER);
+    // In `oid` order the link comes after every made-up `last_good`.
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(
+        details.iter().position(|d| d.oid == c1.oid()),
+        Some(MAX_PENDING_REVOCATIONS_PER_PEER)
+    );
+    // The walk link is told apart from the made-up `last_good`s.
+    for d in &details {
+        let kind = if d.oid == c1.oid() {
+            LinkKind::Walk
+        } else {
+            LinkKind::LastGood
+        };
+        assert_eq!(d.kind, kind, "{:?}", d.oid);
+    }
+    let link = c1.clone();
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let stored = futures_lite_block_on(nt.fetch_missing_links(
+        T0,
+        &[(rogue, false), (honest, true)],
+        |holds, ids| {
+            let want = ids.contains(&link.oid());
+            asked.fetch_or(want, Ordering::SeqCst);
+            let c = link.clone();
+            let give = *holds && want;
+            async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+        },
+    ));
+    assert!(asked.load(Ordering::SeqCst), "the link was never asked for");
+    assert!(stored.contains(&c1.oid()), "{}", stored.len());
+    assert!(nt.contains(&c1.oid()));
+}
+
+/// Two rogue keys' made-up `last_good`s (4096 each) do not crowd out the
+/// `last_good` an honest node's Revocation of itself waits for (row 35
+/// (e)): each key takes one place in each turn, so the honest one is asked
+/// for in the first round, though its `oid` sorts after all 8192.
+#[test]
+fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
+    let m = Mesh::new(35_918);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let honest = m.nodes["n2"].key.kid();
+    let n1 = &m.nodes["n1"].key;
+    let good = record(n1, &m, 7, false, T0);
+    let rv = mint::revoke_self(
+        n1,
+        m.mesh,
+        Revocation {
+            subject: n1.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    assert!(nt.insert_from(rv, Source::Peer(honest)).unwrap().is_empty());
+    for (n, tag) in [("n3", 1), ("n4", 2)] {
+        assert_eq!(
+            fake_last_goods(&m, &nt, n, tag, MAX_PENDING_REVOCATIONS_PER_PEER),
+            MAX_PENDING_REVOCATIONS_PER_PEER
+        );
+    }
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(
+        details.iter().position(|d| d.oid == good.oid()),
+        Some(2 * MAX_PENDING_REVOCATIONS_PER_PEER)
+    );
+    let peers: Vec<_> = ["n3", "n4", "n2"]
+        .iter()
+        .map(|n| (m.nodes[*n].key.kid(), *n == "n2"))
+        .collect();
+    let g = good.clone();
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |holds, ids| {
+        let give = *holds && ids.contains(&g.oid());
+        let c = g.clone();
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(stored.contains(&good.oid()), "{}", stored.len());
+    assert!(nt.contains(&good.oid()));
+}
+
+/// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
+/// one more than a rotation ahead of it is refused.
+#[test]
+fn nodekeys_are_judged_at_the_authenticators_clock() {
+    let m = Mesh::new(35_912);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let k = &m.nodes["n1"].key;
+    let ahead = mint::node_keys(
+        k,
+        m.mesh,
+        1000,
+        [7; 32],
+        (T0 + 100 * DAY, T0 + 110 * DAY),
+        hlc(T0),
+    )
+    .unwrap();
+    assert!(
+        nt.insert_from(ahead, Source::Peer(m.nodes["n2"].key.kid()))
+            .is_err()
+    );
+}
+
+fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(f)
+}
+
+// ---------------------------------------------------------------------------
+// Waiting rows per sender (row 35 (f)).
+// ---------------------------------------------------------------------------
+
+/// NodeCerts nobody endorsed wait as pending, at most 256 per sending
+/// peer; the rows on disk follow the set, so a restart holds no more.
+#[test]
+fn waiting_rows_follow_the_per_peer_bound() {
+    let mut m = Mesh::new(35_909);
+    let (dir, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let p = m.nodes["n1"].key.kid();
+    for i in 0..MAX_PENDING_PER_PEER as u64 + 40 {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&k, &m.mesh, &o.kid(), "junk", &mut m.rng);
+        let c = mint::node_cert(
+            &o,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "junk",
+            3,
+            (T0, T0 + 300 * DAY),
+            None,
+            hlc(T0 + i),
+        )
+        .unwrap();
+        assert!(nt.insert_from(c, Source::Peer(p)).unwrap().is_empty());
+    }
+    assert_eq!(nt.read().pending_len(), MAX_PENDING_PER_PEER);
+    // The rows on disk follow the set.
+    let rows: i64 = rusqlite::Connection::open(dir.path().join("trust.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM pending", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows as usize, MAX_PENDING_PER_PEER);
+    assert!(
+        !nt.cut_off(&p),
+        "40 dropped NodeCerts are within the budget"
+    );
+    // The dropped NodeCerts count as junk (§9.4): some 200 more pass it.
+    for i in 0..200u64 {
+        let o = SigningKey::generate(&mut m.rng);
+        let k = SigningKey::generate(&mut m.rng);
+        let req = mint::join_request(&k, &m.mesh, &o.kid(), "junk", &mut m.rng);
+        let c = mint::node_cert(
+            &o,
+            &mut Chain::new(),
+            m.mesh,
+            &req,
+            "junk",
+            3,
+            (T0, T0 + 300 * DAY),
+            None,
+            hlc(T0 + 1000 + i),
+        )
+        .unwrap();
+        let _ = nt.insert_from(c, Source::Peer(p));
+    }
+    assert!(nt.cut_off(&p));
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), m.genesis_trust()).unwrap();
+    assert!(nt.read().pending_len() <= MAX_PENDING_PER_PEER);
+}

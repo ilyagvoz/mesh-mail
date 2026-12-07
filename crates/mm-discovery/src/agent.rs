@@ -108,6 +108,9 @@ pub struct DiscoveryStats {
     pub keys_refused: u64,
     /// Op-13 keys answered "later" (status 4): the adoption gap or the cap.
     pub keys_deferred: u64,
+    /// Op-13 calls the peer answered BUSY: its trust sync with this node
+    /// was not done yet (§7.3, §9.4). The key is offered again.
+    pub keys_busy: u64,
     pub rotations: u64,
     pub reviews: u64,
 }
@@ -124,6 +127,7 @@ struct Counters {
     keys_adopted: AtomicU64,
     keys_refused: AtomicU64,
     keys_deferred: AtomicU64,
+    keys_busy: AtomicU64,
     rotations: AtomicU64,
     reviews: AtomicU64,
 }
@@ -211,7 +215,7 @@ pub struct Discovery {
     trust: Arc<RwLock<TrustSet>>,
     clock: Clock,
     state: Mutex<State>,
-    counters: Counters,
+    counters: Arc<Counters>,
     /// The newest epoch held, plus one (0: no key), kept beside `state` so
     /// that the Hello needs no lock. Written under `state` whenever the
     /// ring changes.
@@ -349,7 +353,7 @@ impl Discovery {
                 store,
                 saved: None,
             }),
-            counters: Counters::default(),
+            counters: Arc::default(),
             epoch_plus_one: Arc::new(AtomicU64::new(0)),
             key_tag: Arc::new(AtomicU64::new(0)),
             started: AtomicBool::new(false),
@@ -591,6 +595,7 @@ impl Discovery {
             keys_adopted: g(&c.keys_adopted),
             keys_refused: g(&c.keys_refused),
             keys_deferred: g(&c.keys_deferred),
+            keys_busy: g(&c.keys_busy),
             rotations: g(&c.rotations),
             reviews: g(&c.reviews),
         }
@@ -790,6 +795,10 @@ impl Discovery {
     /// what its Hello stated (§8.4 key 7). Sends the newest key when this
     /// node's epoch is not older and its key is not held over (§7.3; see
     /// [`KeyRing::hands_on`]).
+    ///
+    /// A node with a trust store calls this only once the session is
+    /// Ready (§8.6): the key goes to no peer before this node's trust sync
+    /// with it, which may bring the peer's revocation, is done.
     pub fn on_session(&self, s: &Session, peer_epoch: Option<u64>) {
         let peer = peer_kid(s.peer());
         let now = self.now_ms();
@@ -830,7 +839,9 @@ impl Discovery {
     /// Hands `key` to the peer of `s` (op 13). A call that gets no answer
     /// (it timed out, or its stream failed) is sent again while the
     /// session lives and `key`'s epoch is still the newest held: a newer
-    /// key is spread on its own.
+    /// key is spread on its own. So is a call answered BUSY: the peer
+    /// serves op 13 only once its own trust sync with this node is done
+    /// (§9.4), which on a slow link can take longer than it waits.
     fn send_key(&self, s: Session, key: DiscKey) {
         add(&self.counters.keys_sent);
         let req = wire::key_request(&key);
@@ -838,12 +849,19 @@ impl Discovery {
         let (timeout, backoff) = (p.request_timeout, Backoff::of(p));
         let (held, held_tag) = (self.epoch_plus_one.clone(), self.key_tag.clone());
         let (sent, sent_tag) = (u64::from(key.epoch) + 1, key_tag(&key));
+        let counters = self.counters.clone();
         self.go(async move {
             let call = || {
-                let (s, req) = (s.clone(), req.clone());
+                let (s, req, counters) = (s.clone(), req.clone(), counters.clone());
                 async move {
                     match s.call(&req, prio::AUTH, timeout).await {
-                        Ok(r) => answer_of(&r),
+                        Ok(r) => {
+                            let a = answer_of(&r);
+                            if a == Answer::Busy {
+                                add(&counters.keys_busy);
+                            }
+                            a
+                        }
                         Err(_) => Answer::None,
                     }
                 }
@@ -1089,6 +1107,9 @@ enum Answer {
     /// Status 22: the key is above the peer's epoch cap, whose clock runs
     /// behind this node's (§7.3, row 36).
     Refused,
+    /// Status 11: the peer's trust sync with this node is not done yet
+    /// (§7.3, §9.4); offered again after `first`, not counted.
+    Busy,
     /// No answer: the call timed out or its stream failed.
     None,
 }
@@ -1100,6 +1121,8 @@ fn answer_of(r: &Response) -> Answer {
         status::RATE_LIMITED => Answer::Later(r.retry_after_ms.unwrap_or(0)),
         // Above the peer's cap: offered again hourly.
         status::POLICY_REFUSED => Answer::Refused,
+        // Still Syncing with this node: offered again once it may be Ready.
+        status::BUSY => Answer::Busy,
         _ => Answer::Answered,
     }
 }
@@ -1109,7 +1132,10 @@ fn answer_of(r: &Response) -> Answer {
 /// called again after the wait it asks for (at most `b.max`), or the
 /// backoff's if longer. A refusal as above the peer's cap is called again
 /// after `b.refused`, without end while the call matters, and is not
-/// counted in `b.sends`. Returns the calls made.
+/// counted in `b.sends`. A BUSY answer counts against no bound and does
+/// not grow the backoff: the peer is there and still syncing (it held the
+/// call for half its request timeout first), so the key is offered again
+/// every `b.first` until it is Ready or `moot`. Returns the calls made.
 async fn send_until_answered<C, F>(mut call: C, moot: impl Fn() -> bool, b: Backoff) -> usize
 where
     C: FnMut() -> F,
@@ -1122,6 +1148,7 @@ where
         let pause = match answer {
             Answer::Answered => return calls,
             Answer::Refused => b.refused,
+            Answer::Busy => b.first,
             Answer::Later(_) | Answer::None => {
                 counted += 1;
                 if counted >= b.sends {
@@ -1215,11 +1242,24 @@ mod tests {
 
     /// Calls answered from the `answer_at`th on (1-based; 0: never).
     async fn run(answer_at: usize, moot_after: Option<usize>, sends: usize) -> (usize, usize) {
+        run_busy(answer_at, 0, moot_after, sends).await
+    }
+
+    /// As [`run`], with the first `busy` calls answered BUSY (the peer's
+    /// trust sync not done) and the rest as `answer_at` says.
+    async fn run_busy(
+        answer_at: usize,
+        busy: usize,
+        moot_after: Option<usize>,
+        sends: usize,
+    ) -> (usize, usize) {
         let calls = AtomicUsize::new(0);
         let call = || {
             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
-                if answer_at != 0 && n >= answer_at {
+                if n <= busy {
+                    Answer::Busy
+                } else if answer_at != 0 && n >= answer_at {
                     Answer::Answered
                 } else {
                     Answer::None
@@ -1363,5 +1403,55 @@ mod tests {
         };
         let moot = || calls.load(Ordering::SeqCst) >= 5;
         assert_eq!(send_until_answered(call, moot, quick(2)).await, 5);
+    }
+
+    /// A peer still Syncing answers BUSY (§9.4): the key is offered again,
+    /// past the bound on unanswered calls, until the peer takes it.
+    #[tokio::test]
+    async fn a_key_answered_busy_is_offered_again_until_taken() {
+        assert_eq!(run_busy(9, 8, None, 3).await, (9, 9));
+    }
+
+    #[tokio::test]
+    async fn busy_answers_do_not_use_up_the_bound_on_unanswered_calls() {
+        // 5 BUSY, then 2 with no answer: the bound of 2 ends it at 7.
+        assert_eq!(run_busy(0, 5, None, 2).await, (7, 7));
+    }
+
+    /// BUSY answers wait `first` each, without doubling: a peer that
+    /// becomes Ready gets the key within one short wait.
+    #[tokio::test]
+    async fn busy_answers_do_not_grow_the_backoff() {
+        let b = Backoff {
+            first: Duration::from_millis(10),
+            max: Duration::from_secs(1),
+            sends: 3,
+            refused: Duration::from_secs(1),
+        };
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n <= 5 {
+                    Answer::Busy
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, b).await, 6);
+        // Doubling would wait 10 + 20 + 40 + 80 + 160 ms.
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn offering_to_a_busy_peer_stops_once_the_session_closed() {
+        assert_eq!(run_busy(0, usize::MAX, Some(4), 2).await, (4, 4));
+    }
+
+    #[test]
+    fn a_busy_answer_maps_to_busy() {
+        assert_eq!(answer_of(&Response::error(status::BUSY)), Answer::Busy);
     }
 }

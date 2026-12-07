@@ -13,6 +13,7 @@
 //! receipts. Directory records (the material of [`crate::proto::Material`])
 //! flood between nodes as mesh state.
 
+mod hlc;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -28,11 +29,11 @@ use mm_core::object::{Body, ObjectType, Seq, SignedObject, Statement};
 use mm_core::params::Limits;
 use mm_core::types::{
     AcceptReceipt, BlobRef, Bounce, DeliveryReceipt, DeviceCert, Envelope, Grant, IncomingMail,
-    KeyBundle, NodeKeys, ReceiptEnvelope, ReceiptItem, ReceiptItemKind, SentCopy, Stamp, StampKind,
-    Submission, SubmissionDest, SubmissionDests, SubmissionReceipt, Submit, UserCert, UserCertKind,
-    Which,
+    KeyBundle, NodeKeys, ReadReceipt, ReadStatus, ReceiptEnvelope, ReceiptItem, ReceiptItemKind,
+    ReleaseReceipt, SentCopy, Stamp, StampKind, Submission, SubmissionDest, SubmissionDests,
+    SubmissionReceipt, Submit, UserCert, UserCertKind, Which,
 };
-use mm_crypto::sig::{self, PublicKey, Signer, SigningKey};
+use mm_crypto::sig::{self, PublicKey, Signer, SigningKey, Verified};
 use mm_crypto::{KemPublicKey, KemSecretKey, node as cnode, receipt as creceipt};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, Request, Response, Session};
@@ -43,9 +44,14 @@ use sha2::{Digest, Sha256};
 
 use crate::devauth::DeviceGate;
 use crate::proto::{self, Material, NodeEntry, WireEntry, kind, op, status};
+use hlc::Hlc;
 use store::{DeviceRow, EscrowRow, MailStore, NewEntry};
 
 const DAY_MS: u64 = 86_400_000;
+
+/// `cert_skew_tolerance` (design §16, key 10), the tolerance of a synced
+/// clock (§13.3).
+const CERT_SKEW_TOLERANCE_MS: u64 = 3_600_000;
 
 /// The largest Submission frame body accepted (inline bodies only).
 const MAX_SUBMISSION: usize = 256 * 1024;
@@ -124,20 +130,6 @@ impl NodeIdentity {
     }
 }
 
-/// Hybrid logical clock (design §13.1): milliseconds in the high 48 bits.
-#[derive(Debug, Default)]
-struct Hlc {
-    last: u64,
-}
-
-impl Hlc {
-    fn tick(&mut self, now_ms: u64) -> u64 {
-        let t = (now_ms << 16).max(self.last + 1);
-        self.last = t;
-        t
-    }
-}
-
 /// Why a device request failed: a status code for the response.
 #[derive(Debug)]
 struct Refuse(u64, String);
@@ -199,6 +191,12 @@ pub struct MailCore {
     /// stop first, [`MailCore::attach`] does at the next start).
     pending_local: Mutex<HashMap<Oid, Vec<u8>>>,
     stats: Mutex<MailStats>,
+    /// Held while a pass of [`MailCore::retry_release_sends`] runs.
+    retrying: Mutex<()>,
+    /// A pass was asked for while another ran: it runs again after.
+    retry_wanted: std::sync::atomic::AtomicBool,
+    /// A checked record brought a release key not held before.
+    key_learned: std::sync::atomic::AtomicBool,
     /// Failures and interleavings that tests inject.
     #[cfg(test)]
     faults: tests::Faults,
@@ -227,8 +225,8 @@ impl MailCore {
         let store = MailStore::open(&data_dir.join("mail.db")).map_err(|e| e.to_string())?;
         let limits = Limits::default();
         let now = clock.now_ms();
-        let mut hlc = Hlc::default();
-        let keys_hlc = hlc.tick(now);
+        let mut hlc = Hlc::open(&data_dir.join("mail.hlc")).map_err(|e| format!("clock: {e}"))?;
+        let keys_hlc = hlc.tick(now).map_err(|e| format!("clock: {e}"))?;
         let node_keys = sign_with(
             &me.signing,
             &me.mesh,
@@ -254,7 +252,7 @@ impl MailCore {
                 let cert = sign_with(
                     &me.signing,
                     &me.mesh,
-                    hlc.tick(now),
+                    hlc.tick(now).map_err(|e| format!("clock: {e}"))?,
                     UserCert {
                         local: a.local.clone(),
                         mailbox: a.mailbox,
@@ -268,6 +266,17 @@ impl MailCore {
                 .map_err(|e| e.to_string())?;
                 store
                     .set_user_cert(&a.mailbox, &cert.to_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        // Devices enrolled before certificates were kept per `oid` (design
+        // v1.4 row 30) bring their enrolled certificate along.
+        for kid in store.device_kids().map_err(|e| e.to_string())? {
+            if let Some(row) = store.device(&kid).map_err(|e| e.to_string())?
+                && let Ok(obj) = SignedObject::decode(&row.cert, &limits)
+            {
+                store
+                    .put_device_cert(&obj.oid(), &kid, &row.mailbox, &row.cert)
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -304,6 +313,9 @@ impl MailCore {
             envelope_msgs: Mutex::new(HashMap::new()),
             pending_local: Mutex::new(HashMap::new()),
             stats: Mutex::new(MailStats::default()),
+            retrying: Mutex::new(()),
+            retry_wanted: Default::default(),
+            key_learned: Default::default(),
             #[cfg(test)]
             faults: tests::Faults::default(),
         }))
@@ -322,6 +334,9 @@ impl MailCore {
         if let Err(Refuse(_, why)) = result {
             tracing::warn!(node = %self.me.name, "cannot queue stored submissions: {why}");
         }
+        // A crash or a failure after a release was stored left its
+        // receipts unsent.
+        self.retry_release_sends();
     }
 
     /// Queues again the Envelopes among `stored` that have not expired and
@@ -393,8 +408,11 @@ impl MailCore {
         lock(&self.store)
     }
 
-    fn tick(&self) -> u64 {
-        lock(&self.hlc).tick(self.clock.now_ms())
+    /// The next HLC, persisted first when the design asks (§13.1).
+    fn tick(&self) -> Result<u64, Refuse> {
+        lock(&self.hlc)
+            .tick(self.clock.now_ms())
+            .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
     }
 
     fn sign<B: Body>(&self, hlc: u64, body: B) -> Result<SignedObject, Refuse> {
@@ -579,12 +597,16 @@ impl MailCore {
         let nk = sig::verify::<NodeKeys>(&nk, &node_key, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
         if let Ok(pk) = KemPublicKey::from_slice(&nk.body().release_pk) {
-            keep_newest(
+            let learned = keep_newest(
                 &mut self.release_keys.write().unwrap_or_else(|e| e.into_inner()),
                 signer,
                 nk.body().epoch,
                 pk,
             );
+            if learned {
+                self.key_learned
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -706,7 +728,7 @@ impl MailCore {
         // The device rebuilds these bodies from its sent copy (§11.3
         // "Rebuilding the Envelopes"): every Envelope at one hlc, the
         // SubmissionReceipt's envelope_hlc.
-        let hlc = self.tick();
+        let hlc = self.tick()?;
         let envelopes = cnode::envelopes(
             s,
             &submission.body_salt,
@@ -953,10 +975,17 @@ impl MailCore {
         ttl: u64,
         items: Vec<ReceiptItem>,
     ) -> Result<(), Refuse> {
+        #[cfg(test)]
+        if tests::take(&self.faults.send_receipts) {
+            return Err(Refuse(
+                status::NOT_FOUND,
+                "no release key for that node".into(),
+            ));
+        }
         if *origin == self.me.id() {
             return self.file_receipt_items(&items);
         }
-        let envelopes = self.receipt_envelopes(origin, ttl, &items, None, self.tick())?;
+        let envelopes = self.receipt_envelopes(origin, ttl, &items, None, self.tick()?)?;
         self.queue(
             &envelopes
                 .iter()
@@ -1065,7 +1094,7 @@ impl MailCore {
         let mut items = Vec::new();
         let mut escrows = Vec::new();
         let mut entries = Vec::new();
-        let hlc = self.tick();
+        let hlc = self.tick()?;
         // §11.4 step 2: open the list, then check its wrap commitment;
         // either failing files nothing and signs one Bounce.
         let opened = if e.release_epoch == self.me.release_epoch {
@@ -1172,16 +1201,25 @@ impl MailCore {
                             h2: filing.h2,
                             h3: filing.h3,
                         };
-                        store::append(
+                        let filed = store::append(
                             &tx,
                             &[NewEntry {
                                 mailbox: entry.mailbox,
                                 kind: kind::INCOMING,
                                 body: mm_core::cbor::encode(&incoming.to_value()),
-                                dedup: e.msg_id.0.to_vec(),
+                                dedup: incoming_dedup(&e.msg_id),
                             }],
                             hlc,
                         )?;
+                        // The AcceptReceipt names the seq the mail is filed
+                        // at. An entry already filed under its dedup key
+                        // would leave it naming no mail: file nothing then.
+                        if filed != [seq] {
+                            return Err(Refuse(
+                                status::INTERNAL,
+                                "incoming mail not filed at its accepted seq".into(),
+                            ));
+                        }
                         let row = EscrowRow {
                             eid: *eid,
                             accept_oid: accept.oid(),
@@ -1320,7 +1358,7 @@ impl MailCore {
         let tx = st.tx()?;
         let new = self.receipt_entries(&tx, items)?;
         if !new.is_empty() {
-            let hlc = self.tick();
+            let hlc = self.tick()?;
             store::append(&tx, &new, hlc)?;
             tx.commit()?;
             lock(&self.stats).receipts_filed += new.len() as u64;
@@ -1381,20 +1419,15 @@ impl MailCore {
         let cert = SignedObject::decode(&dev.cert, &self.limits).map_err(invalid)?;
         let device_pk =
             crate::devauth::device_key(&cert, &self.limits).ok_or_else(|| invalid("cert"))?;
-        // The grant is sealed to the KEM key of the DeviceCert the
-        // ReleaseReceipt carries (design v1.4 rows 30 and 31): the device's
-        // enrolled certificate, checked again against its account's UIK.
         let account = self
             .accounts
             .get(&dev.mailbox)
             .ok_or_else(|| Refuse(status::FORBIDDEN, "no such account here".into()))?;
-        let uik = PublicKey::from_bytes(&account.uik_pk).map_err(invalid)?;
-        let cert = sig::verify::<DeviceCert>(&cert, &uik, &self.me.mesh, &self.limits)
-            .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
         let mut out = Vec::new();
         for d in proto::array_at(body, 0, "delivery receipts")? {
             let bytes = d.as_bytes().ok_or(proto::WireError("delivery receipt"))?;
-            let (msg_id, result) = match self.release_one(device, &dev, &device_pk, &cert, bytes) {
+            let (msg_id, result) = match self.release_one(device, &dev, &device_pk, account, bytes)
+            {
                 Ok((m, g)) => (m, Ok(g)),
                 Err((m, Refuse(code, why))) => {
                     tracing::debug!(node = %self.me.name, code, "release refused: {why}");
@@ -1423,7 +1456,7 @@ impl MailCore {
         device: &Kid,
         dev: &DeviceRow,
         device_pk: &PublicKey,
-        cert: &mm_crypto::sig::Verified<DeviceCert>,
+        account: &Account,
         bytes: &[u8],
     ) -> Result<(MessageId, Vec<u8>), (MessageId, Refuse)> {
         let none = MessageId([0; 32]);
@@ -1442,11 +1475,12 @@ impl MailCore {
             .store()
             .release(&m, &d.mailbox, device, Which::K2 as u8)
             .map_err(|e| (m, e.into()))?;
+        let key = (m, d.mailbox, *device, Which::K2 as u8);
         if let Some(g) = cached {
             // A repeat: the device did not get the grant, or the receipts
             // may not have been queued before a failure or a crash. Send
             // them again; the origin files each once.
-            self.resend_release_receipts(&m, d, &obj, &g)
+            self.resend_release_receipts(&key, d, &obj, &g)
                 .map_err(|e| (m, e))?;
             return Ok((m, g.grant));
         }
@@ -1458,22 +1492,14 @@ impl MailCore {
         if row.accept_oid != d.accept || row.wrap_hash != d.wrap_hash {
             return Err((m, invalid("receipt does not match the filing")));
         }
-        let release = cnode::release_grant(&row.k2, Which::K2, d, device, cert, &self.me.mesh)
-            .map_err(|e| (m, Refuse(status::INTERNAL, e.to_string())))?;
-        let rr = cnode::release_receipt(obj.oid(), d, *device, Which::K2, &release);
-        let hlc = self.tick();
-        let rr = self.sign(hlc, rr).map_err(|e| (m, e))?;
-        let grant = Grant {
-            msg_id: m,
-            mailbox: d.mailbox,
-            which: Which::K2,
-            enc: release.grant.enc.clone(),
-            ct: release.grant.ct.clone(),
-            release: rr.clone(),
-        };
-        let grant_bytes = mm_core::cbor::encode(&grant.to_value());
         self.before_store();
-        {
+        // The first release, in one transaction under the store's lock: the
+        // certificate is chosen from those stored when it starts, at the
+        // `hlc` its ReleaseReceipt carries, and kept with the grant (design
+        // §11.4, "Which certificate a release uses", v1.4 rows 30 and 31).
+        // A PublishKeys that stores a renewal waits for the lock, so it
+        // lands wholly before this release or wholly after it.
+        let (grant_bytes, rr) = {
             let mut st = self.store();
             let tx = st.tx().map_err(|e| (m, e.into()))?;
             // A release of the same delivery from another session may have
@@ -1486,12 +1512,38 @@ impl MailCore {
             {
                 drop(tx);
                 drop(st);
-                self.resend_release_receipts(&m, d, &obj, &g)
+                self.resend_release_receipts(&key, d, &obj, &g)
                     .map_err(|e| (m, e))?;
                 return Ok((m, g.grant));
             }
+            let held = store::device_certs(&tx, device).map_err(|e| (m, e.into()))?;
+            let hlc = self.tick().map_err(|e| (m, e))?;
+            let cert = self
+                .choose_cert(account, device_pk, &held, hlc, delivery.header().hlc)
+                .ok_or((
+                    m,
+                    Refuse(
+                        status::EXPIRED,
+                        "no certificate of this device is valid now".into(),
+                    ),
+                ))?;
+            self.during_release();
+            let release = cnode::release_grant(&row.k2, Which::K2, d, device, &cert, &self.me.mesh)
+                .map_err(|e| (m, Refuse(status::INTERNAL, e.to_string())))?;
+            let rr = cnode::release_receipt(obj.oid(), d, *device, Which::K2, &release);
+            let rr = self.sign(hlc, rr).map_err(|e| (m, e))?;
+            let grant = Grant {
+                msg_id: m,
+                mailbox: d.mailbox,
+                which: Which::K2,
+                enc: release.grant.enc.clone(),
+                ct: release.grant.ct.clone(),
+                release: rr.clone(),
+            };
+            let grant_bytes = mm_core::cbor::encode(&grant.to_value());
             // The DeliveryReceipt is kept with the grant: a repeat sends
-            // this one to the origin, whatever bytes the repeat carries.
+            // this one to the origin, whatever bytes the repeat carries, and
+            // the K3 grant reuses its nonce (§11.5 step 2).
             store::put_release(
                 &tx,
                 &m,
@@ -1502,32 +1554,432 @@ impl MailCore {
                 &obj.to_bytes(),
             )
             .map_err(|e| (m, e.into()))?;
+            // Marked as unsent in the same transaction: a crash before the
+            // send below leaves the mark, and the retry sends them.
+            store::put_release_send(&tx, &key).map_err(|e| (m, e.into()))?;
             tx.commit().map_err(|e| (m, e.into()))?;
-        }
+            (grant_bytes, rr)
+        };
         lock(&self.stats).releases += 1;
-        let ttl = self.clock.now_ms() + 30 * DAY_MS;
-        self.send_receipts(
+        #[cfg(test)]
+        if tests::take(&self.faults.stop_after_release) {
+            return Err((m, Refuse(status::INTERNAL, "injected stop".into())));
+        }
+        // Once the grant is stored, the device gets it whatever becomes of
+        // this send (§11.4: flush, answer, then send): a failure here is
+        // the node's to retry, not the device's, and must not read to the
+        // device as a refusal of its mail.
+        let item = |data: Vec<u8>| ReceiptItem {
+            msg_id: m,
+            kind: ReceiptItemKind::Statement,
+            data,
+            stamp: None,
+            mailbox: Some(d.mailbox),
+        };
+        self.send_release(
+            &key,
             &row.origin,
-            ttl,
-            vec![
-                ReceiptItem {
-                    msg_id: m,
-                    kind: ReceiptItemKind::Statement,
-                    data: obj.to_bytes(),
-                    stamp: None,
-                    mailbox: Some(d.mailbox),
-                },
-                ReceiptItem {
-                    msg_id: m,
-                    kind: ReceiptItemKind::Statement,
-                    data: rr.to_bytes(),
-                    stamp: None,
-                    mailbox: Some(d.mailbox),
-                },
-            ],
-        )
-        .map_err(|e| (m, e))?;
+            vec![item(obj.to_bytes()), item(rr.to_bytes())],
+        );
         Ok((m, grant_bytes))
+    }
+
+    /// Checks a DeviceCert held for one of `account`'s devices: signed by
+    /// the account's identity key, for its mailbox. Validity in time is the
+    /// caller's to judge.
+    fn held_cert(&self, account: &Account, bytes: &[u8]) -> Option<Verified<DeviceCert>> {
+        let uik = PublicKey::from_bytes(&account.uik_pk).ok()?;
+        let obj = SignedObject::decode(bytes, &self.limits).ok()?;
+        let cert = sig::verify::<DeviceCert>(&obj, &uik, &self.me.mesh, &self.limits).ok()?;
+        (cert.body().mailbox == account.mailbox).then_some(cert)
+    }
+
+    /// The certificate a first release seals to (design §11.4, "Which
+    /// certificate a release uses", v1.4 row 30): of the DeviceCerts held
+    /// for the device that carry the key that signed the DeliveryReceipt,
+    /// are signed by its account's identity key, are of a suite this node
+    /// can seal to, and are valid at the ReleaseReceipt's `hlc` (with no
+    /// tolerance if any is, else within `cert_skew_tolerance`, §13.3), the
+    /// newest: greatest header `hlc`, then `not_before`, then `oid`. A node
+    /// that is not allied now keeps to certificates also valid at the
+    /// DeliveryReceipt's `hlc` (row 18).
+    ///
+    /// Not judged here, for want of the records: revocations of the device
+    /// key or the identity key (this node keeps none yet), a previous
+    /// identity key within `uik_overlap` (an account holds one), and the
+    /// Charter's suite list (suite 1 is the only one built).
+    fn choose_cert(
+        &self,
+        account: &Account,
+        device_pk: &PublicKey,
+        held: &[Vec<u8>],
+        release_hlc: u64,
+        delivery_hlc: u64,
+    ) -> Option<Verified<DeviceCert>> {
+        let allied = self.trust.node_key(&self.me.id()).is_some();
+        let certs: Vec<Verified<DeviceCert>> = held
+            .iter()
+            .filter_map(|b| self.held_cert(account, b))
+            .filter(|c| {
+                let b = c.body();
+                b.device_pk == device_pk.to_bytes()
+                    && mm_crypto::Suite::from_code(b.suite)
+                        .and_then(mm_crypto::Suite::require_usable)
+                        .is_ok()
+                    && mm_crypto::kem::AnyKemPublicKey::from_suite_bytes(b.suite, &b.kem_pk).is_ok()
+            })
+            .collect();
+        let at = hlc::ms(release_hlc);
+        let delivered = (!allied).then_some(hlc::ms(delivery_hlc));
+        newest_valid(certs, at, delivered, CERT_SKEW_TOLERANCE_MS)
+    }
+
+    // ----- certified read (design §11.5 step 2) -----
+
+    /// OpenRelease (op 25): a status-2 ReadReceipt in, the K3 grant out,
+    /// sealed to the certificate chosen at the delivery's first K2 release
+    /// (key 23 of its which-2 ReleaseReceipt), whatever certificates the
+    /// device holds now and whether or not that one has since expired
+    /// (design §11.4, "Fixed once"). A repeat returns the same grant.
+    fn open_release(&self, device: &Kid, body: &Value) -> Result<Value, Refuse> {
+        let dev = self
+            .store()
+            .device(device)?
+            .ok_or_else(|| Refuse(status::FORBIDDEN, "device not enrolled".into()))?;
+        let enrolled = SignedObject::decode(&dev.cert, &self.limits).map_err(invalid)?;
+        let device_pk =
+            crate::devauth::device_key(&enrolled, &self.limits).ok_or_else(|| invalid("cert"))?;
+        let account = self
+            .accounts
+            .get(&dev.mailbox)
+            .ok_or_else(|| Refuse(status::FORBIDDEN, "no such account here".into()))?;
+        let bytes = proto::bytes_at(body, 0, "receipt")?;
+        let obj = SignedObject::decode(&bytes, &self.limits).map_err(invalid)?;
+        let read = sig::verify::<ReadReceipt>(&obj, &device_pk, &self.me.mesh, &self.limits)
+            .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
+        let r = read.body();
+        if r.status != ReadStatus::CertifiedOpen {
+            return Err(invalid("not a status-2 ReadReceipt"));
+        }
+        let delivery_oid = r
+            .delivery
+            .ok_or_else(|| invalid("the receipt names no delivery"))?;
+        let m = r.msg_id;
+        let mailbox = dev.mailbox;
+        let cached = self
+            .store()
+            .release(&m, &mailbox, device, Which::K3 as u8)?;
+        if let Some(g) = cached {
+            self.resend_k3_receipts(&m, &mailbox, &obj, &g.grant)?;
+            return Ok(Value::map([(0, Value::bytes(g.grant))]));
+        }
+        let k2 = self
+            .store()
+            .release(&m, &mailbox, device, Which::K2 as u8)?
+            .ok_or_else(|| {
+                Refuse(
+                    status::NOT_FOUND,
+                    "K2 was not released to this device".into(),
+                )
+            })?;
+        let k2_release = self.stored_release(&k2.grant)?;
+        if k2_release.predecessor != delivery_oid {
+            return Err(Refuse(
+                status::FORBIDDEN,
+                "the receipt names another delivery".into(),
+            ));
+        }
+        let row = self
+            .store()
+            .escrow(&m, &mailbox)?
+            .ok_or_else(|| Refuse(status::NOT_FOUND, "nothing escrowed".into()))?;
+        let k3 = row
+            .k3
+            .clone()
+            .ok_or_else(|| Refuse(status::NOT_FOUND, "not a certified message".into()))?;
+        // The K3 grant reuses the delivery's nonce (§11.5 step 2): the
+        // DeliveryReceipt kept with the K2 grant.
+        let delivery_bytes = k2.delivery.ok_or_else(|| {
+            Refuse(
+                status::NOT_FOUND,
+                "the delivery of this release is not kept".into(),
+            )
+        })?;
+        let dobj = SignedObject::decode(&delivery_bytes, &self.limits).map_err(invalid)?;
+        let delivery =
+            sig::verify::<DeliveryReceipt>(&dobj, &device_pk, &self.me.mesh, &self.limits)
+                .map_err(|e| Refuse(status::INTERNAL, format!("kept delivery: {e}")))?;
+        let d = delivery.body();
+        // The certificate chosen at the first release, by its signature
+        // alone: it may have expired since, and it is still the one.
+        let cert = self
+            .held_cert(account, &k2_release.cert.to_bytes())
+            .ok_or_else(|| {
+                Refuse(
+                    status::INTERNAL,
+                    "the first release's certificate does not verify".into(),
+                )
+            })?;
+        self.before_store();
+        let grant_bytes = {
+            let mut st = self.store();
+            let tx = st.tx()?;
+            if let Some(g) = store::release(&tx, &m, &mailbox, device, Which::K3 as u8)? {
+                drop(tx);
+                drop(st);
+                self.resend_k3_receipts(&m, &mailbox, &obj, &g.grant)?;
+                return Ok(Value::map([(0, Value::bytes(g.grant))]));
+            }
+            let hlc = self.tick()?;
+            let release = cnode::release_grant(&k3, Which::K3, d, device, &cert, &self.me.mesh)
+                .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?;
+            let rr = cnode::release_receipt(obj.oid(), d, *device, Which::K3, &release);
+            let rr = self.sign(hlc, rr)?;
+            let grant = Grant {
+                msg_id: m,
+                mailbox,
+                which: Which::K3,
+                enc: release.grant.enc.clone(),
+                ct: release.grant.ct.clone(),
+                release: rr,
+            };
+            let grant_bytes = mm_core::cbor::encode(&grant.to_value());
+            store::put_release(
+                &tx,
+                &m,
+                &mailbox,
+                device,
+                Which::K3 as u8,
+                &grant_bytes,
+                &delivery_bytes,
+            )?;
+            tx.commit()?;
+            grant_bytes
+        };
+        lock(&self.stats).releases += 1;
+        self.resend_k3_receipts(&m, &mailbox, &obj, &grant_bytes)?;
+        Ok(Value::map([(0, Value::bytes(grant_bytes))]))
+    }
+
+    /// The ReleaseReceipt body of a stored grant.
+    fn stored_release(&self, grant_bytes: &[u8]) -> Result<ReleaseReceipt, Refuse> {
+        mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
+            .and_then(|g| g.release.parse::<ReleaseReceipt>(&self.limits).ok())
+            .map(|r| r.body)
+            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))
+    }
+
+    /// Sends a K3 release's status-2 ReadReceipt and ReleaseReceipt to the
+    /// origin, in clear (§11.5 step 2); the origin files each once.
+    fn resend_k3_receipts(
+        &self,
+        m: &MessageId,
+        mailbox: &MailboxId,
+        read: &SignedObject,
+        grant_bytes: &[u8],
+    ) -> Result<(), Refuse> {
+        let Some(row) = self.store().escrow(m, mailbox)? else {
+            return Ok(());
+        };
+        let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
+            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
+        let answers = self.stored_release(grant_bytes)?.predecessor;
+        let item = |data: Vec<u8>| ReceiptItem {
+            msg_id: *m,
+            kind: ReceiptItemKind::Statement,
+            data,
+            stamp: None,
+            mailbox: Some(*mailbox),
+        };
+        let mut items = Vec::with_capacity(2);
+        if answers == read.oid() {
+            items.push(item(read.to_bytes()));
+        }
+        items.push(item(grant.release.to_bytes()));
+        self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
+    }
+
+    // ----- device certificates (design §8.5 op 28, §11.4) -----
+
+    /// PublishKeys (op 28): each object's result, in order. A DeviceCert of
+    /// one of the session's user's devices is stored (its `oid` is the key,
+    /// so a repeat is status 12); while its `not_before` is later than the
+    /// node's HLC the answer is status 23 (not yet valid) in place of
+    /// success, on a repeat too, though it is stored (design v1.4 row 31).
+    /// A KeyBundle is stored as at enrolment. Revocations are not taken
+    /// here yet (status 22), so no Stamp is returned.
+    fn publish_keys(&self, device: &Kid, body: &Value) -> Result<Value, Refuse> {
+        let dev = self
+            .store()
+            .device(device)?
+            .ok_or_else(|| Refuse(status::FORBIDDEN, "device not enrolled".into()))?;
+        let account = self
+            .accounts
+            .get(&dev.mailbox)
+            .ok_or_else(|| Refuse(status::FORBIDDEN, "no such account here".into()))?;
+        let objects = proto::array_at(body, 0, "objects")?;
+        if objects.len() > 64 {
+            return Err(Refuse(status::TOO_LARGE, "at most 64 objects".into()));
+        }
+        let mut results = Vec::with_capacity(objects.len());
+        let mut changed = false;
+        for o in objects {
+            let code = match o.as_bytes() {
+                Some(b) => match self.publish_one(account, b) {
+                    Ok((code, c)) => {
+                        changed |= c;
+                        code
+                    }
+                    Err(Refuse(code, why)) => {
+                        tracing::debug!(node = %self.me.name, code, "published object refused: {why}");
+                        code
+                    }
+                },
+                None => status::BAD_REQUEST,
+            };
+            results.push(Value::Uint(code));
+        }
+        if changed {
+            let _ = self.store().bump_version(&account.mailbox);
+            self.publish_local(&account.mailbox);
+        }
+        Ok(Value::map([
+            (0, Value::Array(results)),
+            (1, Value::Array(Vec::new())),
+        ]))
+    }
+
+    /// One published object: its result, and whether the account's
+    /// directory record changed.
+    fn publish_one(&self, account: &Account, bytes: &[u8]) -> Result<(u64, bool), Refuse> {
+        let obj = SignedObject::decode(bytes, &self.limits).map_err(invalid)?;
+        let uik = PublicKey::from_bytes(&account.uik_pk).map_err(invalid)?;
+        match obj.t() {
+            ObjectType::DeviceCert => {
+                let cert = sig::verify::<DeviceCert>(&obj, &uik, &self.me.mesh, &self.limits)
+                    .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
+                let c = cert.body();
+                if c.mailbox != account.mailbox {
+                    return Err(Refuse(
+                        status::FORBIDDEN,
+                        "a certificate for another mailbox".into(),
+                    ));
+                }
+                let device_pk = PublicKey::from_bytes(&c.device_pk).map_err(invalid)?;
+                mm_crypto::kem::AnyKemPublicKey::from_suite_bytes(c.suite, &c.kem_pk)
+                    .map_err(|e| Refuse(status::UNSUPPORTED_SUITE, e.to_string()))?;
+                // A tick, not a read: once op 28 answers success, the HLC
+                // (persisted, §13.1) has reached `not_before`, so no later
+                // release is dated before it, even if the wall clock steps
+                // back (row 31 (4)).
+                let now = hlc::ms(self.tick()?);
+                if c.not_after < now {
+                    return Err(Refuse(
+                        status::EXPIRED,
+                        "the certificate has expired".into(),
+                    ));
+                }
+                let kid = device_pk.kid();
+                // A device enrolled under another mailbox is not this
+                // account's to certify: the UIK signature proves only that
+                // the publisher made the certificate, not that the device
+                // key is theirs.
+                if self
+                    .store()
+                    .device(&kid)?
+                    .is_some_and(|row| row.mailbox != account.mailbox)
+                {
+                    return Err(Refuse(
+                        status::FORBIDDEN,
+                        "the device is enrolled under another mailbox".into(),
+                    ));
+                }
+                let new =
+                    self.store()
+                        .put_device_cert(&obj.oid(), &kid, &account.mailbox, bytes)?;
+                // The directory's copy of an enrolled device follows its
+                // newest certificate that is valid now.
+                let changed = self.store().device(&kid)?.is_some()
+                    && self.keep_newest_device_cert(account, &kid, &cert)?;
+                let code = if c.not_before > now {
+                    status::NOT_YET_VALID
+                } else if new {
+                    status::OK
+                } else {
+                    status::DUPLICATE
+                };
+                Ok((code, changed))
+            }
+            ObjectType::KeyBundle => {
+                let kb = sig::verify::<KeyBundle>(&obj, &uik, &self.me.mesh, &self.limits)
+                    .map_err(|e| Refuse(status::INVALID_SIGNATURE, e.to_string()))?;
+                let new = self
+                    .store()
+                    .put_bundle(&account.mailbox, kb.body().epoch, bytes)?;
+                Ok((if new { status::OK } else { status::DUPLICATE }, new))
+            }
+            _ => Err(Refuse(
+                status::POLICY_REFUSED,
+                "this node takes DeviceCerts and KeyBundles only".into(),
+            )),
+        }
+    }
+
+    /// Makes `cert` the device's enrolled certificate (the one the
+    /// directory carries) if it is newer than the stored one and valid
+    /// now, or the stored one is not; true if it did. A device row never
+    /// changes mailbox: a certificate for a device enrolled under another
+    /// mailbox is refused.
+    fn keep_newest_device_cert(
+        &self,
+        account: &Account,
+        kid: &Kid,
+        cert: &Verified<DeviceCert>,
+    ) -> Result<bool, Refuse> {
+        let now = self.clock.now_ms();
+        let valid_now = |nb: u64, na: u64| nb <= now && now <= na;
+        let store = self.store();
+        let row = store.device(kid)?;
+        if row.as_ref().is_some_and(|r| r.mailbox != account.mailbox) {
+            return Err(Refuse(
+                status::FORBIDDEN,
+                "the device is enrolled under another mailbox".into(),
+            ));
+        }
+        let stored = row
+            .and_then(|old| SignedObject::decode(&old.cert, &self.limits).ok())
+            .and_then(|old| old.parse::<DeviceCert>(&self.limits).ok())
+            .map(|old| {
+                (
+                    old.header.hlc,
+                    valid_now(old.body.not_before, old.body.not_after),
+                )
+            });
+        let replace = stored.is_none_or(|(old_hlc, old_valid)| {
+            old_hlc < cert.header().hlc
+                && (valid_now(cert.body().not_before, cert.body().not_after) || !old_valid)
+        });
+        if !replace {
+            return Ok(false);
+        }
+        let kem = cert
+            .body()
+            .kem_pk
+            .as_slice()
+            .try_into()
+            .map_err(|_| Refuse(status::UNSUPPORTED_SUITE, "not a suite-1 KEM key".into()))?;
+        Ok(store.put_device(
+            kid,
+            &DeviceRow {
+                mailbox: account.mailbox,
+                cert: cert.object().to_bytes(),
+                kem,
+            },
+        )?)
     }
 
     /// Sends a stored release's DeliveryReceipt and ReleaseReceipt to the
@@ -1537,47 +1989,185 @@ impl MailCore {
     /// origin gets it even when the first send was lost and the device has
     /// signed its receipt again since; a re-signed one is not a second
     /// delivery, and is not sent. A row stored before the store kept the
-    /// DeliveryReceipt sends the repeat's only if it is the answered one.
+    /// DeliveryReceipt sends the repeat's only if it is the answered one,
+    /// and keeps it from then on.
+    ///
+    /// Only a receipt that does not match the filing, or a stored grant
+    /// that does not read, is refused: a failed send is held for the
+    /// node's retry, and the device gets its grant.
     fn resend_release_receipts(
         &self,
-        m: &MessageId,
+        key: &store::ReleaseKey,
         d: &DeliveryReceipt,
         delivery: &SignedObject,
         stored: &store::StoredRelease,
     ) -> Result<(), Refuse> {
-        let grant_bytes = &stored.grant;
-        let row = self.store().escrow(m, &d.mailbox)?;
+        let row = self.store().escrow(&key.0, &d.mailbox)?;
         let Some(row) = row else {
             return Ok(());
         };
         if row.accept_oid != d.accept || row.wrap_hash != d.wrap_hash {
             return Err(invalid("receipt does not match the filing"));
         }
-        let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
-            .ok()
-            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
-            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
-        let answers = grant
+        let mut stored = stored.clone();
+        if stored.delivery.is_none()
+            && Self::answered_delivery(&stored, &self.limits)? == delivery.oid()
+        {
+            // Kept before the send, or a held send would go without it;
+            // a failure here fails the call, and the device repeats it.
+            let bytes = delivery.to_bytes();
+            self.store().fill_release_delivery(key, &bytes)?;
+            stored.delivery = Some(bytes);
+        }
+        let items = self.release_items(key, &stored)?;
+        self.send_release(key, &row.origin, items);
+        Ok(())
+    }
+
+    /// The oid of the DeliveryReceipt that a stored grant's
+    /// ReleaseReceipt answers.
+    fn answered_delivery(stored: &store::StoredRelease, limits: &Limits) -> Result<Oid, Refuse> {
+        Ok(Self::stored_grant(stored, limits)?
             .release
-            .parse::<mm_core::types::ReleaseReceipt>(&self.limits)
+            .parse::<mm_core::types::ReleaseReceipt>(limits)
             .map_err(|e| Refuse(status::INTERNAL, format!("stored release: {e}")))?
             .body
-            .predecessor;
+            .predecessor)
+    }
+
+    fn stored_grant(stored: &store::StoredRelease, limits: &Limits) -> Result<Grant, Refuse> {
+        mm_core::cbor::decode(&stored.grant, limits.max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, limits).ok())
+            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))
+    }
+
+    /// The receipt items of a stored release: its DeliveryReceipt, when
+    /// the row keeps it, and its ReleaseReceipt.
+    fn release_items(
+        &self,
+        key: &store::ReleaseKey,
+        stored: &store::StoredRelease,
+    ) -> Result<Vec<ReceiptItem>, Refuse> {
+        let grant = Self::stored_grant(stored, &self.limits)?;
         let item = |data: Vec<u8>| ReceiptItem {
-            msg_id: *m,
+            msg_id: key.0,
             kind: ReceiptItemKind::Statement,
             data,
             stamp: None,
-            mailbox: Some(d.mailbox),
+            mailbox: Some(key.1),
         };
         let mut items = Vec::with_capacity(2);
-        match &stored.delivery {
-            Some(original) => items.push(item(original.clone())),
-            None if answers == delivery.oid() => items.push(item(delivery.to_bytes())),
-            None => {}
+        if let Some(original) = &stored.delivery {
+            items.push(item(original.clone()));
         }
         items.push(item(grant.release.to_bytes()));
-        self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
+        Ok(items)
+    }
+
+    /// Sends a release's receipts to its origin. Sent, nothing waits; not
+    /// sent (the origin's release key is not known yet, or queuing
+    /// failed), the release is held for [`MailCore::retry_release_sends`].
+    /// Whether they were sent.
+    fn send_release(
+        &self,
+        key: &store::ReleaseKey,
+        origin: &NodeId,
+        items: Vec<ReceiptItem>,
+    ) -> bool {
+        let sent = self.send_receipts(origin, self.clock.now_ms() + 30 * DAY_MS, items);
+        let marked = match &sent {
+            Ok(()) => self.store().release_sent(key),
+            Err(Refuse(code, why)) => {
+                tracing::warn!(
+                    node = %self.me.name,
+                    code,
+                    "release receipts held for a retry: {why}"
+                );
+                self.store().hold_release_send(key)
+            }
+        };
+        if let Err(e) = marked {
+            tracing::warn!(node = %self.me.name, "cannot mark a release's receipts: {e}");
+        }
+        sent.is_ok()
+    }
+
+    /// Sends the receipts of every release still held (§11.4): at attach,
+    /// on each device's Pull, and when a directory record brings a release
+    /// key not held before. One pass at a time; a pass skips the rest of
+    /// an origin whose send just failed.
+    pub fn retry_release_sends(&self) {
+        use std::sync::atomic::Ordering;
+        self.retry_wanted.store(true, Ordering::Release);
+        loop {
+            // A pass already running runs again for this call.
+            let pass = match self.retrying.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if !self.retry_wanted.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            self.retry_pass();
+            drop(pass);
+            if !self.retry_wanted.load(Ordering::Acquire) {
+                return;
+            }
+        }
+    }
+
+    fn retry_pass(&self) {
+        let held = self.store().release_sends();
+        let held = match held {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(node = %self.me.name, "cannot read held releases: {e}");
+                return;
+            }
+        };
+        let mut failed = HashSet::new();
+        for (key, origin) in held {
+            if let Err(Refuse(_, why)) = self.retry_one(&key, origin, &mut failed) {
+                tracing::warn!(node = %self.me.name, "cannot retry a release: {why}");
+            }
+        }
+    }
+
+    fn retry_one(
+        &self,
+        key: &store::ReleaseKey,
+        origin: Option<NodeId>,
+        failed: &mut HashSet<NodeId>,
+    ) -> Result<(), Refuse> {
+        let Some(origin) = origin else {
+            // Its escrow row is gone: nothing left to send for.
+            self.store().release_sent(key)?;
+            return Ok(());
+        };
+        // An origin whose send just failed is not tried again this pass.
+        if failed.contains(&origin) {
+            return Ok(());
+        }
+        let (m, mailbox, device, which) = key;
+        let stored = self.store().release(m, mailbox, device, *which)?;
+        let Some(stored) = stored else {
+            self.store().release_sent(key)?;
+            return Ok(());
+        };
+        let items = match self.release_items(key, &stored) {
+            Ok(items) => items,
+            Err(e) => {
+                // A stored grant that does not read never will.
+                self.store().release_sent(key)?;
+                return Err(e);
+            }
+        };
+        if !self.send_release(key, &origin, items) {
+            failed.insert(origin);
+        }
+        Ok(())
     }
 
     // ----- read receipts (design §11.5) -----
@@ -1630,7 +2220,7 @@ impl MailCore {
             .escrow(&msg_id, &dev.mailbox)?
             .ok_or_else(|| Refuse(status::NOT_FOUND, "no such message here".into()))?;
         let stamp = self.sign(
-            self.tick(),
+            self.tick()?,
             Stamp {
                 digest,
                 msg_id: Some(msg_id),
@@ -1716,6 +2306,19 @@ impl MailCore {
     #[cfg(not(test))]
     fn before_store(&self) {}
 
+    /// Runs a test's injected step inside a first release's transaction,
+    /// after it read the device's certificates and before it commits.
+    #[cfg(test)]
+    fn during_release(&self) {
+        let step = lock(&self.faults.during_release).take();
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn during_release(&self) {}
+
     // ----- pull (design §12.2) -----
 
     fn pull(&self, device: &Kid, body: &Value) -> Result<Value, Refuse> {
@@ -1725,6 +2328,9 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::FORBIDDEN, "device not enrolled".into()))?;
         // Local mail not yet filed is filed before any log is read.
         self.settle_pending_local();
+        // Each device's sync also retries the receipts of releases whose
+        // send failed: a queue failure has no other prompt.
+        self.retry_release_sends();
         let fresh: [u8; 8] = Sha256::new()
             .chain_update(b"MM1-LOG-EPOCH\0")
             .chain_update(dev.mailbox.0)
@@ -1772,6 +2378,8 @@ impl MailCore {
             op::ACK => Ok(Value::Null),
             op::SUBMIT => self.submit(&device, &req.body),
             op::RELEASE => self.release(&device, &req.body),
+            op::OPEN_RELEASE => self.open_release(&device, &req.body),
+            op::PUBLISH_KEYS => self.publish_keys(&device, &req.body),
             op::SEND_RECEIPT => self.send_receipt(&device, &req.body),
             op::LOOKUP => {
                 let addrs: Vec<String> = proto::array_at(&req.body, 0, "addresses")?
@@ -1802,6 +2410,13 @@ impl MailCore {
                     ));
                 }
                 let fresh = self.absorb(&records);
+                if self
+                    .key_learned
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    // A new release key: held receipts may wait for it.
+                    self.retry_release_sends();
+                }
                 self.flood(fresh);
                 Ok(Value::Null)
             }
@@ -1828,10 +2443,57 @@ fn keep_newest(
     node: NodeId,
     epoch: u64,
     pk: KemPublicKey,
-) {
-    if keys.get(&node).is_none_or(|(e, _)| *e < epoch) {
+) -> bool {
+    let newer = keys.get(&node).is_none_or(|(e, _)| *e < epoch);
+    if newer {
         keys.insert(node, (epoch, pk));
     }
+    newer
+}
+
+/// Of `certs`, the newest valid at `at_ms` (and at `delivered_ms`, if
+/// given): among those valid with no tolerance if any is, else among those
+/// valid within `tolerance` (design §11.4, "Which certificate a release
+/// uses"). Newest is the greatest header `hlc`, then `not_before`, then
+/// `oid`, compared byte-wise.
+fn newest_valid(
+    certs: Vec<Verified<DeviceCert>>,
+    at_ms: u64,
+    delivered_ms: Option<u64>,
+    tolerance: u64,
+) -> Option<Verified<DeviceCert>> {
+    let valid = |c: &Verified<DeviceCert>, tol: u64| {
+        let b = c.body();
+        let at =
+            |t: u64| b.not_before <= t.saturating_add(tol) && t <= b.not_after.saturating_add(tol);
+        at(at_ms) && delivered_ms.is_none_or(at)
+    };
+    let newest = |pool: Vec<Verified<DeviceCert>>| {
+        pool.into_iter().max_by(|a, b| {
+            (a.header().hlc, a.body().not_before, a.object().oid().0).cmp(&(
+                b.header().hlc,
+                b.body().not_before,
+                b.object().oid().0,
+            ))
+        })
+    };
+    let (strict, rest): (Vec<_>, Vec<_>) = certs.into_iter().partition(|c| valid(c, 0));
+    if !strict.is_empty() {
+        return newest(strict);
+    }
+    newest(rest.into_iter().filter(|c| valid(c, tolerance)).collect())
+}
+
+/// The dedup key of incoming mail (kind 1) in a mailbox's log. Not the
+/// bare msg_id: the sender's own sent copy (kind 6) is filed under that,
+/// and mail to oneself files both in one mailbox. Its 33 bytes match no
+/// other kind's 32-byte key. Rows from before this key keep the bare
+/// msg_id; the escrow row filed with each stops a second filing of them.
+fn incoming_dedup(msg_id: &MessageId) -> Vec<u8> {
+    let mut key = Vec::with_capacity(33);
+    key.push(kind::INCOMING);
+    key.extend_from_slice(&msg_id.0);
+    key
 }
 
 /// The ReceiptEnvelopes stored for a filed Envelope, as one CBOR array.
@@ -1896,6 +2558,19 @@ fn respond(result: Result<Value, Refuse>) -> Response {
     }
 }
 
+impl MailCore {
+    /// Answers one request from `peer` at once: what a session to this
+    /// node gets (see [`crate::client::QuicHomeNode::in_process`]).
+    pub fn handle_now(&self, peer: PeerId, request: &Request) -> Response {
+        let r = if self.is_device(&peer) {
+            self.device_request(Kid(peer.0), request)
+        } else {
+            self.node_request(request)
+        };
+        respond(r)
+    }
+}
+
 impl Service for MailCore {
     fn is_device(&self, peer: &PeerId) -> bool {
         self.devices
@@ -1905,12 +2580,7 @@ impl Service for MailCore {
     }
 
     fn handle(&self, peer: PeerId, request: Request) -> BoxFuture<Response> {
-        let r = if self.is_device(&peer) {
-            self.device_request(Kid(peer.0), &request)
-        } else {
-            self.node_request(&request)
-        };
-        Box::pin(std::future::ready(respond(r)))
+        Box::pin(std::future::ready(self.handle_now(peer, &request)))
     }
 
     fn node_session(&self, session: &Session) {
@@ -1986,47 +2656,22 @@ impl DeviceGate for MailCore {
                 .map_err(|e| e.to_string())?;
         }
         let kid = device_pk.kid();
-        // Only the newest certificate of a device that is valid now is
-        // kept (design v1.4 row 30): it names the KEM key that grants are
-        // sealed to, so an older one presented again must not replace it,
-        // nor may one that is not valid yet replace one that is. One guard
-        // for the read and the write.
-        let now = self.clock.now_ms();
-        let valid_now = |nb: u64, na: u64| nb <= now && now <= na;
-        let store = self.store();
-        let stored = store
-            .device(&kid)
-            .map_err(|e| e.to_string())?
-            .and_then(|old| SignedObject::decode(&old.cert, &self.limits).ok())
-            .and_then(|old| old.parse::<DeviceCert>(&self.limits).ok())
-            .map(|old| {
-                (
-                    old.header.hlc,
-                    valid_now(old.body.not_before, old.body.not_after),
-                )
-            });
-        let replace = stored.is_none_or(|(old_hlc, old_valid)| {
-            old_hlc < dc.header().hlc
-                && (valid_now(dc.body().not_before, dc.body().not_after) || !old_valid)
-        });
-        if replace {
-            changed |= store
-                .put_device(
-                    &kid,
-                    &DeviceRow {
-                        mailbox: account.mailbox,
-                        cert: device_cert.to_bytes(),
-                        kem: dc
-                            .body()
-                            .kem_pk
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "the device's KEM key is not a suite-1 key")?,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-        }
-        drop(store);
+        // Every certificate a device presents is held, by `oid`, for the
+        // choice at release (design v1.4 row 30); the directory's copy is
+        // only the newest that is valid now, so an older one presented
+        // again does not replace it, nor does one that is not valid yet
+        // replace one that is.
+        self.store()
+            .put_device_cert(
+                &device_cert.oid(),
+                &kid,
+                &account.mailbox,
+                &device_cert.to_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+        changed |= self
+            .keep_newest_device_cert(account, &kid, &dc)
+            .map_err(|Refuse(_, why)| why)?;
         self.devices
             .write()
             .unwrap_or_else(|e| e.into_inner())

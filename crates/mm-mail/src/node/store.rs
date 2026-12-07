@@ -40,9 +40,15 @@ CREATE TABLE IF NOT EXISTS escrow(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
 CREATE TABLE IF NOT EXISTS releases(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
     device BLOB NOT NULL, which INTEGER NOT NULL, grant_bytes BLOB NOT NULL,
     delivery BLOB, PRIMARY KEY(msg_id, mailbox, device, which));
+CREATE TABLE IF NOT EXISTS release_sends(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
+    device BLOB NOT NULL, which INTEGER NOT NULL,
+    PRIMARY KEY(msg_id, mailbox, device, which));
 CREATE TABLE IF NOT EXISTS stamps(digest BLOB PRIMARY KEY, stamp BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS filings(n INTEGER PRIMARY KEY AUTOINCREMENT, msg_id BLOB NOT NULL,
     mailbox BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS device_certs(oid BLOB PRIMARY KEY, kid BLOB NOT NULL,
+    mailbox BLOB NOT NULL, cert BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS device_certs_by_kid ON device_certs(kid);
 ";
 
 /// A fixed-size value from a stored blob; a blob of another length is a
@@ -73,6 +79,10 @@ pub struct StoredRelease {
     pub delivery: Option<Vec<u8>>,
 }
 
+/// A release whose receipts have not yet reached the origin's queue:
+/// `(msg_id, mailbox, device, which)`.
+pub type ReleaseKey = (MessageId, MailboxId, Kid, u8);
+
 /// One escrow row (design §11.4 step 3).
 #[derive(Clone, Debug)]
 pub struct EscrowRow {
@@ -98,7 +108,8 @@ pub struct NewEntry {
     pub mailbox: MailboxId,
     pub kind: u8,
     pub body: Vec<u8>,
-    /// Entries with the same dedup key in one mailbox are filed once.
+    /// Entries with the same dedup key in one mailbox are filed once,
+    /// whatever their kinds: keys of different kinds must never be equal.
     pub dedup: Vec<u8>,
 }
 
@@ -116,6 +127,12 @@ impl MailStore {
         // Schema and migration in one transaction (as mm-node's store does):
         // a crash leaves the old schema or the new one.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let had_release_sends: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+             AND name = 'release_sends')",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute_batch(SCHEMA)?;
         let has_delivery: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('releases') WHERE name = 'delivery')",
@@ -124,6 +141,15 @@ impl MailStore {
         )?;
         if !has_delivery {
             tx.execute_batch("ALTER TABLE releases ADD COLUMN delivery BLOB")?;
+        }
+        if !had_release_sends {
+            // A store from before held sends were kept: its releases' sends
+            // may have failed, unseen. Each is sent once more; the origin
+            // files each receipt once.
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO release_sends(msg_id, mailbox, device, which)
+                 SELECT msg_id, mailbox, device, which FROM releases",
+            )?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -197,6 +223,27 @@ impl MailStore {
             .prepare("SELECT cert FROM devices WHERE mailbox = ?1 ORDER BY kid")?;
         let rows = st.query_map([&mailbox.0[..]], |r| r.get(0))?;
         rows.collect()
+    }
+
+    /// Every DeviceCert held for a device (design v1.4 row 30: a device may
+    /// hold several), as stored, in no particular order.
+    pub fn device_certs(&self, kid: &Kid) -> Result<Vec<Vec<u8>>> {
+        device_certs(&self.conn, kid)
+    }
+
+    /// Stores one of a device's DeviceCerts; true if it was new.
+    pub fn put_device_cert(
+        &self,
+        oid: &Oid,
+        kid: &Kid,
+        mailbox: &MailboxId,
+        cert: &[u8],
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO device_certs(oid, kid, mailbox, cert) VALUES (?1, ?2, ?3, ?4)",
+            params![&oid.0[..], &kid.0[..], &mailbox.0[..], cert],
+        )?;
+        Ok(n == 1)
     }
 
     /// Stores a device; true if it was new or changed.
@@ -410,6 +457,83 @@ impl MailStore {
         stamp(&self.conn, digest)
     }
 
+    /// The releases whose receipts still wait to be sent, oldest first,
+    /// each with its origin (`None` once its escrow row is gone).
+    pub fn release_sends(&self) -> Result<Vec<(ReleaseKey, Option<NodeId>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.msg_id, s.mailbox, s.device, s.which, e.origin FROM release_sends s
+             LEFT JOIN escrow e ON e.msg_id = s.msg_id AND e.mailbox = s.mailbox
+             ORDER BY s.rowid",
+        )?;
+        let rows = st.query_map([], |r| {
+            let origin: Option<Vec<u8>> = r.get(4)?;
+            Ok((
+                (
+                    MessageId(arr(r.get(0)?)?),
+                    MailboxId(arr(r.get(1)?)?),
+                    Kid(arr(r.get(2)?)?),
+                    r.get(3)?,
+                ),
+                origin.map(arr).transpose()?.map(Kid),
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// Marks a release's receipts as waiting to be sent (again).
+    pub fn hold_release_send(&self, key: &ReleaseKey) -> Result<()> {
+        put_release_send(&self.conn, key)
+    }
+
+    /// A release's receipts are queued for the origin: nothing waits.
+    pub fn release_sent(&self, key: &ReleaseKey) -> Result<()> {
+        let (m, mailbox, device, which) = key;
+        self.conn.execute(
+            "DELETE FROM release_sends WHERE msg_id = ?1 AND mailbox = ?2 AND device = ?3
+             AND which = ?4",
+            params![&m.0[..], &mailbox.0[..], &device.0[..], which],
+        )?;
+        Ok(())
+    }
+
+    /// Names another origin for an escrow row (a test's stand-in for mail
+    /// from a node whose release key this node does not hold).
+    #[cfg(test)]
+    pub fn set_escrow_origin(&self, m: &MessageId, mailbox: &MailboxId, origin: &NodeId) {
+        self.conn
+            .execute(
+                "UPDATE escrow SET origin = ?3 WHERE msg_id = ?1 AND mailbox = ?2",
+                params![&m.0[..], &mailbox.0[..], &origin.0[..]],
+            )
+            .unwrap();
+    }
+
+    /// Drops a release's DeliveryReceipt, as rows stored before the store
+    /// kept it have none.
+    #[cfg(test)]
+    pub fn forget_release_delivery(&self, key: &ReleaseKey) {
+        let (m, mailbox, device, which) = key;
+        self.conn
+            .execute(
+                "UPDATE releases SET delivery = NULL WHERE msg_id = ?1 AND mailbox = ?2
+                 AND device = ?3 AND which = ?4",
+                params![&m.0[..], &mailbox.0[..], &device.0[..], which],
+            )
+            .unwrap();
+    }
+
+    /// Keeps `delivery` with a release stored before the store kept the
+    /// DeliveryReceipt, once a repeat has shown it is the one answered.
+    pub fn fill_release_delivery(&self, key: &ReleaseKey, delivery: &[u8]) -> Result<()> {
+        let (m, mailbox, device, which) = key;
+        self.conn.execute(
+            "UPDATE releases SET delivery = ?5 WHERE msg_id = ?1 AND mailbox = ?2
+             AND device = ?3 AND which = ?4 AND delivery IS NULL",
+            params![&m.0[..], &mailbox.0[..], &device.0[..], which, delivery],
+        )?;
+        Ok(())
+    }
+
     /// Every filing, in order: `(msg_id, mailbox)`.
     pub fn filings(&self) -> Result<Vec<(MessageId, MailboxId)>> {
         let mut st = self
@@ -478,6 +602,13 @@ pub fn release(
         },
     )
     .optional()
+}
+
+/// Every DeviceCert held for a device.
+pub fn device_certs(conn: &Connection, kid: &Kid) -> Result<Vec<Vec<u8>>> {
+    let mut st = conn.prepare("SELECT cert FROM device_certs WHERE kid = ?1")?;
+    let rows = st.query_map([&kid.0[..]], |r| r.get(0))?;
+    rows.collect()
 }
 
 /// A stored Stamp, by the stamped bytes' digest.
@@ -651,6 +782,19 @@ pub fn put_release(
             grant,
             delivery
         ],
+    )?;
+    Ok(())
+}
+
+/// Marks a release's receipts as waiting to be sent; in a first release,
+/// in the transaction that stores it, so a crash before the send leaves
+/// the mark.
+pub fn put_release_send(conn: &Connection, key: &ReleaseKey) -> Result<()> {
+    let (m, mailbox, device, which) = key;
+    conn.execute(
+        "INSERT OR IGNORE INTO release_sends(msg_id, mailbox, device, which)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![&m.0[..], &mailbox.0[..], &device.0[..], which],
     )?;
     Ok(())
 }

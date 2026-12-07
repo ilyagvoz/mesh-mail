@@ -166,6 +166,12 @@ pub struct Opts {
     pub joining: bool,
     /// Start with this key instead of the kit's.
     pub key: Option<Option<DiscKey>>,
+    /// Keep a trust store (mm-node's `NodeTrust`): sessions sync the trust
+    /// set and become Ready (§8.6, §9.4), and the authenticator and
+    /// discovery share the store's set. False: a plain shared set.
+    pub store: bool,
+    /// The node's own parameters.
+    pub node: NodeParams,
 }
 
 impl Opts {
@@ -176,6 +182,8 @@ impl Opts {
             resolve: true,
             joining: false,
             key: None,
+            store: false,
+            node: NodeParams::for_tests(),
         }
     }
 
@@ -190,6 +198,12 @@ impl Opts {
 
     pub fn on_lan(mut self) -> Self {
         self.lan = Some(0);
+        self
+    }
+
+    /// With a trust store (see [`Opts::store`]).
+    pub fn with_store(mut self) -> Self {
+        self.store = true;
         self
     }
 }
@@ -320,8 +334,9 @@ impl Net {
     }
 
     /// `a` holds a session with `b` and its discovery has seen it come up.
-    /// The node registers a session before its serve loop tells the hooks,
-    /// so `connected` alone can run ahead of `first_contact`.
+    /// The node registers a session before it tells the hooks (with a
+    /// trust store, only once the session is Ready), so `connected` alone
+    /// can run ahead of `first_contact`.
     pub fn joined(&self, a: &str, b: &str) -> bool {
         self.connected(a, b)
             && self
@@ -365,7 +380,13 @@ async fn run_node(
     let mut trust = boot.kit.trust_set().unwrap();
     // A rogue's stolen NodeKeys are not its own; only a real node's count.
     let _ = trust.insert(boot.node_keys.clone());
-    let trust = Arc::new(std::sync::RwLock::new(trust));
+    let (trust, store) = if opts.store {
+        let nt = mm_node::trust::NodeTrust::open(&dir, trust).unwrap();
+        nt.set_clock(system_clock());
+        (nt.set(), Some(nt))
+    } else {
+        (Arc::new(std::sync::RwLock::new(trust)), None)
+    };
     let auth = Arc::new(AlliedAuthenticator::new(
         boot.identity(),
         vec![HandshakeKey::from_seed(
@@ -392,9 +413,10 @@ async fn run_node(
     let socket = ctx.bind_udp_std().unwrap();
     let mut config = NodeConfig::new(name.clone(), PeerId(me.0), dir);
     config.mesh_id = *trust.read().unwrap().mesh_id().as_bytes();
-    config.params = NodeParams::for_tests();
+    config.params = opts.node.clone();
     config.seed = ctx.seed();
     config.hooks = vec![NodeHook::new(disc.clone(), auth.clone())];
+    config.trust = store;
     let spawn_ctx = ctx.clone();
     let spawner: Spawner = Arc::new(move |f| spawn_ctx.spawn(f));
     let handle = Node::start(

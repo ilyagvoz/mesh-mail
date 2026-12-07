@@ -95,6 +95,22 @@ impl Mode {
             _ => None,
         }
     }
+
+    /// How long every node and device must report no mail work in hand
+    /// before a post-heal wait ends short of its bound (see
+    /// [`Backlog`]): five of the longest round trips, so a device's sync
+    /// passes and a node's retries both fit inside it. Each device must also
+    /// finish two sync passes within it. `MM_ACCEPT_QUIET=off` keeps every
+    /// wait to its full bound, for comparing the two.
+    pub fn quiet_time(self) -> Option<Duration> {
+        if std::env::var("MM_ACCEPT_QUIET").as_deref() == Ok("off") {
+            return None;
+        }
+        Some(match self {
+            Self::Smoke => Duration::from_secs(2),
+            _ => topology::LONGEST_RTT * 5,
+        })
+    }
 }
 
 /// One run's settings.
@@ -933,7 +949,9 @@ impl Run {
         // wait for every receipt.
         let deadline = healed + bound;
         let _ = self
-            .wait_views(deadline, |_, clients| check_arrived(&msgs, clients))
+            .wait_settled(deadline, "arrivals", |_, clients| {
+                check_arrived(&msgs, clients)
+            })
             .await;
         let mut display_errors = Problems::default();
         for m in &msgs {
@@ -952,7 +970,7 @@ impl Run {
         let receipts_deadline =
             deadline.max(Instant::now() + self.bound(topology::LONGEST_RTT * 20));
         let _ = self
-            .wait_views(receipts_deadline, |_, clients| {
+            .wait_settled(receipts_deadline, "receipts", |_, clients| {
                 check_arrived(&msgs, clients)?;
                 check_send_receipts(&msgs, clients)?;
                 check_delivery_receipts(&msgs, clients)?;
@@ -1264,6 +1282,131 @@ impl Run {
             }
             sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// [`Self::wait_views`] for a wait after healing: it also ends once the
+    /// mesh is quiet, that is when every genesis node and every device
+    /// reports no mail work in hand ([`Backlog::moving`] zero) at each poll
+    /// for the mode's [`Mode::quiet_time`], and each device has finished
+    /// two sync passes since the quiet began. A copy still queued, offered,
+    /// being transferred, waiting for its acceptance or not yet pulled keeps
+    /// the wait going to its bound; only mail that can no longer arrive
+    /// ends it early. One part that reports nothing, or can't be read,
+    /// keeps the full bound too. Says on stderr how the wait ended.
+    async fn wait_settled(
+        &self,
+        deadline: Instant,
+        what: &str,
+        mut cond: impl FnMut(
+            &BTreeMap<String, NodeView>,
+            &BTreeMap<String, ClientView>,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let quiet_time = self.cfg.mode.quiet_time();
+        // When the quiet began, and each device's passes then.
+        let mut quiet: Option<(Instant, BTreeMap<String, u64>)> = None;
+        let mut peak = 0u64;
+        loop {
+            let (r, read) = match (
+                self.inspect_nodes(&GENESIS).await,
+                self.inspect_clients().await,
+            ) {
+                (Ok(n), Ok(c)) => (cond(&n, &c), true),
+                (Err(e), _) | (_, Err(e)) => (Err(e), false),
+            };
+            let waited = started.elapsed().as_secs();
+            let bound = deadline.saturating_duration_since(started).as_secs();
+            if r.is_ok() {
+                self.wait_ended(format!("{what}: met after {waited}s of up to {bound}s"));
+                return r;
+            }
+            if Instant::now() >= deadline {
+                self.wait_ended(format!("{what}: bound of {bound}s reached"));
+                return r;
+            }
+            if let Some(q) = quiet_time {
+                match self.backlogs().await {
+                    Some((0, passes)) => {
+                        let (since, at) =
+                            quiet.get_or_insert_with(|| (Instant::now(), passes.clone()));
+                        let two_passes = at
+                            .iter()
+                            .all(|(d, p0)| passes.get(d).is_some_and(|p| *p >= p0 + 2));
+                        // Only on views read whole: a failed read ends nothing.
+                        if since.elapsed() >= q && two_passes && read {
+                            // The views above predate the backlog reading:
+                            // check once more, so a copy that landed between
+                            // the two counts. A failed read confirms nothing:
+                            // the quiet starts over.
+                            let again = match (
+                                self.inspect_nodes(&GENESIS).await,
+                                self.inspect_clients().await,
+                            ) {
+                                (Ok(n), Ok(c)) => cond(&n, &c),
+                                _ => {
+                                    quiet = None;
+                                    sleep(Duration::from_secs(1)).await;
+                                    continue;
+                                }
+                            };
+                            let waited = started.elapsed().as_secs();
+                            if again.is_ok() {
+                                self.wait_ended(format!(
+                                    "{what}: met after {waited}s of up to {bound}s"
+                                ));
+                            } else {
+                                self.wait_ended(format!(
+                                    "{what}: quiet for {}s (nothing queued or moving \
+                                     anywhere; most in hand at one poll: {peak}), ended \
+                                     after {waited}s of up to {bound}s",
+                                    since.elapsed().as_secs()
+                                ));
+                            }
+                            return again;
+                        }
+                    }
+                    Some((moving, _)) => {
+                        peak = peak.max(moving);
+                        quiet = None;
+                    }
+                    None => quiet = None,
+                }
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    fn wait_ended(&self, text: String) {
+        self.mesh.net().note(format!("wait {text}"));
+        eprintln!("acceptance wait {text}");
+    }
+
+    /// The mail work every genesis node and device has in hand: the sum,
+    /// and each device's passes. `None` if any part reports none or can't
+    /// be read.
+    async fn backlogs(&self) -> Option<(u64, BTreeMap<String, u64>)> {
+        let node = self.sys.node.as_ref()?;
+        let client = self.sys.client.as_ref()?;
+        let mut moving = 0;
+        for name in GENESIS {
+            let spec = lock(self.nodes.get(name)?).clone();
+            let b = timeout(INSPECT_TIMEOUT, node.backlog(&spec))
+                .await
+                .ok()?
+                .ok()??;
+            moving += b.moving;
+        }
+        let mut passes = BTreeMap::new();
+        for (device, spec) in &self.clients {
+            let b = timeout(INSPECT_TIMEOUT, client.backlog(spec))
+                .await
+                .ok()?
+                .ok()??;
+            moving += b.moving;
+            passes.insert(device.clone(), b.passes);
+        }
+        Some((moving, passes))
     }
 
     fn spawn_monitor(&self, faults: Arc<FaultRecord>) -> JoinHandle<()> {

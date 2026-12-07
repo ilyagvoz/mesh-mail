@@ -1,6 +1,6 @@
 //! The node's trust store: the mesh trust set of `mm-admission`, kept on
 //! disk and acted on (design §6.7, §6.8, §9.1, §9.2, §9.4; v1.4 rows 23,
-//! 27, 28 and 33).
+//! 27, 28, 33 and 35).
 //!
 //! [`NodeTrust`] holds the live [`TrustSet`] that the node's
 //! [`mm_admission::net::AlliedAuthenticator`] judges every session against,
@@ -30,12 +30,22 @@
 //!
 //! What the node does with the store's answers:
 //!
-//! - **Keep** (§9.1): the pruner deletes a trust statement exactly when
-//!   [`TrustSet::kept_links`] leaves it out, asking once per pass.
-//! - **Fetch** (row 23, row 27 (c)): after each trust sync, after storing a
-//!   revocation, and again after each link it stores (a walk names only
-//!   its first missing link), the node asks its Ready peers for
-//!   [`TrustSet::missing_links`] with GetObjects (op 4, unsalted).
+//! - **Keep** (§9.1, row 35): the pruner deletes a stored object of any
+//!   class exactly when [`TrustSet::kept_objects`] leaves it out, asking
+//!   once per pass.
+//! - **Fetch** (row 23, row 27 (c), row 35 (a)): after each trust sync,
+//!   after storing a revocation, and again after each link it stores (a
+//!   walk names only its first missing link), the node asks its Ready
+//!   peers for [`TrustSet::missing_links`] and
+//!   [`TrustSet::missing_subjects`] with GetObjects (op 4, unsalted), and
+//!   stores the answers as asked for ([`Source::Asked`]).
+//! - **Junk** (§9.4, row 35 (f)): per peer node id, the bytes that every
+//!   node judges junk alike count against `peer_junk_budget`
+//!   ([`PEER_JUNK_BUDGET`] an hour); past it the peer is cut off for
+//!   [`CUT_OFF_MS`] and named in [`TrustAlerts::cut_off`].
+//! - **Pace** (§7.1, §9.4, row 35 (c)): [`NodeTrust::pace_record`] tells
+//!   the node whether it may send a PeerRecord of one origin to one peer
+//!   now (`peer_record_pace`).
 //! - **Alert**: a link no Ready peer holds is alerted on with
 //!   [`TrustSet::missing_link_details`], and so is everything
 //!   [`TrustSet::chain_alerts`] lists (row 33 (d)): see [`TrustAlerts`].
@@ -44,7 +54,7 @@
 //!   holds back. An export whose required groups pass key 7's bound fails
 //!   with [`mm_admission::Error::KitTooLarge`].
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -52,8 +62,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 
 use mm_admission::ids::{Kid, NodeId, Oid};
 use mm_admission::kit::JoinKit;
-use mm_admission::net::Clock;
-use mm_admission::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject};
+use mm_admission::net::{Clock, system_clock};
+use mm_admission::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject, Statement};
 use mm_admission::trust::{ChainAlert, ClockState, Inserted, MissingLink, Source, TrustSet};
 use mm_net::cbor::Value;
 use mm_net::rng::Rng;
@@ -89,13 +99,73 @@ fn class_of(t: ObjectType) -> u64 {
 /// stays far below the smallest frame).
 pub const MAX_GET_IDS: usize = 256;
 
+/// Most GetObjects one round of the link fetch sends one peer: with
+/// [`MAX_GET_IDS`] each, up to 4096 oids a peer a round.
+pub const MAX_FETCH_ASKS: usize = 16;
+
 /// Most objects one PutObjects carries.
 pub const MAX_PUT_OBJECTS: usize = 64;
 
-/// Most waiting objects kept that are not revocations or suspension votes
-/// (as [`mm_admission::trust::MAX_PENDING`]); revocations that wait are
-/// never dropped (§6.6).
-const MAX_PENDING_ROWS: i64 = mm_admission::trust::MAX_PENDING as i64;
+/// `peer_junk_budget` (§9.4, §16 node-local, row 35 (f)): the junk bytes
+/// one peer may send in an hour.
+pub const PEER_JUNK_BUDGET: u64 = 64 * 1024;
+
+/// The window `peer_junk_budget` counts over.
+const JUNK_WINDOW_MS: u64 = 3_600_000;
+
+/// How long a peer past its junk budget is refused, as under
+/// `refusal_limit` (§8.3).
+pub const CUT_OFF_MS: u64 = 600_000;
+
+/// `peer_record_pace` (§7.1, row 35 (c)): PeerRecords of one origin sent
+/// to one peer at once before the pace holds.
+pub const PEER_RECORD_BURST: u64 = 4;
+
+/// `peer_record_pace` on C and S links: one PeerRecord of an origin per
+/// 5 min. On L and W links it is `peer_record_min_interval`.
+pub const PEER_RECORD_SLOW_INTERVAL_MS: u64 = 300_000;
+
+/// Whether a cut-off until `until` holds at `tau`: one that seems to run
+/// longer than [`CUT_OFF_MS`] began at a time the clock has since gone back
+/// from, and ends.
+fn in_cut_off(tau: u64, until: u64) -> bool {
+    tau < until && until <= tau.saturating_add(CUT_OFF_MS)
+}
+
+/// A pace of `burst` at once, then one per `interval` (a GCRA, kept as the
+/// time at which the next is theoretically due).
+#[derive(Clone, Copy, Debug, Default)]
+struct Pace {
+    due: u64,
+}
+
+impl Pace {
+    /// Takes one at `tau` if the pace allows it.
+    fn take(&mut self, tau: u64, interval: u64, burst: u64) -> bool {
+        // A clock that moved back leaves `due` at most a full burst ahead.
+        self.due = self
+            .due
+            .min(tau.saturating_add(interval.saturating_mul(burst)));
+        let due = self.due.max(tau);
+        if due - tau > interval.saturating_mul(burst.saturating_sub(1)) {
+            return false;
+        }
+        self.due = due.saturating_add(interval);
+        true
+    }
+}
+
+/// Per peer: the junk it sent within the hour, the pace of its own
+/// PeerRecords, and whether it is cut off.
+#[derive(Default)]
+struct Junk {
+    spent: HashMap<Kid, VecDeque<(u64, u64)>>,
+    cut_off: HashMap<Kid, u64>,
+    /// The peer's own PeerRecords as it sends them (origin = sender).
+    received: HashMap<Kid, Pace>,
+    /// PeerRecords this node sends: per (peer, origin).
+    sent: HashMap<(Kid, Kid), Pace>,
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL);
@@ -119,12 +189,14 @@ CREATE TABLE IF NOT EXISTS bookmarks (
 ";
 
 /// Who sent a waiting object, as the `pending` table keeps it: NULL for
-/// the node itself, an empty blob for a join kit, a peer's node id.
+/// the node itself, an empty blob for a join kit, a peer's node id, and
+/// for an object the node asked a peer for, a byte 1 and the peer's id.
 fn sender_to_sql(from: Source) -> Option<Vec<u8>> {
     match from {
         Source::Local => None,
         Source::Kit => Some(Vec::new()),
         Source::Peer(p) => Some(p.0.to_vec()),
+        Source::Asked(p) => Some([&[1u8][..], &p.0].concat()),
     }
 }
 
@@ -132,6 +204,10 @@ fn sender_from_sql(b: Option<Vec<u8>>) -> Source {
     match b {
         None => Source::Local,
         Some(b) if b.is_empty() => Source::Kit,
+        Some(b) if b.len() == 33 && b[0] == 1 => match <[u8; 32]>::try_from(&b[1..]) {
+            Ok(k) => Source::Asked(Kid(k)),
+            Err(_) => Source::Local,
+        },
         Some(b) => match <[u8; 32]>::try_from(b.as_slice()) {
             Ok(k) => Source::Peer(Kid(k)),
             Err(_) => Source::Local,
@@ -196,11 +272,17 @@ pub struct TrustAlerts {
     /// a complete trust sync brings their Revocations; after each sync,
     /// those its peers did not hold Revocations for either.
     pub withheld: Vec<Kid>,
+    /// Peers cut off for sending more than `peer_junk_budget` (§9.4, row
+    /// 35 (f)), while their [`CUT_OFF_MS`] lasts.
+    pub cut_off: Vec<Kid>,
 }
 
 impl TrustAlerts {
     pub fn is_empty(&self) -> bool {
-        self.missing_links.is_empty() && self.chain_alerts.is_empty() && self.withheld.is_empty()
+        self.missing_links.is_empty()
+            && self.chain_alerts.is_empty()
+            && self.withheld.is_empty()
+            && self.cut_off.is_empty()
     }
 }
 
@@ -220,6 +302,7 @@ struct Shared {
     /// The authenticator's clock, so the node judges its sessions with the
     /// same clock state as the handshake did (§13.3).
     clock: RwLock<Option<Clock>>,
+    junk: Mutex<Junk>,
 }
 
 struct Db {
@@ -438,6 +521,7 @@ impl NodeTrust {
                 alerts: Mutex::new(alerts),
                 dir: data_dir.to_path_buf(),
                 clock: RwLock::new(None),
+                junk: Mutex::new(Junk::default()),
             }),
         })
     }
@@ -512,7 +596,183 @@ impl NodeTrust {
 
     /// What the node alerts operators about now.
     pub fn alerts(&self) -> TrustAlerts {
-        lock(&self.shared.alerts).clone()
+        let mut a = lock(&self.shared.alerts).clone();
+        let tau = self.now().0;
+        let mut cut: Vec<Kid> = lock(&self.shared.junk)
+            .cut_off
+            .iter()
+            .filter(|(_, until)| tau < **until)
+            .map(|(k, _)| *k)
+            .collect();
+        cut.sort();
+        a.cut_off = cut;
+        a
+    }
+
+    /// Mesh time and clock state from the authenticator's clock, once set.
+    fn clock_now(&self) -> Option<(u64, ClockState)> {
+        self.shared
+            .clock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|c| c())
+    }
+
+    /// Mesh time and clock state: the authenticator's clock, or the system
+    /// clock taken as synchronised.
+    fn now(&self) -> (u64, ClockState) {
+        self.clock_now().unwrap_or_else(|| system_clock()())
+    }
+
+    // ----- junk and pace (§9.4, row 35 (c) and (f)) -----
+
+    /// Counts `bytes` of junk against `peer` at `tau`. Past
+    /// [`PEER_JUNK_BUDGET`] within the hour the peer is cut off for
+    /// [`CUT_OFF_MS`] and reported; true if this charge cut it off.
+    fn charge(&self, peer: Kid, bytes: u64, tau: u64) -> bool {
+        if bytes == 0 {
+            return false;
+        }
+        let mut j = lock(&self.shared.junk);
+        let spent = j.spent.entry(peer).or_default();
+        // Within the hour before `tau`; what a clock that moved back left
+        // in the future counts no more.
+        spent.retain(|(t, _)| *t <= tau && t.saturating_add(JUNK_WINDOW_MS) > tau);
+        spent.push_back((tau, bytes));
+        let total: u64 = spent.iter().map(|(_, b)| b).sum();
+        if total <= PEER_JUNK_BUDGET {
+            return false;
+        }
+        spent.clear();
+        let was = j.cut_off.get(&peer).is_some_and(|u| in_cut_off(tau, *u));
+        j.cut_off.insert(peer, tau.saturating_add(CUT_OFF_MS));
+        if !was {
+            tracing::warn!(%peer, total, "peer past its junk budget: cut off for 10 min");
+        }
+        !was
+    }
+
+    /// Whether `peer` is cut off now for sending more than
+    /// `peer_junk_budget` (§9.4): its sessions are closed and refused.
+    pub fn cut_off(&self, peer: &Kid) -> bool {
+        let tau = self.now().0;
+        lock(&self.shared.junk)
+            .cut_off
+            .get(peer)
+            .is_some_and(|until| in_cut_off(tau, *until))
+    }
+
+    /// Whether the node may send a PeerRecord of `origin` to `peer` now
+    /// (`peer_record_pace`, §7.1): [`PEER_RECORD_BURST`] at once, then one
+    /// per `peer_record_min_interval` on L and W links (`slow` false) and
+    /// one per [`PEER_RECORD_SLOW_INTERVAL_MS`] on C and S links. Takes
+    /// the turn when it does. What it may not send now it sends later, the
+    /// newest it holds ([`Self::peer_record_of`]).
+    pub fn pace_record(&self, peer: Kid, origin: Kid, slow: bool) -> bool {
+        let tau = self.now().0;
+        let interval = if slow {
+            PEER_RECORD_SLOW_INTERVAL_MS
+        } else {
+            self.read().params().peer_record_min_interval
+        };
+        lock(&self.shared.junk)
+            .sent
+            .entry((peer, origin))
+            .or_default()
+            .take(tau, interval, PEER_RECORD_BURST)
+    }
+
+    /// Which of `records`, PeerRecords just stored with their origins, to
+    /// send `peer` now, at [`Self::pace_record`] (§7.1, row 35 (c)). Each
+    /// goes as the newest held of its origin, as one stored meanwhile (two
+    /// arriving at once) supersedes it; the origins the pace holds back are
+    /// returned as owed.
+    pub fn records_to_send(
+        &self,
+        peer: Kid,
+        slow: bool,
+        records: &[(Oid, Kid)],
+    ) -> (Vec<(Oid, Kid)>, Vec<Kid>) {
+        let mut send = Vec::new();
+        let mut owed = Vec::new();
+        for (o, origin) in records {
+            if self.pace_record(peer, *origin, slow) {
+                send.push((self.peer_record_of(origin).unwrap_or(*o), *origin));
+            } else {
+                owed.push(*origin);
+            }
+        }
+        (send, owed)
+    }
+
+    /// Settles what a peer is owed once `sent` ([`Self::records_to_send`])
+    /// went out: what went out clears what was owed of its origin; a record
+    /// superseded before it was encoded leaves its origin owed, so the
+    /// backlog sends the newest (§7.1, row 35 (c)). `owed` is added.
+    pub fn settle_owed(&self, sent: &[(Oid, Kid)], owed: Vec<Kid>, backlog: &mut BTreeSet<Kid>) {
+        for (o, origin) in sent {
+            if self.contains(o) {
+                backlog.remove(origin);
+            } else {
+                backlog.insert(*origin);
+            }
+        }
+        backlog.extend(owed);
+    }
+
+    /// The signer of a stored object.
+    pub fn signer_of(&self, oid: &Oid) -> Option<Kid> {
+        self.read().get(oid).map(|s| s.header.signer)
+    }
+
+    /// The oid of the PeerRecord held for `node`, the newest.
+    pub fn peer_record_of(&self, node: &NodeId) -> Option<Oid> {
+        self.read().peer_record_oid(node)
+    }
+
+    /// Charges what one insert from `from` found as junk (§9.4): a
+    /// refusal on content alone, the dropped NodeCerts the set reports,
+    /// and the peer's own PeerRecords beyond `peer_record_pace`. Counted on
+    /// the most lenient pace, one per `peer_record_min_interval`, as the
+    /// sender may class the link otherwise than this node does.
+    fn count_junk(
+        &self,
+        set: &mut TrustSet,
+        obj: &SignedObject,
+        from: Source,
+        result: &Result<Inserted, mm_admission::Error>,
+        tau: u64,
+    ) {
+        let mut charges: Vec<(Kid, u64)> = set.take_junk();
+        if let Some(peer) = from.peer() {
+            let len = obj.encode().len() as u64;
+            match result {
+                Err(e) if e.counts_as_junk() => charges.push((peer, len)),
+                // A duplicate or a stale record reads what this node
+                // holds: it never counts.
+                Err(_) | Ok(Inserted::Duplicate | Inserted::Stale | Inserted::Pending) => {}
+                Ok(Inserted::Stored { .. }) => {
+                    if obj.object_type() == ObjectType::PeerRecord
+                        && Statement::parse(obj.clone(), Some(&set.mesh_id()))
+                            .is_ok_and(|s| s.header.signer == peer)
+                    {
+                        let interval = set.params().peer_record_min_interval;
+                        let ok = lock(&self.shared.junk)
+                            .received
+                            .entry(peer)
+                            .or_default()
+                            .take(tau, interval, PEER_RECORD_BURST);
+                        if !ok {
+                            charges.push((peer, len));
+                        }
+                    }
+                }
+            }
+        }
+        for (peer, bytes) in charges {
+            self.charge(peer, bytes, tau);
+        }
     }
 
     /// Fills kit keys 7 and 9 for `kit` from this store (§6.7, design v1.4
@@ -542,8 +802,17 @@ impl NodeTrust {
     /// not: a stored object is written by the next sweep, but a waiting one
     /// is not, so the caller must not move a bookmark past it.
     pub fn insert_from(&self, obj: SignedObject, from: Source) -> Result<Vec<Oid>, TrustError> {
+        // The intake tests that read τ use the authenticator's clock and its
+        // state's tolerance (row 35); with none set, none reads τ.
+        let clocked = self.clock_now();
+        let tau = clocked.map_or_else(|| self.now().0, |(t, _)| t);
         let mut set = self.write();
-        let r = set.insert_from(obj.clone(), from)?;
+        if let Some((t, c)) = clocked {
+            set.set_now(t, c);
+        }
+        let r = set.insert_from(obj.clone(), from);
+        self.count_junk(&mut set, &obj, from, &r, tau);
+        let r = r?;
         let mut db = self.db();
         match r {
             Inserted::Stored { oid, also, .. } => {
@@ -551,6 +820,10 @@ impl NodeTrust {
                 stored.extend(also);
                 stored.extend(retry_refused(&mut db, &mut set));
                 record(&mut db, &set, &stored)?;
+                // Row 35 (d): a Revocation displaced by a better one is
+                // deleted, and is not passed on.
+                drop_displaced(&mut db, &mut set)?;
+                stored.retain(|o| set.contains(o));
                 Ok(stored)
             }
             Inserted::Pending => {
@@ -569,12 +842,21 @@ impl NodeTrust {
                     ],
                 )?;
                 if !removes {
-                    db.conn.execute(
-                        "DELETE FROM pending WHERE removes_trust = 0 AND rowid NOT IN
-                         (SELECT rowid FROM pending WHERE removes_trust = 0
-                          ORDER BY rowid DESC LIMIT ?1)",
-                        [MAX_PENDING_ROWS],
-                    )?;
+                    // The set drops its own per sender (row 35 (f)): the
+                    // rows follow it.
+                    let rows: Vec<Vec<u8>> = {
+                        let mut q = db
+                            .conn
+                            .prepare_cached("SELECT oid FROM pending WHERE removes_trust = 0")?;
+                        q.query_map([], |r| r.get(0))?
+                            .collect::<rusqlite::Result<_>>()?
+                    };
+                    let waiting = set.pending_oids();
+                    for o in rows {
+                        if !oid_from(&o).is_some_and(|o| waiting.contains(&o)) {
+                            db.conn.execute("DELETE FROM pending WHERE oid = ?1", [o])?;
+                        }
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -582,9 +864,20 @@ impl NodeTrust {
         }
     }
 
-    /// As [`Self::insert_from`], from wire bytes (size limit first).
+    /// As [`Self::insert_from`], from wire bytes (size limit first). Bytes
+    /// that do not decode count against the peer that sent them (§9.4).
     pub fn insert_bytes(&self, bytes: &[u8], from: Source) -> Result<Vec<Oid>, TrustError> {
-        let obj = SignedObject::decode(bytes, MAX_OBJECT_BYTES)?;
+        let obj = match SignedObject::decode(bytes, MAX_OBJECT_BYTES) {
+            Ok(o) => o,
+            Err(e) => {
+                if let Some(peer) = from.peer()
+                    && e.counts_as_junk()
+                {
+                    self.charge(peer, bytes.len() as u64, self.now().0);
+                }
+                return Err(e.into());
+            }
+        };
         self.insert_from(obj, from)
     }
 
@@ -770,10 +1063,11 @@ impl NodeTrust {
 
     // ----- the §9.1 pruner -----
 
-    /// Deletes every trust statement [`TrustSet::kept_links`] does not keep
-    /// at mesh time `tau_ms`, asking it once. NodeKeys and PeerRecords
-    /// follow their own rows and are not touched here. Returns how many
-    /// were deleted.
+    /// Deletes every stored object, of every class, that
+    /// [`TrustSet::kept_objects`] does not keep at mesh time `tau_ms`,
+    /// asking it once (§9.1, row 35): trust statements as
+    /// [`TrustSet::kept_links`] says, NodeKeys and PeerRecords by their own
+    /// rows. Returns how many were deleted.
     pub fn prune(&self, tau_ms: u64) -> Result<usize, TrustError> {
         let mut set = self.write();
         let mut db = self.db();
@@ -781,12 +1075,11 @@ impl NodeTrust {
         // must be on disk before the set is rebuilt from the disk.
         let swept = sweep_into(&mut db, &set)?;
         db.unannounced.extend(swept);
-        let kept: HashSet<Oid> = set.kept_links(tau_ms).into_iter().collect();
+        let kept: HashSet<Oid> = set.kept_objects(tau_ms).into_iter().collect();
         let genesis = self.shared.genesis.oid();
         let drop: Vec<Oid> = set
             .objects()
             .into_iter()
-            .filter(|o| o.object_type().is_trust_class())
             .map(SignedObject::oid)
             .filter(|o| *o != genesis && !kept.contains(o))
             .collect();
@@ -816,11 +1109,13 @@ impl NodeTrust {
 
     // ----- chain links (rows 23, 27 (c), 33 (d)) -----
 
-    /// Asks `peers` for the missing chain links at `tau_ms`, again after
+    /// Asks `peers` for the missing chain links at `tau_ms`, and the
+    /// NodeCerts that stored Endorsements name (row 35 (a)), again after
     /// each round that stored one (a walk names only its first missing
     /// link), until none is missing or a round brings nothing new. Only
-    /// objects asked for are stored. A link that no peer holds is kept as
-    /// an alert, with its evidence. Returns the oids stored.
+    /// objects asked for are stored, as asked for ([`Source::Asked`]). A
+    /// link that no peer holds is kept as an alert, with its evidence.
+    /// Returns the oids stored.
     ///
     /// `get` asks one peer with GetObjects; `None` when it could not.
     pub async fn fetch_missing_links<P, F, Fut>(
@@ -837,36 +1132,57 @@ impl NodeTrust {
         // Each round stores at least one new object or stops, so this ends;
         // the bound is only a guard.
         for _ in 0..10_000 {
-            let details = self.read().missing_link_details(tau_ms);
-            let mut want: BTreeSet<Oid> = details.iter().map(|d| d.oid).collect();
+            let (details, subjects) = {
+                let set = self.read();
+                (
+                    set.missing_link_details(tau_ms),
+                    set.missing_subjects(tau_ms),
+                )
+            };
+            // Links first, so Endorsement subjects (which any key with an
+            // OperatorCert can name) never crowd them out; then subjects.
+            // The links go in turns, one of each key's walk links and then
+            // one of each key's `last_good`s a turn (row 35 (e)), so no
+            // key's made-up links crowd out another key's.
+            let mut order: Vec<Oid> = MissingLink::fetch_order(&details);
+            let links: BTreeSet<Oid> = order.iter().copied().collect();
+            order.extend(subjects.into_iter().filter(|o| !links.contains(o)));
+            let mut want: BTreeSet<Oid> = order.iter().copied().collect();
             if want.is_empty() {
                 lock(&self.shared.alerts).missing_links.clear();
                 break;
             }
             let mut got = false;
             for (kid, p) in peers {
-                if want.is_empty() {
+                // Each peer is asked for all that is still wanted, a
+                // GetObjects of at most MAX_GET_IDS at a time, up to
+                // MAX_FETCH_ASKS of them a round.
+                let still: Vec<Oid> = order.iter().copied().filter(|o| want.contains(o)).collect();
+                if still.is_empty() {
                     break;
                 }
-                let ask: Vec<Oid> = want.iter().copied().take(MAX_GET_IDS).collect();
-                let Some(objs) = get(p, ask).await else {
-                    continue;
-                };
-                for b in objs {
-                    let Ok(obj) = SignedObject::decode(&b, MAX_OBJECT_BYTES) else {
-                        continue;
+                for ask in still.chunks(MAX_GET_IDS).take(MAX_FETCH_ASKS) {
+                    let Some(objs) = get(p, ask.to_vec()).await else {
+                        break;
                     };
-                    if !want.contains(&obj.oid()) {
-                        continue;
+                    for b in objs {
+                        let Ok(obj) = SignedObject::decode(&b, MAX_OBJECT_BYTES) else {
+                            // Counts against the peer that answered (§9.4).
+                            let _ = self.insert_bytes(&b, Source::Asked(*kid));
+                            continue;
+                        };
+                        if !want.contains(&obj.oid()) {
+                            continue;
+                        }
+                        if let Ok(new) = self.insert_from(obj, Source::Asked(*kid))
+                            && !new.is_empty()
+                        {
+                            got = true;
+                            stored.extend(new);
+                        }
                     }
-                    if let Ok(new) = self.insert_from(obj, Source::Peer(*kid))
-                        && !new.is_empty()
-                    {
-                        got = true;
-                        stored.extend(new);
-                    }
+                    want.retain(|o| !self.contains(o));
                 }
-                want.retain(|o| !self.contains(o));
             }
             if !got {
                 let unheld: Vec<MissingLink> = details
@@ -972,6 +1288,26 @@ fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
     Ok(())
 }
 
+/// Deletes from the log the Revocations `set` deleted as displaced (row 35
+/// (d)).
+fn drop_displaced(db: &mut Db, set: &mut TrustSet) -> Result<(), TrustError> {
+    let gone = set.take_displaced();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let tx = db
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for o in &gone {
+        tx.execute("DELETE FROM log WHERE oid = ?1", [o.0.to_vec()])?;
+    }
+    tx.commit()?;
+    for o in &gone {
+        db.logged.remove(o);
+    }
+    Ok(())
+}
+
 /// Writes what `set` holds and the log does not, in the order the set
 /// stored it (see [`NodeTrust::sweep`]). Returns the oids written.
 fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
@@ -1057,6 +1393,9 @@ fn load_rows(conn: &Connection, set: &mut TrustSet) -> Result<Vec<Vec<u8>>, Trus
     if unlocked && !rest.is_empty() {
         rest = replay(set, rest).1;
     }
+    // What a reload drops is no peer's junk now.
+    let _ = set.take_junk();
+    let _ = set.take_displaced();
     for b in &rest {
         match SignedObject::decode(b, usize::MAX) {
             Ok(o) => tracing::warn!(oid = %o.oid(), "trust log row refused on reload"),

@@ -153,6 +153,41 @@ impl LanRx {
     }
 }
 
+/// A [`LanPort`] as discovery's [`mm_discovery::Lan`]: what a node
+/// beacons goes to every member that hears it, and what they beacon comes
+/// back from the address this node sees them at.
+pub struct PortLan {
+    port: LanPort,
+    rx: tokio::sync::Mutex<LanRx>,
+}
+
+impl fmt::Debug for PortLan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortLan").field("port", &self.port).finish()
+    }
+}
+
+impl PortLan {
+    /// Attaches `port` for the node running in `ctx`.
+    pub fn attach(port: LanPort, ctx: &NodeCtx) -> Arc<Self> {
+        let rx = port.attach(ctx);
+        Arc::new(Self {
+            port,
+            rx: tokio::sync::Mutex::new(rx),
+        })
+    }
+}
+
+impl mm_discovery::Lan for PortLan {
+    fn broadcast(&self, build: &dyn Fn(SocketAddr) -> Vec<u8>) -> usize {
+        self.port.broadcast(build)
+    }
+
+    fn recv(&self) -> mm_discovery::lan::BoxFuture<'_, Option<LanFrame>> {
+        Box::pin(async move { self.rx.lock().await.recv().await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

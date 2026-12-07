@@ -6,13 +6,15 @@
 //!
 //! From the review of #26 (findings 1–5).
 
+mod renewal;
+
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto};
 use mm_core::MessageId;
-use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
+use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{ObjectType, Seq, SignedObject, Statement};
 use mm_core::types::DeliveryReceipt;
 use mm_crypto::KemSecretKey;
@@ -20,7 +22,7 @@ use mm_crypto::keys::MailboxKey;
 use mm_crypto::sig::{self, Signer as _, SigningKey};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, SharedSecretTrust};
-use mm_node::{NodeParams, SystemClock};
+use mm_node::NodeParams;
 use sha2::{Digest, Sha256};
 
 use super::{Account, MailCore, NodeIdentity, StaticTrust, kind, status};
@@ -29,6 +31,8 @@ use crate::devauth::DeviceGate;
 use crate::proto::{self, NodeEntry};
 use crate::wiring::{self, MailNode, NodeSetup};
 
+mod self_mail;
+
 /// What a test injects into a [`MailCore`].
 #[derive(Default)]
 pub(super) struct Faults {
@@ -36,6 +40,9 @@ pub(super) struct Faults {
     /// answer: a stand-in for the same call from another session that got
     /// there first.
     pub(super) before_store: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once inside a first release's transaction, after it read the
+    /// device's certificates and before it commits.
+    pub(super) during_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Filing an Envelope fails this many more times (a crash or a failure
     /// after the node filed it).
     pub(super) file_envelope: AtomicU32,
@@ -44,6 +51,12 @@ pub(super) struct Faults {
     pub(super) receipt_entries: AtomicU32,
     /// Queuing a non-empty list of items fails this many more times.
     pub(super) queue: AtomicU32,
+    /// Sending receipts to an origin fails this many more times, as it
+    /// does when the origin's release key is not known here (status 5).
+    pub(super) send_receipts: AtomicU32,
+    /// A Release stops right after it stores its grant, before it sends
+    /// the receipts (a stand-in for a crash there) this many more times.
+    pub(super) stop_after_release: AtomicU32,
 }
 
 /// Uses up one injected failure, if any is left.
@@ -89,104 +102,236 @@ impl User {
     }
 }
 
+/// The wall clock moved by an offset a test sets.
+#[derive(Debug, Default)]
+struct TestClock {
+    offset_ms: AtomicI64,
+}
+
+impl TestClock {
+    fn now(&self) -> u64 {
+        now_ms().saturating_add_signed(self.offset_ms.load(Ordering::SeqCst))
+    }
+
+    fn advance(&self, ms: i64) {
+        self.offset_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl mm_node::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.now()
+    }
+}
+
+/// A [`TestClock`] shared with a client.
+#[derive(Debug, Clone)]
+struct SharedClock(Arc<TestClock>);
+
+impl mm_client::Clock for SharedClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now()
+    }
+}
+
 struct Fixture {
     _rt: tokio::runtime::Runtime,
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     mesh: MeshId,
     node: MailNode,
+    /// The node's clock.
+    clock: Arc<TestClock>,
     alice: User,
     bob: User,
+    /// An allied second node, n2, with one account, Carol, enrolled. It is
+    /// never a neighbour of n1, so mail for it waits in n1's queue.
+    remote: Option<Remote>,
+}
+
+struct Remote {
+    /// Kept running for the test's length.
+    _node: MailNode,
+    /// Carol's directory material, as n2 publishes it.
+    carol: (String, MailboxId, Vec<u8>),
+}
+
+/// An identity for node `name`, from fixed seeds.
+fn identity(name: &str, mesh: MeshId) -> NodeIdentity {
+    NodeIdentity {
+        name: name.into(),
+        mesh,
+        signing: SigningKey::from_seed(&seed(&format!("node {name}"))),
+        release: KemSecretKey::from_bytes(seed(&format!("release {name}"))),
+        release_epoch: 1,
+    }
+}
+
+fn node_entry(name: &str) -> NodeEntry {
+    let signing = SigningKey::from_seed(&seed(&format!("node {name}")));
+    NodeEntry {
+        id: signing.kid().0,
+        key: signing.public_key().to_bytes(),
+        name: name.into(),
+    }
+}
+
+/// A user's mailbox and identity key, from fixed seeds.
+fn user_keys(local: &str) -> (MailboxId, SigningKey) {
+    let m = seed(&format!("mailbox {local}"));
+    (
+        MailboxId(m[..16].try_into().unwrap()),
+        SigningKey::from_seed(&seed(&format!("uik {local}"))),
+    )
+}
+
+fn device_secrets(local: &str, node: &str, home: Kid) -> Arc<DeviceSecrets> {
+    let (mailbox, uik) = user_keys(local);
+    Arc::new(DeviceSecrets {
+        address: format!("{local}@{node}"),
+        mailbox,
+        home,
+        uik,
+        device: SigningKey::from_seed(&seed(&format!("device {local}"))),
+        device_kem: KemSecretKey::from_bytes(seed(&format!("device kem {local}"))),
+        device_name: format!("{local}'s laptop"),
+        primary: true,
+        meks: vec![MailboxKey {
+            epoch: 1,
+            secret: KemSecretKey::from_bytes(seed(&format!("mek {local}"))),
+        }],
+    })
+}
+
+/// Starts node `name` with accounts `locals`, allied with `allies`.
+fn start(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    name: &str,
+    locals: &[&str],
+    allies: &[NodeEntry],
+    dir: &std::path::Path,
+    clock: Arc<TestClock>,
+) -> MailNode {
+    let _g = rt.enter();
+    let h = rt.handle().clone();
+    let me = identity(name, mesh);
+    let kid = me.signing.kid();
+    wiring::start_node(
+        me,
+        NodeSetup {
+            accounts: locals
+                .iter()
+                .map(|local| {
+                    let (mailbox, uik) = user_keys(local);
+                    Account {
+                        local: (*local).into(),
+                        mailbox,
+                        uik_pk: uik.public_key().to_bytes(),
+                    }
+                })
+                .collect(),
+            trust: Arc::new(StaticTrust::new(allies.to_vec())),
+            node_auth: Arc::new(SharedSecretTrust::new(PeerId(kid.0), mesh.0, [0x42; 32])),
+            params: NodeParams::default(),
+            seed: 1,
+            hooks: Vec::new(),
+            trust_store: None,
+        },
+        &dir.join(name),
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        clock,
+        Arc::new(move |f| {
+            h.spawn(f);
+        }),
+    )
+    .unwrap()
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(false, true)
+    }
+
+    /// The fixture, plus an allied second node that n1 cannot reach.
+    fn with_remote() -> Self {
+        Self::build(true, true)
+    }
+
+    /// A fixture whose node is allied, or not (its own NodeCert lapsed:
+    /// it is not in the trust set it holds).
+    fn with_trust(self_allied: bool) -> Self {
+        Self::build(false, self_allied)
+    }
+
+    fn build(remote: bool, self_allied: bool) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(TestClock::default());
         let mesh = MeshId(seed("mesh"));
-        let signing = SigningKey::from_seed(&seed("node n1"));
-        let entry = NodeEntry {
-            id: signing.kid().0,
-            key: signing.public_key().to_bytes(),
-            name: "n1".into(),
+        let entries: Vec<NodeEntry> = if remote {
+            vec![node_entry("n1"), node_entry("n2")]
+        } else {
+            vec![node_entry("n1")]
         };
-        let users = ["alice", "bob"].map(|local| {
-            let m = seed(&format!("mailbox {local}"));
-            (
-                local,
-                MailboxId(m[..16].try_into().unwrap()),
-                SigningKey::from_seed(&seed(&format!("uik {local}"))),
-            )
-        });
-        let node = {
-            let _g = rt.enter();
-            let h = rt.handle().clone();
-            wiring::start_node(
-                NodeIdentity {
-                    name: "n1".into(),
-                    mesh,
-                    signing: SigningKey::from_seed(&signing.to_seed()),
-                    release: KemSecretKey::from_bytes(seed("release n1")),
-                    release_epoch: 1,
-                },
-                NodeSetup {
-                    accounts: users
-                        .iter()
-                        .map(|(local, mailbox, uik)| Account {
-                            local: (*local).into(),
-                            mailbox: *mailbox,
-                            uik_pk: uik.public_key().to_bytes(),
-                        })
-                        .collect(),
-                    trust: Arc::new(StaticTrust::new(vec![entry.clone()])),
-                    node_auth: Arc::new(SharedSecretTrust::new(
-                        PeerId(signing.kid().0),
-                        mesh.0,
-                        [0x42; 32],
-                    )),
-                    params: NodeParams::default(),
-                    seed: 1,
-                },
-                tmp.path(),
-                UdpSocket::bind("127.0.0.1:0").unwrap(),
-                Arc::new(SystemClock),
-                Arc::new(move |f| {
-                    h.spawn(f);
-                }),
-            )
-            .unwrap()
-        };
-        let issued = now_ms();
-        let secrets: Vec<Arc<DeviceSecrets>> = users
+        let home = Kid(entries[0].id);
+        // n1's own trust set: without n1 when its NodeCert lapsed.
+        let n1_trust: Vec<NodeEntry> = entries
             .iter()
-            .map(|(local, mailbox, uik)| {
-                Arc::new(DeviceSecrets {
-                    address: format!("{local}@n1"),
-                    mailbox: *mailbox,
-                    home: signing.kid(),
-                    uik: SigningKey::from_seed(&uik.to_seed()),
-                    device: SigningKey::from_seed(&seed(&format!("device {local}"))),
-                    device_kem: KemSecretKey::from_bytes(seed(&format!("device kem {local}"))),
-                    device_name: format!("{local}'s laptop"),
-                    primary: true,
-                    meks: vec![MailboxKey {
-                        epoch: 1,
-                        secret: KemSecretKey::from_bytes(seed(&format!("mek {local}"))),
-                    }],
-                })
-            })
+            .filter(|e| self_allied || e.id != entries[0].id)
+            .cloned()
+            .collect();
+        let node = start(
+            &rt,
+            mesh,
+            "n1",
+            &["alice", "bob"],
+            &n1_trust,
+            tmp.path(),
+            clock.clone(),
+        );
+        let issued = now_ms();
+        let secrets: Vec<Arc<DeviceSecrets>> = ["alice", "bob"]
+            .iter()
+            .map(|local| device_secrets(local, "n1", home))
             .collect();
         for s in &secrets {
             let (cert, bundle) = s.enrolment(&mesh, issued);
             node.core.admit_device(&cert, Some(&bundle)).unwrap();
         }
-        let materials = node.core.lookup(&[]);
+        let remote = remote.then(|| {
+            let node = start(
+                &rt,
+                mesh,
+                "n2",
+                &["carol"],
+                &entries,
+                tmp.path(),
+                clock.clone(),
+            );
+            let carol = device_secrets("carol", "n2", Kid(entries[1].id));
+            let (cert, bundle) = carol.enrolment(&mesh, issued);
+            node.core.admit_device(&cert, Some(&bundle)).unwrap();
+            let material = node
+                .core
+                .lookup(std::slice::from_ref(&carol.address))
+                .pop()
+                .expect("n2 publishes Carol's material");
+            Remote {
+                _node: node,
+                carol: (carol.address.clone(), carol.mailbox, material),
+            }
+        });
+        let mut materials = node.core.lookup(&[]);
+        if let Some(r) = &remote {
+            materials.push(r.carol.2.clone());
+        }
         let user = |s: &Arc<DeviceSecrets>| {
             let dir = ClientDirectory::new(mesh);
-            dir.set_nodes(std::slice::from_ref(&entry));
+            dir.set_nodes(&entries);
             for m in &materials {
                 dir.add(m).unwrap();
             }
@@ -201,9 +346,11 @@ impl Fixture {
             alice: user(&secrets[0]),
             bob: user(&secrets[1]),
             _rt: rt,
-            _tmp: tmp,
+            tmp,
             mesh,
             node,
+            remote,
+            clock,
         }
     }
 
@@ -219,9 +366,25 @@ impl Fixture {
             .lookup(std::slice::from_ref(&to.address))
             .pop()
             .unwrap();
+        self.seal_to(&to.address, to.mailbox, material)
+    }
+
+    /// Alice's Submission of one message to Carol, on n2.
+    fn seal_to_carol(&self) -> (MessageId, Vec<u8>) {
+        let (address, mailbox, material) = self.remote.as_ref().unwrap().carol.clone();
+        self.seal_to(&address, mailbox, material)
+    }
+
+    /// Alice's Submission of one message to `address`.
+    fn seal_to(
+        &self,
+        address: &str,
+        mailbox: MailboxId,
+        material: Vec<u8>,
+    ) -> (MessageId, Vec<u8>) {
         let composed = Composed {
             from: self.alice.secrets.address.clone(),
-            to: vec![to.address.clone()],
+            to: vec![address.to_owned()],
             cc: vec![],
             bcc: vec![],
             subject: "hello".into(),
@@ -231,8 +394,8 @@ impl Fixture {
             created_ms: now_ms(),
         };
         let keys = [DirectoryRecord {
-            address: to.address.clone(),
-            mailbox: mm_client::MailboxId(to.mailbox.0),
+            address: address.to_owned(),
+            mailbox: mm_client::MailboxId(mailbox.0),
             material,
         }];
         let mut v = self
@@ -633,6 +796,56 @@ fn a_repeat_release_files_only_the_answered_delivery_receipt() {
     assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
 }
 
+/// The same for a release stored before its DeliveryReceipt was kept with
+/// it (#40): with no stored receipt, a repeat sends only the one the
+/// stored ReleaseReceipt answers, never a re-signed one.
+#[test]
+fn a_repeat_of_an_old_release_files_only_the_answered_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let first = f.delivery_receipt(&msg_id);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &first).unwrap();
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    // What a database from before the upgrade holds: no receipt kept.
+    let db = rusqlite::Connection::open(f.tmp.path().join("n1").join("mail.db")).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        db.execute("UPDATE releases SET delivery = NULL", [])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    assert!(
+        f.core()
+            .store()
+            .release(
+                &msg_id,
+                &f.bob.mailbox(),
+                &f.bob.kid(),
+                super::Which::K2 as u8
+            )
+            .unwrap()
+            .unwrap()
+            .delivery
+            .is_none()
+    );
+
+    let again = f.delivery_receipt(&msg_id);
+    assert_ne!(first, again);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &again),
+        Ok(grant.clone())
+    );
+    assert_eq!(
+        f.statements(ObjectType::DeliveryReceipt),
+        1,
+        "a re-signed DeliveryReceipt was filed as a second delivery"
+    );
+    assert_eq!(Fixture::release(f.core(), &f.bob.kid(), &first), Ok(grant));
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
 /// Finding 5, SendReceipt: a stored Stamp is found by the bytes' digest;
 /// a repeat that names another message gets no Stamp.
 #[test]
@@ -680,14 +893,13 @@ fn a_racing_release_sends_what_the_winner_could_not() {
     }
     let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
     let other = other.lock().unwrap().take().expect("the racing call ran");
-    assert_eq!(
-        other,
-        Err(status::INTERNAL),
-        "the winner's send should fail"
-    );
+    // The winner's send failed after its grant was stored: it still
+    // answers with the grant.
+    assert_eq!(other, Ok(grant.clone()));
     assert!(!grant.is_empty());
     assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(held(&f), 0, "sent, so nothing is held");
 }
 
 /// The same for a read receipt's Stamp.
@@ -715,6 +927,178 @@ fn a_racing_send_receipt_sends_what_the_winner_could_not() {
         other,
         Err(status::INTERNAL),
         "the winner's send should fail"
+    );
+    assert_eq!(f.log(&f.alice.mailbox(), kind::READ_CAPSULE).len(), 1);
+}
+
+/// The review of #37 (its revert sweep): mail for another node that n1
+/// still holds in its queue at a restart is not this node's to file. The
+/// restart's pass leaves it queued; filing it here could not open its
+/// recipient list and would sign a false Bounce into the sender's log for
+/// mail still on its way.
+#[test]
+fn a_restart_does_not_file_mail_still_on_its_way_to_another_node() {
+    let f = Fixture::with_remote();
+    let (_, submission) = f.seal_to_carol();
+    let receipt = Fixture::submit(f.core(), &f.alice.kid(), &submission);
+    let eids = SignedObject::decode(&receipt, &f.core().limits)
+        .unwrap()
+        .parse::<mm_core::types::SubmissionReceipt>(&f.core().limits)
+        .unwrap()
+        .body
+        .eids;
+    let held = || {
+        f.node
+            .handle
+            .lookup(&mm_node::item::ItemId(eids[0].0))
+            .unwrap()
+    };
+    assert!(
+        matches!(held(), mm_node::Held::Item { .. }),
+        "the Envelope for n2 should wait in n1's queue"
+    );
+
+    // What a restart runs once the node is up again.
+    f.core().attach(f.node.handle.clone());
+    assert_eq!(
+        f.statements(ObjectType::Bounce),
+        0,
+        "a restart signed a Bounce for mail still on its way"
+    );
+    assert_eq!(f.core().stats().envelopes_filed, 0);
+    assert!(f.core().store().filed_envelope(&eids[0]).unwrap().is_none());
+    assert!(matches!(held(), mm_node::Held::Item { .. }));
+}
+
+/// The review of #37: a restart's pass that cannot file local mail the
+/// node filed alone reports the failure, so a repeat Submit is answered
+/// with an error and the device tries again, rather than with OK for mail
+/// nobody filed.
+#[test]
+fn a_failed_filing_at_restart_is_reported() {
+    let f = Fixture::new();
+    // The node's own filing and the Submit's second try both fail.
+    f.core().faults.file_envelope.store(2, Ordering::SeqCst);
+    let (_, submission) = f.seal();
+    // The answer itself is not what this test is about.
+    let _ = f.core().submit(
+        &f.alice.kid(),
+        &Value::map([(0, Value::bytes(submission.clone()))]),
+    );
+    assert!(f.log(&f.bob.mailbox(), kind::INCOMING).is_empty());
+    let stored = f.core().store().submission_envelopes().unwrap();
+    assert_eq!(stored.len(), 1);
+
+    f.core().faults.file_envelope.store(1, Ordering::SeqCst);
+    assert!(
+        f.core().requeue_unknown(stored.clone()).is_err(),
+        "a filing that failed was reported as done"
+    );
+    // The same through the device's repeat Submit.
+    f.core().faults.file_envelope.store(1, Ordering::SeqCst);
+    assert!(
+        f.core()
+            .submit(&f.alice.kid(), &Value::map([(0, Value::bytes(submission))]),)
+            .is_err(),
+        "a repeat Submit got OK for mail nobody filed"
+    );
+    assert!(f.log(&f.bob.mailbox(), kind::INCOMING).is_empty());
+
+    // Once filing works again, the next pass files it.
+    f.core().requeue_unknown(stored).unwrap();
+    assert_eq!(f.log(&f.bob.mailbox(), kind::INCOMING).len(), 1);
+    assert_eq!(f.statements(ObjectType::AcceptReceipt), 1);
+}
+
+/// The review of #37: the call that stored a submission first could not
+/// queue its Envelopes. A racing call that answers with the stored receipt
+/// queues them, or the device holds a receipt for mail that never left.
+#[test]
+fn a_racing_submit_queues_what_the_winner_could_not() {
+    // Mail for another node: only the queue carries it, so only a requeue
+    // by the racing call gets it on its way.
+    let f = Fixture::with_remote();
+    let (_, submission) = f.seal_to_carol();
+    let other = Arc::new(Mutex::new(None));
+    {
+        let (core, kid, sub, other) = (
+            f.core().clone(),
+            f.alice.kid(),
+            submission.clone(),
+            other.clone(),
+        );
+        f.before_store(move || {
+            core.faults.queue.store(1, Ordering::SeqCst);
+            let answer = core
+                .submit(&kid, &Value::map([(0, Value::bytes(sub))]))
+                .map(|_| ())
+                .map_err(|e| e.0);
+            *other.lock().unwrap() = Some(answer);
+        });
+    }
+    let receipt = Fixture::submit(f.core(), &f.alice.kid(), &submission);
+    let other = other.lock().unwrap().take().expect("the racing call ran");
+    assert_eq!(
+        other,
+        Err(status::INTERNAL),
+        "the winner's queue should fail"
+    );
+    assert_eq!(f.statements(ObjectType::SubmissionReceipt), 1);
+    let eids = SignedObject::decode(&receipt, &f.core().limits)
+        .unwrap()
+        .parse::<mm_core::types::SubmissionReceipt>(&f.core().limits)
+        .unwrap()
+        .body
+        .eids;
+    assert!(
+        matches!(
+            f.node
+                .handle
+                .lookup(&mm_node::item::ItemId(eids[0].0))
+                .unwrap(),
+            mm_node::Held::Item { .. }
+        ),
+        "the racing call did not queue the stored Envelopes"
+    );
+}
+
+/// The review of #37: the same receipt bytes stamped, by a racing call,
+/// for another of the device's messages. The stored Stamp names that
+/// message, so this call gets no Stamp and sends nothing with it.
+#[test]
+fn a_racing_stamp_for_another_message_is_refused() {
+    let f = Fixture::new();
+    let first = f.send();
+    let second = f.send();
+    assert_ne!(first, second);
+    let capsule = b"a sealed read receipt".to_vec();
+    let other = Arc::new(Mutex::new(None));
+    {
+        let (core, kid, c, other) = (
+            f.core().clone(),
+            f.bob.kid(),
+            capsule.clone(),
+            other.clone(),
+        );
+        f.before_store(move || {
+            let answer = Fixture::send_receipt(&core, &kid, &second, &c);
+            *other.lock().unwrap() = Some((answer, core.stats().receipts_filed));
+        });
+    }
+    assert_eq!(
+        Fixture::send_receipt(f.core(), &f.bob.kid(), &first, &capsule),
+        Err(status::FORBIDDEN),
+        "a Stamp for another message answered this one"
+    );
+    let (other, filed) = other.lock().unwrap().take().expect("the racing call ran");
+    assert!(other.is_ok());
+    assert_eq!(f.core().stats().stamps, 1);
+    // The sender's log keeps one entry per capsule whatever is filed, so
+    // the count of receipt items handed to it shows what this call sent.
+    assert_eq!(
+        f.core().stats().receipts_filed,
+        filed,
+        "a receipt was sent with a Stamp for another message"
     );
     assert_eq!(f.log(&f.alice.mailbox(), kind::READ_CAPSULE).len(), 1);
 }
@@ -834,7 +1218,7 @@ fn only_live_local_envelopes_must_be_filed_before_ok() {
     assert_eq!(f.core().file_here(&stored).map_err(|e| e.0), Ok(()));
     let resign = |e: mm_core::types::Envelope| {
         let core = f.core();
-        vec![core.sign(core.tick(), e).unwrap().to_bytes()]
+        vec![core.sign(core.tick().unwrap(), e).unwrap().to_bytes()]
     };
     let unfiled = mm_core::types::Envelope {
         msg_id: MessageId([3; 32]),
@@ -971,7 +1355,7 @@ fn expired_mail_is_not_kept_for_the_next_pull() {
     let core = f.core();
     let expired = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 msg_id: MessageId([6; 32]),
                 ttl: 1,
@@ -1106,17 +1490,14 @@ fn a_repeat_release_sends_the_stored_delivery_receipt() {
     let msg_id = f.send();
     let first = f.delivery_receipt(&msg_id);
     f.core().faults.receipt_entries.store(1, Ordering::SeqCst);
-    assert_eq!(
-        Fixture::release(f.core(), &f.bob.kid(), &first),
-        Err(status::INTERNAL),
-        "the first send should fail"
-    );
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &first).unwrap();
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
 
     let again = f.delivery_receipt(&msg_id);
     assert_ne!(first, again);
-    Fixture::release(f.core(), &f.bob.kid(), &again).unwrap();
+    assert_eq!(Fixture::release(f.core(), &f.bob.kid(), &again), Ok(grant));
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(held(&f), 0);
     assert_eq!(
         delivery_receipts_filed(&f),
         vec![first],
@@ -1148,6 +1529,16 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
         .unwrap();
     }
     let mut st = MailStore::open(&path).unwrap();
+    // Its release may have failed to send, unseen: it is held, once.
+    let held_now = |st: &MailStore| -> Vec<_> {
+        st.release_sends()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert_eq!(held_now(&st), vec![(m, mailbox, device, 2)]);
+    st.release_sent(&(m, mailbox, device, 2)).unwrap();
     assert_eq!(
         st.release(&m, &mailbox, &device, 2).unwrap(),
         Some(StoredRelease {
@@ -1160,6 +1551,7 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
     tx.commit().unwrap();
     drop(st);
     let st = MailStore::open(&path).unwrap();
+    assert!(held_now(&st).is_empty(), "held again on a later open");
     assert_eq!(
         st.release(&m, &mailbox, &device, 3).unwrap(),
         Some(StoredRelease {
@@ -1167,6 +1559,232 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
             delivery: Some(b"its receipt".to_vec()),
         })
     );
+}
+
+/// The releases whose receipts wait for a retry.
+fn held(f: &Fixture) -> usize {
+    f.core().store().release_sends().unwrap().len()
+}
+
+/// A first Release stores its grant, and then the send of its receipts
+/// to the origin fails with status 5 (the origin's release key is not
+/// known here). The device still gets its grant: the key is stored, so
+/// the mail is the device's to open, and a refusal would make the client
+/// give up on it. The node keeps the send and retries it.
+#[test]
+fn a_first_release_whose_send_fails_still_answers_the_grant() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery)
+        .expect("the stored grant, not the send's error");
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
+    assert_eq!(held(&f), 1);
+
+    f.core().retry_release_sends();
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(delivery_receipts_filed(&f), vec![delivery.clone()]);
+    assert_eq!(held(&f), 0);
+    // A repeat answers the same grant, and files nothing twice.
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Ok(grant)
+    );
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A repeat Release whose send fails answers its stored grant too.
+#[test]
+fn a_repeat_release_whose_send_fails_still_answers_the_grant() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Ok(grant)
+    );
+    assert_eq!(held(&f), 1);
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A crash or a failure after the grant was stored leaves the send held,
+/// in the store: attaching the node again (what a restart does) sends it.
+#[test]
+fn a_held_release_is_sent_when_the_node_attaches() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    assert_eq!(held(&f), 1);
+    f.core().attach(f.node.handle.clone());
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A crash right after a first release is stored: its send is held in
+/// the same transaction, so the restart sends it.
+#[test]
+fn a_release_stopped_before_its_send_is_sent_at_restart() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core()
+        .faults
+        .stop_after_release
+        .store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Err(status::INTERNAL)
+    );
+    assert_eq!(held(&f), 1);
+    f.core().attach(f.node.handle.clone());
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+}
+
+/// A release stored before the store kept the DeliveryReceipt, whose
+/// send fails on a repeat: the repeat's receipt is the one answered, so
+/// the row keeps it, and the retry sends it with the ReleaseReceipt.
+#[test]
+fn a_held_release_from_before_sends_the_answered_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(2, Ordering::SeqCst);
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    let key = (msg_id, f.bob.mailbox(), f.bob.kid(), 2);
+    f.core().store().forget_release_delivery(&key);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &delivery),
+        Ok(grant)
+    );
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(
+        delivery_receipts_filed(&f),
+        vec![delivery],
+        "the origin lacks the DeliveryReceipt its ReleaseReceipt answers"
+    );
+}
+
+/// The same row from before, whose repeat sends at once: the repeat's
+/// receipt, the one answered, goes with the ReleaseReceipt.
+#[test]
+fn a_repeat_on_a_row_from_before_sends_the_answered_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    let key = (msg_id, f.bob.mailbox(), f.bob.kid(), 2);
+    f.core().store().forget_release_delivery(&key);
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    assert_eq!(held(&f), 0);
+    assert_eq!(delivery_receipts_filed(&f), vec![delivery]);
+}
+
+/// Mail from another node whose release key this node does not hold: the
+/// release's send fails with status 5 for real. The device gets its grant,
+/// the send is held through retries that still lack the key, and it goes
+/// as soon as a directory record brings the key.
+#[test]
+fn held_release_receipts_go_once_the_origin_key_arrives() {
+    let f = Fixture::with_remote();
+    let n2: NodeId = Kid(node_entry("n2").id);
+    let records = vec![(1, f.remote.as_ref().unwrap().carol.2.clone())];
+
+    // Bob's mail, as if it had come from n2.
+    let msg_id = f.send();
+    let delivery = f.delivery_receipt(&msg_id);
+    f.core()
+        .store()
+        .set_escrow_origin(&msg_id, &f.bob.mailbox(), &n2);
+    assert!(!f.core().release_keys.read().unwrap().contains_key(&n2));
+    let queued = |f: &Fixture| f.node.handle.queue_size().unwrap().0;
+    let before = queued(&f);
+
+    Fixture::release(f.core(), &f.bob.kid(), &delivery).expect("the stored grant, not status 5");
+    assert_eq!(held(&f), 1);
+    f.core().retry_release_sends();
+    assert_eq!(held(&f), 1, "n2's key is still unknown");
+    assert_eq!(queued(&f), before);
+
+    // n2's directory record arrives from a neighbour.
+    f.core()
+        .node_request(&MailCore::delta_request(&records))
+        .unwrap();
+    assert!(f.core().release_keys.read().unwrap().contains_key(&n2));
+    assert_eq!(held(&f), 0, "the record's key should prompt the retry");
+    assert_eq!(queued(&f), before + 1, "one ReceiptEnvelope to n2");
+}
+
+/// The real client, over loopback, against a node whose first send of a
+/// release's receipts fails with status 5: the client opens the mail (it
+/// does not mark it unavailable), and its next sync, by its Pull, gets
+/// the receipts to the sender's server.
+#[test]
+fn the_real_client_opens_mail_whose_first_receipt_send_failed() {
+    use crate::client::LinkConfig;
+    let f = Fixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let home_addr = f.node.handle.local_addr().unwrap();
+    let parts = {
+        let _g = f._rt.enter();
+        wiring::device_parts(
+            f._rt.handle().clone(),
+            f.mesh,
+            f.bob.secrets.clone(),
+            now_ms(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            LinkConfig {
+                home: f.core().id(),
+                address: Arc::new(move || Some(home_addr)),
+                dial_timeout: std::time::Duration::from_secs(5),
+                call_timeout: std::time::Duration::from_secs(10),
+                refresh: std::time::Duration::from_millis(500),
+                link: mm_net::link::LinkClass::Lan.settings(),
+            },
+            7,
+        )
+        .unwrap()
+    };
+    let mut bob = wiring::open_client(
+        &tmp.path().join("bob.db"),
+        &f.bob.secrets.address,
+        &mm_client::MemoryVault::default(),
+        parts,
+    )
+    .unwrap()
+    .0;
+    f.send();
+    f.core().faults.send_receipts.store(1, Ordering::SeqCst);
+    let report = bob.sync_now().unwrap();
+    assert_eq!(report.error, None);
+    let inbox = bob.list(mm_client::Folder::Inbox).unwrap();
+    assert_eq!(inbox.len(), 1);
+    let detail = bob.message(inbox[0].id).unwrap();
+    assert!(
+        !inbox[0].locked,
+        "the client did not open the mail: {:?}",
+        detail.locked_reason
+    );
+    assert_eq!(report.opened, 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
+    assert_eq!(held(&f), 1);
+
+    bob.sync_now().unwrap();
+    assert_eq!(held(&f), 0);
+    assert_eq!(f.statements(ObjectType::DeliveryReceipt), 1);
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
 }
 
 /// Mail for another node that Submit could not queue is kept until a Pull
@@ -1185,7 +1803,7 @@ fn mail_for_another_node_is_kept_until_queued() {
     let core = f.core();
     let elsewhere = core
         .sign(
-            core.tick(),
+            core.tick().unwrap(),
             mm_core::types::Envelope {
                 dest: Kid([9; 32]),
                 ..sent
