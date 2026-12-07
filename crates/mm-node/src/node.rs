@@ -963,10 +963,16 @@ impl Inner {
         self.queue_changed.notify_waiters();
     }
 
-    /// Starts what moves over a node session: the send and pull loops and
-    /// the service's mesh-state push. With a trust store, only once the
-    /// session is Ready.
+    /// Starts what moves over a node session: the session hooks' notice,
+    /// the send and pull loops and the service's mesh-state push. With a
+    /// trust store, only once the session is Ready.
     fn start_flow(self: &Arc<Self>, s: Session) {
+        // Hooks (discovery, §7.3) hear of the session only now: a key
+        // offered before the trust sync could reach a node whose
+        // revocation the sync was about to bring.
+        for h in &self.hooks {
+            h.session_up(&s);
+        }
         self.go(send_loop(self.clone(), s.clone()));
         if let Some(service) = &self.service {
             service.node_session(&s);
@@ -2393,6 +2399,12 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     if let Ok(new) = nt.sweep() {
         inner.after_trust_store(new, Some(peer));
     }
+    if !inner.params.trust_sync_delay.is_zero() {
+        tokio::select! {
+            _ = tokio::time::sleep(inner.params.trust_sync_delay) => {}
+            _ = s.closed() => return,
+        }
+    }
     let mut served = Vec::new();
     loop {
         if s.is_closed() || !inner.is_current(&s) {
@@ -2748,9 +2760,6 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
 
 async fn serve_loop(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
-    for h in &inner.hooks {
-        h.session_up(&s);
-    }
     while let Ok(stream) = s.accept_stream().await {
         let me = inner.clone();
         let session = s.clone();
@@ -2758,9 +2767,13 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            if is_item_op(req.request.op) && !me.wait_trust_ready(&session).await {
+            let held = is_item_op(req.request.op) || me.hook_for(req.request.op).is_some();
+            if held && !me.wait_trust_ready(&session).await {
                 // Design §9.4: items flow only once the trust sync with
                 // this peer is done; a peer that holds it up gets nothing.
+                // Hooked ops (discovery's op 13, §7.3) wait too: a key
+                // taken before the sync could be handed on to a node whose
+                // revocation the sync would have brought.
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
