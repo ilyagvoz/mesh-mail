@@ -934,12 +934,14 @@ fn fake_last_goods_of_one_peer_do_not_crowd_out_a_chain_link() {
 
 /// Two rogue keys' made-up `last_good`s (4096 each) do not crowd out the
 /// `last_good` an honest node's Revocation of itself waits for (row 35
-/// (e)): each key takes one place in each turn, so the honest one is asked
-/// for in the first round, though its `oid` sorts after all 8192.
+/// (e)): each key takes one place in each turn of each group that vouches
+/// for it, so the honest one is asked for in the first round, though its
+/// `oid` sorts after all 8192.
 ///
 /// Slow (8192 Revocations signed and checked): run with `--features
-/// slow-tests`. In CI the turns are the unit test
-/// `links_are_asked_for_one_key_in_turn_walk_links_first` (mm-admission's
+/// slow-tests`. In CI the turns are the unit tests
+/// `links_are_asked_for_one_key_in_turn_walk_links_first` and
+/// `links_are_asked_for_one_voucher_group_in_turn` (mm-admission's
 /// chain_links), and that the node itself asks for `last_good`s in those
 /// turns is `two_keys_made_up_last_goods_are_asked_in_turns`.
 #[test]
@@ -994,10 +996,13 @@ fn fake_last_goods_of_two_keys_do_not_crowd_out_an_honest_last_good() {
     assert!(nt.contains(&good.oid()));
 }
 
-/// The node asks in per-key turns with few made-up `last_good`s too (row
-/// 35 (e)): the honest key's `last_good`, whose `oid` sorts after the six
-/// made-up ones of two other keys, is in the first turn of the first ask.
-/// The quick CI check that the node uses `MissingLink::fetch_order`; the
+/// The node asks in turns with few made-up `last_good`s too (row 35 (e)):
+/// the honest key's `last_good`, whose `oid` sorts after the six made-up
+/// ones of two other keys, is in the first two turns of the first ask.
+/// Four groups vouch for these keys (the root and op1 for n1, op1 and op2
+/// for n4, the root and op3 for n3), and n1 is first or second of the
+/// root's, so the root's group takes it in its first or second turn. The
+/// quick CI check that the node uses `MissingLink::fetch_order`; the
 /// full-size case is the slow test above.
 #[test]
 fn two_keys_made_up_last_goods_are_asked_in_turns() {
@@ -1039,7 +1044,11 @@ fn two_keys_made_up_last_goods_are_asked_in_turns() {
     }));
     let first = first.lock().unwrap().clone().unwrap();
     let at = first.iter().position(|o| *o == good.oid()).unwrap();
-    assert!(at < 3, "honest last_good asked at {at} of {}", first.len());
+    assert!(
+        at < 2 * 4,
+        "honest last_good asked at {at} of {}",
+        first.len()
+    );
     assert!(nt.contains(&good.oid()));
 }
 
@@ -1420,6 +1429,254 @@ fn nodes_a_stolen_operator_key_minted_come_after_other_peers() {
         .filter(|o| details.iter().any(|d| d.oid == *o && d.key == op1))
         .collect();
     assert_eq!(op1_last_goods.first(), Some(&e.oid()));
+}
+
+/// What a thief of operator key `op` mints, each sent from `rogue`.
+struct Minter<'a> {
+    m: &'a mut Mesh,
+    nt: &'a NodeTrust,
+    op: &'static str,
+    rogue: Source,
+    /// The next `hlc` offset from T0, rising with `op`'s chain.
+    at: u64,
+}
+
+impl Minter<'_> {
+    fn next(&mut self) -> u64 {
+        self.at += 4;
+        hlc(T0) + self.at
+    }
+
+    /// NodeCert `c`, anchored by `op`'s Endorsement; both sent.
+    fn anchor(&mut self, c: &SignedObject) {
+        let at = self.next();
+        let e = self.m.endorse(self.op, c, at);
+        self.nt.insert_from(e, self.rogue).unwrap();
+        self.nt.insert_from(c.clone(), self.rogue).unwrap();
+        assert!(self.nt.contains(&c.oid()), "minted NodeCert not stored");
+    }
+
+    /// A NodeCert of `k` signed by the fresh operator key `by`.
+    fn fresh_cert(&mut self, k: &SigningKey, by: &SigningKey, chain: &mut Chain) -> SignedObject {
+        let at = self.next();
+        let req = mint::join_request(k, &self.m.mesh, &by.kid(), "x", &mut self.m.rng);
+        let validity = (T0 - DAY, T0 + 300 * DAY);
+        mint::node_cert(by, chain, self.m.mesh, &req, "x", 3, validity, None, at).unwrap()
+    }
+
+    /// A fresh node key whose id sorts below `below`, certified by `op`
+    /// itself or, with `fresh_operator`, by a fresh operator key that `op`
+    /// endorses, sending one Revocation of itself that names a made-up
+    /// `last_good`. Whether it waits.
+    fn node(&mut self, below: Kid, fresh_operator: bool, tag: u32) -> (Kid, bool) {
+        let k = loop {
+            let k = SigningKey::generate(&mut self.m.rng);
+            if k.kid() < below {
+                break k;
+            }
+        };
+        let c = if fresh_operator {
+            let f = SigningKey::generate(&mut self.m.rng);
+            self.fresh_cert(&k, &f, &mut Chain::new())
+        } else {
+            let at = self.next();
+            let validity = (T0 - DAY, T0 + 300 * DAY);
+            self.m.cert_for(&k, "x", self.op, validity, at)
+        };
+        self.anchor(&c);
+        let mut lg = [0u8; 32];
+        lg[24..28].copy_from_slice(&tag.to_be_bytes());
+        let at = self.next();
+        let rv = mint::revoke_self(
+            &k,
+            self.m.mesh,
+            Revocation {
+                subject: k.kid(),
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(Oid(lg)),
+                evidence: vec![],
+            },
+            at,
+        )
+        .unwrap();
+        let waits = matches!(self.nt.insert_from(rv, self.rogue), Ok(v) if v.is_empty());
+        (k.kid(), waits)
+    }
+
+    /// A fresh operator key, known from NodeCerts it signed that `op`
+    /// endorses, which revokes itself naming the third as `last_good` and
+    /// withholds the second: its walk breaks there.
+    fn operator_with_a_gap(&mut self) -> Kid {
+        let f = SigningKey::generate(&mut self.m.rng);
+        let mut chain = Chain::new();
+        let certs: Vec<SignedObject> = (0..3)
+            .map(|_| {
+                let k = SigningKey::generate(&mut self.m.rng);
+                self.fresh_cert(&k, &f, &mut chain)
+            })
+            .collect();
+        self.anchor(&certs[0]);
+        self.anchor(&certs[2]);
+        let at = self.next();
+        let rv = mint::revoke_chained(
+            &f,
+            &mut chain,
+            self.m.mesh,
+            Revocation {
+                subject: f.kid(),
+                subject_kind: revoke::OPERATOR,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(certs[2].oid()),
+                evidence: vec![],
+            },
+            at,
+        )
+        .unwrap();
+        self.nt.insert_from(rv, self.rogue).unwrap();
+        f.kid()
+    }
+}
+
+/// Keys that one stolen operator key mints take one turn between them
+/// (row 35 (e)): a thief of op2 mints node keys whose ids sort below n1's,
+/// under op2 itself and under fresh operator keys it endorses, each with
+/// a Revocation of itself naming a made-up `last_good`, and fresh operator
+/// keys whose own Revocations break their walks, all sent from one allied
+/// peer; it also endorses n1's NodeCert. All of them are vouched for by
+/// op2 alone, so n1's honest `last_good` is in the first turn and the
+/// first ask, and is stored. In turns by key it came after every minted
+/// key. The full-size case (4096 keys) is the slow test below.
+#[test]
+fn keys_one_stolen_operator_key_minted_take_one_turn() {
+    let mut m = Mesh::new(35_925);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |m: &Mesh, n: &str| m.nodes[n].key.kid();
+    let (good, rv) = honest_self_revocation(&m);
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(kid(&m, "n2")))
+            .unwrap()
+            .is_empty()
+    );
+    let n1 = kid(&m, "n1");
+    let op2 = m.ops["op2"].key.kid();
+    let rogue = Source::Peer(kid(&m, "n4"));
+    let n1_cert = m.nodes["n1"].cert.clone();
+    let e = m.endorse("op2", &n1_cert, hlc(T0) + 1);
+    nt.insert_from(e, rogue).unwrap();
+    let mut t = Minter {
+        m: &mut m,
+        nt: &nt,
+        op: "op2",
+        rogue,
+        at: 8,
+    };
+    let mut minted = Vec::new();
+    for i in 0..24 {
+        let (k, waits) = t.node(n1, i % 3 == 2, i + 1);
+        assert!(waits);
+        minted.push(k);
+    }
+    let fresh: Vec<Kid> = (0..8).map(|_| t.operator_with_a_gap()).collect();
+    let details = nt.read().missing_link_details(T0);
+    let vouchers = |k: &Kid| {
+        details
+            .iter()
+            .find(|d| d.key == *k)
+            .map(|d| d.vouchers.clone())
+    };
+    for k in minted.iter().chain(&fresh) {
+        assert_eq!(vouchers(k), Some(vec![op2]), "{k}");
+    }
+    let walks = details.iter().filter(|d| d.kind == LinkKind::Walk).count();
+    assert_eq!(walks, fresh.len());
+    let theirs = vouchers(&n1).unwrap();
+    assert!(theirs.contains(&op2) && theirs.contains(&m.ops["op1"].key.kid()));
+    let order = MissingLink::fetch_order(&details);
+    let at = order.iter().position(|o| *o == good.oid()).unwrap();
+    // One walk link and one `last_good` of op2's group, then n1's.
+    assert!(at < 4, "honest last_good at {at} of {}", order.len());
+    let first = std::sync::Mutex::new(None::<Vec<Oid>>);
+    let peers = [(kid(&m, "n4"), false), (kid(&m, "n2"), true)];
+    let g = good.clone();
+    futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |holds, ids| {
+        first.lock().unwrap().get_or_insert(ids.clone());
+        let give = *holds && ids.contains(&g.oid());
+        let c = g.clone();
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    let first = first.lock().unwrap().clone().unwrap();
+    assert!(first[..4].contains(&good.oid()));
+    assert!(nt.contains(&good.oid()));
+    assert!(
+        nt.contains(&rv.oid()),
+        "the honest Revocation was not stored"
+    );
+}
+
+/// The full-size case of `keys_one_stolen_operator_key_minted_take_one_turn`
+/// (row 35 (e)): a thief of op2 mints and endorses 4096 node keys whose ids
+/// sort below n1's, as many as one peer's bound lets wait, each with a
+/// Revocation of itself naming a made-up `last_good`, all sent from one
+/// allied peer. In turns by key n1's honest `last_good` came at place 4096,
+/// past what the first round asks for; in turns by voucher it is asked for
+/// in the first ask of the first round, and stored.
+///
+/// Slow (4096 keys minted, certified, endorsed and checked): run with
+/// `--features slow-tests`.
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: run with --features slow-tests"
+)]
+fn a_stolen_operator_keys_4096_minted_keys_do_not_hide_an_honest_last_good() {
+    let mut m = Mesh::new(35_926);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |m: &Mesh, n: &str| m.nodes[n].key.kid();
+    let (good, rv) = honest_self_revocation(&m);
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(kid(&m, "n2")))
+            .unwrap()
+            .is_empty()
+    );
+    let n1 = kid(&m, "n1");
+    let rogue = Source::Peer(kid(&m, "n4"));
+    let mut t = Minter {
+        m: &mut m,
+        nt: &nt,
+        op: "op2",
+        rogue,
+        at: 8,
+    };
+    let n = MAX_PENDING_REVOCATIONS_PER_PEER;
+    for i in 0..n as u32 {
+        assert!(t.node(n1, false, i + 1).1);
+    }
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(details.len(), n + 1);
+    let order = MissingLink::fetch_order(&details);
+    let at = order.iter().position(|o| *o == good.oid()).unwrap();
+    assert!(at < 3, "honest last_good at {at} of {}", order.len());
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let peers = [(kid(&m, "n4"), false), (kid(&m, "n2"), true)];
+    let g = good.clone();
+    futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |holds, ids| {
+        let want = ids.contains(&g.oid());
+        asked.fetch_or(want, Ordering::SeqCst);
+        let give = *holds && want;
+        let c = g.clone();
+        async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert!(asked.load(Ordering::SeqCst), "never asked for");
+    assert!(nt.contains(&good.oid()));
+    assert!(
+        nt.contains(&rv.oid()),
+        "the honest Revocation was not stored"
+    );
 }
 
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
