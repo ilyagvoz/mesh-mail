@@ -145,6 +145,15 @@ struct Flaws {
     /// Nodes ignore the run's per-host refusal bound and keep the design's
     /// 20 a minute, so the rogues' refusals block the shared loopback host.
     default_host_bound: bool,
+    // ---- the run's quiet wait ------------------------------------------------
+    /// The origin holds the "a1 to b1" message for 14 s after it is
+    /// submitted before sending it on, reporting it in its backlog: a slow
+    /// copy still in flight, which the run must wait for.
+    slow_copy: bool,
+    /// With `slow_copy`, the origin leaves the held copy out of its
+    /// backlog: the run sees a quiet mesh and stops waiting too soon. Proves
+    /// the slow-copy test can fail.
+    hide_backlog: bool,
 }
 
 #[derive(Default)]
@@ -195,6 +204,8 @@ struct ClientState {
     sent: BTreeMap<MsgId, Vec<Receipt>>,
     /// Receipts on their way back to this (sending) device.
     receipts_due: Vec<(MsgId, Receipt)>,
+    /// Steps it has finished with its home node reachable.
+    passes: u64,
 }
 
 #[derive(Default)]
@@ -238,6 +249,8 @@ struct World {
     k3_gen: BTreeMap<(MsgId, String), u32>,
     /// Exported bundles: a bundle's bytes are its index here.
     bundles: Vec<Facts>,
+    /// Origin copies held back until a time ([`Flaws::slow_copy`]).
+    held: BTreeMap<MsgId, Instant>,
 }
 
 impl World {
@@ -306,16 +319,32 @@ impl World {
         Some((u.name.clone(), u.home.clone(), u.devices.clone()))
     }
 
-    /// How many Envelopes a message's Submission makes: one per
-    /// destination node.
+    /// How many Envelopes a message's Submissions make: one per
+    /// destination node of its visible variant (To and Cc), and one for
+    /// each Bcc recipient's own variant (design §11.2: each is sealed and
+    /// submitted on its own).
     fn envelopes_of(&self, msg: &MsgId) -> u32 {
         let Some((_, d)) = self.drafts.get(msg) else {
             return 0;
         };
+        let bcc = d.bcc.iter().filter(|a| bcc_only(d, a)).count() as u32;
+        self.visible_envelopes(d) + bcc
+    }
+
+    /// How many Envelopes the variant sealed to `recipient` makes: those
+    /// its evidence file carries.
+    fn envelopes_for(&self, msg: &MsgId, recipient: &str) -> u32 {
+        match self.drafts.get(msg) {
+            None => 0,
+            Some((_, d)) if bcc_only(d, recipient) => 1,
+            Some((_, d)) => self.visible_envelopes(d),
+        }
+    }
+
+    fn visible_envelopes(&self, d: &Draft) -> u32 {
         let homes: BTreeSet<String> =
             d.to.iter()
                 .chain(&d.cc)
-                .chain(&d.bcc)
                 .filter_map(|a| self.user_of_addr(a).map(|(_, h, _)| h))
                 .collect();
         homes.len() as u32
@@ -332,6 +361,13 @@ impl World {
             c.receipts_due.push((msg.clone(), r));
         }
     }
+}
+
+/// `addr` is only in the draft's Bcc, so it gets a variant of its own
+/// (design §11.2).
+fn bcc_only(d: &Draft, addr: &str) -> bool {
+    let has = |list: &[String]| list.iter().any(|a| a == addr);
+    has(&d.bcc) && !has(&d.to) && !has(&d.cc)
 }
 
 fn receipt(kind: ReceiptKind, rcpt: Option<&str>, device: Option<&str>) -> Receipt {
@@ -778,6 +814,10 @@ impl StandIn {
         let origin = std::mem::take(&mut w.nodes.get_mut(name).unwrap().origin);
         let mut keep = Vec::new();
         for (msg, sender_dev, mut left) in origin {
+            if w.held.get(&msg).is_some_and(|t| Instant::now() < *t) {
+                keep.push((msg, sender_dev, left));
+                continue;
+            }
             for addr in left.clone() {
                 let Some((_, home, devices)) = w.user_of_addr(&addr) else {
                     continue;
@@ -1014,6 +1054,11 @@ impl StandIn {
                 .unwrap()
                 .origin
                 .push((msg.clone(), device.to_string(), rcpts));
+            if w.flaws.slow_copy && draft.subject.starts_with("a1 to b1 [") {
+                w.held
+                    .entry(msg.clone())
+                    .or_insert_with(|| Instant::now() + Duration::from_secs(14));
+            }
             let no_countersign = w.flaws.no_submission_receipts;
             let c = w.clients.get_mut(device).unwrap();
             let sent = c.sent.entry(msg).or_default();
@@ -1143,6 +1188,7 @@ impl StandIn {
         for (msg, r) in std::mem::take(&mut c.receipts_due) {
             c.sent.entry(msg).or_default().push(r);
         }
+        c.passes += 1;
     }
 }
 
@@ -1199,6 +1245,18 @@ impl NodeImpl for StandIn {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
+    }
+
+    fn backlog(&self, spec: &NodeSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
+        let w = self.w();
+        let r = w.nodes.get(&spec.name).ok_or("not started").map(|n| {
+            let hidden = |m: &MsgId| w.flaws.hide_backlog && w.held.contains_key(m);
+            Some(Backlog {
+                moving: n.origin.iter().filter(|(m, _, _)| !hidden(m)).count() as u64,
+                passes: 0,
+            })
+        });
+        Box::pin(std::future::ready(r.map_err(Error::from)))
     }
 
     fn inspect(&self, spec: &NodeSpec) -> BoxFut<'_, Result<NodeView, Error>> {
@@ -1440,6 +1498,17 @@ impl ClientImpl for StandIn {
         })
     }
 
+    fn backlog(&self, spec: &ClientSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
+        let w = self.w();
+        let r = w.clients.get(&spec.name).ok_or("not started").map(|c| {
+            Some(Backlog {
+                moving: (c.outbox.len() + c.waiting.len() + c.receipts_due.len()) as u64,
+                passes: c.passes,
+            })
+        });
+        Box::pin(std::future::ready(r.map_err(Error::from)))
+    }
+
     fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>> {
         let (device, user) = (spec.name.clone(), spec.user.clone());
         Box::pin(async move {
@@ -1601,7 +1670,7 @@ impl ClientImpl for StandIn {
             } else {
                 None
             };
-            let all = w.envelopes_of(&msg);
+            let all = w.envelopes_for(&msg, &recipient);
             let f = Facts {
                 accepted: has(ReceiptKind::AcceptReceipt, None),
                 delivery_receipt: delivered,
@@ -1804,6 +1873,39 @@ async fn a_failed_genesis_blocks_everything_after_it() {
     let board = score("no-genesis", flaws, &Part::ALL).await;
     assert_eq!(board.failed(), CheckId::ALL.len(), "{}", board.report());
     assert!(matches!(board.get(CheckId::MailDelivered), Outcome::Fail(w) if w.contains("blocked")));
+}
+
+/// After healing, the run stops waiting once nothing moves, but never
+/// while a copy is still held at its origin: a slow copy is waited for and
+/// every check passes. When the origin hides that copy from its backlog, the
+/// run sees a quiet mesh and stops before the copy comes: its recipient
+/// can't display it, so the read receipts fail, and the first half proves
+/// something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_still_in_flight_is_waited_for() {
+    let slow = Flaws {
+        slow_copy: true,
+        ..Flaws::default()
+    };
+    let board = score("slow-copy", slow, &Part::ALL).await;
+    assert_eq!(board.passed(), CheckId::ALL.len(), "{}", board.report());
+
+    // With the quiet ending switched off (MM_ACCEPT_QUIET=off) every wait
+    // runs its bound and the hidden copy is waited for too.
+    if Mode::Smoke.quiet_time().is_none() {
+        return;
+    }
+    let hidden = Flaws {
+        slow_copy: true,
+        hide_backlog: true,
+        ..Flaws::default()
+    };
+    let board = score("slow-copy-hidden", hidden, &Part::ALL).await;
+    assert!(
+        matches!(board.get(CheckId::ReadReceipts), Outcome::Fail(w) if w.contains("a1 to b1")),
+        "{}",
+        board.report()
+    );
 }
 
 /// One planted fault and the checks it must fail: exactly these, no more.

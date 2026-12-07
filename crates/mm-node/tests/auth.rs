@@ -104,3 +104,33 @@ async fn nodes_sharing_the_trust_connect_both_ways() {
     assert_eq!(m.node("s1").connected().unwrap(), vec![id("s2")]);
     assert_eq!(m.node("s2").connected().unwrap(), vec![id("s1")]);
 }
+
+/// A dial on a flapping link gives up attempts it no longer needs, closing
+/// them with 0x18 (duplicate session) before authenticating. The node
+/// does not count those as refusals: an honest neighbour would otherwise
+/// soon pass the limit of five a minute and be shut out for ten minutes.
+/// A connection closed any other way before authenticating still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_given_up_with_0x18_is_no_refusal() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(23, LinkProfile::perfect().with_latency(ms(50)));
+    m.add_node("s1", NodeParams::for_tests(), &[]);
+    let s1 = m.wait_started("s1").await;
+    let peer = m.mesh.add_external("peer").unwrap();
+    let addr = peer.wait_peer("s1", Proto::Udp, secs(10)).await.unwrap();
+    for _ in 0..6 {
+        let conn = rogue_connect(addr).await;
+        // Let the node finish its side of the handshake first.
+        tokio::time::sleep(ms(500)).await;
+        conn.close(VarInt::from_u32(close::DUPLICATE_SESSION), b"");
+    }
+    tokio::time::sleep(secs(2)).await;
+    assert_eq!(s1.stats().unwrap().auth_refusals, 0, "given-up attempts");
+    let conn = rogue_connect(addr).await;
+    tokio::time::sleep(ms(500)).await;
+    conn.close(VarInt::from_u32(close::NORMAL), b"");
+    m.wait(secs(10), "s1 to count the plain close", || {
+        s1.stats().is_ok_and(|s| s.auth_refusals == 1)
+    })
+    .await;
+}

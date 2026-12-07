@@ -91,9 +91,9 @@ use sha2::{Digest, Sha256};
 
 use crate::admission::{AdmissionAdmin, DeviceKit, wire_name};
 use crate::sut::{
-    Admin, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, CrashPoint, Draft, Error,
-    EvidenceVerifier, Filing, Founding, GrantCert, MsgId, NodeImpl, NodeSpec, NodeView, Party,
-    Plan, Receipt, ReceiptKind, Received, Sent, StoredReceipt, Verdict,
+    Admin, Backlog, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, CrashPoint, Draft,
+    Error, EvidenceVerifier, Filing, Founding, GrantCert, MsgId, NodeImpl, NodeSpec, NodeView,
+    Party, Plan, Receipt, ReceiptKind, Received, Sent, StoredReceipt, Verdict,
 };
 
 fn now_ms() -> u64 {
@@ -654,6 +654,21 @@ impl NodeImpl for MailNodes {
             })
         })
     }
+
+    fn backlog(&self, spec: &NodeSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
+        let running = lock(&self.state).running.get(&spec.name).cloned();
+        Box::pin(async move {
+            let r = running.ok_or("the node is not running")?;
+            // Every item state is work in hand: waiting for chunks, queued,
+            // handed on without custody yet, or an origin copy waiting for
+            // its acceptance.
+            let counts = r.handle.state_counts().map_err(|e| e.to_string())?;
+            Ok(Some(Backlog {
+                moving: counts.iter().sum(),
+                passes: 0,
+            }))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -685,6 +700,17 @@ struct Worker {
     tx: mpsc::Sender<Cmd>,
     stop: Arc<AtomicBool>,
     address: String,
+    /// The syncing connection's reading after its last pass.
+    backlog: Arc<Mutex<DeviceReading>>,
+}
+
+/// What the syncing connection last reported, for [`ClientImpl::backlog`].
+#[derive(Default)]
+struct DeviceReading {
+    last: Option<Backlog>,
+    /// A pass moved something since the run last read this: kept until
+    /// read, so a busy pass between two readings is never missed.
+    busy_unread: bool,
 }
 
 /// Runs client devices over `mm-client` and `mm-mail`.
@@ -796,12 +822,14 @@ async fn run_client(
     )?;
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
+    let backlog = Arc::new(Mutex::new(DeviceReading::default()));
     lock(&workers).insert(
         spec.name.clone(),
         Worker {
             tx,
             stop: stop.clone(),
             address: spec.address.clone(),
+            backlog: backlog.clone(),
         },
     );
     let _stop = StopWorker(stop.clone());
@@ -829,6 +857,7 @@ async fn run_client(
                     copied: 0,
                     held: held.clone(),
                     last_error: last_error.clone(),
+                    backlog,
                 };
                 // Its releases are kept from the first, so a lie can embed
                 // one of an earlier delivery.
@@ -866,16 +895,35 @@ struct SyncLoop {
     /// The addresses whose records the client's own table holds.
     held: Arc<Mutex<HashSet<String>>>,
     last_error: Arc<Mutex<Option<String>>>,
+    /// Read by [`ClientImpl::backlog`].
+    backlog: Arc<Mutex<DeviceReading>>,
 }
 
 impl SyncLoop {
     fn run(mut self, stop: &AtomicBool) {
+        let mut passes = 0;
         while !stop.load(Ordering::Relaxed) {
-            let err = match self.client.sync_now() {
-                Ok(r) => r.error,
-                Err(e) => Some(e.to_string()),
+            let (err, busy) = match self.client.sync_now() {
+                Ok(r) => {
+                    let busy = !r.attempted
+                        || r.error.is_some()
+                        || r.more
+                        || r.submitted + r.pulled + r.opened + r.receipts_sent > 0;
+                    (r.error, busy)
+                }
+                Err(e) => (Some(e.to_string()), true),
             };
             *lock(&self.last_error) = err;
+            passes += 1;
+            // Unreadable counts as busy: the run then waits its bound.
+            let held = self.client.backlog().map_or(1, |n| n as u64);
+            let mut reading = lock(&self.backlog);
+            reading.last = Some(Backlog {
+                moving: held + u64::from(busy),
+                passes,
+            });
+            reading.busy_unread |= busy;
+            drop(reading);
             self.copy_records();
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -1502,6 +1550,29 @@ impl ClientImpl for MailClients {
 
     fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>> {
         self.call(spec, Cmd::Inspect)
+    }
+
+    fn backlog(&self, spec: &ClientSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
+        let reading = lock(&self.workers)
+            .get(&spec.name)
+            .filter(|w| !w.stop.load(Ordering::Relaxed))
+            .map(|w| {
+                let mut r = lock(&w.backlog);
+                let busy = std::mem::take(&mut r.busy_unread);
+                r.last.map(|b| Backlog {
+                    moving: b.moving + u64::from(busy),
+                    ..b
+                })
+            });
+        Box::pin(std::future::ready(match reading {
+            Some(Some(b)) => Ok(Some(b)),
+            // Running, but no pass finished yet: busy, not unreported.
+            Some(None) => Ok(Some(Backlog {
+                moving: 1,
+                passes: 0,
+            })),
+            None => Err("the device is not running".into()),
+        }))
     }
 
     fn renew_device(&self, spec: &ClientSpec) -> BoxFut<'_, Result<(), Error>> {
