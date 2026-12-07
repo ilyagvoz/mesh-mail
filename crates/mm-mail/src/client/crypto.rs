@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mm_client::{
-    Composed, CryptoError, DeviceCounter, DirectoryRecord, IncomingError, MailCrypto,
-    OpenedMessage, OutgoingReceipt, Rejection, SealedVariant, SignatureState, StatementInfo,
-    StatementKind,
+    Composed, CryptoError, DeviceCounter, DirectoryRecord, GrantCert, IncomingError, MailCrypto,
+    OpenedMessage, OutgoingReceipt, OwnCert, Rejection, SealedVariant, SignatureState,
+    StatementInfo, StatementKind,
 };
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
@@ -30,6 +30,11 @@ use unicode_normalization::UnicodeNormalization;
 use super::directory::{ClientDirectory, Record};
 
 const DAY_MS: u64 = 86_400_000;
+/// `cert_skew_tolerance` (design §16): how far before its signing time a
+/// renewal's `not_before` may lie (§11.4).
+const CERT_SKEW_TOLERANCE_MS: u64 = 3_600_000;
+/// How long a DeviceCert this device makes is valid.
+const DEVICE_CERT_LIFE_MS: u64 = 3650 * DAY_MS;
 /// How long the origin keeps trying to deliver (design §16 `msg_ttl`).
 const MSG_TTL_MS: u64 = 30 * DAY_MS;
 
@@ -101,7 +106,7 @@ impl DeviceSecrets {
                 name: self.device_name.clone(),
                 primary: self.primary,
                 not_before: issued_ms.saturating_sub(DAY_MS),
-                not_after: issued_ms + 3650 * DAY_MS,
+                not_after: issued_ms + DEVICE_CERT_LIFE_MS,
                 mailbox: self.mailbox,
                 suite: 1,
             },
@@ -122,12 +127,24 @@ impl DeviceSecrets {
     }
 }
 
+/// One of this device's own DeviceCerts and the private key of its KEM
+/// key.
+#[derive(Clone)]
+struct OwnKey {
+    cert: SignedObject,
+    secret: KemSecretKey,
+}
+
 /// `mm-crypto` for one device.
 pub struct CoreCrypto {
     s: std::sync::Arc<DeviceSecrets>,
     device_cert: SignedObject,
     dir: ClientDirectory,
     clock: Box<dyn mm_client::Clock>,
+    /// Every certificate of this device's own whose key it keeps: the
+    /// enrolment one, then renewals (design §11.4). A grant opens with the
+    /// key of the one its ReleaseReceipt carries (key 23, v1.4 row 31).
+    own: std::sync::RwLock<Vec<OwnKey>>,
 }
 
 impl std::fmt::Debug for CoreCrypto {
@@ -172,12 +189,40 @@ impl CoreCrypto {
         dir: ClientDirectory,
         clock: Box<dyn mm_client::Clock>,
     ) -> Self {
+        let own = vec![OwnKey {
+            cert: device_cert.clone(),
+            secret: secrets.device_kem.clone(),
+        }];
         Self {
             s: secrets,
             device_cert,
             dir,
             clock,
+            own: std::sync::RwLock::new(own),
         }
+    }
+
+    /// Each own certificate's `oid` with its KEM private key.
+    fn own_kems(&self) -> Vec<open::OwnKem> {
+        self.own
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|k| open::OwnKem {
+                cert: k.cert.oid(),
+                secret: k.secret.clone(),
+            })
+            .collect()
+    }
+
+    /// Checks that `cert` is this device's, for this mailbox, carrying the
+    /// public half of `secret`.
+    fn is_own(&self, cert: &SignedObject, secret: &KemSecretKey) -> bool {
+        cert.parse::<DeviceCert>(self.limits()).is_ok_and(|c| {
+            c.body.device_pk == self.s.device.public_key().to_bytes()
+                && c.body.mailbox == self.s.mailbox
+                && c.body.kem_pk.as_slice() == secret.public_key().0.as_slice()
+        })
     }
 
     fn mesh(&self) -> mm_core::ids::MeshId {
@@ -351,12 +396,26 @@ fn user_ref(r: &Record) -> UserRef {
     }
 }
 
-impl MailCrypto for CoreCrypto {
-    fn seal(
+impl CoreCrypto {
+    /// Seals as [`MailCrypto::seal`] does, asking for certified read
+    /// (design §11.5): each recipient entry escrows K3 too. The client
+    /// cannot open certified mail yet, so only tests send it.
+    #[cfg(test)]
+    pub(crate) fn seal_certified(
         &self,
         message: &Composed,
         keys: &[DirectoryRecord],
         counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<SealedVariant>, CryptoError> {
+        self.seal_with(message, keys, counter, true)
+    }
+
+    fn seal_with(
+        &self,
+        message: &Composed,
+        keys: &[DirectoryRecord],
+        counter: &mut dyn DeviceCounter,
+        certified: bool,
     ) -> Result<Vec<SealedVariant>, CryptoError> {
         let own = self
             .dir
@@ -428,7 +487,7 @@ impl MailCrypto for CoreCrypto {
                 attachments: vec![],
                 receipts: ReceiptRequest {
                     read: message.read_receipt,
-                    certified_read: false,
+                    certified_read: certified,
                 },
                 device_cert: self.device_cert.clone(),
                 user_cert: own.user_cert.clone(),
@@ -461,7 +520,10 @@ impl MailCrypto for CoreCrypto {
                 &recipients,
                 &dests,
                 &own_mb,
-                SealOptions::default(),
+                SealOptions {
+                    certified,
+                    ..SealOptions::default()
+                },
                 self.limits(),
             )
             .map_err(err)?;
@@ -480,6 +542,17 @@ impl MailCrypto for CoreCrypto {
             });
         }
         Ok(out)
+    }
+}
+
+impl MailCrypto for CoreCrypto {
+    fn seal(
+        &self,
+        message: &Composed,
+        keys: &[DirectoryRecord],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<SealedVariant>, CryptoError> {
+        self.seal_with(message, keys, counter, false)
     }
 
     fn check_incoming(
@@ -532,10 +605,7 @@ impl MailCrypto for CoreCrypto {
             ));
         };
         let releases = vec![g.release.clone()];
-        let own = [open::OwnKem {
-            cert: self.device_cert.oid(),
-            secret: self.s.device_kem.clone(),
-        }];
+        let own = self.own_kems();
         let k2 = open::check_grant(&ctx, &own, &entry, &delivery, d_oid, Which::K2, &g, None)
             .map_err(|c| {
                 self.reject(
@@ -770,6 +840,87 @@ impl MailCrypto for CoreCrypto {
         // The node keeps no per-device cursor yet (design §12.2 DeviceAck):
         // the ack names the position only.
         Ok(mm_net::cbor::Value::map([(0, mm_net::cbor::Value::Uint(upto_seq))]).encode())
+    }
+
+    fn renew_device(&self, now_ms: u64) -> Result<OwnCert, CryptoError> {
+        let mut own = self.own.write().unwrap_or_else(|e| e.into_inner());
+        let newest = own
+            .iter()
+            .filter_map(|k| k.cert.parse::<DeviceCert>(self.limits()).ok())
+            .max_by_key(|c| (c.header.hlc, c.body.not_before))
+            .ok_or_else(|| err("this device holds no certificate to renew"))?;
+        // Newer than every certificate held, signed now; valid from up to
+        // `cert_skew_tolerance` before now, so a node whose clock is
+        // behind takes it at once, never before the older one's
+        // `not_before` and never after its signing time (§11.4).
+        let hlc = (now_ms << 16).max(newest.header.hlc + 1);
+        let not_before = now_ms
+            .saturating_sub(CERT_SKEW_TOLERANCE_MS)
+            .max(newest.body.not_before)
+            .min(now_ms);
+        let secret = KemSecretKey::from_bytes(OsRng.bytes());
+        let body = DeviceCert {
+            device_pk: self.s.device.public_key().to_bytes(),
+            kem_pk: secret.public_key().0.to_vec(),
+            name: self.s.device_name.clone(),
+            primary: self.s.primary,
+            not_before,
+            not_after: now_ms + DEVICE_CERT_LIFE_MS,
+            mailbox: self.s.mailbox,
+            suite: 1,
+        };
+        let not_after = body.not_after;
+        let cert = self.s.sign_uik(&self.mesh(), hlc, body);
+        own.push(OwnKey {
+            cert: cert.clone(),
+            secret: secret.clone(),
+        });
+        Ok(OwnCert {
+            oid: mm_client::Oid(cert.oid().0),
+            cert: cert.to_bytes(),
+            secret: secret.to_bytes().to_vec(),
+            hlc,
+            not_before_ms: not_before,
+            not_after_ms: not_after,
+        })
+    }
+
+    fn add_own_certs(&self, certs: &[OwnCert]) {
+        let mut own = self.own.write().unwrap_or_else(|e| e.into_inner());
+        for c in certs {
+            if own.iter().any(|k| k.cert.oid().0 == c.oid.0) {
+                continue;
+            }
+            let Ok(cert) = SignedObject::decode(&c.cert, self.limits()) else {
+                continue;
+            };
+            let Ok(bytes) = <[u8; 32]>::try_from(c.secret.as_slice()) else {
+                continue;
+            };
+            let secret = KemSecretKey::from_bytes(bytes);
+            if cert.oid().0 == c.oid.0 && self.is_own(&cert, &secret) {
+                own.push(OwnKey { cert, secret });
+            }
+        }
+    }
+
+    fn enrolled_cert(&self) -> Option<mm_client::Oid> {
+        Some(mm_client::Oid(self.device_cert.oid().0))
+    }
+
+    fn grant_cert(&self, grant: &[u8]) -> Option<GrantCert> {
+        let l = self.limits();
+        let g = mm_core::cbor::decode(grant, l.max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, l).ok())?;
+        let release = g.release.parse::<ReleaseReceipt>(l).ok()?;
+        let cert = release.body.cert.parse::<DeviceCert>(l).ok()?;
+        Some(GrantCert {
+            cert: mm_client::Oid(release.body.cert.oid().0),
+            hlc: cert.header.hlc,
+            not_before_ms: cert.body.not_before,
+            release_ms: hlc_ms(release.header.hlc),
+        })
     }
 }
 

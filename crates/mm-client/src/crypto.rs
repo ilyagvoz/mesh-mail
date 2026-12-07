@@ -173,6 +173,58 @@ pub struct StatementInfo {
     pub at_ms: u64,
 }
 
+/// One of this device's own DeviceCerts made by a renewal (design §11.4,
+/// "Which certificate a release uses"), with the private key of the KEM
+/// key it carries. The client keeps it in its encrypted database and hands
+/// it back to the crypto layer at every start.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnCert {
+    pub oid: Oid,
+    /// The certificate as signed (a SignedObject).
+    pub cert: Vec<u8>,
+    /// The KEM private key, as the crypto layer encodes it.
+    pub secret: Vec<u8>,
+    /// Its header `hlc`: with `not_before` and the `oid`, what "newest"
+    /// goes by.
+    pub hlc: u64,
+    pub not_before_ms: u64,
+    pub not_after_ms: u64,
+}
+
+impl fmt::Debug for OwnCert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnCert")
+            .field("oid", &self.oid)
+            .field("hlc", &self.hlc)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OwnCert {
+    /// The order "newest" goes by (design §11.4): header `hlc`, then
+    /// `not_before`, then `oid`.
+    pub fn rank(&self) -> (u64, u64, [u8; 32]) {
+        (self.hlc, self.not_before_ms, self.oid.0)
+    }
+}
+
+/// The certificate a grant was sealed to (its ReleaseReceipt's key 23,
+/// design v1.4 row 31), and when the node signed that release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantCert {
+    pub cert: Oid,
+    pub hlc: u64,
+    pub not_before_ms: u64,
+    /// The ReleaseReceipt's `hlc`, in milliseconds.
+    pub release_ms: u64,
+}
+
+impl GrantCert {
+    pub fn rank(&self) -> (u64, u64, [u8; 32]) {
+        (self.hlc, self.not_before_ms, self.cert.0)
+    }
+}
+
 /// Sealing, opening, signing and verifying for one device.
 ///
 /// An implementation holds this device's keys (from the OS keychain) and
@@ -250,4 +302,35 @@ pub trait MailCrypto: Send {
         upto_seq: u64,
         counter: &mut dyn DeviceCounter,
     ) -> Result<Vec<u8>, CryptoError>;
+
+    /// Renews this device's DeviceCert with a fresh KEM key (design §11.4),
+    /// keeping its signing key. The new certificate's `not_before` is no
+    /// later than `now_ms`, at most `cert_skew_tolerance` earlier, and
+    /// never before the older certificate's. The crypto layer takes the
+    /// new key at once; the client stores it and publishes the certificate.
+    fn renew_device(&self, now_ms: u64) -> Result<OwnCert, CryptoError> {
+        let _ = now_ms;
+        Err(CryptoError(
+            "this device cannot renew its certificate".into(),
+        ))
+    }
+
+    /// Hands back certificates of this device's own, with their keys, that
+    /// the client stored (at start, and after a renewal). Grants sealed to
+    /// any of them open.
+    fn add_own_certs(&self, certs: &[OwnCert]) {
+        let _ = certs;
+    }
+
+    /// The `oid` of the certificate this device enrolled with.
+    fn enrolled_cert(&self) -> Option<Oid> {
+        None
+    }
+
+    /// The certificate a grant was sealed to, read from the ReleaseReceipt
+    /// it carries (no check: [`open_incoming`](Self::open_incoming) checks).
+    fn grant_cert(&self, grant: &[u8]) -> Option<GrantCert> {
+        let _ = grant;
+        None
+    }
 }

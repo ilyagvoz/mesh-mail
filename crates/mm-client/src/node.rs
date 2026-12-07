@@ -191,4 +191,14 @@ pub trait HomeNode: Send {
     fn lookup(&mut self, addresses: &[String]) -> Result<Vec<DirectoryRecord>, NodeError>;
     /// Ack (op 21) with a signed DeviceAck.
     fn ack(&mut self, device_ack: &[u8]) -> Result<(), NodeError>;
+    /// PublishKeys (op 28): the user's own certificates in, one status per
+    /// object out (0 stored, 12 already held, 23 stored but not yet valid
+    /// at the node's clock, design §11.4).
+    fn publish_keys(&mut self, objects: &[Vec<u8>]) -> Result<Vec<u16>, NodeError> {
+        let _ = objects;
+        Err(NodeError::Status {
+            code: 2,
+            detail: "PublishKeys is not supported by this link".into(),
+        })
+    }
 }

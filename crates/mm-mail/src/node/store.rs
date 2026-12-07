@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS releases(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
 CREATE TABLE IF NOT EXISTS stamps(digest BLOB PRIMARY KEY, stamp BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS filings(n INTEGER PRIMARY KEY AUTOINCREMENT, msg_id BLOB NOT NULL,
     mailbox BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS device_certs(oid BLOB PRIMARY KEY, kid BLOB NOT NULL,
+    mailbox BLOB NOT NULL, cert BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS device_certs_by_kid ON device_certs(kid);
 ";
 
 /// A fixed-size value from a stored blob; a blob of another length is a
@@ -197,6 +200,27 @@ impl MailStore {
             .prepare("SELECT cert FROM devices WHERE mailbox = ?1 ORDER BY kid")?;
         let rows = st.query_map([&mailbox.0[..]], |r| r.get(0))?;
         rows.collect()
+    }
+
+    /// Every DeviceCert held for a device (design v1.4 row 30: a device may
+    /// hold several), as stored, in no particular order.
+    pub fn device_certs(&self, kid: &Kid) -> Result<Vec<Vec<u8>>> {
+        device_certs(&self.conn, kid)
+    }
+
+    /// Stores one of a device's DeviceCerts; true if it was new.
+    pub fn put_device_cert(
+        &self,
+        oid: &Oid,
+        kid: &Kid,
+        mailbox: &MailboxId,
+        cert: &[u8],
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO device_certs(oid, kid, mailbox, cert) VALUES (?1, ?2, ?3, ?4)",
+            params![&oid.0[..], &kid.0[..], &mailbox.0[..], cert],
+        )?;
+        Ok(n == 1)
     }
 
     /// Stores a device; true if it was new or changed.
@@ -478,6 +502,13 @@ pub fn release(
         },
     )
     .optional()
+}
+
+/// Every DeviceCert held for a device.
+pub fn device_certs(conn: &Connection, kid: &Kid) -> Result<Vec<Vec<u8>>> {
+    let mut st = conn.prepare("SELECT cert FROM device_certs WHERE kid = ?1")?;
+    let rows = st.query_map([&kid.0[..]], |r| r.get(0))?;
+    rows.collect()
 }
 
 /// A stored Stamp, by the stamped bytes' digest.
