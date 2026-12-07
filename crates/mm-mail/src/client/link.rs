@@ -495,7 +495,7 @@ impl HomeNode for QuicHomeNode {
         } else {
             Err(NodeError::Status {
                 code: status::INTERNAL as u16,
-                detail: "the server keeps none of the upload; trying again later".into(),
+                detail: "the server stopped taking the upload; trying again later".into(),
             })
         }
     }

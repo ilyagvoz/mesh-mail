@@ -2,7 +2,7 @@
 //! client core against the in-memory test server, with sync inline.
 
 use mm_client::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
-use mm_client::{Client, ClientParts, Connectivity, DeliveryState, MemoryVault, Params};
+use mm_client::{Client, ClientParts, Connectivity, DeliveryState, Draft, MemoryVault, Params};
 use mm_desktop::{App, Message, SyncMode, View};
 
 use iced::widget::text_editor;
@@ -145,6 +145,64 @@ fn reading_marks_seen_and_queues_a_read_receipt() {
     rig.clock.advance_ms(3_600_000);
     let _ = app.update(Message::Tick);
     assert_eq!(rig.node.calls(mm_client::testing::Op::SendReceipt), 1);
+}
+
+/// A message selected while its long text is still on its way is read
+/// once the text is here and it opens on screen, not before.
+#[test]
+fn a_message_shown_before_its_text_arrives_is_read_once_it_opens() {
+    let rig = Rig::new();
+    rig.node.add_user("cat@east");
+    let sender_vault = MemoryVault::default();
+    let mut cat = Client::open(
+        &rig.dir.join("cat.db"),
+        "cat@east",
+        &sender_vault,
+        ClientParts {
+            node: Box::new(rig.node.link("cat@east")),
+            crypto: Box::new(TestCrypto::new(
+                "cat@east",
+                Box::new(rig.clock.clone()),
+                Box::new(SeededRng::new(6)),
+            )),
+            clock: Box::new(rig.clock.clone()),
+            rng: Box::new(SeededRng::new(7)),
+            params: Params::default(),
+        },
+    )
+    .unwrap();
+    let body = "a line of the long report.\n".repeat(800);
+    cat.send(&Draft {
+        to: ME.into(),
+        subject: "Report".into(),
+        body: body.clone(),
+        read_receipt: true,
+        ..Draft::default()
+    })
+    .unwrap();
+    for _ in 0..5 {
+        let _ = cat.sync_now();
+    }
+
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    // Its first piece, then the link drops: the text is not here yet.
+    rig.node.cut_after_pieces(1);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    // Selected while shut: not read yet.
+    let _ = app.update(Message::Select(id));
+    let d = app.detail().unwrap();
+    assert!(d.locked_reason.is_some(), "{d:?}");
+    assert!(!d.read_receipt_sent);
+    // The next sync fetches the rest, and the message opens on screen.
+    rig.clock.advance_ms(60_000);
+    let _ = app.update(Message::SyncNow);
+    let d = app.detail().unwrap();
+    assert!(d.locked_reason.is_none(), "{d:?}");
+    assert_eq!(d.body, body);
+    assert!(d.read_receipt_sent, "read once shown open");
+    assert_eq!(app.counts().0, 0);
 }
 
 #[test]

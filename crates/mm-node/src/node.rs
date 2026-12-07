@@ -86,7 +86,8 @@ pub trait Service: Send + Sync + 'static {
     /// Whether the device `peer` may read the chunked object `root` with
     /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
     /// The node serves those reads itself; one this refuses is answered
-    /// "not found", as for an object the node does not hold.
+    /// "not found", as for an object the node does not hold. Asked only on
+    /// a session [`Self::is_device`] accepted as a device's.
     fn may_read_blob(&self, peer: &PeerId, root: &Root) -> bool {
         let _ = (peer, root);
         false

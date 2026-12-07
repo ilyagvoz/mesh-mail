@@ -364,7 +364,7 @@ impl App {
     /// Reloads everything shown from the client.
     fn refresh(&mut self) {
         let result = (|| -> Result<(), mm_client::ClientError> {
-            let client = self.client();
+            let mut client = self.client();
             let list = if self.search.trim().is_empty() {
                 match self.view.folder() {
                     Some(folder) => client.list(folder)?,
@@ -375,8 +375,12 @@ impl App {
             };
             let drafts = client.drafts()?;
             let (unseen, waiting) = client.counts()?;
+            // The selected message is on screen: one that was still shut
+            // when it was selected (its key or its text on the way) is read
+            // once it opens, so it is marked seen and, if asked, receipted
+            // then. Opening an open message again changes nothing.
             let detail = match self.selected {
-                Some(id) => client.message(id).ok(),
+                Some(id) => client.open_message(id).or_else(|_| client.message(id)).ok(),
                 None => None,
             };
             drop(client);
