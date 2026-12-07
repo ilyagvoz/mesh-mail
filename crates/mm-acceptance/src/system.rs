@@ -9,16 +9,21 @@
 
 use std::sync::Arc;
 
-use crate::sut::System;
+use crate::sut::{Part, System};
 
-/// The system as built so far: founding and admission (`mm-admission`), and
-/// nodes and clients over `mm-mail` (`mm-node`, `mm-client`, `mm-crypto`).
-/// No feature part is declared yet.
+/// The system as built so far: founding and admission (`mm-admission`),
+/// nodes and clients over `mm-mail` (`mm-node`, `mm-client`, `mm-crypto`),
+/// with discovery (`mm-discovery`: LAN beacons, joiner mode), and rogues
+/// that dial those nodes with bad credentials (`mm-net`).
 pub fn current() -> System {
+    let nodes = crate::mail::MailNodes::default();
+    let rogue = crate::rogue::MailRogues::new(&nodes);
     System {
         admin: Some(Arc::new(crate::mail::MailAdmin)),
-        node: Some(Arc::new(crate::mail::MailNodes::default())),
+        node: Some(Arc::new(nodes)),
         client: Some(Arc::new(crate::mail::MailClients::default())),
+        rogue: Some(Arc::new(rogue)),
+        features: [Part::Beacons].into_iter().collect(),
         ..System::none()
     }
 }

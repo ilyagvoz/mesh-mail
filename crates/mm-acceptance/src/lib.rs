@@ -3,6 +3,7 @@
 pub mod admission;
 pub mod lan;
 pub mod mail;
+pub mod rogue;
 pub mod scenario;
 pub mod score;
 pub mod sut;
