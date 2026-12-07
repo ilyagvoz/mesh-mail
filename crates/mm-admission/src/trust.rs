@@ -1637,14 +1637,28 @@ impl TrustSet {
         // Row 35 (f): per sending peer, its own oldest first; what came
         // from no peer is bounded as one.
         let peer = from.peer();
+        let (mut count, mut total, mut oldest) = self.pending_of(peer);
         loop {
-            let (count, total, oldest) = self.pending_of(peer);
             let over = match peer {
                 Some(_) => count > MAX_PENDING_PER_PEER || total > MAX_PENDING_BYTES_PER_PEER,
                 None => count > MAX_PENDING,
             };
             match oldest {
-                Some(i) if over => self.drop_pending(i),
+                Some(i) if over => {
+                    // `drop_pending` removes entry `i`, the sender's oldest,
+                    // and nothing else of `pending`: the sender's next one
+                    // is the first of its entries from `i` on.
+                    let bytes = self.pending[i].bytes;
+                    self.drop_pending(i);
+                    count -= 1;
+                    total -= bytes;
+                    oldest = self
+                        .pending
+                        .iter()
+                        .skip(i)
+                        .position(|h| h.from.peer() == peer)
+                        .map(|p| p + i);
+                }
                 _ => break,
             }
         }

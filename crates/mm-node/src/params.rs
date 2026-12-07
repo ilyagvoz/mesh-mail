@@ -30,6 +30,9 @@ pub struct NodeParams {
     pub refusals_per_minute_per_host: usize,
     /// How long an address or host over its refusal bound is ignored.
     pub refusal_block: Duration,
+    /// A refusal before authentication closes after a random wait in this
+    /// range (§8.3: 200–800 ms), so a prober cannot tell why from when.
+    pub refusal_delay: (Duration, Duration),
     /// `backoff_base` / `backoff_cap` (§8.7).
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
@@ -164,6 +167,7 @@ impl Default for NodeParams {
             refusals_per_minute: 5,
             refusals_per_minute_per_host: 20,
             refusal_block: Duration::from_secs(600),
+            refusal_delay: (Duration::from_millis(200), Duration::from_millis(800)),
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(15 * 60),
             stable_session: Duration::from_secs(30),

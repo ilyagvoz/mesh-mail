@@ -737,6 +737,7 @@ impl Node {
         endpoint.refusals_per_minute = p.refusals_per_minute;
         endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
         endpoint.refusal_block = p.refusal_block;
+        endpoint.refusal_delay = p.refusal_delay;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
