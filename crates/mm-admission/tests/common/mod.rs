@@ -402,6 +402,7 @@ pub fn responder<'a>(
         tau_ms: tau,
         clock,
         hello: hello(2),
+        link_rate: None,
     }
 }
 

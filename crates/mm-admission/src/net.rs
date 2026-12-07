@@ -28,7 +28,7 @@ use quinn::{Connection, RecvStream, SendStream};
 use crate::Result;
 use crate::auth::{
     Admitted, Creds, DialTarget, EXPORTER_INITIATOR, EXPORTER_RESPONDER, HandshakeKey, Initiator,
-    MAX_AUTH_FRAME, Mode, Responder,
+    LinkRateFn, MAX_AUTH_FRAME, Mode, Responder, stated_rate, with_stated_rate,
 };
 use crate::cbor::Value;
 use crate::ids::{Kid, MeshId, Oid};
@@ -82,7 +82,13 @@ pub struct AlliedAuthenticator {
     hello: RwLock<Option<HelloSource>>,
     /// The Hello each authenticated peer sent in its last handshake.
     peer_hellos: Mutex<HashMap<PeerId, Value>>,
+    /// The rate at which this node receives from each peer, stated in its
+    /// Hello to that peer (key 2, §14.6); none until set.
+    link_rate: RwLock<Option<LinkRateSource>>,
 }
+
+/// See [`AlliedAuthenticator::set_link_rate`].
+pub type LinkRateSource = Arc<LinkRateFn>;
 
 #[derive(Debug)]
 struct OwnCreds {
@@ -139,6 +145,7 @@ impl AlliedAuthenticator {
             clock,
             hello: RwLock::new(None),
             peer_hellos: Mutex::default(),
+            link_rate: RwLock::new(None),
         }
     }
 
@@ -147,6 +154,24 @@ impl AlliedAuthenticator {
     /// empty map.
     pub fn set_hello(&self, source: HelloSource) {
         *self.hello.write().unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    /// Sets where the Hello's key 2 comes from (§8.4, §14.6): the rate at
+    /// which this node receives from a peer, by its key id, or none. It is
+    /// asked while the trust set is locked (as responder), so it must take
+    /// none of the locks the trust set's holders take.
+    pub fn set_link_rate(&self, source: LinkRateSource) {
+        *self
+            .link_rate
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    fn link_rate(&self) -> Option<LinkRateSource> {
+        self.link_rate
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The Hello `peer` sent in its last handshake with this node, as
@@ -266,6 +291,7 @@ impl AlliedAuthenticator {
         // may take locks of its own (discovery's), and none of them may
         // be asked for while the trust set is held.
         let hello = self.hello();
+        let link_rate = self.link_rate();
         let trust = self.trust.read().unwrap_or_else(PoisonError::into_inner);
         let judged = Responder {
             identity: &self.identity,
@@ -274,6 +300,7 @@ impl AlliedAuthenticator {
             tau_ms: tau,
             clock,
             hello,
+            link_rate: link_rate.as_deref(),
         }
         .respond(&init, e_i, e_r, &mut OsRng);
         drop(trust);
@@ -428,7 +455,10 @@ impl Authenticator for AlliedAuthenticator {
                 identity: &self.identity,
                 creds,
                 target,
-                hello: self.hello(),
+                hello: with_stated_rate(
+                    self.hello(),
+                    self.link_rate().and_then(|f| f(&Kid(expected.0))),
+                ),
             }
             .auth_init(&e_i, &mut OsRng)
             .map_err(|e| refused(&e.to_string()))?;
@@ -472,8 +502,12 @@ impl Authenticator for AlliedAuthenticator {
                 // step 5), so it holds the NodeCert now.
                 self.note_cert_held(expected);
             }
+            let stated_kbps = stated_rate(&accepted.hello);
             self.note_hello(expected, accepted.hello);
-            Ok(Authenticated { peer: expected })
+            Ok(Authenticated {
+                peer: expected,
+                stated_kbps,
+            })
         })
     }
 
@@ -510,10 +544,12 @@ impl Authenticator for AlliedAuthenticator {
             write_raw_frame(&mut send, &admitted.accept).await?;
             let _ = send.finish();
             let peer = PeerId(admitted.peer.0);
+            let stated_kbps = stated_rate(&admitted.peer_hello);
             self.note_hello(peer, admitted.peer_hello);
             Ok(Responded {
                 peer,
                 last: Some(send),
+                stated_kbps,
             })
         })
     }
