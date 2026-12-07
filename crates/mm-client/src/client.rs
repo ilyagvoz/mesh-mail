@@ -2151,10 +2151,20 @@ impl Client {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let blobs: Vec<SealedBlob> = from_cbor(&blobs)?;
-            let result = blobs
-                .iter()
-                .try_for_each(|b| self.node.put_blob(b))
-                .and_then(|()| self.node.submit(&submission));
+            // Status 13 on an upload: the mailbox's unsent uploads are at
+            // the server's quota (§11.6 item 8). It passes as other
+            // messages go out or the server collects what was left unsent,
+            // so it only waits, unlike a 13 on the Submit itself.
+            let result = match blobs.iter().try_for_each(|b| self.node.put_blob(b)) {
+                Err(NodeError::Status { code: 13, .. }) => {
+                    self.defer_submission(
+                        &msg_id_bytes,
+                        "your server's space for files not sent yet is full; trying again later",
+                    )?;
+                    continue;
+                }
+                r => r.and_then(|()| self.node.submit(&submission)),
+            };
             match result {
                 Ok(receipt) => match self.crypto.verify_statement(&receipt, None, &NoStatements) {
                     Ok(info) if info.msg_id == msg_id && info.kind == StatementKind::Submission => {

@@ -7,6 +7,7 @@
 //! From the review of #26 (findings 1–5).
 
 mod certified;
+mod node_keys;
 mod renewal;
 mod row_34;
 
@@ -60,6 +61,24 @@ pub(super) struct Faults {
     /// A Release stops right after it stores its grant, before it sends
     /// the receipts (a stand-in for a crash there) this many more times.
     pub(super) stop_after_release: AtomicU32,
+}
+
+std::thread_local! {
+    /// The next save of new NodeKeys on this thread fails after it wrote
+    /// the keys and before it raised the versions.
+    static FAIL_KEY_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called by [`super::store::MailStore::save_node_keys`] between its two
+/// writes: fails once if a test on this thread armed [`FAIL_KEY_SAVE`] (a
+/// stand-in for a crash there).
+pub(super) fn between_key_save_and_bump() -> rusqlite::Result<()> {
+    if FAIL_KEY_SAVE.with(|f| f.replace(false)) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "injected failure between saving NodeKeys and raising versions".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Uses up one injected failure, if any is left.
@@ -1864,6 +1883,11 @@ fn mail_for_another_node_is_kept_until_queued() {
 /// The core over this fixture's store again, as a restart opens it, with
 /// release key `release` at `epoch`.
 fn reopen(f: &Fixture, release: &str, epoch: u64) -> Arc<MailCore> {
+    try_reopen(f, release, epoch).unwrap()
+}
+
+/// [`reopen`], or the error that stopped the start.
+fn try_reopen(f: &Fixture, release: &str, epoch: u64) -> Result<Arc<MailCore>, String> {
     let mut me = identity("n1", f.mesh);
     me.release = KemSecretKey::from_bytes(seed(release));
     me.release_epoch = epoch;
@@ -1888,7 +1912,6 @@ fn reopen(f: &Fixture, release: &str, epoch: u64) -> Arc<MailCore> {
             h.spawn(fut);
         }),
     )
-    .unwrap()
 }
 
 /// A restart keeps the node's records byte for byte at the same version:
