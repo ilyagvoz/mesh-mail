@@ -201,10 +201,14 @@ pub struct NotCounted {
     pub msg_id: Option<MessageId>,
     /// What it claims to be (not checked).
     pub kind: Option<StatementKind>,
-    /// The recipient mailbox it names, if any (not checked).
+    /// The recipient it was settled to, by its mailbox and `home`: set,
+    /// both, only once the statement agrees with what fixes its recipient
+    /// (for a device's statement, the acceptance it names; for a server's,
+    /// its own signature). An unchecked claim is never put here, so a note
+    /// about it goes under the message, not on anyone's line (design v1.4
+    /// row 38).
     pub mailbox: Option<MailboxId>,
-    /// That recipient's home node, when it names one or the statement it
-    /// names does (not checked).
+    /// That recipient's home node; see `mailbox`.
     pub home: Option<[u8; 32]>,
     /// It may count later: something it needs has not reached this device
     /// yet (its signer's record, or the statement it names). The client

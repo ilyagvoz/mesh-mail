@@ -36,6 +36,8 @@ struct Seen {
     hidden: BTreeSet<String>,
     /// Statements (by oid) that name another, which must count first.
     names: BTreeMap<Oid, Oid>,
+    /// How many times each statement (by oid) was checked.
+    checked: BTreeMap<Oid, u32>,
     generation: u64,
 }
 
@@ -63,6 +65,27 @@ impl TestDirectory {
             .expect("directory lock")
             .names
             .insert(oid(statement), oid(named));
+    }
+
+    /// How many times this device checked `statement`.
+    pub fn checked(&self, statement: &[u8]) -> u32 {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .checked
+            .get(&oid(statement))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn check(&self, statement: &[u8]) {
+        *self
+            .inner
+            .lock()
+            .expect("directory lock")
+            .checked
+            .entry(oid(statement))
+            .or_default() += 1;
     }
 
     fn hidden(&self, address: &str) -> bool {
@@ -424,6 +447,7 @@ impl MailCrypto for TestCrypto {
         _stamp: Option<&[u8]>,
         counted: &dyn CountedStatements,
     ) -> Result<StatementInfo, NotCounted> {
+        self.directory.check(statement);
         let s = Statement::verify(statement)
             .ok_or_else(|| NotCounted::refused("signature does not verify"))?;
         self.counts(&s)?;

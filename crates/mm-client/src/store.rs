@@ -188,9 +188,9 @@ ALTER TABLE receipts ADD COLUMN home BLOB;
 /// row 38). Statements kept before with "did not verify" are checked again
 /// once; capsules kept before lack their message id and Stamp, and stay.
 const SCHEMA_V4: &str = "
--- The message it names, what it claims to be (a receipts.kind tag and
--- code), and the recipient it names: its mailbox and, when known, its home
--- node. All unchecked.
+-- The message it names and what it claims to be (a receipts.kind tag and
+-- code), unchecked; and the recipient it was settled to, its mailbox and
+-- home node, both or neither (design v1.4 row 38).
 ALTER TABLE raw_entries ADD COLUMN msg_id BLOB;
 ALTER TABLE raw_entries ADD COLUMN claim TEXT;
 ALTER TABLE raw_entries ADD COLUMN claim_code INTEGER;

@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 
 use mm_client::{CountedStatements, NotCounted};
 use mm_core::types::{
-    AcceptReceipt, NodeKeys, ReadReceipt, ReadStatus, Stamp, StampKind, UserCert, UserCertKind,
+    AcceptReceipt, NodeKeys, ReadReceipt, ReadStatus, ReceiptEnvelope, ReceiptItem,
+    ReceiptItemKind, Stamp, StampKind, UserCert, UserCertKind,
 };
 use mm_crypto::{OsRng, receipt};
 
@@ -424,8 +425,8 @@ fn a_rogue_device_s_receipt_never_counts_for_bob() {
 }
 
 /// A receipt waits for the statement it names: a DeliveryReceipt for its
-/// acceptance, a ReadReceipt for its DeliveryReceipt. Once those count, it
-/// counts.
+/// acceptance, a ReadReceipt for its DeliveryReceipt. Meanwhile it is
+/// about no recipient. Once those count, it counts.
 #[test]
 fn a_receipt_waits_for_the_statement_it_names() {
     let f = Fixture::new();
@@ -436,12 +437,15 @@ fn a_receipt_waits_for_the_statement_it_names() {
         .verify_statement(&s.delivery, None, &none)
         .unwrap_err();
     assert!(not.waits && not.why.contains("acceptance"), "{not:?}");
+    // Kept under its message; the mailbox it claims is unchecked until the
+    // acceptance settles it, so it is about no recipient yet.
     assert_eq!(
-        (not.msg_id, not.kind.clone(), not.mailbox),
+        (not.msg_id, not.kind.clone(), not.mailbox, not.home),
         (
             Some(s.msg_id),
             Some(mm_client::StatementKind::Delivery),
-            Some(mm_client::MailboxId(f.bob.mailbox().0))
+            None,
+            None
         )
     );
     assert!(
@@ -592,6 +596,22 @@ fn bad_receipts_are_refused_for_good() {
         !not.waits && not.why.contains("another acceptance"),
         "{not:?}"
     );
+    // A refusal sealed to Alice in a capsule, as only a receipt of display
+    // is: it does not count as a read.
+    let refusal = signed_read(&f, bob, body(delivery, ReadStatus::Rejected, accept));
+    let capsule = receipt::seal_capsule(
+        &mut OsRng,
+        &f.alice.secrets.current_mek().public(),
+        &f.mesh,
+        &f.alice.secrets.mailbox,
+        &s.msg_id,
+        &SignedObject::decode(&refusal, &f.core().limits).unwrap(),
+    )
+    .unwrap();
+    let not = alice
+        .open_capsule(&s.msg_id, &capsule, &s.stamp, &s.counted(&f, true))
+        .unwrap_err();
+    assert!(!not.waits && not.why.contains("another receipt"), "{not:?}");
     // The control: a rejection before delivery counts through the
     // acceptance it names, and one after through its delivery receipt.
     for ok in [
@@ -689,6 +709,67 @@ fn what_the_directory_may_settle_later_waits() {
         assert!(not.waits && not.why.contains("not allied"), "{not:?}");
         about_bob(&f, &not);
     }
+
+    // n9 becomes allied: a change of trust is a change of the directory,
+    // which is what has the app check its waiting receipts again, and
+    // they count.
+    let before = dir.generation();
+    dir.set_nodes(&[node_entry("n1"), node_entry("n3"), node_entry("n9")]);
+    assert_ne!(dir.generation(), before, "a trust change must be seen");
+    alice
+        .open_capsule(&s.msg_id, &s.capsule, &stamp, &s.counted(&f, true))
+        .unwrap();
+    for (statement, delivery) in [(&s.delivery, false), (&s.read, true)] {
+        let stamp = n9_stamp(&f, s.msg_id, statement);
+        alice
+            .verify_statement(statement, Some(&stamp), &s.counted(&f, delivery))
+            .unwrap();
+    }
+    let before = dir.generation();
+    dir.set_nodes(&[node_entry("n9"), node_entry("n3"), node_entry("n1")]);
+    assert_eq!(dir.generation(), before, "the same allies are no change");
+}
+
+/// A receipt from Bob's device waits, rather than being refused, while
+/// Alice's directory has no record of Bob at all; it is Bob's meanwhile,
+/// and counts once his record arrives (design v1.4 row 38).
+#[test]
+fn a_receipt_waits_for_its_user_s_record() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let dir = ClientDirectory::new(f.mesh);
+    dir.set_nodes(&[node_entry("n1")]);
+    let me = f.alice.secrets.clone();
+    let (cert, _) = me.enrolment(&f.mesh, now_ms());
+    let alice = CoreCrypto::new(me, cert, dir.clone(), Box::new(mm_client::SystemClock));
+    let none: BTreeMap<mm_client::Oid, Vec<u8>> = BTreeMap::new();
+    alice.verify_statement(&s.accept, None, &none).unwrap();
+    let not = alice
+        .verify_statement(&s.delivery, None, &s.counted(&f, false))
+        .unwrap_err();
+    assert!(
+        not.waits && not.why.contains("does not have that person's keys"),
+        "{not:?}"
+    );
+    about_bob(&f, &not);
+    let before = dir.generation();
+    let bob = f
+        .core()
+        .lookup(std::slice::from_ref(&f.bob.secrets.address))
+        .pop()
+        .unwrap();
+    dir.add(&bob).unwrap();
+    assert_ne!(dir.generation(), before);
+    let info = alice
+        .verify_statement(&s.delivery, None, &s.counted(&f, false))
+        .unwrap();
+    assert_eq!(
+        (info.home, info.mailbox),
+        (
+            Some(identity("n1", f.mesh).signing.kid().0),
+            Some(mm_client::MailboxId(f.bob.mailbox().0)),
+        )
+    );
 }
 
 /// A DeliveryReceipt counts only through the acceptance it names, and only
@@ -726,9 +807,12 @@ fn a_receipt_must_agree_with_the_acceptance_it_names() {
     };
     let copy = copied_record(&f, "n3", "aa", Theft::Everything);
     let (alice, _) = alice_with(&f, &[copy]);
+    // Each is refused for good, and, disagreeing with what it names, is
+    // settled to no recipient: it goes on no one's line.
     let refused = |r: Result<mm_client::StatementInfo, NotCounted>| {
         let not = r.unwrap_err();
         assert!(!not.waits, "{not:?}");
+        assert_eq!((not.mailbox, not.home), (None, None), "{not:?}");
         not.why
     };
 
@@ -953,4 +1037,131 @@ fn the_real_app_counts_a_waiting_receipt_once_its_directory_changes() {
     let bob = alice.message(id).unwrap().recipients.remove(0);
     assert_eq!(bob.state, mm_client::DeliveryState::Delivered(1), "{bob:?}");
     assert!(bob.not_counted.is_empty(), "{bob:?}");
+}
+
+/// n2, an allied node, files `items` in n1, in a ReceiptEnvelope it signs.
+/// n1 files a device's statements as they come: only the app checks them.
+fn n2_files(f: &Fixture, items: &[ReceiptItem]) {
+    let n1 = identity("n1", f.mesh);
+    let n2 = identity("n2", f.mesh);
+    let sealed = mm_crypto::node::seal_receipt_items(
+        &mut OsRng,
+        &f.mesh,
+        &n1.id(),
+        1,
+        &n1.release.public_key(),
+        items,
+        &f.core().limits,
+    )
+    .unwrap();
+    let env = sign_with(
+        &n2.signing,
+        &f.mesh,
+        now_ms() << 16,
+        ReceiptEnvelope {
+            dest: n1.id(),
+            ttl: 8,
+            release_epoch: 1,
+            suite: 1,
+            sealed,
+            accepts: None,
+        },
+    )
+    .unwrap();
+    f.core().file_receipts(&env.to_bytes());
+}
+
+/// Through the real app: a rogue allied server files receipts for Alice's
+/// message to Bob that no device of Bob's signed: a DeliveryReceipt that
+/// claims Bob's mailbox and names an acceptance that does not exist, one
+/// that names Alice's SubmissionReceipt as its acceptance, and a refusal
+/// that names nothing. None is settled to Bob, so none goes on his line,
+/// though he is the message's only recipient: each goes under the
+/// message, as a receipt naming it. Bob's own read still counts (design
+/// v1.4 row 38).
+#[test]
+fn a_rogue_server_s_receipts_go_on_no_one_s_line() {
+    let f = Fixture::with_remote();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut alice, _dir) = real_client_with(&f, tmp.path(), std::time::Duration::from_secs(3600));
+    alice.sync_now().unwrap();
+    let id = alice.send(&draft_to(&f.bob.secrets.address)).unwrap();
+    alice.sync_now().unwrap();
+    let msg_id = alice.variants(id).unwrap()[0];
+    let submission = filed_statements(&f, &f.alice.mailbox())
+        .into_values()
+        .map(|st| SignedObject::decode(&st, &f.core().limits).unwrap())
+        .find(|o| o.t() == ObjectType::SubmissionReceipt)
+        .expect("n1 filed its SubmissionReceipt in Alice's log")
+        .oid();
+    let rogue = SigningKey::from_seed(&seed("rogue device"));
+    let delivery = |accept: Oid, n: u8| {
+        sig::sign(
+            &rogue,
+            &Statement::new(
+                f.mesh,
+                rogue.kid(),
+                now_ms() << 16,
+                Seq::Device { dseq: u64::from(n) },
+                DeliveryReceipt {
+                    msg_id,
+                    accept,
+                    mailbox: f.bob.mailbox(),
+                    wrap_hash: [n; 32],
+                    nonce: [n; 16],
+                },
+            ),
+        )
+        .unwrap()
+        .to_bytes()
+    };
+    let refusal = signed_read(
+        &f,
+        &rogue,
+        ReadReceipt {
+            msg_id,
+            message: None,
+            delivery: None,
+            status: ReadStatus::Rejected,
+            reason: Some(3),
+            accept: None,
+            releases: None,
+        },
+    );
+    let item = |data| ReceiptItem {
+        msg_id,
+        kind: ReceiptItemKind::Statement,
+        data,
+        stamp: None,
+        mailbox: None,
+    };
+    n2_files(
+        &f,
+        &[
+            item(delivery(Oid([7; 32]), 1)),
+            item(delivery(submission, 2)),
+            item(refusal),
+        ],
+    );
+    alice.sync_now().unwrap();
+    let detail = alice.message(id).unwrap();
+    let bob = &detail.recipients[0];
+    assert!(bob.not_counted.is_empty(), "{bob:?}");
+    assert_eq!(detail.not_counted.len(), 3, "{:?}", detail.not_counted);
+    assert!(
+        detail
+            .not_counted
+            .iter()
+            .all(|l| l.starts_with("A receipt naming this message does not count")),
+        "{:?}",
+        detail.not_counted
+    );
+
+    bob_reads(&f, msg_id);
+    alice.sync_now().unwrap();
+    let detail = alice.message(id).unwrap();
+    let bob = &detail.recipients[0];
+    assert_eq!(bob.state, mm_client::DeliveryState::Read, "{bob:?}");
+    assert!(bob.not_counted.is_empty(), "{bob:?}");
+    assert_eq!(detail.not_counted.len(), 3, "{:?}", detail.not_counted);
 }

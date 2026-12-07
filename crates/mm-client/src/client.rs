@@ -1,6 +1,7 @@
 //! The client: the local mailbox plus the work that moves mail to and from
 //! the home node.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -141,9 +142,11 @@ pub struct Client {
     /// The directory generation the receipts that wait were last checked
     /// against (design v1.4 row 38); `None` until the first check.
     checked_generation: Option<u64>,
-    /// A receipt counted since the receipts that wait were last checked:
-    /// one of them may name it.
-    recheck_due: bool,
+    /// The messages a receipt counted for since the receipts that wait
+    /// were last checked: one of theirs may name it. A device's receipt
+    /// names only statements about its own message, so only those are
+    /// checked again (design v1.4 row 38).
+    recheck_due: BTreeSet<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Client {
@@ -267,7 +270,7 @@ impl Client {
             work_offline: false,
             certs_published: false,
             checked_generation: None,
-            recheck_due: false,
+            recheck_due: BTreeSet::new(),
         };
         client.load_own_certs()?;
         Ok(client)
@@ -821,10 +824,9 @@ impl Client {
         })
     }
 
-    /// Why receipts kept for a sent message do not count, for those that
-    /// name no recipient mailbox and whose variant went to several
-    /// recipients, so no one recipient's line can show them (design v1.4
-    /// row 38).
+    /// Why receipts kept for a sent message do not count, for those not
+    /// settled to one of its recipients, so no recipient's line shows them
+    /// (design v1.4 row 38).
     fn unnamed_not_counted(&self, outbox_id: i64) -> Result<Vec<String>, ClientError> {
         type Variant = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
         let variants: Vec<Variant> = self
@@ -843,7 +845,7 @@ impl Client {
             for n in self.not_counted(&msg_id)? {
                 let shown = recipients.iter().any(|(address, mailbox)| {
                     let home = homes.iter().find(|(a, _)| a == address).map(|(_, h)| *h);
-                    n.names(mailbox, home, recipients.len() == 1)
+                    n.names(mailbox, home)
                 });
                 if !shown && !out.contains(&n.line) {
                     out.push(n.line);
@@ -932,14 +934,10 @@ impl Client {
                     continue;
                 };
                 let home = homes.iter().find(|(a, _)| *a == address).map(|(_, h)| *h);
-                // Receipts kept for this variant that do not count, and why
-                // (design v1.4 row 38): those naming this recipient, and
-                // those that name none, when this variant has this
-                // recipient alone.
+                // Receipts kept for this variant that do not count, and why:
+                // those settled to this recipient (design v1.4 row 38).
                 for n in kept {
-                    if n.names(mailbox, home, recipients.len() == 1)
-                        && !not_counted.contains(&n.line)
-                    {
+                    if n.names(mailbox, home) && !not_counted.contains(&n.line) {
                         not_counted.push(n.line.clone());
                     }
                 }
@@ -1741,15 +1739,22 @@ impl Client {
 
     /// Checks again the receipts that wait for something this device did
     /// not have, their signer's record or a statement they name (design
-    /// v1.4 row 38): when the directory changed, or a receipt counted,
-    /// since the last check. A receipt counted here may settle another that
-    /// names it, so it goes round until nothing more counts. Returns how
-    /// many now count.
+    /// v1.4 row 38): all of them when the directory changed since the last
+    /// check, else those of the messages a receipt counted for. A receipt
+    /// counted here may settle another of its message that names it, so it
+    /// goes round, over those messages, until nothing more counts. Returns
+    /// how many now count.
     fn recheck_held_receipts(&mut self) -> Result<usize, ClientError> {
         let generation = self.crypto.directory_generation();
-        if !self.recheck_due && self.checked_generation == Some(generation) {
-            return Ok(0);
-        }
+        // `None`: every message's.
+        let mut due = if self.checked_generation == Some(generation) {
+            if self.recheck_due.is_empty() {
+                return Ok(0);
+            }
+            Some(std::mem::take(&mut self.recheck_due))
+        } else {
+            None
+        };
         type Held = (
             Vec<u8>,
             i64,
@@ -1759,30 +1764,44 @@ impl Client {
             Option<Vec<u8>>,
             Option<String>,
         );
+        const HELD: &str = "SELECT log_epoch, seq, kind, body, stamp, msg_id, note FROM raw_entries
+             WHERE waits = 1 AND kind IN (2, 3)";
+        let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Held> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        };
         let mut total = 0;
         loop {
             // Read and rewritten in one transaction, so that another
             // connection's check cannot bring back a row this one counted.
             let tx = self.store.conn.transaction()?;
-            let held: Vec<Held> = tx
-                .prepare(
-                    "SELECT log_epoch, seq, kind, body, stamp, msg_id, note FROM raw_entries
-                     WHERE waits = 1 AND kind IN (2, 3) ORDER BY log_epoch, seq",
-                )?
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                })?
-                .collect::<Result<_, _>>()?;
+            let mut held: Vec<Held> = match &due {
+                None => tx
+                    .prepare(&format!("{HELD} ORDER BY log_epoch, seq"))?
+                    .query_map([], row)?
+                    .collect::<Result<_, _>>()?,
+                Some(msg_ids) => {
+                    let mut stmt = tx.prepare(&format!("{HELD} AND msg_id = ?1"))?;
+                    let mut held = Vec::new();
+                    for m in msg_ids {
+                        for h in stmt.query_map([m.as_slice()], row)? {
+                            held.push(h?);
+                        }
+                    }
+                    held.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+                    held
+                }
+            };
             let mut counted = 0;
-            for (epoch, seq, kind, body, stamp, msg_id, note) in held {
+            let mut counted_for = BTreeSet::new();
+            for (epoch, seq, kind, body, stamp, msg_id, note) in held.drain(..) {
                 let msg_id = msg_id
                     .and_then(|m| <[u8; 32]>::try_from(m.as_slice()).ok())
                     .map(MessageId);
@@ -1816,6 +1835,7 @@ impl Client {
                             params![epoch, seq],
                         )?;
                         counted += 1;
+                        counted_for.insert(info.msg_id.0);
                     }
                     // Still waiting, for the same reason: nothing to write.
                     Err(not) if not.waits && note.as_deref() == Some(not.why.as_str()) => {}
@@ -1829,15 +1849,17 @@ impl Client {
             if counted == 0 {
                 break;
             }
+            due = Some(counted_for);
         }
-        self.recheck_due = false;
+        self.recheck_due.clear();
         self.checked_generation = Some(generation);
         Ok(total)
     }
 
     /// Why the receipts kept for `msg_id` do not count, as lines for the
-    /// user, each with the recipient mailbox it names, if any (design v1.4
-    /// row 38).
+    /// user, each with the recipient it was settled to, if any (design v1.4
+    /// row 38). One not settled to a recipient says only that it names
+    /// this message: what it claims to be is unchecked.
     fn not_counted(&self, msg_id: &[u8]) -> Result<Vec<NotCountedLine>, ClientError> {
         type Row = (
             Option<String>,
@@ -1868,22 +1890,22 @@ impl Client {
         Ok(rows
             .into_iter()
             .map(|(claim, code, mailbox, waits, note, home)| {
-                let what = match claim
-                    .as_deref()
-                    .and_then(|c| statement_kind_from_tag(c, code))
-                {
-                    Some(StatementKind::Delivery) => "A delivery receipt",
-                    Some(StatementKind::Read) => "A read receipt",
-                    Some(StatementKind::Rejected { .. }) => "A refusal by their device",
-                    Some(StatementKind::Declined) => "A declined certified read",
-                    Some(StatementKind::Submit) => "Your device's signed send",
-                    Some(_) => "A server's receipt",
-                    None => "A receipt",
-                };
                 let mailbox = mailbox
                     .and_then(|m| <[u8; 16]>::try_from(m.as_slice()).ok())
                     .map(MailboxId);
                 let home = home.and_then(|h| <[u8; 32]>::try_from(h.as_slice()).ok());
+                let what = match claim
+                    .as_deref()
+                    .and_then(|c| statement_kind_from_tag(c, code))
+                {
+                    _ if mailbox.is_none() || home.is_none() => "A receipt naming this message",
+                    Some(StatementKind::Delivery) => "A delivery receipt",
+                    Some(StatementKind::Read) => "A read receipt",
+                    Some(StatementKind::Rejected { .. }) => "A refusal receipt",
+                    Some(StatementKind::Declined) => "A declined certified read",
+                    Some(_) => "A server's receipt",
+                    None => "A receipt",
+                };
                 let line = format!(
                     "{what} {}: {}",
                     if waits {
@@ -1930,8 +1952,10 @@ impl Client {
             check_page(state.as_ref(), &page.entries, &page.state)?;
             let tx = self.store.conn.transaction()?;
             for entry in &page.entries {
-                if apply_entry(&tx, self.crypto.as_ref(), page.state.log_epoch, entry)? {
-                    self.recheck_due = true;
+                if let Some(msg_id) =
+                    apply_entry(&tx, self.crypto.as_ref(), page.state.log_epoch, entry)?
+                {
+                    self.recheck_due.insert(msg_id.0);
                 }
             }
             Store::meta_set(&tx, META_SYNC, &page.state)?;
@@ -2471,7 +2495,7 @@ fn count_statement(
 /// whole, with what it claims and why, so it can be checked again if it
 /// waits and the user can be told (design v1.4 row 38).
 /// Why one receipt kept for a sent message does not count, and the
-/// recipient it names, if it names one (design v1.4 row 38).
+/// recipient it was settled to, if it was (design v1.4 row 38).
 struct NotCountedLine {
     mailbox: Option<MailboxId>,
     home: Option<[u8; 32]>,
@@ -2480,18 +2504,14 @@ struct NotCountedLine {
 
 impl NotCountedLine {
     /// Whether it goes on the line of the recipient (`home`, `mailbox`):
-    /// it names that mailbox, on that home where both are known, or it
-    /// names none and that recipient is its variant's only one.
-    fn names(&self, mailbox: &MailboxId, home: Option<[u8; 32]>, alone: bool) -> bool {
-        match self.mailbox {
-            Some(m) => {
-                m == *mailbox
-                    && match (self.home, home) {
-                        (Some(a), Some(b)) => a == b,
-                        _ => true,
-                    }
-            }
-            None => alone,
+    /// it was settled to that very recipient. One settled to no one, or
+    /// for a recipient whose home this message did not keep, goes under
+    /// the message: never on a line by an unchecked claim, or by a mailbox
+    /// id alone, which a namesake on another node shares.
+    fn names(&self, mailbox: &MailboxId, home: Option<[u8; 32]>) -> bool {
+        match (self.mailbox, self.home, home) {
+            (Some(m), Some(a), Some(b)) => m == *mailbox && a == b,
+            _ => false,
         }
     }
 }
@@ -2534,14 +2554,14 @@ fn hold_receipt(
 }
 
 /// Applies one log entry inside the page's transaction. Every entry is
-/// idempotent: applying the same entry twice changes nothing. Returns
-/// whether a receipt counted.
+/// idempotent: applying the same entry twice changes nothing. Returns the
+/// message a receipt counted for, if one did.
 fn apply_entry(
     tx: &Transaction<'_>,
     crypto: &dyn MailCrypto,
     epoch: [u8; 8],
     entry: &LogEntry,
-) -> Result<bool, ClientError> {
+) -> Result<Option<MessageId>, ClientError> {
     let seq = i64::try_from(entry.seq).unwrap_or(i64::MAX);
     let at = (epoch, seq);
     match &entry.body {
@@ -2556,7 +2576,7 @@ fn apply_entry(
             match crypto.verify_statement(statement, stamp.as_deref(), &TxStatements(tx)) {
                 Ok(info) => {
                     count_statement(tx, &info, statement, stamp.as_deref())?;
-                    return Ok(true);
+                    return Ok(Some(info.msg_id));
                 }
                 Err(not) => hold_receipt(tx, (&epoch, seq), 2, statement, stamp.as_deref(), &not)?,
             }
@@ -2568,7 +2588,7 @@ fn apply_entry(
         } => match crypto.open_capsule(msg_id, capsule, stamp, &TxStatements(tx)) {
             Ok(info) => {
                 insert_receipt(tx, &info, capsule, Some(stamp))?;
-                return Ok(true);
+                return Ok(Some(info.msg_id));
             }
             Err(mut not) => {
                 not.msg_id = Some(*msg_id);
@@ -2585,7 +2605,7 @@ fn apply_entry(
             "not processed by this version",
         )?,
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn apply_sent_copy(
@@ -2917,10 +2937,64 @@ mod tests {
         assert_eq!(held(&a), 0, "{:?}", a.message(id).unwrap().recipients);
     }
 
-    /// A receipt that does not count goes on its recipient's line when it
-    /// names that recipient's mailbox, or names none in a variant sent to
-    /// that recipient alone; otherwise on the message, so it is shown once
-    /// and never under the wrong recipient (design v1.4 row 38).
+    /// When the directory changes, every receipt that waits is checked
+    /// again; when a receipt counts, only those of its message, as only
+    /// they can name it. So receipts piled on one message add no work to
+    /// the sync of another's (design v1.4 row 38).
+    #[test]
+    fn a_counted_receipt_rechecks_only_its_message_s_waiting_receipts() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south"] {
+            node.add_user(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let va = MemoryVault::default();
+        let (mut a, seen) = open_with_directory(&node, &clock, "alice@north", &va);
+        let send = |a: &mut Client| {
+            let id = a
+                .send(&Draft {
+                    to: "bob@south".into(),
+                    subject: "s".into(),
+                    body: "b".into(),
+                    ..Draft::default()
+                })
+                .unwrap();
+            settle(a);
+            a.variants(id).unwrap()[0]
+        };
+        let file = |kind, msg_id: &MessageId| {
+            node.file_device_statement("alice@north", "bob@south", kind, msg_id)
+        };
+        // A receipt of the first message that names what never comes.
+        let first = send(&mut a);
+        let waiting = file(StatementKind::Read, &first);
+        seen.names(&waiting, b"never filed");
+        a.sync_now().unwrap();
+        assert_eq!(seen.checked(&waiting), 1);
+        // The second message's receipts count: the first's is not checked.
+        let second = send(&mut a);
+        let delivery = file(StatementKind::Delivery, &second);
+        a.sync_now().unwrap();
+        assert_eq!(seen.checked(&delivery), 1, "it counted when it came");
+        assert_eq!(seen.checked(&waiting), 1);
+        // A receipt of the first message counts: its waiting one is checked.
+        file(StatementKind::Delivery, &first);
+        a.sync_now().unwrap();
+        assert_eq!(seen.checked(&waiting), 2);
+        // The directory changes: every receipt that waits is checked.
+        seen.show("nobody@south");
+        a.sync_now().unwrap();
+        assert_eq!(seen.checked(&waiting), 3);
+        a.sync_now().unwrap();
+        assert_eq!(seen.checked(&waiting), 3, "nothing changed");
+    }
+
+    /// A receipt that does not count goes on a recipient's line only once
+    /// it was settled to that recipient, by (home node, mailbox); otherwise
+    /// on the message, worded as naming the message, so it is shown once
+    /// and never under a recipient by an unchecked claim: not by a mailbox
+    /// id alone, and not because the message has one recipient (design
+    /// v1.4 row 38).
     #[test]
     fn a_receipt_that_does_not_count_is_shown_where_it_belongs() {
         let node = FakeNode::new();
@@ -2975,11 +3049,13 @@ mod tests {
             (
                 902,
                 Some(MailboxId([9; 16])),
-                None,
+                Some([9; 32]),
                 "delivery",
                 false,
                 "for a stranger",
             ),
+            // A claim of Bob's mailbox that was never settled.
+            (904, Some(bob), None, "rejected", false, "unsettled"),
             // Bob's mailbox id on another server is another recipient
             // (design v1.4 row 34 (a)).
             (
@@ -3026,9 +3102,10 @@ mod tests {
         assert_eq!(
             d.not_counted,
             vec![
-                "A read receipt does not count yet: for no one".to_owned(),
+                "A receipt naming this message does not count yet: for no one".to_owned(),
                 "A delivery receipt does not count: for a stranger".to_owned(),
                 "A server's receipt does not count yet: for Bob's namesake".to_owned(),
+                "A receipt naming this message does not count: unsettled".to_owned(),
             ]
         );
         // A send that failed shows them as well.
@@ -3051,6 +3128,37 @@ mod tests {
             bob.not_counted,
             vec!["A delivery receipt does not count yet: for Bob".to_owned()]
         );
-        assert_eq!(d.not_counted.len(), 3);
+        assert_eq!(d.not_counted.len(), 4);
+
+        // A message to Bob alone: what was not settled to him still goes
+        // under the message, not on his line.
+        let id = a
+            .send(&Draft {
+                to: "bob@south".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        let msg_id = a.variants(id).unwrap()[0];
+        let bob_s_mailbox = recipients.iter().find(|(a, _)| a == "bob@south").unwrap().1;
+        for (seq, mailbox) in [(910, None), (911, Some(bob_s_mailbox))] {
+            a.store
+                .conn
+                .execute(
+                    "INSERT INTO raw_entries (log_epoch, seq, kind, body, note, msg_id, claim,
+                         mailbox, waits)
+                     VALUES (x'00', ?1, 2, x'00', 'x', ?2, 'rejected', ?3, 0)",
+                    params![seq, id_blob(&msg_id), mailbox.map(|m| m.0.to_vec())],
+                )
+                .unwrap();
+        }
+        let d = a.message(id).unwrap();
+        assert!(d.recipients[0].not_counted.is_empty(), "{d:?}");
+        assert_eq!(
+            d.not_counted,
+            vec!["A receipt naming this message does not count: x".to_owned()]
+        );
     }
 }
