@@ -123,6 +123,28 @@ pub trait ItemCodec: Send + Sync + fmt::Debug + 'static {
     /// acknowledged (receipts).
     fn accept_receipt(&self, id: ItemId, meta: &ItemMeta, filed_by: NodeId) -> Option<Vec<u8>>;
 
+    /// Called each time this node, the item's destination, has filed it
+    /// (again on a duplicate or a re-offer, with `newly` false), after the
+    /// store committed. Returns an item to route back, if any: by default
+    /// [`accept_receipt`](Self::accept_receipt) for mail from another
+    /// node. A real codec files the item's content here (design §11.4,
+    /// §20.1); it must be idempotent and return the same bytes each time.
+    fn filed(
+        &self,
+        id: ItemId,
+        bytes: &[u8],
+        meta: &ItemMeta,
+        filed_by: NodeId,
+        newly: bool,
+    ) -> Option<Vec<u8>> {
+        let _ = (bytes, newly);
+        if meta.kind == ItemKind::Mail && meta.origin != filed_by {
+            self.accept_receipt(id, meta, filed_by)
+        } else {
+            None
+        }
+    }
+
     /// The Bounce (reason 1, TTL expired) that this node, the origin of
     /// mail `id`, files for its own sender when its copy expires with no
     /// acceptance (design §10.5): the sender's mailbox, the Bounce's id and

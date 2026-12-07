@@ -8,6 +8,8 @@
 //! - [`chunks`]: chunk ids and Merkle roots of large objects.
 //! - [`hook`]: [`SessionHook`], for node-to-node features kept in their
 //!   own crates (discovery).
+//! - [`trust`]: the trust store kept on disk, its sync, chain-link
+//!   fetches, alerts and pruner (design §9; v1.4 rows 23 and 33).
 //! - [`router`]: next-hop choice.
 //! - [`params`]: every timer and limit, with the design's defaults.
 
@@ -22,15 +24,17 @@ pub mod node;
 pub mod params;
 pub mod router;
 pub mod store;
+pub mod trust;
 
 pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
 pub use node::{
-    Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Spawner, SystemClock,
-    tokio_spawner,
+    BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Service,
+    Spawner, SystemClock, tokio_spawner,
 };
 pub use params::NodeParams;
 pub use store::{FiledEntry, Filing, Held, ItemView, Store};
+pub use trust::{NodeTrust, TrustAlerts, TrustError};
 
 /// Default UDP port for the node's QUIC listener (design §16.2).
 pub const DEFAULT_PORT: u16 = mm_net::DEFAULT_PORT;

@@ -2274,9 +2274,17 @@ name = "mm-acceptance"
 version = "0.1.0"
 dependencies = [
  "mm-admission",
+ "mm-client",
+ "mm-core",
+ "mm-crypto",
+ "mm-mail",
+ "mm-net",
+ "mm-node",
  "mm-testkit",
  "ruzstd",
+ "sha2 0.11.3",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -2377,6 +2385,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-mail"
+version = "0.1.0"
+dependencies = [
+ "mm-client",
+ "mm-core",
+ "mm-crypto",
+ "mm-net",
+ "mm-node",
+ "mm-testkit",
+ "quinn",
+ "rusqlite",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
 name = "mm-net"
 version = "0.1.0"
 dependencies = [
@@ -2393,6 +2421,7 @@ dependencies = [
 name = "mm-node"
 version = "0.1.0"
 dependencies = [
+ "mm-admission",
  "mm-core",
  "mm-net",
  "mm-testkit",

@@ -59,6 +59,20 @@ impl Connectivity {
     }
 }
 
+/// A receipt as the client keeps it (see [`Client::receipts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredReceipt {
+    pub oid: Oid,
+    pub kind: StatementKind,
+    pub mailbox: Option<MailboxId>,
+    /// The device key id the statement names, where it names one.
+    pub device: Option<[u8; 32]>,
+    pub at_ms: u64,
+    /// The statement as filed; for a read receipt, the sealed capsule.
+    pub statement: Vec<u8>,
+    pub stamp: Option<Vec<u8>>,
+}
+
 /// What one sync pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -354,6 +368,69 @@ impl Client {
     /// One message, for the reader. Does not mark it seen.
     pub fn message(&self, id: LocalId) -> Result<MessageDetail, ClientError> {
         self.detail(id)
+    }
+
+    /// Every receipt held for one sent variant, oldest first: the
+    /// statements as filed (a read capsule as it came) and their Stamps,
+    /// for evidence and for tools that check the chain.
+    pub fn receipts(&self, msg_id: &MessageId) -> Result<Vec<StoredReceipt>, ClientError> {
+        type Row = (
+            Vec<u8>,
+            String,
+            Option<i64>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            i64,
+            Vec<u8>,
+            Option<Vec<u8>>,
+        );
+        let mut stmt = self.store.conn.prepare(
+            "SELECT oid, kind, code, mailbox, device, at_ms, statement, stamp FROM receipts
+             WHERE msg_id = ?1 ORDER BY at_ms, rowid",
+        )?;
+        let rows: Vec<Row> = stmt
+            .query_map([id_blob(msg_id)], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(oid, kind, code, mailbox, device, at_ms, statement, stamp)| {
+                    Some(StoredReceipt {
+                        oid: Oid(oid.try_into().ok()?),
+                        kind: statement_kind_from_tag(&kind, code)?,
+                        mailbox: mailbox.and_then(|m| m.try_into().ok()).map(MailboxId),
+                        device: device.and_then(|d| d.try_into().ok()),
+                        at_ms: u64::try_from(at_ms).unwrap_or(0),
+                        statement,
+                        stamp,
+                    })
+                },
+            )
+            .collect())
+    }
+
+    /// The content ids of a sent message's variants (one, plus one per Bcc
+    /// recipient), once sealed.
+    pub fn variants(&self, id: LocalId) -> Result<Vec<MessageId>, ClientError> {
+        let mut stmt = self.store.conn.prepare(
+            "SELECT s.msg_id FROM submissions s JOIN messages m ON m.outbox_id = s.outbox_id
+             WHERE m.id = ?1 ORDER BY s.rowid",
+        )?;
+        let rows: Vec<Vec<u8>> = stmt
+            .query_map([id.0], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        rows.iter().map(|b| blob_id(b)).collect()
     }
 
     fn detail(&self, id: LocalId) -> Result<MessageDetail, ClientError> {
@@ -1673,6 +1750,7 @@ fn store_opened(tx: &Transaction<'_>, id: i64, m: &OpenedMessage) -> Result<(), 
 
 fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
     match kind {
+        StatementKind::Submit => ("submit", None),
         StatementKind::Submission => ("submission", None),
         StatementKind::Accept => ("accept", None),
         StatementKind::Delivery => ("delivery", None),
@@ -1682,6 +1760,22 @@ fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
         StatementKind::Declined => ("declined", None),
         StatementKind::Bounce { reason } => ("bounce", Some(i64::from(*reason))),
     }
+}
+
+fn statement_kind_from_tag(tag: &str, code: Option<i64>) -> Option<StatementKind> {
+    let code = || code.and_then(|c| u8::try_from(c).ok());
+    Some(match tag {
+        "submit" => StatementKind::Submit,
+        "submission" => StatementKind::Submission,
+        "accept" => StatementKind::Accept,
+        "delivery" => StatementKind::Delivery,
+        "release" => StatementKind::Release,
+        "read" => StatementKind::Read,
+        "rejected" => StatementKind::Rejected { code: code()? },
+        "declined" => StatementKind::Declined,
+        "bounce" => StatementKind::Bounce { reason: code()? },
+        _ => return None,
+    })
 }
 
 fn insert_receipt(

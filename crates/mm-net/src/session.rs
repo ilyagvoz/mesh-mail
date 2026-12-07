@@ -42,6 +42,10 @@ pub struct EndpointSettings {
     pub max_streams: u32,
     /// Lower bound of `auth_timeout` (design §8.3).
     pub auth_timeout_min: Duration,
+    /// Further protocols the server side accepts besides `alpn` (a node
+    /// accepts devices on [`crate::DEVICE_ALPN`]). The authenticator
+    /// reads which one a connection chose.
+    pub extra_alpns: Vec<Vec<u8>>,
     /// Refusals delay a random time in this range before closing.
     pub refusal_delay: (Duration, Duration),
     /// More than this many refusals a minute from one source address (IP
@@ -65,6 +69,7 @@ impl EndpointSettings {
             server_link,
             max_streams: 64,
             auth_timeout_min: Duration::from_secs(10),
+            extra_alpns: Vec::new(),
             refusal_delay: (Duration::from_millis(200), Duration::from_millis(800)),
             refusals_per_minute: 5,
             refusals_per_minute_per_host: 20,
@@ -343,7 +348,9 @@ impl Transport {
     }
 
     fn server_config(settings: &EndpointSettings) -> Result<quinn::ServerConfig, TransportError> {
-        let mut server = quinn::ServerConfig::with_crypto(tls::server_crypto(&settings.alpn)?);
+        let mut alpns = vec![settings.alpn.clone()];
+        alpns.extend(settings.extra_alpns.iter().cloned());
+        let mut server = quinn::ServerConfig::with_crypto(tls::server_crypto_multi(&alpns)?);
         server
             .transport_config(settings.server_link.transport(settings.max_streams))
             .migration(true);
