@@ -211,6 +211,17 @@ impl NodeParams {
         }
     }
 
+    /// How long a request that must wait for the session's trust sync (an
+    /// item op, or a hooked op such as discovery's op 13) is held at most
+    /// before the node answers 11 (BUSY): half `request_timeout`, so the
+    /// answer reaches an asker that waits as long as this node would
+    /// (design §7.3, §9.4). An asker that waits no longer than this takes
+    /// the BUSY for no answer; discovery's op-13 timeout is therefore
+    /// never below `request_timeout` (`mm-mail`'s `op13_timeout`).
+    pub fn sync_hold(&self) -> Duration {
+        self.request_timeout / 2
+    }
+
     /// Time allowed for a request carrying `bytes` over a link moving
     /// about `rate` bytes a second.
     pub fn timeout_for(&self, bytes: usize, rate: Option<u64>) -> Duration {
