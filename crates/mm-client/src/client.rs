@@ -2981,6 +2981,17 @@ mod tests {
         file(StatementKind::Delivery, &first);
         a.sync_now().unwrap();
         assert_eq!(seen.checked(&waiting), 2);
+        // Within one check, a receipt that counts has only its own
+        // message's waiting ones checked again, pass after pass: a read
+        // naming a delivery that names a statement filed after both.
+        let read = file(StatementKind::Read, &second);
+        let delivery = file(StatementKind::Delivery, &second);
+        let named = file(StatementKind::Delivery, &second);
+        seen.names(&read, &delivery);
+        seen.names(&delivery, &named);
+        a.sync_now().unwrap();
+        assert_eq!((seen.checked(&read), seen.checked(&delivery)), (3, 2));
+        assert_eq!(seen.checked(&waiting), 2);
         // The directory changes: every receipt that waits is checked.
         seen.show("nobody@south");
         a.sync_now().unwrap();

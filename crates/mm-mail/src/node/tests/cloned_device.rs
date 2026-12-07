@@ -482,6 +482,16 @@ fn a_new_device_s_receipt_counts_once_its_record_arrives() {
         .verify_statement(&delivery, None, &s.counted(&f, false))
         .unwrap_err();
     assert!(not.waits && not.why.contains("bob@n1"), "{not:?}");
+    about_bob(&f, &not);
+    // The phone's read, naming that delivery as if it had counted (as one
+    // does before a device is dropped from a record): settled through it
+    // to Bob, it waits as his.
+    let mut counted = s.counted(&f, false);
+    counted.insert(oid_of(&f, &delivery), delivery.clone());
+    let read = read_receipt(&f, &phone.device, s.msg_id, &delivery);
+    let not = alice.verify_statement(&read, None, &counted).unwrap_err();
+    assert!(not.waits && not.why.contains("bob@n1"), "{not:?}");
+    about_bob(&f, &not);
     let before = dir.generation();
     let newer = f
         .core()
