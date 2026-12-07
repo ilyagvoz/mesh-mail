@@ -612,6 +612,11 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).held_receipts()?)
     }
 
+    /// Items in each state (see [`crate::store::Store::state_counts`]).
+    pub fn state_counts(&self) -> Result<[u64; 5], NodeError> {
+        Ok(lock(&self.get()?.store).state_counts()?)
+    }
+
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
     }
