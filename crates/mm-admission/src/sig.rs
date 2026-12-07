@@ -75,10 +75,52 @@ impl PublicKey {
     }
 
     pub fn verify(&self, msg: &[u8], sig: &[u8; 64]) -> Result<()> {
+        // One signature is often checked more than once under one key: a
+        // signer checks the signature it just made, intake checks it
+        // again, and a NodeCert's proof of possession is checked each time
+        // the NodeCert is parsed. A small per-thread table of checks that
+        // passed, one slot per first byte of the signature (its `R`, as
+        // good as random), answers a repeat. It answers only when key,
+        // signature and message all match byte for byte, so the answer is
+        // the one `verify_strict` gave; a check that fails is never stored,
+        // nor one of a message over `VERIFIED_MSG_MAX` bytes.
+        const SLOTS: usize = 64;
+        const VERIFIED_MSG_MAX: usize = 2048;
+        thread_local! {
+            static VERIFIED: std::cell::RefCell<Vec<Option<Verified>>> =
+                std::cell::RefCell::new(vec![None; SLOTS]);
+        }
+        let slot = usize::from(sig[0]) % SLOTS;
+        let seen = VERIFIED.with(|t| {
+            t.borrow()[slot]
+                .as_ref()
+                .is_some_and(|v| v.key == self.bytes && v.sig == *sig && v.msg == msg)
+        });
+        if seen {
+            return Ok(());
+        }
         self.key
             .verify_strict(msg, &Signature::from_bytes(sig))
-            .map_err(|_| Error::BadSignature)
+            .map_err(|_| Error::BadSignature)?;
+        if msg.len() <= VERIFIED_MSG_MAX {
+            VERIFIED.with(|t| {
+                t.borrow_mut()[slot] = Some(Verified {
+                    key: self.bytes,
+                    sig: *sig,
+                    msg: msg.to_vec(),
+                })
+            });
+        }
+        Ok(())
     }
+}
+
+/// A signature check that passed ([`PublicKey::verify`]).
+#[derive(Clone)]
+struct Verified {
+    key: [u8; 32],
+    sig: [u8; 64],
+    msg: Vec<u8>,
 }
 
 /// Anything that signs for one Ed25519 key: a node key, an operator key, or
