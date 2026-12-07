@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mm_client::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
+use mm_client::testing::{FakeNode, ManualClock, SeededRng, TEST_CHUNK_SIZE, TestCrypto, unique};
 use mm_client::{Client, ClientParts, Draft, KeyVault, MemoryVault, Params};
 
 pub const T0: u64 = 1_800_000_000_000;
@@ -18,6 +18,8 @@ pub struct Device {
     pub vault: Arc<MemoryVault>,
     pub clock: ManualClock,
     pub params: Params,
+    /// The chunk size its files are cut into.
+    pub chunk_size: usize,
     seed: u64,
 }
 
@@ -31,6 +33,7 @@ impl Device {
             vault: Arc::new(MemoryVault::default()),
             clock: clock.clone(),
             params: Params::default(),
+            chunk_size: TEST_CHUNK_SIZE,
             seed: unique() + 1,
         }
     }
@@ -38,11 +41,14 @@ impl Device {
     pub fn open(&self, node: &FakeNode) -> Client {
         let parts = ClientParts {
             node: Box::new(node.link(&self.address)),
-            crypto: Box::new(TestCrypto::new(
-                &self.address,
-                Box::new(self.clock.clone()),
-                Box::new(SeededRng::new(self.seed)),
-            )),
+            crypto: Box::new(
+                TestCrypto::new(
+                    &self.address,
+                    Box::new(self.clock.clone()),
+                    Box::new(SeededRng::new(self.seed)),
+                )
+                .with_chunk_size(self.chunk_size),
+            ),
             clock: Box::new(self.clock.clone()),
             rng: Box::new(SeededRng::new(self.seed ^ 0xabcdef)),
             params: self.params.clone(),

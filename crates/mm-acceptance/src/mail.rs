@@ -37,12 +37,11 @@
 //! Each Bcc variant has its own `msg_id` (§11.2): the adapters report every
 //! variant under the id of the message's first, which the run knows it by.
 //!
-//! Not built yet, so declared nowhere: attachments (a draft's attachments
-//! are left out and logged; the content checks catch it), mesh-time
-//! sampling (clock skew), a display of mail whose sender does not verify
-//! (forged From), a second published mailbox key (mislabelled MEK), another
-//! device fetching the server's list hashes (list swap) and a relay's report
-//! of the AcceptReceipts it resent (lost acceptance). The rogues are in
+//! Not built yet, so declared nowhere: mesh-time sampling (clock skew), a
+//! display of mail whose sender does not verify (forged From), a second
+//! published mailbox key (mislabelled MEK), another device fetching the
+//! server's list hashes (list swap) and a relay's report of the
+//! AcceptReceipts it resent (lost acceptance). The rogues are in
 //! [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
@@ -1324,12 +1323,6 @@ impl DeviceLoop {
     }
 
     fn send_draft(&mut self, d: &Draft) -> Result<MsgId, String> {
-        if !d.attachments.is_empty() {
-            tracing::warn!(
-                device = %self.secrets.device_name,
-                "attachments are not supported yet: sending the text only"
-            );
-        }
         let id = self
             .client
             .send(&mm_client::Draft {
@@ -1343,6 +1336,15 @@ impl DeviceLoop {
                 read_receipt: d.want_read_receipt,
                 certified_read: d.certified_read,
                 updated_ms: now_ms(),
+                attachments: d
+                    .attachments
+                    .iter()
+                    .map(|(name, data)| mm_client::Attachment {
+                        name: name.clone(),
+                        mime: "application/octet-stream".into(),
+                        data: data.clone(),
+                    })
+                    .collect(),
             })
             .map_err(|e| e.to_string())?;
         // Sealed at once when every recipient's keys are held; otherwise
@@ -1414,7 +1416,14 @@ impl DeviceLoop {
                 visible_recipients: d.to.into_iter().chain(d.cc).collect(),
                 subject: d.subject,
                 body: d.body.into_bytes(),
-                attachments: vec![],
+                // Files fetched and opened so far (each arrives in chunks).
+                attachments: d
+                    .attachments
+                    .iter()
+                    .filter(|a| a.state == mm_client::AttachmentState::Ready)
+                    .filter_map(|a| self.client.attachment(s.id, a.index).ok())
+                    .map(|a| (a.name, a.data))
+                    .collect(),
                 decrypted: opened,
                 key_commit_ok: opened,
                 signature_ok: opened && verified,

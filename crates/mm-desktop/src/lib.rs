@@ -23,8 +23,9 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Font, Subscription, Task, Theme};
 use mm_client::{
-    Certified, Client, Connectivity, DeliveryState, Draft, DraftId, Folder, LocalId, MessageDetail,
-    MessageSummary, Oid, OutboxState, SignatureState, SyncReport,
+    Attachment, AttachmentState, Certified, Client, Connectivity, DeliveryState, Draft, DraftId,
+    Folder, LocalId, MessageDetail, MessageSummary, Oid, OutboxState, Params, SignatureState,
+    SyncReport,
 };
 
 /// The window title.
@@ -100,6 +101,10 @@ pub struct Compose {
     /// before they can read it.
     pub certified_read: bool,
     pub in_reply_to: Option<Oid>,
+    /// Files to send, read from disk when attached.
+    pub attachments: Vec<Attachment>,
+    /// The path typed in the attach field.
+    pub attach_path: String,
     pub error: Option<String>,
 }
 
@@ -115,6 +120,8 @@ impl Compose {
             read_receipt: false,
             certified_read: false,
             in_reply_to: None,
+            attachments: Vec::new(),
+            attach_path: String::new(),
             error: None,
         }
     }
@@ -130,6 +137,8 @@ impl Compose {
             read_receipt: d.read_receipt,
             certified_read: d.certified_read,
             in_reply_to: d.in_reply_to,
+            attachments: d.attachments.clone(),
+            attach_path: String::new(),
             error: None,
         }
     }
@@ -152,6 +161,42 @@ impl Compose {
             read_receipt: self.read_receipt,
             certified_read: self.certified_read,
             updated_ms: 0,
+            attachments: self.attachments.clone(),
+        }
+    }
+
+    /// Reads the file at `attach_path` and adds it.
+    fn attach(&mut self) {
+        let path = std::path::PathBuf::from(self.attach_path.trim());
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        // A regular file within the message limit, read only then: a device
+        // or a pipe would hang the window, and a huge file fill memory.
+        let fits = std::fs::metadata(&path).and_then(|m| {
+            if !m.is_file() {
+                Err(std::io::Error::other("it is not a regular file"))
+            } else if m.len() > Params::default().max_message_bytes as u64 {
+                Err(std::io::Error::other(format!(
+                    "it is {}, over the {} a message may carry",
+                    format::size(m.len()),
+                    format::size(Params::default().max_message_bytes as u64)
+                )))
+            } else {
+                Ok(())
+            }
+        });
+        match fits.and_then(|()| std::fs::read(&path)) {
+            Ok(data) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                let mime = format::mime_for(&name).to_owned();
+                self.attachments.push(Attachment { name, mime, data });
+                self.attach_path.clear();
+            }
+            Err(e) => self.error = Some(format!("Could not read {}: {e}", path.display())),
         }
     }
 }
@@ -175,6 +220,11 @@ pub enum Message {
     ComposeSubject(String),
     ComposeBody(text_editor::Action),
     ComposeReadReceipt(bool),
+    ComposeAttachPath(String),
+    AttachFile,
+    RemoveAttachment(usize),
+    /// Saves a received or sent file to the Downloads folder.
+    SaveAttachment(LocalId, u32),
     ComposeCertified(bool),
     SaveDraft,
     Send,
@@ -326,7 +376,21 @@ impl App {
     fn refresh(&mut self) {
         let reader_shown = self.compose.is_none();
         let result = (|| -> Result<(), mm_client::ClientError> {
-            let client = self.client();
+            let mut client = self.client();
+            // While the reader is on screen (no message being written in
+            // its place), the selected message is shown: one that was still
+            // shut when it was selected (its key or its text on the way) is
+            // read once it opens, so it is marked seen and, if asked,
+            // receipted then, and not while it is hidden. Opening an open
+            // message again changes nothing. First, so the list and the
+            // counts below show what it marks.
+            let detail = match self.selected {
+                Some(id) if reader_shown => {
+                    client.open_message(id).or_else(|_| client.message(id)).ok()
+                }
+                Some(id) => client.message(id).ok(),
+                None => None,
+            };
             let list = if self.search.trim().is_empty() {
                 match self.view.folder() {
                     Some(folder) => client.list(folder)?,
@@ -337,28 +401,6 @@ impl App {
             };
             let drafts = client.drafts()?;
             let (unseen, waiting) = client.counts()?;
-            let mut client = client;
-            let detail = match self.selected {
-                Some(id) => {
-                    let d = client.message(id).ok();
-                    // A certified message on screen that a sync made
-                    // readable is shown now, through `open_message`: that
-                    // is when its status-1 receipt is due (§11.5).
-                    let due = reader_shown
-                        && d.as_ref().is_some_and(|d| {
-                            d.certified == Some(Certified::Opened)
-                                && d.locked_reason.is_none()
-                                && d.read_receipt_requested
-                                && !d.read_receipt_sent
-                        });
-                    if due {
-                        Some(client.open_message(id)?)
-                    } else {
-                        d
-                    }
-                }
-                None => None,
-            };
             drop(client);
             self.list = list;
             self.drafts = drafts;
@@ -425,7 +467,8 @@ impl App {
             && draft.cc.trim().is_empty()
             && draft.bcc.trim().is_empty()
             && draft.subject.trim().is_empty()
-            && draft.body.trim().is_empty();
+            && draft.body.trim().is_empty()
+            && draft.attachments.is_empty();
         if empty {
             return;
         }
@@ -447,11 +490,15 @@ impl App {
             Message::Select(id) => {
                 self.selected = Some(id);
                 // Showing a message marks it seen and, if asked, queues a
-                // read receipt; both work offline.
-                let shown = self.client().open_message(id);
-                match shown {
-                    Ok(_) => task = self.start_sync(false),
-                    Err(e) => self.status = format!("Could not open the message: {e}"),
+                // read receipt; both work offline. While a message being
+                // written hides the reader, it is only selected: it opens
+                // when the reader shows it again (see `refresh`).
+                if self.compose.is_none() {
+                    let shown = self.client().open_message(id);
+                    match shown {
+                        Ok(_) => task = self.start_sync(false),
+                        Err(e) => self.status = format!("Could not open the message: {e}"),
+                    }
                 }
             }
             Message::OpenCertified(id) => {
@@ -512,6 +559,25 @@ impl App {
             Message::ComposeSubject(v) => self.edit(|c| c.subject = v),
             Message::ComposeBody(action) => self.edit(|c| c.body.perform(action)),
             Message::ComposeReadReceipt(on) => self.edit(|c| c.read_receipt = on),
+            Message::ComposeAttachPath(v) => self.edit(|c| c.attach_path = v),
+            Message::AttachFile => self.edit(Compose::attach),
+            Message::RemoveAttachment(i) => self.edit(|c| {
+                if i < c.attachments.len() {
+                    c.attachments.remove(i);
+                }
+            }),
+            Message::SaveAttachment(id, index) => {
+                let file = self.client().attachment(id, index);
+                self.status = match file {
+                    Ok(a) => match save_to_downloads(&a) {
+                        Ok(path) => format!("Saved {}.", path.display()),
+                        Err(e) => {
+                            format!("Could not save {}: {e}", format::shown_name(&a.name))
+                        }
+                    },
+                    Err(e) => format!("Could not save the file: {e}"),
+                };
+            }
             Message::ComposeCertified(on) => self.edit(|c| c.certified_read = on),
             Message::SaveDraft => {
                 if let Some(compose) = &self.compose {
@@ -917,6 +983,52 @@ impl App {
                     .style(container::bordered_box),
             );
         }
+        if let Some(why) = &d.problem {
+            page = page.push(
+                text(format!("Not sent yet: {why}"))
+                    .size(13)
+                    .style(text::danger),
+            );
+        }
+        if !d.attachments.is_empty() {
+            let mut files = column![].spacing(4);
+            for a in &d.attachments {
+                let state = match &a.state {
+                    AttachmentState::Ready => String::new(),
+                    AttachmentState::Fetching {
+                        chunks_held,
+                        chunks,
+                    } => {
+                        let mut s = format!("fetching, {chunks_held} of {chunks} parts here");
+                        if let Some(note) = &a.note {
+                            s.push_str(&format!(" ({note})"));
+                        }
+                        s
+                    }
+                    AttachmentState::Failed(why) => format!("cannot be opened: {why}"),
+                };
+                let mut line = row![
+                    text(format!(
+                        "{} ({})",
+                        format::shown_name(&a.name),
+                        format::size(a.size)
+                    ))
+                    .size(13),
+                    text(state).size(12),
+                ]
+                .spacing(8)
+                .align_y(iced::Center);
+                if a.state == AttachmentState::Ready {
+                    line = line.push(
+                        button("Save")
+                            .on_press(Message::SaveAttachment(d.id, a.index))
+                            .style(button::secondary),
+                    );
+                }
+                files = files.push(line);
+            }
+            page = page.push(container(files).padding(8).style(container::bordered_box));
+        }
         if let Some(why) = &d.locked_reason {
             page = page.push(text(why.as_str()).style(text::warning));
             if d.certified == Some(Certified::Waiting) {
@@ -926,6 +1038,11 @@ impl App {
                         .style(button::primary),
                 );
             }
+        } else if d.body_pending {
+            page = page.push(rule::horizontal(1)).push(
+                text("The text is long and is still being fetched from your server.")
+                    .style(text::warning),
+            );
         } else {
             page = page
                 .push(rule::horizontal(1))
@@ -973,8 +1090,38 @@ impl App {
             checkbox(c.certified_read)
                 .label("Certified: recipients must sign that they open it before they can read it")
                 .on_toggle(Message::ComposeCertified),
+            row![
+                text("Attach").size(13).width(60),
+                text_input("Path of a file on this computer", &c.attach_path)
+                    .on_input(Message::ComposeAttachPath)
+                    .on_submit(Message::AttachFile)
+                    .padding(6)
+                    .width(Fill),
+                button("Add")
+                    .on_press(Message::AttachFile)
+                    .style(button::secondary),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
         ]
         .spacing(8);
+        for (i, a) in c.attachments.iter().enumerate() {
+            form = form.push(
+                row![
+                    text(format!(
+                        "{} ({})",
+                        format::shown_name(&a.name),
+                        format::size(a.data.len() as u64)
+                    ))
+                    .size(13),
+                    button("Remove")
+                        .on_press(Message::RemoveAttachment(i))
+                        .style(button::text),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            );
+        }
         if let Some(error) = &c.error {
             form = form.push(text(error.as_str()).style(text::danger).size(13));
         }
@@ -1010,7 +1157,7 @@ fn state_text<'a>(state: &DeliveryState) -> iced::widget::Text<'a> {
     match state {
         DeliveryState::Read | DeliveryState::Delivered(_) => t.style(text::success),
         DeliveryState::Failed(_) => t.style(text::danger),
-        DeliveryState::Waiting => t.style(text::warning),
+        DeliveryState::Waiting | DeliveryState::Held(_) => t.style(text::warning),
         DeliveryState::Sent | DeliveryState::Accepted => t.style(text::primary),
     }
 }
@@ -1025,6 +1172,44 @@ fn ticker() -> impl iced::futures::Stream<Item = Message> {
         }
     });
     rx
+}
+
+/// Writes a file into the user's Downloads folder, under a name not taken
+/// yet, and returns where.
+fn save_to_downloads(a: &Attachment) -> std::io::Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dir = home.join("Downloads");
+    std::fs::create_dir_all(&dir)?;
+    let name = format::file_name(&a.name);
+    // A new file only: never one already there, nor through a link left in
+    // Downloads (create_new fails on both, and the next name is tried).
+    for n in 0..1000 {
+        let path = if n == 0 {
+            dir.join(&name)
+        } else {
+            dir.join(format!("{n} {name}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                f.write_all(&a.data)?;
+                f.sync_all()?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "too many files of that name in Downloads",
+    ))
 }
 
 /// Locks a client. A panic inside a sync pass must not lock the user out

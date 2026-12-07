@@ -107,12 +107,97 @@ pub struct SealedVariant {
 }
 
 /// An encrypted, chunked blob, identified by its Merkle root (§11.6).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedBlob {
     pub root: [u8; 32],
-    /// The whole encrypted blob; the transport splits it into ChunkPut
-    /// pieces and resumes at byte offsets.
-    pub data: Vec<u8>,
+    /// Plaintext bytes per chunk; each encrypted chunk but the last is
+    /// this plus the 16-byte tag.
+    pub chunk_size: u64,
+    /// The encrypted chunks, in order. Their ids are the manifest; the
+    /// transport sends them as ChunkPut pieces and resumes at byte offsets.
+    #[serde(with = "crate::store::serde_bytes_list")]
+    pub chunks: Vec<Vec<u8>>,
+}
+
+impl fmt::Debug for SealedBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedBlob")
+            .field("root", &self.root[..4].to_vec())
+            .field("chunk_size", &self.chunk_size)
+            .field("chunks", &self.chunks.len())
+            .finish()
+    }
+}
+
+impl SealedBlob {
+    /// The chunk ids: the blob's manifest.
+    pub fn manifest(&self) -> Vec<[u8; 32]> {
+        self.chunks.iter().map(|c| chunk_id(c)).collect()
+    }
+}
+
+/// What nodes see of a chunked blob: its root, chunk count and size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub root: [u8; 32],
+    pub count: u64,
+    pub chunk_size: u64,
+}
+
+/// `SHA-256("MM1-CHK" ‖ 0x00 ‖ chunk)`: an encrypted chunk's id (§11.6).
+pub fn chunk_id(chunk: &[u8]) -> [u8; 32] {
+    mm_core::ids::chunk_id(chunk).0
+}
+
+/// The RFC 9162 Merkle tree hash of a manifest (§11.6 item 3).
+pub fn merkle_root(ids: &[[u8; 32]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    match ids.len() {
+        0 => Sha256::digest([]).into(),
+        1 => {
+            let mut h = Sha256::new();
+            h.update([0x00]);
+            h.update(ids[0]);
+            h.finalize().into()
+        }
+        n => {
+            let k = 1usize << (usize::BITS - 1 - (n - 1).leading_zeros());
+            let mut h = Sha256::new();
+            h.update([0x01]);
+            h.update(merkle_root(&ids[..k]));
+            h.update(merkle_root(&ids[k..]));
+            h.finalize().into()
+        }
+    }
+}
+
+/// One file of an opened message (or its long body), and what this
+/// device needs to fetch and open it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenedAttachment {
+    pub name: String,
+    pub mime: String,
+    /// Plaintext bytes, as the sender signed.
+    pub size: u64,
+    /// The body, sent as `message/x-mm1-body` because it was long.
+    pub long_body: bool,
+    pub blob: BlobRef,
+    /// The reference [`MailCrypto::open_attachment`] takes. It holds the
+    /// file's key.
+    #[serde(with = "crate::store::serde_bytes")]
+    pub reference: Vec<u8>,
+}
+
+impl fmt::Debug for OpenedAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedAttachment")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("size", &self.size)
+            .field("long_body", &self.long_body)
+            .field("blob", &self.blob)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A message opened and checked.
@@ -147,6 +232,9 @@ pub struct OpenedMessage {
     /// crypto layer reads it.
     #[serde(default)]
     pub sender_cert: Option<Oid>,
+    /// Its files, and its body when that was sent as a file.
+    #[serde(default)]
+    pub attachments: Vec<OpenedAttachment>,
 }
 
 /// What a verified statement says about one of the user's messages.
@@ -319,6 +407,12 @@ pub trait MailCrypto: Send {
         capsule: &[u8],
         stamp: &[u8],
     ) -> Result<StatementInfo, CryptoError>;
+
+    /// Opens one attachment from its encrypted chunks, in order: checks
+    /// them against the reference's root, decrypts, and checks the size
+    /// the sender signed. `reference` is an [`OpenedAttachment`]'s.
+    fn open_attachment(&self, reference: &[u8], chunks: &[Vec<u8>])
+    -> Result<Vec<u8>, CryptoError>;
 
     /// Signs a DeviceAck up to `seq` (§12.2).
     fn device_ack(
