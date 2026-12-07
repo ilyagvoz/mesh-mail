@@ -668,6 +668,7 @@ fn missing(oid: u8, key: u8, kind: LinkKind) -> MissingLink {
         } else {
             vec![]
         },
+        vouchers: vec![],
     }
 }
 
@@ -719,6 +720,7 @@ fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
         undecided: vec![],
         kind: LinkKind::LastGood,
         senders,
+        vouchers: vec![],
     };
     let mut links: Vec<MissingLink> = (1..=20)
         .map(|i| lg(i, vec![Sender::Under(p(1))]))
@@ -737,4 +739,37 @@ fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
         .collect();
     assert_eq!(&order[..6], &[200, 230, 240, 250, 1, 21]);
     assert_eq!(order.len(), 44);
+}
+
+/// Links go in turns by the keys with standing that vouch for their keys
+/// (design v1.4 row 35 (e)): each turn one walk link and then one
+/// `last_good` of each such key's group, within a group one key's a turn,
+/// the group's own key first. So the six keys that operator key 9 vouches
+/// for (a thief of it can mint them), whose made-up `last_good`s sort
+/// lowest, and their walk links, take one place of each kind a turn
+/// between them: key 50's `last_good` (250), which key 3 vouches for and
+/// key 9 too (the thief endorsed it), and key 3's walk link come in the
+/// first turn, and key 9's own walk link (240) first of its group, though
+/// its minted keys' sort lower. A link with no vouchers is its key's own.
+#[test]
+fn links_are_asked_for_one_voucher_group_in_turn() {
+    use LinkKind::{LastGood, Walk};
+    let vouched = |oid: u8, key: u8, kind: LinkKind, by: &[u8]| MissingLink {
+        vouchers: by.iter().map(|b| Kid([*b; 32])).collect(),
+        ..missing(oid, key, kind)
+    };
+    let mut links: Vec<MissingLink> = (1..=6).map(|k| vouched(k, k, LastGood, &[9])).collect();
+    links.extend([
+        vouched(7, 1, Walk, &[9]),
+        vouched(8, 2, Walk, &[9]),
+        vouched(240, 9, Walk, &[9]),
+        vouched(250, 50, LastGood, &[3, 9]),
+        vouched(230, 3, Walk, &[3]),
+        missing(100, 60, LastGood),
+    ]);
+    let order: Vec<u8> = MissingLink::fetch_order(&links)
+        .iter()
+        .map(|o| o.0[0])
+        .collect();
+    assert_eq!(order, vec![230, 240, 250, 1, 100, 7, 2, 8, 3, 4, 5, 6]);
 }

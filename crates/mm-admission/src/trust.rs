@@ -750,6 +750,51 @@ impl<'a> View<'a> {
         self.root_key(kid).is_some() || self.certified_operator_key(kid).is_some()
     }
 
+    /// The keys with standing that vouch for `key` (design v1.4 row 35
+    /// (e)), `roots` being [`Self::root_kids`]: `key` itself when it is a
+    /// root key or holds an OperatorCert; otherwise, of each anchored
+    /// NodeCert of `key`, its signer when that is such a key and the
+    /// signers of its stored Endorsements, and of each anchored NodeCert
+    /// that `key` signed (an operator key known from one), the signers of
+    /// its stored Endorsements. Only root keys and keys with an
+    /// OperatorCert have their Endorsements stored, and only the root signs
+    /// OperatorCerts, so whatever a thief of one operator key mints, node
+    /// keys or operator keys, is vouched for by that key alone. Sorted,
+    /// without repeats; `key` itself if none is held.
+    fn vouchers(&self, key: &Kid, roots: &[Kid]) -> Vec<Kid> {
+        let standing = |k: &Kid| roots.contains(k) || !self.op_certs(k).is_empty();
+        if standing(key) {
+            return vec![*key];
+        }
+        let mut out = Vec::new();
+        let mut vouch = |cert: &Statement, its_signer: bool| {
+            if its_signer && standing(&cert.header.signer) {
+                out.push(cert.header.signer);
+            }
+            out.extend(
+                self.endorsements(&cert.oid())
+                    .into_iter()
+                    .map(|e| e.header.signer),
+            );
+        };
+        for c in self.node_certs(key) {
+            if self.anchored(&c.oid()) {
+                vouch(c, true);
+            }
+        }
+        for c in self.chain(key) {
+            if matches!(c.body, Body::NodeCert(_)) && c.header.signer == *key {
+                vouch(c, false);
+            }
+        }
+        out.sort();
+        out.dedup();
+        if out.is_empty() {
+            out.push(*key);
+        }
+        out
+    }
+
     /// Whether `kid` is a key this set knows, from anything but a pending
     /// NodeCert it signed, as one that signs NodeCerts: a root key, an
     /// OperatorCert, an anchored NodeCert it signed, or a held Revocation
@@ -2573,6 +2618,7 @@ impl TrustSet {
                         undecided,
                         kind: LinkKind::Walk,
                         senders: Vec::new(),
+                        vouchers: Vec::new(),
                     });
                 }
             }
@@ -2597,6 +2643,7 @@ impl TrustSet {
                     undecided: held_at_or_below(&view, &signer, u64::MAX),
                     kind: LinkKind::LastGood,
                     senders: Vec::new(),
+                    vouchers: Vec::new(),
                 });
                 at.insert((signer, lg), out.len() - 1);
                 out.len() - 1
@@ -2607,9 +2654,17 @@ impl TrustSet {
                 .senders
                 .extend(w.senders.iter().map(|s| Sender::of(&view, &signer, s)));
         }
+        // Row 35 (e): the turns go by the keys with standing that vouch
+        // for each link's key.
+        let roots = view.root_kids();
+        let mut vouchers: HashMap<Kid, Vec<Kid>> = HashMap::new();
         for m in &mut out {
             m.senders.sort();
             m.senders.dedup();
+            m.vouchers = vouchers
+                .entry(m.key)
+                .or_insert_with(|| view.vouchers(&m.key, &roots))
+                .clone();
         }
         out.sort_by_key(|m| (m.oid, m.key, m.last_good, m.kind));
         out
@@ -4175,6 +4230,13 @@ pub struct MissingLink {
     /// none. Sets the order within the key ([`MissingLink::fetch_order`]),
     /// and is no evidence: an alert leaves it out.
     pub senders: Vec<Sender>,
+    /// The keys with standing that vouch for `key`: `key` itself when it
+    /// is a root key or holds an OperatorCert, otherwise the operators and
+    /// endorsers of the anchored NodeCerts that make it known (design v1.4
+    /// row 35 (e)); sorted, without repeats. Sets the groups that take
+    /// turns ([`MissingLink::fetch_order`]); empty counts as `key` itself.
+    /// No evidence: an alert leaves it out.
+    pub vouchers: Vec<Kid>,
 }
 
 /// What names a [`MissingLink`], which sets the order it is asked for in
@@ -4192,44 +4254,65 @@ pub enum LinkKind {
 
 impl MissingLink {
     /// The order to ask for `links` in, without repeats (design v1.4 row
-    /// 35 (e)): in turns, each turn the next walk link of each key, then
-    /// the next `last_good` of each key that a Revocation of the key by
-    /// itself waits for (keys in id order, a key's walk links in `oid`
+    /// 35 (e)): in turns by the keys with standing that vouch for each
+    /// link's key (its [`MissingLink::vouchers`]), each turn the next walk
+    /// link of each such key's group, then the next `last_good` of each
+    /// such key's group that a Revocation of a key by itself waits for
+    /// (groups in id order). A link is in the group of each key that
+    /// vouches for its key, and each turn of a list takes its next `oid`
+    /// not already taken, so each `oid` comes once, at its first place.
+    /// Within a group the links go in turns by key, the group's own key
+    /// first, then the others in id order (a key's walk links in `oid`
     /// order). A key's `last_good`s go in turns of their own, by the
     /// [`Sender`]s of the Revocations that wait for them: each of the key's
     /// turns takes the next of each sender's (senders in [`Sender`] order,
-    /// a sender's own in `oid` order). Each turn of a list takes its next
-    /// `oid` not already taken, so each `oid` comes once, at its first
-    /// place.
+    /// a sender's own in `oid` order).
     ///
-    /// So a key takes at most one place of each kind in a turn, however
-    /// many links it names and wherever their `oid`s sort: one key's
-    /// thousands of made-up `last_good`s, or of walk links it breaks on
-    /// purpose, push no other key's first link of either kind past the
-    /// first turn. Within the key, a sender's thousands push no other
-    /// sender's first `last_good` past the key's first turn of senders:
-    /// a thief of the key who signs Revocations of it, each naming a
-    /// made-up `last_good`, fills only the turns of the peers it sends
-    /// from, so the `last_good` of the key's honest Revocation of itself
-    /// is asked for once each sender ahead of an honest one has had a
-    /// place. A peer is one sender however many objects it sends, and a
-    /// node the key certified (which a thief of an operator key can mint)
-    /// comes after every other.
+    /// So a group takes at most one place of each kind in a turn, however
+    /// many keys vouched for by it name links and wherever their `oid`s
+    /// sort: a thief of one operator key who mints thousands of node keys
+    /// or operator keys, each naming made-up `last_good`s or breaking its
+    /// own chain on purpose, fills only that key's group, and pushes no
+    /// other group's first link of either kind past the first turn. A key
+    /// it adds itself to as a voucher, by endorsing it, gains a place and
+    /// loses none. Within a key, a sender's thousands push no other
+    /// sender's first `last_good` past the key's first turn of senders: a
+    /// thief of the key who signs Revocations of it, each naming a made-up
+    /// `last_good`, fills only the turns of the peers it sends from, so the
+    /// `last_good` of the key's honest Revocation of itself is asked for
+    /// once each sender ahead of an honest one has had a place. A peer is
+    /// one sender however many objects it sends, and a node the key
+    /// certified (which a thief of an operator key can mint) comes after
+    /// every other.
     pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {
-        let mut walks: BTreeMap<Kid, Vec<Oid>> = BTreeMap::new();
-        let mut last_goods: BTreeMap<Kid, BTreeMap<Sender, Vec<Oid>>> = BTreeMap::new();
+        type Keys<T> = BTreeMap<Kid, BTreeMap<Kid, T>>;
+        let mut walks: Keys<Vec<Oid>> = BTreeMap::new();
+        let mut last_goods: Keys<BTreeMap<Sender, Vec<Oid>>> = BTreeMap::new();
         for m in links {
-            match m.kind {
-                LinkKind::Walk => walks.entry(m.key).or_default().push(m.oid),
-                LinkKind::LastGood => {
-                    let by = last_goods.entry(m.key).or_default();
-                    // Every waiting Revocation has a sender; one built
-                    // without counts as the node's own.
-                    if m.senders.is_empty() {
-                        by.entry(Sender::Own).or_default().push(m.oid);
-                    }
-                    for s in &m.senders {
-                        by.entry(*s).or_default().push(m.oid);
+            // A link built without vouchers counts as its key's own.
+            let vouchers = if m.vouchers.is_empty() {
+                std::slice::from_ref(&m.key)
+            } else {
+                &m.vouchers[..]
+            };
+            for v in vouchers {
+                match m.kind {
+                    LinkKind::Walk => walks
+                        .entry(*v)
+                        .or_default()
+                        .entry(m.key)
+                        .or_default()
+                        .push(m.oid),
+                    LinkKind::LastGood => {
+                        let by = last_goods.entry(*v).or_default().entry(m.key).or_default();
+                        // Every waiting Revocation has a sender; one built
+                        // without counts as the node's own.
+                        if m.senders.is_empty() {
+                            by.entry(Sender::Own).or_default().push(m.oid);
+                        }
+                        for s in &m.senders {
+                            by.entry(*s).or_default().push(m.oid);
+                        }
                     }
                 }
             }
@@ -4238,10 +4321,27 @@ impl MissingLink {
             v.sort();
             v
         };
-        let walks: Vec<Vec<Oid>> = walks.into_values().map(sorted).collect();
+        // A group's keys in turns, the group's own key first.
+        let group = |v: Kid, mut keys: BTreeMap<Kid, Vec<Oid>>| {
+            let own = keys.remove(&v);
+            in_turns(vec![own.into_iter().chain(keys.into_values()).collect()])
+        };
+        let walks: Vec<Vec<Oid>> = walks
+            .into_iter()
+            .map(|(v, keys)| {
+                let keys = keys.into_iter().map(|(k, l)| (k, sorted(l))).collect();
+                group(v, keys)
+            })
+            .collect();
         let last_goods: Vec<Vec<Oid>> = last_goods
-            .into_values()
-            .map(|by| in_turns(vec![by.into_values().map(sorted).collect()]))
+            .into_iter()
+            .map(|(v, keys)| {
+                let keys = keys
+                    .into_iter()
+                    .map(|(k, by)| (k, in_turns(vec![by.into_values().map(sorted).collect()])))
+                    .collect();
+                group(v, keys)
+            })
             .collect();
         in_turns(vec![walks, last_goods])
     }
