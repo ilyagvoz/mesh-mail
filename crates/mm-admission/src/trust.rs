@@ -69,6 +69,15 @@ pub const MAX_ENDORSED_SUBJECTS_PER_PEER: usize = 4096;
 /// endorse, is, after this many.
 pub const MAX_UNVOUCHED_PER_PEER: usize = 256;
 
+/// How many NodeCerts this set remembers, newest first kept, that an
+/// Endorsement it never stored vouched for (row 35 (f)): one a peer's
+/// overflow dropped, once its signer may sign Endorsements and its
+/// signature verified under that key. A NodeCert dropped beside it is then
+/// not charged, though that Endorsement is gone. Shared by all peers: only a
+/// signature that verified under a key that may endorse puts a NodeCert
+/// here, and one already here is not added again.
+pub const MAX_CLEARED_SUBJECTS: usize = 4096;
+
 /// What a waiting revocation or vote needs before it can be verified: the
 /// certificate that names its signer (§6.6 "indexed by `subject` and
 /// `signer`"). Only an object that names this key is checked against it, so
@@ -221,22 +230,28 @@ impl Source {
     }
 }
 
-/// What a peer's own pending overflow dropped whose charge waits on
-/// whether any of `signers` may sign Endorsements by the time the entry is
-/// pushed out (row 35 (f)): the signer of the Endorsement dropped, or, for
-/// a NodeCert dropped, the signers of every Endorsement of it that waited
-/// or was dropped so, by any peer. With only one of them kept, a rogue's
-/// Endorsement under a made-up key, waiting ahead of a real one, would
-/// get an honest sender charged.
+/// What a peer's own pending overflow dropped whose charge waits on an
+/// Endorsement's signer (row 35 (f)): for an Endorsement, whether by the
+/// time the entry is pushed out its signer may sign Endorsements and its
+/// signature verifies under that key; for a NodeCert, whether by then a
+/// stored Endorsement names it, or an Endorsement of it among any peer's
+/// waiting charges is such a one, or was ([`MAX_CLEARED_SUBJECTS`]). One
+/// still waiting for its signer is stored once that signer may, and then
+/// names it. Those Endorsements are looked up when the charge comes due,
+/// not copied into the entry: a copy in each entry would let colluding
+/// peers that drop the same NodeCert again and again grow the node's
+/// memory without bound, and keeping only one of them would let a rogue's
+/// Endorsement under a made-up key, waiting ahead of a real one, get an
+/// honest sender charged. Signatures are checked, as the signer was not
+/// known when the Endorsement was held: one that fails is charged at once.
 #[derive(Clone, Debug)]
 struct Unvouched {
-    signers: Vec<Kid>,
-    /// The NodeCert the Endorsement named.
+    /// The Endorsement dropped and its signer; `None` when the drop was the
+    /// NodeCert, which a stored Endorsement of it, by any key, forgives too.
+    endorsement: Option<(Kid, SignedObject)>,
+    /// The NodeCert dropped, or the one the Endorsement dropped named.
     subject: Oid,
     bytes: u64,
-    /// Whether the drop was that NodeCert, not the Endorsement: then a
-    /// stored Endorsement of it, by any key, forgives it too.
-    cert: bool,
 }
 
 /// A revocation or suspension vote waiting for its signer.
@@ -262,6 +277,9 @@ enum Admit {
 #[derive(Clone, Debug)]
 struct Held {
     signer: Kid,
+    /// For an Endorsement, the NodeCert it names and the key that signed
+    /// it, read once when it is held.
+    endorses: Option<(Oid, Kid)>,
     obj: SignedObject,
     from: Source,
     bytes: usize,
@@ -604,6 +622,17 @@ impl<'a> View<'a> {
             })
     }
 
+    /// The root keys of the Charters held.
+    fn root_kids(&self) -> Vec<Kid> {
+        self.charters()
+            .into_iter()
+            .filter_map(|c| match &c.body {
+                Body::Charter(ch) => PublicKey::from_bytes(&ch.root_pk).ok().map(|pk| pk.kid()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether `kid` may sign an Endorsement here: a root key or a key with
     /// an OperatorCert (§6.5), as [`Self::signer_key`] requires.
     fn can_endorse(&self, kid: &Kid) -> bool {
@@ -754,6 +783,11 @@ pub struct TrustSet {
     /// Per peer, drops whose charge waits on an Endorsement's signer: at
     /// most [`MAX_UNVOUCHED_PER_PEER`] each, oldest charged first.
     unvouched: HashMap<NodeId, VecDeque<Unvouched>>,
+    /// The NodeCerts that an Endorsement this set never stored vouched for,
+    /// oldest first: at most [`MAX_CLEARED_SUBJECTS`], with the same in
+    /// `cleared_set` for lookups.
+    cleared: VecDeque<Oid>,
+    cleared_set: HashSet<Oid>,
     /// The mesh time intake tests read; `None` until the node sets it, and
     /// then no test reads τ (as an unsynced node).
     now: Option<Now>,
@@ -801,6 +835,8 @@ impl TrustSet {
             waiting_per_peer: HashMap::new(),
             endorsed_by: HashMap::new(),
             unvouched: HashMap::new(),
+            cleared: VecDeque::new(),
+            cleared_set: HashSet::new(),
             now: None,
             junk: Vec::new(),
             displaced: Vec::new(),
@@ -1340,8 +1376,16 @@ impl TrustSet {
         if self.pending.iter().any(|h| h.obj.oid() == oid) {
             return Ok(());
         }
+        let endorses = (obj.object_type() == ObjectType::Endorsement)
+            .then(|| Statement::parse(obj.clone(), Some(&self.mesh)).ok())
+            .flatten()
+            .and_then(|e| match &e.body {
+                Body::Endorsement(en) => Some((en.subject, e.header.signer)),
+                _ => None,
+            });
         self.pending.push_back(Held {
             signer,
+            endorses,
             obj,
             from,
             bytes,
@@ -1381,16 +1425,10 @@ impl TrustSet {
 
     /// The signers of the pending Endorsements that name NodeCert `cert`,
     /// whoever sent them.
-    fn waiting_endorsers(&self, cert: &Oid) -> Vec<Kid> {
+    fn waiting_endorsers<'a>(&'a self, cert: &'a Oid) -> impl Iterator<Item = Kid> + 'a {
         self.pending
             .iter()
-            .filter(|p| p.obj.object_type() == ObjectType::Endorsement)
-            .filter_map(|p| {
-                let e = Statement::parse(p.obj.clone(), Some(&self.mesh)).ok()?;
-                matches!(&e.body, Body::Endorsement(en) if en.subject == *cert)
-                    .then_some(e.header.signer)
-            })
-            .collect()
+            .filter_map(move |p| p.endorses.filter(|(c, _)| c == cert).map(|(_, k)| k))
     }
 
     /// Drops the pending entry at `i`, which its sender's own overflow
@@ -1400,19 +1438,19 @@ impl TrustSet {
     ///   set knows as one that signs NodeCerts, and of which the sender
     ///   sent no Endorsement that verified, is junk: an honest peer sends an
     ///   Endorsement before the NodeCert it anchors, and forwards only chain
-    ///   links signed by keys the node knows. If an Endorsement of it waits
-    ///   for its signer, or some peer's overflow dropped one so, the charge
-    ///   waits on that signer ([`Unvouched`]), whoever sent it.
+    ///   links signed by keys the node knows. If Endorsements of it wait
+    ///   for their signers, or some peer's overflow dropped them so, the
+    ///   charge waits on those signers ([`Unvouched`]), whoever sent each.
     /// - An Endorsement still waiting never verified, as its signer may not
     ///   sign one here (yet): its charge waits on that signer too.
     ///
     /// A charge that waits is made once [`MAX_UNVOUCHED_PER_PEER`] newer
-    /// ones of the same peer push it out, unless its signer may sign
-    /// Endorsements by then, or, for a NodeCert, a stored Endorsement names
-    /// it by then (another may have waited beside the one it waits on): an
-    /// honest Endorsement that outran its endorser's OperatorCert costs its
-    /// sender nothing, and one under a made-up key, or a key that may not
-    /// endorse, is charged.
+    /// ones of the same peer push it out, unless its signer, or for a
+    /// NodeCert any of those signers the set still holds or remembers, may
+    /// sign Endorsements by then, or, for a NodeCert, a stored Endorsement
+    /// names it by then: an honest Endorsement that outran its endorser's
+    /// OperatorCert costs its sender nothing, and one under a made-up key,
+    /// or a key that may not endorse, is charged.
     fn drop_pending(&mut self, i: usize) {
         let Some(h) = self.pending.remove(i) else {
             return;
@@ -1427,10 +1465,9 @@ impl TrustSet {
         let view = self.view();
         let wait = match &s.body {
             Body::Endorsement(en) if !view.can_endorse(&signer) => Unvouched {
-                signers: vec![signer],
+                endorsement: Some((signer, s.obj.clone())),
                 subject: en.subject,
                 bytes,
-                cert: false,
             },
             Body::NodeCert(_)
                 if !view.anchored(&oid)
@@ -1440,25 +1477,20 @@ impl TrustSet {
                         .get(&peer)
                         .is_some_and(|q| q.contains(&oid)) =>
             {
-                let mut endorsers = self.waiting_endorsers(&oid);
-                for q in self.unvouched.values() {
-                    for u in q.iter().filter(|u| u.subject == oid) {
-                        endorsers.extend(u.signers.iter().copied());
-                    }
+                let endorsed = self.waiting_endorsers(&oid).next().is_some()
+                    || self.unvouched.values().any(|q| {
+                        q.iter()
+                            .any(|u| u.subject == oid && u.endorsement.is_some())
+                    })
+                    || self.cleared_set.contains(&oid);
+                if !endorsed {
+                    self.junk.push((peer, bytes));
+                    return;
                 }
-                endorsers.sort_unstable();
-                endorsers.dedup();
-                match (!endorsers.is_empty()).then_some(endorsers) {
-                    Some(e) => Unvouched {
-                        signers: e,
-                        subject: oid,
-                        bytes,
-                        cert: true,
-                    },
-                    None => {
-                        self.junk.push((peer, bytes));
-                        return;
-                    }
+                Unvouched {
+                    endorsement: None,
+                    subject: oid,
+                    bytes,
                 }
             }
             _ => return,
@@ -1468,28 +1500,103 @@ impl TrustSet {
     }
 
     /// Keeps `peer`'s newest [`MAX_UNVOUCHED_PER_PEER`] waiting charges and
-    /// makes those pushed out whose signer is still not known.
+    /// makes those pushed out that no Endorsement they wait on vouches for
+    /// yet; the NodeCert of an Endorsement forgiven is remembered as
+    /// cleared.
     fn settle_unvouched(&mut self, peer: NodeId) {
         let Some(q) = self.unvouched.get_mut(&peer) else {
             return;
         };
         let over = q.len().saturating_sub(MAX_UNVOUCHED_PER_PEER);
         let out: Vec<Unvouched> = q.drain(..over).collect();
+        let roots = self.view().root_kids();
+        for u in out {
+            let forgiven = match &u.endorsement {
+                Some((k, obj)) => self.vouches(&roots, k, obj),
+                None => {
+                    self.view().anchored(&u.subject)
+                        || self.cleared_set.contains(&u.subject)
+                        || self.held_endorsement_vouches(&roots, &u.subject)
+                }
+            };
+            if !forgiven {
+                self.junk.push((peer, u.bytes));
+            } else if u.endorsement.is_some() {
+                self.clear(u.subject);
+            }
+        }
+    }
+
+    /// Whether `obj`, an Endorsement that waited for its signer `k`, now
+    /// vouches for its NodeCert: `k` may sign Endorsements (a root key, as
+    /// `roots` lists, or a certified operator key) and the signature
+    /// verifies under it.
+    fn vouches(&self, roots: &[Kid], k: &Kid, obj: &SignedObject) -> bool {
         let view = self.view();
-        let charged: Vec<u64> = out
-            .into_iter()
-            .filter(|u| {
-                !u.signers.iter().any(|k| view.can_endorse(k))
-                    && !(u.cert && view.anchored(&u.subject))
-            })
-            .map(|u| u.bytes)
-            .collect();
-        self.junk.extend(charged.into_iter().map(|b| (peer, b)));
+        if !roots.contains(k) && view.certified_operator_key(k).is_none() {
+            return false;
+        }
+        let Ok(s) = Statement::parse(obj.clone(), Some(&self.mesh)) else {
+            return false;
+        };
+        matches!(view.signer_key(&s, &self.mesh), Ok(Some(pk)) if s.obj.verify(&pk).is_ok())
+    }
+
+    /// Whether an Endorsement of NodeCert `cert` among any peer's waiting
+    /// charges vouches for it now. One whose signer may endorse but whose
+    /// signature fails is a forgery: it is charged to its sender at once
+    /// and taken out, so each is checked once. One that vouches clears
+    /// `cert`.
+    fn held_endorsement_vouches(&mut self, roots: &[Kid], cert: &Oid) -> bool {
+        loop {
+            let view = self.view();
+            let may = |k: &Kid| roots.contains(k) || view.certified_operator_key(k).is_some();
+            let found = self.unvouched.iter().find_map(|(p, q)| {
+                q.iter()
+                    .enumerate()
+                    .find_map(|(i, u)| match &u.endorsement {
+                        Some((k, _)) if u.subject == *cert && may(k) => Some((*p, i)),
+                        _ => None,
+                    })
+            });
+            let Some((p, i)) = found else { return false };
+            let Some(Unvouched {
+                endorsement: Some((k, obj)),
+                bytes,
+                ..
+            }) = self.unvouched.get(&p).and_then(|q| q.get(i)).cloned()
+            else {
+                return false;
+            };
+            if self.vouches(roots, &k, &obj) {
+                self.clear(*cert);
+                return true;
+            }
+            if let Some(q) = self.unvouched.get_mut(&p) {
+                q.remove(i);
+            }
+            self.junk.push((p, bytes));
+        }
+    }
+
+    /// Remembers that an Endorsement this set never stored vouched for
+    /// NodeCert `cert` ([`MAX_CLEARED_SUBJECTS`]).
+    fn clear(&mut self, cert: Oid) {
+        if !self.cleared_set.insert(cert) {
+            return;
+        }
+        self.cleared.push_back(cert);
+        while self.cleared.len() > MAX_CLEARED_SUBJECTS {
+            if let Some(o) = self.cleared.pop_front() {
+                self.cleared_set.remove(&o);
+            }
+        }
     }
 
     /// Takes over what `old` remembered of what each peer sent (row 35
-    /// (f)): the subjects of the Endorsements that verified, and the charges
-    /// that wait on an Endorsement's signer, ahead of what this set noted
+    /// (f)): the subjects of the Endorsements that verified, the charges
+    /// that wait on an Endorsement's signer, and the NodeCerts that an
+    /// Endorsement it never stored vouched for, ahead of what this set noted
     /// itself, within the same bounds. The node calls it when the pruner
     /// builds its set again from the store, so a prune forgives no peer's
     /// waiting charges. A restart forgets them, as it forgets the junk
@@ -1502,9 +1609,18 @@ impl TrustSet {
             }
             self.endorsed_by.insert(peer, q);
         }
+        let mine = std::mem::take(&mut self.cleared);
+        self.cleared_set.clear();
+        for o in std::mem::take(&mut old.cleared).into_iter().chain(mine) {
+            self.clear(o);
+        }
+        // Every queue first, so a charge that comes due sees all of them.
+        let peers: Vec<NodeId> = old.unvouched.keys().copied().collect();
         for (peer, mut q) in old.unvouched.drain() {
             q.extend(self.unvouched.remove(&peer).unwrap_or_default());
             self.unvouched.insert(peer, q);
+        }
+        for peer in peers {
             self.settle_unvouched(peer);
         }
     }
