@@ -4,9 +4,10 @@
 //! mesh time `midp` and its own uncertainty `radi`. A node samples each
 //! neighbour when the session comes up and every 10 minutes (jittered);
 //! each sample becomes an interval of offsets against the node's own
-//! system clock, widened by half the round trip. Marzullo's algorithm over
-//! the newest sample per neighbour finds the smallest interval the most
-//! sources agree on, and [`decide`] turns that into a clock state
+//! system clock, widened by half the round trip. Over the newest sample
+//! per neighbour, the fault-tolerant form of Marzullo's algorithm
+//! ([`agreement`]) finds the span at least two-thirds of the sources
+//! agree on, and [`decide`] turns that into a clock state
 //! (synced, loose or unsynced) and, only where the design allows, an
 //! offset to move to. The node's time is then `pt` = system clock +
 //! offset (§13.1): [`MeshTime`] is a [`Clock`] that gives exactly that, so
@@ -27,6 +28,16 @@
 //! holds it; under rule (b) its own clock and one source may keep it where
 //! it is, never move it; a sample counts for an hour, its interval widened
 //! by 100 ppm of its age; time anchors (role 8) are not built yet.
+//!
+//! So that one dishonest source among four (3f + 1, f = 1) can neither
+//! split the agreement, narrow it to its own, nor get honest nodes called
+//! liars (row 39, second part): the agreed interval is the span every
+//! point of which a quorum covers, not the one region most share; no
+//! source counts as more precise than the second most precise; an answer
+//! stating more than an hour is refused; the loose test leaves out the
+//! farthest-off centres; and the lying-clock check allows an honest
+//! node's slew and skips answers stating an hour (it steps once from
+//! there).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -218,24 +229,27 @@ pub fn sample_interval(midp: u64, radi: u32, sent_ms: u64, rtt: Duration) -> Opt
     ))
 }
 
-/// What Marzullo's algorithm finds.
+/// What the sources agree on (see [`agreement`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Agreement {
-    /// How many sources the best interval agrees with.
+    /// How many sources must cover a point for it to count.
     pub count: usize,
-    /// The smallest interval that many sources agree on (the first, when
-    /// several do).
+    /// The smallest interval holding every point that many sources cover.
     pub best: Interval,
-    /// Another interval, apart from `best`, has as many sources: a tie.
-    pub tie: bool,
-    /// Indices of the sources that cover `best`.
+    /// Indices of the sources that meet `best`.
     pub members: Vec<usize>,
 }
 
-/// Marzullo's algorithm (1984): the intervals where the most sources
-/// overlap. `None` for no sources.
-pub fn marzullo(sources: &[Interval]) -> Option<Agreement> {
-    if sources.is_empty() {
+/// The fault-tolerant form of Marzullo's algorithm (Welch and Lynch; NTP's
+/// intersection, RFC 5905 §11.2.1): the smallest interval holding every
+/// point at least `k` sources cover. `None` when no point has `k`.
+///
+/// Unlike the one region most sources share, a source cannot split this
+/// span into a tie, nor narrow it to its own: with fewer than `k` sources
+/// wrong it lies within the span of the right ones, and with no more than
+/// `sources.len() − k` wrong it holds every point the right ones share.
+pub fn agreement(sources: &[Interval], k: usize) -> Option<Agreement> {
+    if k == 0 || sources.len() < k {
         return None;
     }
     // Ends sorted by value, starts before ends at one value (closed
@@ -245,43 +259,73 @@ pub fn marzullo(sources: &[Interval]) -> Option<Agreement> {
         .flat_map(|s| [(s.lo, -1), (s.hi, 1)])
         .collect();
     edges.sort_unstable();
-    let mut best = 0usize;
-    let mut regions: Vec<Interval> = Vec::new();
+    let (mut lo, mut hi) = (None, None);
     let mut count = 0usize;
-    for (i, &(x, kind)) in edges.iter().enumerate() {
+    for &(x, kind) in &edges {
         if kind < 0 {
             count += 1;
-            // A start is never the last edge of well-formed intervals.
-            let end = edges.get(i + 1).map_or(x, |e| e.0);
-            if count > best {
-                best = count;
-                regions.clear();
-                regions.push(Interval { lo: x, hi: end });
-            } else if count == best {
-                match regions.last_mut() {
-                    // Continues the region before (an end and a start at
-                    // one point keep the count up).
-                    Some(r) if r.hi >= x => r.hi = r.hi.max(end),
-                    _ => regions.push(Interval { lo: x, hi: end }),
-                }
+            if count >= k && lo.is_none() {
+                lo = Some(x);
             }
         } else {
+            if count >= k {
+                hi = Some(x);
+            }
             count -= 1;
         }
     }
-    let first = regions[0];
+    let best = Interval { lo: lo?, hi: hi? };
     let members = sources
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.covers(&first))
+        .filter(|(_, s)| s.meets(&best))
         .map(|(i, _)| i)
         .collect();
     Some(Agreement {
-        count: best,
-        best: first,
-        tie: regions.len() > 1,
+        count: k,
+        best,
         members,
     })
+}
+
+/// How many of `n` sources must agree under §13.2 (a): at least
+/// two-thirds of them (two or more, as (a) needs `n ≥ 2`). Up to `n` minus
+/// that many may be wrong.
+pub fn quorum(n: usize) -> usize {
+    (2 * n).div_ceil(3)
+}
+
+/// No source counts as more precise than the second most precise one:
+/// precision needs two sources (§13.2 never moves a node toward what only
+/// one source supports), so one answer stating a tiny radius cannot make
+/// the agreed interval narrow, and the node synced, on its own.
+fn precision_floor(sources: &[Interval]) -> Vec<Interval> {
+    let mut widths: Vec<u64> = sources.iter().map(Interval::half_width).collect();
+    widths.sort_unstable();
+    let Some(&floor) = widths.get(1) else {
+        return sources.to_vec();
+    };
+    sources
+        .iter()
+        .map(|s| {
+            if s.half_width() < floor {
+                Interval::around(s.centre(), floor)
+            } else {
+                *s
+            }
+        })
+        .collect()
+}
+
+/// The narrowest spread of `k` of `centres`: how far apart the closest
+/// `k` lie, the farthest-off left out.
+fn spread_of(mut centres: Vec<i64>, k: usize) -> u64 {
+    centres.sort_unstable();
+    centres
+        .windows(k.max(1))
+        .map(|w| (w[w.len() - 1] - w[0]).unsigned_abs())
+        .min()
+        .unwrap_or(0)
 }
 
 /// A node's clock state (§13.2, §13.3).
@@ -334,29 +378,27 @@ pub struct Decision {
 /// The rules of §13.2 over the sources' intervals, `own` being the node's
 /// own clock as one more source: `[offset − r, offset + r]`.
 ///
-/// (a) Synced when at least 2 sources and at least two-thirds of them
-/// agree and the agreed interval's half-width is ≤ 5 s; loose when they
-/// agree within an hour; either way the node may move into it. (b)
-/// Otherwise it may move only into an interval a strict majority agrees
-/// on with its own clock counted as one more source, and stays unsynced.
-/// A tie, or a majority of one far-off source, moves nothing.
+/// No source counts as more precise than the second most precise
+/// ([`precision_floor`]). (a) With `n ≥ 2` sources and `k` =
+/// [`quorum`]`(n)`, the agreed interval is the span every point of which
+/// at least `k` sources cover ([`agreement`]): synced when its half-width
+/// is ≤ 5 s; loose when the `k` closest centres of the sources meeting it
+/// lie within an hour; either way the node may move into it. (b)
+/// Otherwise it may move only into what a strict majority agrees on with
+/// its own clock counted as one more source, and stays unsynced: when
+/// that span holds its own clock, it stays; else it moves only into a
+/// span that majority's count of sources agree on without it.
 pub fn decide(sources: &[Interval], own: Interval) -> Decision {
     let n = sources.len();
-    if let Some(a) = marzullo(sources)
-        && !a.tie
-        && a.count >= 2
-        && 3 * a.count >= 2 * n
+    let sources = precision_floor(sources);
+    if n >= 2
+        && let Some(a) = agreement(&sources, quorum(n))
     {
         let hw = a.best.half_width();
-        let centres = a.members.iter().map(|&i| sources[i].centre());
-        let spread = centres
-            .clone()
-            .max()
-            .zip(centres.min())
-            .map_or(0, |(hi, lo)| (hi - lo).unsigned_abs());
+        let centres: Vec<i64> = a.members.iter().map(|&i| sources[i].centre()).collect();
         let state = if hw <= SYNCED_HALF_WIDTH_MS {
             Some(TimeState::Synced { half_width_ms: hw })
-        } else if spread <= LOOSE_SPREAD_MS {
+        } else if spread_of(centres, a.count) <= LOOSE_SPREAD_MS {
             Some(TimeState::Loose { half_width_ms: hw })
         } else {
             None
@@ -365,34 +407,27 @@ pub fn decide(sources: &[Interval], own: Interval) -> Decision {
             return Decision {
                 state,
                 adopt: Some(a.best),
-                disagreeing: disagreeing(sources, &a.best),
+                disagreeing: disagreeing(&sources, &a.best),
             };
         }
     }
-    let mut all = sources.to_vec();
+    // A strict majority of the n + 1 with its own clock.
+    let majority = (n + 2).div_ceil(2);
+    let mut all = sources.clone();
     all.push(own);
-    match marzullo(&all) {
-        // A majority of the node's own clock and one source may keep the
-        // node where it is, never move it: §13.2 never moves a node toward
-        // an offset only one source supports (row 39).
-        Some(b)
-            if n >= 1
-                && !b.tie
-                && 2 * b.count > n + 1
-                && (b.members.iter().filter(|&&i| i < n).count() >= 2
-                    || b.best.contains(own.centre())) =>
-        {
-            Decision {
-                state: TimeState::Unsynced,
-                adopt: Some(b.best),
-                disagreeing: disagreeing(sources, &b.best),
-            }
-        }
-        _ => Decision {
-            state: TimeState::Unsynced,
-            adopt: None,
-            disagreeing: Vec::new(),
-        },
+    let adopt = match agreement(&all, majority) {
+        // Its own clock is in what the majority agrees on: stay.
+        Some(b) if n >= 1 && b.best.contains(own.centre()) => Some(b.best),
+        // Moving needs that many sources without its own clock, never
+        // fewer than two: §13.2 never moves a node toward an offset only
+        // one source supports (row 39).
+        Some(_) if n >= 1 => agreement(&sources, majority).map(|s| s.best),
+        _ => None,
+    };
+    Decision {
+        state: TimeState::Unsynced,
+        adopt,
+        disagreeing: adopt.map_or_else(Vec::new, |b| disagreeing(&sources, &b)),
     }
 }
 
@@ -423,7 +458,8 @@ pub enum SampleError {
     Nonce,
     /// No key known for the node, or the signature does not verify.
     Signature,
-    /// The time lies outside any the node can represent.
+    /// The time lies outside any the node can represent, or the radius
+    /// claims more than an hour.
     Range,
 }
 
@@ -452,7 +488,7 @@ pub struct SourceView {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TimeReport {
     pub state: TimeState,
-    /// The offset Marzullo's algorithm gave, as adopted, before any
+    /// The offset the agreement gave, as adopted, before any
     /// slewing; `None` until the node has adopted one.
     pub offset_ms: Option<i64>,
     /// The offset applied now (moving toward `offset_ms` by slewing).
@@ -638,8 +674,13 @@ impl State {
         }
         // A slew toward the new target counts from now.
         self.applied_at = Some(now);
-        // Only the first adoption after start may step.
-        self.stepped = true;
+        // Only the first adoption after start may step: one that moves the
+        // node or finds it synced or loose. Staying put under (b) spends
+        // nothing, so a node that first meets one nearby neighbour can
+        // still step when the mesh is found far off.
+        if target != applied || d.state != TimeState::Unsynced {
+            self.stepped = true;
+        }
     }
 }
 
@@ -800,7 +841,12 @@ impl MeshTime {
             st.refused += 1;
             return Err(e);
         }
-        let Some(interval) = sample_interval(response.midp, response.radi, sent_ms, rtt) else {
+        // No honest node states more than an hour (§13.2: unsynced is
+        // 3,600,000); a wider claim could only cover everything.
+        let interval = (response.radi <= UNSYNCED_RADIUS_MS)
+            .then(|| sample_interval(response.midp, response.radi, sent_ms, rtt))
+            .flatten();
+        let Some(interval) = interval else {
             st.refused += 1;
             return Err(SampleError::Range);
         };
@@ -915,11 +961,20 @@ pub fn plain_response(clock: &dyn Clock, nonce: [u8; NONCE_LEN]) -> TimeResponse
 
 /// Two answers whose intervals, carried across the time between them,
 /// do not meet (§13.4). The time between is measured here, allowing the
-/// round trips and 100 ppm of drift.
+/// round trips and the slew below (which far exceeds 100 ppm of drift).
 /// `at` is when an answer came back; the neighbour read its clock at some
 /// point of the round trip before, so each answer may be up to its whole
 /// round trip older than `at`.
+///
+/// An honest node moves its time by slewing, up to 0.5 s a minute, so
+/// that much of the time between them is allowed too; and an answer
+/// stating an hour or more (unsynced, or loose at the cap) is compared
+/// with nothing, since a node steps once, by any amount, out of that
+/// state.
 fn contradiction(node: NodeId, first: &Source, second: &Source) -> Option<LyingClock> {
+    if first.response.radi >= UNSYNCED_RADIUS_MS || second.response.radi >= UNSYNCED_RADIUS_MS {
+        return None;
+    }
     let elapsed = second.at.saturating_duration_since(first.at);
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX / 4);
     let moved = i128::from(second.response.midp) - i128::from(first.response.midp);
@@ -928,7 +983,11 @@ fn contradiction(node: NodeId, first: &Source, second: &Source) -> Option<LyingC
         + u128::from(second.response.radi)
         + u128::from(first.rtt_ms)
         + u128::from(second.rtt_ms)
-        + u128::from(elapsed_ms / DRIFT_DIVISOR)
+        + u128::from(
+            elapsed_ms
+                .saturating_mul(SLEW_MS_PER_MINUTE)
+                .div_ceil(60_000),
+        )
         + 1;
     (gap > allowed).then(|| LyingClock {
         node,
@@ -965,36 +1024,51 @@ mod tests {
     }
 
     #[test]
-    fn marzullo_finds_the_smallest_interval_most_agree_on() {
-        let a = marzullo(&[
-            Interval { lo: 8, hi: 12 },
-            Interval { lo: 11, hi: 13 },
-            Interval { lo: 10, hi: 12 },
-        ])
+    fn the_agreement_is_the_span_a_quorum_covers() {
+        let a = agreement(
+            &[
+                Interval { lo: 8, hi: 12 },
+                Interval { lo: 11, hi: 13 },
+                Interval { lo: 10, hi: 12 },
+            ],
+            3,
+        )
         .unwrap();
-        assert_eq!(a.count, 3);
         assert_eq!(a.best, Interval { lo: 11, hi: 12 });
-        assert!(!a.tie);
         assert_eq!(a.members, vec![0, 1, 2]);
-        // Marzullo's own example: 8–12, 11–13, 14–15 → 11–12 by two.
-        let a = marzullo(&[
-            Interval { lo: 8, hi: 12 },
-            Interval { lo: 11, hi: 13 },
-            Interval { lo: 14, hi: 15 },
-        ])
+        // Marzullo's own example: 8–12, 11–13, 14–15 → 11–12 by two; the
+        // third meets nothing.
+        let a = agreement(
+            &[
+                Interval { lo: 8, hi: 12 },
+                Interval { lo: 11, hi: 13 },
+                Interval { lo: 14, hi: 15 },
+            ],
+            2,
+        )
         .unwrap();
         assert_eq!(
-            (a.count, a.best, a.tie),
-            (2, Interval { lo: 11, hi: 12 }, false)
+            (a.best, a.members),
+            (Interval { lo: 11, hi: 12 }, vec![0, 1])
         );
+        // Two regions of two: no tie, one span holding both.
+        let a = agreement(
+            &[
+                Interval { lo: 0, hi: 10 },
+                Interval { lo: 2, hi: 3 },
+                Interval { lo: 7, hi: 8 },
+            ],
+            2,
+        )
+        .unwrap();
+        assert_eq!(a.best, Interval { lo: 2, hi: 8 });
         // Touching intervals agree.
-        let a = marzullo(&[Interval { lo: 0, hi: 5 }, Interval { lo: 5, hi: 9 }]).unwrap();
-        assert_eq!((a.count, a.best), (2, Interval { lo: 5, hi: 5 }));
-        // Two apart: a tie.
-        let a = marzullo(&[Interval { lo: 0, hi: 1 }, Interval { lo: 5, hi: 9 }]).unwrap();
-        assert_eq!(a.count, 1);
-        assert!(a.tie);
-        assert!(marzullo(&[]).is_none());
+        let a = agreement(&[Interval { lo: 0, hi: 5 }, Interval { lo: 5, hi: 9 }], 2).unwrap();
+        assert_eq!(a.best, Interval { lo: 5, hi: 5 });
+        // Two apart: nothing.
+        assert!(agreement(&[Interval { lo: 0, hi: 1 }, Interval { lo: 5, hi: 9 }], 2).is_none());
+        assert!(agreement(&[], 1).is_none());
+        assert_eq!((quorum(2), quorum(3), quorum(4), quorum(6)), (2, 2, 3, 4));
     }
 
     /// Design §13.2's example: three unsynced nodes, N3 a day ahead.
@@ -1006,8 +1080,8 @@ mod tests {
         assert!(matches!(d.state, TimeState::Loose { .. }), "{d:?}");
         let to = d.adopt.unwrap();
         assert!((to.centre() + DAY).abs() < 1_000, "{to:?}");
-        // N1 sees N2 at about 0 and N3 a day ahead: a tie under (a), but
-        // its own clock and N2 are two of three under (b). It keeps 0.
+        // N1 sees N2 at about 0 and N3 a day ahead: no two agree under (a),
+        // but its own clock and N2 are two of three under (b). It keeps 0.
         let d = decide(&[unsynced_at(30), unsynced_at(DAY)], own);
         assert_eq!(d.state, TimeState::Unsynced);
         assert!(d.adopt.unwrap().contains(0));
@@ -1171,22 +1245,36 @@ mod tests {
         assert_eq!((rep.samples, rep.refused_samples), (1, 3));
     }
 
+    fn answer(midp: u64, radi: u32, nonce: [u8; NONCE_LEN]) -> TimeResponse {
+        TimeResponse {
+            midp,
+            radi,
+            nonce,
+            sig: None,
+        }
+    }
+
     #[test]
     fn two_answers_that_cannot_both_be_true_are_kept() {
         let t = Instant::now();
         let me = MeshTime::new(clock(T0));
-        let liar = MeshTime::new(clock(T0 + DAY as u64));
         let rtt = Duration::from_millis(50);
         let nonce = [1; NONCE_LEN];
-        me.add_sample_at(node(5), &nonce, liar.respond(nonce), T0, rtt, t)
-            .unwrap();
-        // A minute later it claims the true time, still within an hour.
-        let honest_now = MeshTime::new(clock(T0 + 60_000));
         let later = t + Duration::from_secs(60);
+        // A day ahead stating ±1 s, then a minute later the true time.
         me.add_sample_at(
             node(5),
             &nonce,
-            honest_now.respond(nonce),
+            answer(T0 + DAY as u64, 1_000, nonce),
+            T0,
+            rtt,
+            t,
+        )
+        .unwrap();
+        me.add_sample_at(
+            node(5),
+            &nonce,
+            answer(T0 + 60_000, 1_000, nonce),
             T0 + 60_000,
             rtt,
             later,
@@ -1196,14 +1284,39 @@ mod tests {
         assert_eq!(r.lying.len(), 1);
         assert_eq!(r.lying[0].node, node(5));
         // Consistent answers a minute apart are no evidence.
-        let steady = MeshTime::new(clock(T0 + 1_000));
-        me.add_sample_at(node(6), &nonce, steady.respond(nonce), T0, rtt, t)
-            .unwrap();
-        let steady = MeshTime::new(clock(T0 + 61_000));
         me.add_sample_at(
             node(6),
             &nonce,
-            steady.respond(nonce),
+            answer(T0 + 1_000, 1_000, nonce),
+            T0,
+            rtt,
+            t,
+        )
+        .unwrap();
+        me.add_sample_at(
+            node(6),
+            &nonce,
+            answer(T0 + 61_000, 1_000, nonce),
+            T0 + 60_000,
+            rtt,
+            later,
+        )
+        .unwrap();
+        // Nor are a day apart from a node stating an hour: unsynced, it
+        // steps once by whatever it finds.
+        me.add_sample_at(
+            node(7),
+            &nonce,
+            answer(T0 + DAY as u64, UNSYNCED_RADIUS_MS, nonce),
+            T0,
+            rtt,
+            t,
+        )
+        .unwrap();
+        me.add_sample_at(
+            node(7),
+            &nonce,
+            answer(T0 + 60_000, 1_000, nonce),
             T0 + 60_000,
             rtt,
             later,
@@ -1212,8 +1325,6 @@ mod tests {
         assert_eq!(me.report().lying.len(), 1);
     }
 
-    /// A node cut off from its neighbours: no sample comes, yet once theirs
-    /// age out a read of its state finds it unsynced.
     #[test]
     fn an_isolated_node_falls_unsynced_when_its_samples_expire() {
         let t = Instant::now();
@@ -1255,6 +1366,258 @@ mod tests {
         // Ten seconds' more disagreement than the round trips allow is.
         let lie = source(T0 + 20_000, t + Duration::from_secs(10), 1);
         assert!(contradiction(node(7), &first, &lie).is_some());
+    }
+
+    // One dishonest source among four (3f + 1, f = 1): the review's four
+    // probes, each of which this code must withstand.
+
+    /// A fourth source overlapping two honest intervals just past the
+    /// narrow one's end used to make two regions of three, a tie, and the
+    /// node unsynced. The span all but one cover has no tie.
+    #[test]
+    fn one_rogue_of_four_cannot_force_a_tie() {
+        let a = Interval { lo: -100, hi: 100 };
+        let b = Interval { lo: -90, hi: 110 };
+        let c = Interval { lo: -5, hi: 5 };
+        let own = Interval::around(0, 3);
+        assert!(matches!(
+            decide(&[a, b, c], own).state,
+            TimeState::Synced { .. }
+        ));
+        let r = Interval { lo: 50, hi: 60 };
+        let d = decide(&[a, b, c, r], own);
+        assert!(matches!(d.state, TimeState::Synced { .. }), "{d:?}");
+        // It stays inside the honest intervals' span.
+        assert!(a.covers(&d.adopt.unwrap()));
+    }
+
+    /// A rogue claiming a huge radius used to cover everything and, its
+    /// centre far off, spoil the loose test.
+    #[test]
+    fn one_rogue_with_a_huge_radius_cannot_block_loose() {
+        let t = Instant::now();
+        let me = MeshTime::new(clock(T0));
+        let nonce = [1; NONCE_LEN];
+        let rtt = Duration::from_millis(40);
+        for i in 0..3u8 {
+            me.add_sample_at(
+                node(i),
+                &nonce,
+                answer(T0 + u64::from(i), UNSYNCED_RADIUS_MS, nonce),
+                T0,
+                rtt,
+                t,
+            )
+            .unwrap();
+        }
+        assert!(matches!(me.report().state, TimeState::Loose { .. }));
+        let huge = answer(T0 + 10 * DAY as u64, u32::MAX, nonce);
+        assert_eq!(
+            me.add_sample_at(node(9), &nonce, huge, T0, rtt, t),
+            Err(SampleError::Range)
+        );
+        // At the hour it may state, 1 h 59 min off, it still meets the
+        // honest span; the farthest-off centre is left out of the loose
+        // test.
+        let edge = answer(T0 + 119 * 60_000, UNSYNCED_RADIUS_MS, nonce);
+        me.add_sample_at(node(9), &nonce, edge, T0, rtt, t).unwrap();
+        assert!(matches!(me.report().state, TimeState::Loose { .. }));
+    }
+
+    /// A rogue answering first with radius 0 at the edge of the honest
+    /// span used to make the node synced on its precision alone, step it
+    /// about an hour, and get it called a liar by a neighbour.
+    #[test]
+    fn one_rogue_cannot_step_a_node_an_hour_or_have_it_called_a_liar() {
+        let t = Instant::now();
+        let xc = clock(T0);
+        let x = MeshTime::new(xc.clone());
+        let nb = MeshTime::new(clock(T0));
+        let nonce = [2; NONCE_LEN];
+        let rtt = Duration::from_millis(40);
+        let before = x.respond(nonce);
+        nb.add_sample_at(node(50), &nonce, before, T0, rtt, t)
+            .unwrap();
+        let edge = T0 + 20_000 + 3_600_000;
+        x.add_sample_at(node(9), &nonce, answer(edge, 0, nonce), T0, rtt, t)
+            .unwrap();
+        let mut st = TimeState::Unsynced;
+        for i in 0..3u8 {
+            let midp = T0 + 20_000 + u64::from(i) * 100;
+            st = x
+                .add_sample_at(
+                    node(i),
+                    &nonce,
+                    answer(midp, UNSYNCED_RADIUS_MS, nonce),
+                    T0,
+                    rtt,
+                    t,
+                )
+                .unwrap();
+        }
+        let r = x.report();
+        assert!(!matches!(st, TimeState::Synced { .. }), "{st:?}");
+        assert!(r.applied_ms.abs() < HOUR, "moved {} ms", r.applied_ms);
+        xc.0.store(T0 + 60_000, Ordering::Relaxed);
+        let after = x.respond(nonce);
+        let later = t + Duration::from_secs(60);
+        nb.add_sample_at(node(50), &nonce, after, T0 + 60_000, rtt, later)
+            .unwrap();
+        assert!(nb.report().lying.is_empty());
+    }
+
+    /// An honest synced node whose agreed interval moves slews several
+    /// seconds; its neighbour must not take that for a lie. (A rogue as a
+    /// fourth source used to move the agreed interval edge to edge.)
+    #[test]
+    fn an_honest_slewing_node_is_not_called_a_liar() {
+        let t = Instant::now();
+        let x = MeshTime::new(clock(T0));
+        x.lock().stepped = true;
+        let nb = MeshTime::new(clock(T0));
+        let nonce = [3; NONCE_LEN];
+        let rtt = Duration::ZERO;
+        let honest = |at: Instant| {
+            for i in 0..3u8 {
+                x.add_sample_at(node(i), &nonce, answer(T0, 3_000, nonce), T0, rtt, at)
+                    .unwrap();
+            }
+        };
+        let say = |at: Instant, elapsed: u64| {
+            let mut st = x.lock();
+            let applied = st.applied_at(at);
+            answer(
+                u64::try_from(T0 as i64 + elapsed as i64 + applied).unwrap(),
+                st.radius_ms(applied),
+                nonce,
+            )
+        };
+        honest(t);
+        x.add_sample_at(node(9), &nonce, answer(T0 - 2_500, 500, nonce), T0, rtt, t)
+            .unwrap();
+        let t1 = t + Duration::from_secs(6 * 60);
+        nb.add_sample_at(node(50), &nonce, say(t1, 360_000), T0 + 360_000, rtt, t1)
+            .unwrap();
+        honest(t1);
+        x.add_sample_at(node(9), &nonce, answer(T0 + 2_500, 500, nonce), T0, rtt, t1)
+            .unwrap();
+        let t2 = t1 + Duration::from_secs(11 * 60);
+        nb.add_sample_at(
+            node(50),
+            &nonce,
+            say(t2, 1_020_000),
+            T0 + 1_020_000,
+            rtt,
+            t2,
+        )
+        .unwrap();
+        assert!(nb.report().lying.is_empty());
+        // The slew itself: 5 s over 10 minutes, stating ±500 ms, is no lie.
+        let source = |midp: u64, at: Instant| Source {
+            interval: Interval::around(0, 500),
+            at,
+            response: answer(midp, 500, nonce),
+            rtt_ms: 0,
+        };
+        let first = source(T0, t);
+        let slewed = source(T0 + 600_000 + 5_000, t + Duration::from_secs(600));
+        assert!(contradiction(node(7), &first, &slewed).is_none());
+        let jumped = source(T0 + 600_000 + 7_000, t + Duration::from_secs(600));
+        assert!(contradiction(node(7), &first, &jumped).is_some());
+    }
+
+    /// The one step is taken once: a node that stepped and later finds the
+    /// mesh elsewhere slews there.
+    #[test]
+    fn a_node_steps_only_once() {
+        let t = Instant::now();
+        let me = MeshTime::new(clock(T0));
+        let nonce = [4; NONCE_LEN];
+        let rtt = Duration::from_millis(10);
+        for i in 0..2u8 {
+            me.add_sample_at(
+                node(i),
+                &nonce,
+                answer(T0 - DAY as u64, UNSYNCED_RADIUS_MS, nonce),
+                T0,
+                rtt,
+                t,
+            )
+            .unwrap();
+        }
+        let stepped = me.report().applied_ms;
+        assert!((stepped + DAY).abs() < 100, "{stepped}");
+        // An hour later the first two have aged out; two others put the
+        // mesh three hours further on.
+        let later = t + SAMPLE_MAX_AGE + Duration::from_secs(1);
+        for i in 2..4u8 {
+            me.add_sample_at(
+                node(i),
+                &nonce,
+                answer(T0 - DAY as u64 + 3 * HOUR as u64, UNSYNCED_RADIUS_MS, nonce),
+                T0,
+                rtt,
+                later,
+            )
+            .unwrap();
+        }
+        let r = me.report();
+        assert!(r.offset_ms.unwrap() > stepped + 2 * HOUR);
+        assert_eq!(me.lock().applied_at(later), stepped, "slews, never steps");
+    }
+
+    /// Staying put under (b) spends no step: a node that first meets one
+    /// neighbour near its own clock can still step when two others find
+    /// the mesh a day off.
+    #[test]
+    fn staying_put_spends_no_step() {
+        let t = Instant::now();
+        let me = MeshTime::new(clock(T0));
+        let nonce = [5; NONCE_LEN];
+        let rtt = Duration::from_millis(10);
+        me.add_sample_at(
+            node(0),
+            &nonce,
+            answer(T0, UNSYNCED_RADIUS_MS, nonce),
+            T0,
+            rtt,
+            t,
+        )
+        .unwrap();
+        assert_eq!(me.report().applied_ms, 0);
+        for i in 1..4u8 {
+            me.add_sample_at(
+                node(i),
+                &nonce,
+                answer(T0 - DAY as u64, UNSYNCED_RADIUS_MS, nonce),
+                T0,
+                rtt,
+                t,
+            )
+            .unwrap();
+        }
+        let applied = me.report().applied_ms;
+        assert!((applied + DAY).abs() < 100, "{applied}");
+    }
+
+    /// A sample's interval widens by 100 ppm of its age.
+    #[test]
+    fn samples_widen_with_age() {
+        let t = Instant::now();
+        let me = MeshTime::new(clock(T0));
+        let nonce = [6; NONCE_LEN];
+        me.add_sample_at(
+            node(0),
+            &nonce,
+            answer(T0, 1_000, nonce),
+            T0,
+            Duration::ZERO,
+            t,
+        )
+        .unwrap();
+        let st = me.lock();
+        let at = |d: Duration| st.live_sources(t + d)[0].1.half_width();
+        assert_eq!(at(Duration::from_secs(1_800)) - at(Duration::ZERO), 180);
     }
 
     #[test]
