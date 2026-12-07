@@ -456,6 +456,25 @@ struct Inner {
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+    /// The catch-up pulls of each Ready session, by id (see
+    /// [`Inner::catch_up_trust`]).
+    catch_ups: Mutex<HashMap<u64, CatchUp>>,
+    /// Signalled when a catch-up pull ends.
+    catch_up_ended: Notify,
+}
+
+/// The catch-up pulls of one session (design §7.3, row 37): one runs at a
+/// time, to its end, whoever waits for it.
+#[derive(Debug, Default)]
+struct CatchUp {
+    /// Pulls started, the running one included.
+    started: u64,
+    /// The last pull that finished whole.
+    done: u64,
+    /// One runs now.
+    running: bool,
+    /// One more is wanted once it ends: a request came while it ran.
+    again: bool,
 }
 
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
@@ -610,6 +629,8 @@ impl Node {
             trust_ready_changed: Notify::new(),
             refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
+            catch_ups: Mutex::new(HashMap::new()),
+            catch_up_ended: Notify::new(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -2417,13 +2438,13 @@ impl Inner {
                 .filter_map(|o| Some((o, nt.signer_of(&o)?)))
                 .collect();
             for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
-                self.push_batch(&targets, &batch);
+                self.push_batch(&targets, &batch, true);
             }
             for s in &targets {
                 let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
                 for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
-                    self.push_batch(std::slice::from_ref(s), &batch);
+                    self.push_batch(std::slice::from_ref(s), &batch, false);
                 }
                 let mut b = lock(&self.record_backlog);
                 nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
@@ -2434,15 +2455,43 @@ impl Inner {
         }
     }
 
-    /// Sends one PutObjects batch to each of `targets`.
-    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>]) {
+    /// Sends one PutObjects batch to each of `targets`. With `resend`, a
+    /// send that gets no answer (it timed out, or its stream failed) is
+    /// sent again while the session lives, after `backoff_base`, doubling
+    /// up to `backoff_cap`, at most `trust_push_sends` sends in all: a
+    /// revocation must reach every Ready peer (§8.6, §9.4), not only those
+    /// whose link kept the first send. Any answer ends it (12: the peer
+    /// held it). PeerRecords go once: the pace sends the newest later. A
+    /// push may still arrive after requests sent after it, so what a peer
+    /// must hold before it takes a discovery key it pulls (see
+    /// [`Self::catch_up_trust`]).
+    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>], resend: bool) {
         let req = trust::put_request(batch);
+        let p = &self.params;
+        let sends = if resend { p.trust_push_sends.max(1) } else { 1 };
+        let (timeout, first, cap) = (p.request_timeout, p.backoff_base, p.backoff_cap);
+        let (delay, drops) = (p.trust_push_delay, p.trust_push_drops);
         for s in targets {
             let (s, req) = (s.clone(), req.clone());
-            let timeout = self.params.request_timeout;
             add(&self.stats.trust_pushes, 1);
             self.go(async move {
-                let _ = s.call(&req, prio::AUTH, timeout).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut wait = first;
+                for n in 1..=sends {
+                    // A dropped send stands for one that got no answer.
+                    let answered = u32::try_from(n).map_or(true, |n| n > drops)
+                        && s.call(&req, prio::AUTH, timeout).await.is_ok();
+                    if answered || n == sends || s.is_closed() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = s.closed() => return,
+                    }
+                    wait = (wait * 2).min(cap);
+                }
             });
         }
     }
@@ -2485,7 +2534,7 @@ impl Inner {
                 }
             }
             for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
-                self.push_batch(std::slice::from_ref(s), &batch);
+                self.push_batch(std::slice::from_ref(s), &batch, false);
             }
         }
     }
@@ -2536,6 +2585,16 @@ impl Inner {
             self.enforce_trust();
             return Response::error(status::FORBIDDEN);
         }
+        // The log is what StateDelta serves: first write into it what the
+        // authenticator stored behind the store's back (a bundle it
+        // absorbed, a revocation a refused peer's credentials resolved),
+        // so a peer that catches up before a discovery key gets every
+        // revocation this node acts on (§7.3, row 37).
+        if req.op == trust::op::STATE_DELTA
+            && let Ok(new) = nt.sweep()
+        {
+            self.after_trust_store(new, None);
+        }
         match nt.serve(kid(peer), req, self.params.trust_page_bytes) {
             Some(served) => {
                 self.after_trust_store(served.stored, Some(peer));
@@ -2559,13 +2618,13 @@ fn is_item_op(o: u64) -> bool {
 }
 
 impl Inner {
-    /// With a trust store, waits until `s` is Ready, for at most half the
-    /// request timeout. False if it is not Ready by then or closes.
-    async fn wait_trust_ready(&self, s: &Session) -> bool {
+    /// With a trust store, waits until `s` is Ready, until `deadline`.
+    /// False if it is not Ready by then or closes.
+    async fn wait_trust_ready(&self, s: &Session, deadline: tokio::time::Instant) -> bool {
         if self.trust.is_none() {
             return true;
         }
-        let deadline = tokio::time::sleep(self.params.request_timeout / 2);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             let changed = self.trust_ready_changed.notified();
@@ -2580,6 +2639,114 @@ impl Inner {
                 _ = &mut deadline => return false,
                 _ = s.closed() => return false,
             }
+        }
+    }
+
+    /// With a trust store, before a hooked op from a Ready peer is served
+    /// (discovery's op 13, design §7.3, §9.4, row 37): waits, until
+    /// `deadline`, for a pull of the peer's log from the bookmark kept for
+    /// it, as the trust sync makes, that started after the request came.
+    /// So this node has then been served every object the peer's log held
+    /// when it asked, whether its eager push arrived, is still on its way,
+    /// or was lost: a key a node made after storing a revocation reaches
+    /// only nodes that pulled the revocation, so none of them hands it on
+    /// to the node it revokes.
+    ///
+    /// One pull runs per session at a time, to its end, whether or not
+    /// anyone still waits: a request that comes while one runs asks for
+    /// one more after it. A pull not done by `deadline` gets BUSY, and the
+    /// asker offers again later, by when it may be done. So a slow link
+    /// still moves on page by page, and a peer slow to answer, or
+    /// answering for ever, holds up only its own requests. A pull that
+    /// breaks the sync's rules (§9.4) closes the session, as in the sync.
+    async fn catch_up_trust(self: &Arc<Self>, s: &Session, deadline: tokio::time::Instant) -> bool {
+        let Some(nt) = self.trust.clone() else {
+            return true;
+        };
+        let (want, start) = {
+            let mut m = lock(&self.catch_ups);
+            // Closed: the close watcher may have forgotten this session's
+            // catch-ups already, and nothing would forget a new entry.
+            if s.is_closed() {
+                return false;
+            }
+            let c = m.entry(s.id()).or_default();
+            if c.running {
+                c.again = true;
+                (c.started + 1, false)
+            } else {
+                c.started += 1;
+                c.running = true;
+                (c.started, true)
+            }
+        };
+        if start {
+            self.go(catch_up_loop(self.clone(), nt, s.clone()));
+        }
+        let deadline = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline);
+        loop {
+            let ended = self.catch_up_ended.notified();
+            match lock(&self.catch_ups).get(&s.id()) {
+                Some(c) if c.done >= want => return !s.is_closed(),
+                // It ended short of `want`: the pull failed.
+                Some(c) if !c.running => return false,
+                None => return false,
+                Some(_) => {}
+            }
+            tokio::select! {
+                _ = ended => {}
+                _ = &mut deadline => return false,
+                _ = s.closed() => return false,
+            }
+        }
+    }
+}
+
+/// Runs the catch-up pulls of session `s`, one after another, while more
+/// are wanted (see [`Inner::catch_up_trust`]).
+async fn catch_up_loop(inner: Arc<Inner>, nt: NodeTrust, s: Session) {
+    let peer = s.peer();
+    loop {
+        let n = match lock(&inner.catch_ups).get(&s.id()) {
+            Some(c) => c.started,
+            None => return,
+        };
+        let ok = match inner.pull_trust(&nt, &s, &mut Vec::new()).await {
+            Ok(()) => true,
+            Err(e) if e.by_peer() => {
+                tracing::info!(node = %inner.name, %peer, "trust catch-up refused: {e}");
+                s.close(close::PROTOCOL_VIOLATION, b"");
+                false
+            }
+            Err(e) => {
+                tracing::debug!(node = %inner.name, %peer, "trust catch-up failed: {e}");
+                false
+            }
+        };
+        let more = {
+            let mut m = lock(&inner.catch_ups);
+            match m.get_mut(&s.id()) {
+                None => false,
+                Some(c) => {
+                    if ok {
+                        c.done = n;
+                    }
+                    if ok && c.again && !s.is_closed() {
+                        c.again = false;
+                        c.started += 1;
+                        true
+                    } else {
+                        c.running = false;
+                        c.again = false;
+                        false
+                    }
+                }
+            }
+        };
+        inner.catch_up_ended.notify_waiters();
+        if !more {
+            return;
         }
     }
 }
@@ -2956,6 +3123,7 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
     add(&inner.stats.sessions_closed, 1);
     inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
+    lock(&inner.catch_ups).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -2994,13 +3162,22 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            let held = is_item_op(req.request.op) || me.is_hooked(req.request.op);
-            if held && !me.wait_trust_ready(&session).await {
-                // Design §9.4: items flow only once the trust sync with
-                // this peer is done; a peer that holds it up gets nothing.
-                // Hooked ops (discovery's op 13, §7.3) wait too: a key
-                // taken before the sync could be handed on to a node whose
-                // revocation the sync would have brought.
+            let hooked = me.is_hooked(req.request.op);
+            // One wait for both steps below, half the request timeout, so
+            // the answer reaches the asker within its own.
+            let deadline = tokio::time::Instant::now() + me.params.request_timeout / 2;
+            // Design §9.4: items flow only once the trust sync with this
+            // peer is done; a peer that holds it up gets nothing. Hooked
+            // ops (discovery's op 13, §7.3) wait too: a key taken before
+            // the sync could be handed on to a node whose revocation the
+            // sync would have brought. On a Ready session they also wait
+            // until this node holds the peer's log as it is now, for the
+            // same reason: an eager push of that revocation can be lost or
+            // overtaken, and is sent again only after a wait.
+            let busy = ((is_item_op(req.request.op) || hooked)
+                && !me.wait_trust_ready(&session, deadline).await)
+                || (hooked && !me.catch_up_trust(&session, deadline).await);
+            if busy {
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
