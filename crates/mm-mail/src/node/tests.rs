@@ -1025,3 +1025,87 @@ fn the_real_app_s_local_mail_is_filed_without_a_restart() {
     assert_eq!(f.statements(ObjectType::AcceptReceipt), 1);
     assert_eq!(f.core().stats().envelopes_filed, 1);
 }
+
+/// The DeliveryReceipts filed in Alice's log, as their bytes.
+fn delivery_receipts_filed(f: &Fixture) -> Vec<Vec<u8>> {
+    f.log(&f.alice.mailbox(), kind::STATEMENT)
+        .iter()
+        .map(|b| proto::read_statement_body(b).unwrap().0)
+        .filter(|st| {
+            SignedObject::decode(st, &f.core().limits).unwrap().t() == ObjectType::DeliveryReceipt
+        })
+        .collect()
+}
+
+/// The first send of a release's receipts to the origin fails, and the
+/// device's repeat carries a DeliveryReceipt it signed again. The repeat
+/// sends the stored one, which the ReleaseReceipt answers, so the origin
+/// ends with both receipts of the delivery.
+#[test]
+fn a_repeat_release_sends_the_stored_delivery_receipt() {
+    let f = Fixture::new();
+    let msg_id = f.send();
+    let first = f.delivery_receipt(&msg_id);
+    f.core().faults.receipt_entries.store(1, Ordering::SeqCst);
+    assert_eq!(
+        Fixture::release(f.core(), &f.bob.kid(), &first),
+        Err(status::INTERNAL),
+        "the first send should fail"
+    );
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 0);
+
+    let again = f.delivery_receipt(&msg_id);
+    assert_ne!(first, again);
+    Fixture::release(f.core(), &f.bob.kid(), &again).unwrap();
+    assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(
+        delivery_receipts_filed(&f),
+        vec![first],
+        "the origin lacks the DeliveryReceipt its ReleaseReceipt answers"
+    );
+}
+
+/// A mail store made before releases kept their DeliveryReceipt still
+/// opens: the column is added, its old rows read with none, new rows keep
+/// theirs, and opening again changes nothing.
+#[test]
+fn a_store_from_before_kept_delivery_receipts_opens() {
+    use super::store::{self, MailStore, StoredRelease};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mail.db");
+    let (m, mailbox, device) = (MessageId([1; 32]), MailboxId([2; 16]), Kid([3; 32]));
+    {
+        let old = rusqlite::Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE releases(msg_id BLOB NOT NULL, mailbox BLOB NOT NULL,
+                 device BLOB NOT NULL, which INTEGER NOT NULL, grant_bytes BLOB NOT NULL,
+                 PRIMARY KEY(msg_id, mailbox, device, which));",
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO releases VALUES (?1, ?2, ?3, 2, ?4)",
+            rusqlite::params![&m.0[..], &mailbox.0[..], &device.0[..], b"old grant"],
+        )
+        .unwrap();
+    }
+    let mut st = MailStore::open(&path).unwrap();
+    assert_eq!(
+        st.release(&m, &mailbox, &device, 2).unwrap(),
+        Some(StoredRelease {
+            grant: b"old grant".to_vec(),
+            delivery: None,
+        })
+    );
+    let tx = st.tx().unwrap();
+    store::put_release(&tx, &m, &mailbox, &device, 3, b"new grant", b"its receipt").unwrap();
+    tx.commit().unwrap();
+    drop(st);
+    let st = MailStore::open(&path).unwrap();
+    assert_eq!(
+        st.release(&m, &mailbox, &device, 3).unwrap(),
+        Some(StoredRelease {
+            grant: b"new grant".to_vec(),
+            delivery: Some(b"its receipt".to_vec()),
+        })
+    );
+}
