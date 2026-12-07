@@ -541,3 +541,49 @@ async fn beacons_over_udp_multicast_lead_to_the_senders_quic_port() {
         Some(&(net.id("N2"), from("127.0.0.1:47802")))
     );
 }
+
+#[tokio::test]
+async fn op_13_refuses_an_epoch_above_the_cap_and_paces_raises() {
+    // §7.3 (row 36). The insider's plant at the top epoch: refused, and
+    // nothing changes.
+    let s = setup(false, None, DiscoveryParams::default());
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&top));
+    assert_eq!(r.status, status::POLICY_REFUSED);
+    assert_eq!(s.disc.epoch(), 1);
+    assert_eq!(s.disc.stats().keys_refused, 1);
+    // Within the cap: adopted.
+    let cap = mm_discovery::keys::epoch_cap(now_ms(), &DiscoveryParams::default());
+    let high = DiscKey {
+        epoch: cap - 10,
+        key: [9; 32],
+    };
+    assert!(
+        s.disc
+            .serve(PeerId(s.n2.0), &wire::key_request(&high))
+            .is_ok()
+    );
+    assert_eq!(s.disc.epoch(), cap - 10);
+    // A second raise within the gap: later, with the wait.
+    let next = DiscKey {
+        epoch: cap - 9,
+        key: [9; 32],
+    };
+    let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&next));
+    assert_eq!(r.status, status::RATE_LIMITED);
+    let wait = r.retry_after_ms.expect("a wait");
+    assert!(wait > 50_000 && wait <= 60_000, "{wait}");
+    assert_eq!(s.disc.epoch(), cap - 10);
+    assert_eq!(s.disc.stats().keys_deferred, 1);
+    // Just above the cap: later, until the cap reaches it.
+    let above = DiscKey {
+        epoch: cap + 2,
+        key: [9; 32],
+    };
+    let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&above));
+    assert_eq!(r.status, status::RATE_LIMITED);
+    assert!(r.retry_after_ms.unwrap() > 60_000);
+}

@@ -37,7 +37,7 @@ use mm_node::Spawner;
 use tokio::sync::Notify;
 
 use crate::joiner::{self, StaleProbes};
-use crate::keys::{KeyRing, Offer, Rotation};
+use crate::keys::{self, KeyRing, Offer, Rotation};
 use crate::lan::{BoxFuture, Lan};
 use crate::params::DiscoveryParams;
 use crate::schedule::BeaconSchedule;
@@ -101,8 +101,11 @@ pub struct DiscoveryStats {
     pub stale_attempts: u64,
     pub keys_sent: u64,
     pub keys_adopted: u64,
-    /// Op-13 requests refused (not allied, or malformed).
+    /// Op-13 requests refused (not allied, malformed, or an epoch above
+    /// the cap, §7.3).
     pub keys_refused: u64,
+    /// Op-13 keys answered "later" (status 4): the raise gap or the cap.
+    pub keys_deferred: u64,
     pub rotations: u64,
     pub reviews: u64,
 }
@@ -118,6 +121,7 @@ struct Counters {
     keys_sent: AtomicU64,
     keys_adopted: AtomicU64,
     keys_refused: AtomicU64,
+    keys_deferred: AtomicU64,
     rotations: AtomicU64,
     reviews: AtomicU64,
 }
@@ -446,6 +450,7 @@ impl Discovery {
             keys_sent: g(&c.keys_sent),
             keys_adopted: g(&c.keys_adopted),
             keys_refused: g(&c.keys_refused),
+            keys_deferred: g(&c.keys_deferred),
             rotations: g(&c.rotations),
             reviews: g(&c.reviews),
         }
@@ -694,7 +699,16 @@ impl Discovery {
         self.go(async move {
             let call = || {
                 let (s, req) = (s.clone(), req.clone());
-                async move { s.call(&req, prio::AUTH, timeout).await.is_ok() }
+                async move {
+                    match s.call(&req, prio::AUTH, timeout).await {
+                        // §7.3: the peer takes it later (raise gap or cap).
+                        Ok(r) if r.status == status::RATE_LIMITED => {
+                            Answer::Later(r.retry_after_ms.unwrap_or(0))
+                        }
+                        Ok(_) => Answer::Answered,
+                        Err(_) => Answer::None,
+                    }
+                }
             };
             let moot = || s.is_closed() || held.load(Ordering::Acquire) != sent;
             send_until_answered(call, moot, backoff).await;
@@ -734,25 +748,46 @@ impl Discovery {
             return Response::error(status::BAD_REQUEST);
         };
         let now = self.now_ms();
+        let p = &self.config.params;
         // A key older than ours needs no answer: a peer sends only what its
         // view of our Hello said was not older, and a key adopted here
         // since then is spread to every live session, that one included.
-        let adopted = {
+        let answer = {
             let mut st = self.lock();
-            let adopted = match st.ring.as_mut() {
+            let answer = match st.ring.as_mut() {
                 None => {
-                    st.ring = Some(KeyRing::new(offered, now));
-                    true
+                    let a = keys::first_key(&offered, now, p);
+                    if a == Offer::Adopted {
+                        st.ring = Some(KeyRing::adopted(offered, now));
+                    }
+                    a
                 }
-                Some(r) => r.offer(offered, now) == Offer::Adopted,
+                Some(r) => r.offer(offered, now, p),
             };
             self.note_epoch(&st);
-            adopted
+            answer
         };
-        if adopted {
-            add(&self.counters.keys_adopted);
-            tracing::debug!(me = %self.config.me, %peer, epoch = self.epoch(), "adopted a discovery key");
-            self.spread(Some(peer));
+        match answer {
+            Offer::Adopted => {
+                add(&self.counters.keys_adopted);
+                tracing::debug!(me = %self.config.me, %peer, epoch = self.epoch(), "adopted a discovery key");
+                self.spread(Some(peer));
+            }
+            Offer::Kept => {}
+            // §7.3: the epoch cap and the raise gap (row 36).
+            Offer::Later { retry_after_ms } => {
+                add(&self.counters.keys_deferred);
+                return Response {
+                    status: status::RATE_LIMITED,
+                    body: Value::Null,
+                    retry_after_ms: Some(retry_after_ms),
+                };
+            }
+            Offer::Refused => {
+                add(&self.counters.keys_refused);
+                tracing::warn!(me = %self.config.me, %peer, "refused a discovery key above the epoch cap");
+                return Response::error(status::POLICY_REFUSED);
+            }
         }
         Response::ok(Value::map(Vec::<(u64, Value)>::new()))
     }
@@ -878,19 +913,37 @@ impl Backoff {
     }
 }
 
+/// What became of one op-13 call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// Any answer but "later": the peer adopted, kept or refused the key.
+    Answered,
+    /// Status 4: the peer takes the key after this many ms (§7.3).
+    Later(u64),
+    /// No answer: the call timed out or its stream failed.
+    None,
+}
+
 /// Calls until one is answered, `moot` says the call no longer matters,
-/// or `b.sends` calls were made. Returns the calls made.
+/// or `b.sends` calls were made. A "later" answer is called again after
+/// the wait it asks for (at most `b.max`), or the backoff's if longer.
+/// Returns the calls made.
 async fn send_until_answered<C, F>(mut call: C, moot: impl Fn() -> bool, b: Backoff) -> usize
 where
     C: FnMut() -> F,
-    F: std::future::Future<Output = bool>,
+    F: std::future::Future<Output = Answer>,
 {
     let mut wait = b.first;
     for n in 1..=b.sends {
-        if call().await || n == b.sends {
+        let answer = call().await;
+        if answer == Answer::Answered || n == b.sends {
             return n;
         }
-        tokio::time::sleep(wait).await;
+        let pause = match answer {
+            Answer::Later(ms) => wait.max(Duration::from_millis(ms)).min(b.max),
+            _ => wait,
+        };
+        tokio::time::sleep(pause).await;
         wait = (wait * 2).min(b.max);
         if moot() {
             return n;
@@ -965,7 +1018,13 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let call = || {
             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-            async move { answer_at != 0 && n >= answer_at }
+            async move {
+                if answer_at != 0 && n >= answer_at {
+                    Answer::Answered
+                } else {
+                    Answer::None
+                }
+            }
         };
         let moot = || moot_after.is_some_and(|m| calls.load(Ordering::SeqCst) >= m);
         let made = send_until_answered(call, moot, quick(sends)).await;
@@ -990,5 +1049,33 @@ mod tests {
     #[tokio::test]
     async fn resending_stops_once_the_session_closed_or_a_newer_key_went_out() {
         assert_eq!(run(0, Some(2), 6).await, (2, 2));
+    }
+
+    #[tokio::test]
+    async fn a_later_answer_is_sent_again_after_the_wait_it_asks_for() {
+        // Answered "later" twice (status 4), then taken: three calls, and
+        // the waits follow the answers, not only the backoff.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n < 3 {
+                    Answer::Later(20)
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        let made = send_until_answered(call, || false, quick(6)).await;
+        assert_eq!(made, 3);
+        assert!(started.elapsed() >= Duration::from_millis(8));
+        // Still bounded by the number of sends.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Answer::Later(1) }
+        };
+        assert_eq!(send_until_answered(call, || false, quick(4)).await, 4);
     }
 }

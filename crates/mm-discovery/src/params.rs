@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+/// 2026-01-01T00:00:00Z in Unix milliseconds: where the epoch cap starts
+/// to rise (§7.3).
+pub const EPOCH_CAP_ORIGIN_MS: u64 = 1_767_225_600_000;
+
 /// Every timer and limit discovery uses. Tests shorten them; a node reads
 /// them from its configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +66,25 @@ pub struct DiscoveryParams {
     pub key_resend_max: Duration,
     /// Op-13 calls on one session for one key, the first included.
     pub key_sends: usize,
+    /// The epoch cap (§7.3): no key above `cap(t)` is adopted or made,
+    /// where `cap(t) = epoch_cap_base + (t − epoch_cap_origin_ms) /
+    /// epoch_cap_step` (at most `u32::MAX`; `epoch_cap_base` before the
+    /// origin). Protocol constants: 2^24, 2026-01-01T00:00:00Z, one minute.
+    pub epoch_cap_base: u32,
+    pub epoch_cap_origin_ms: u64,
+    pub epoch_cap_step: Duration,
+    /// A rotation makes epoch + 1 only while epoch + 1 + `rotate_margin`
+    /// is within the cap, so peers whose clocks run up to that many steps
+    /// behind take it at once (§7.3: 1).
+    pub rotate_margin: u32,
+    /// An offered epoch at most this many steps above the cap is answered
+    /// "later" (status 4, until the cap reaches it); one further above is
+    /// refused (status 22) (§7.3: 60, an hour of clock difference).
+    pub cap_grace: u32,
+    /// A node adopts a greater epoch from a peer at most once per this
+    /// (`disc_raise_gap`, §7.3, §16.2: 60 s). Its own rotations and keys of
+    /// an equal epoch are not counted.
+    pub raise_gap: Duration,
 }
 
 impl Default for DiscoveryParams {
@@ -90,6 +113,12 @@ impl Default for DiscoveryParams {
             key_resend: Duration::from_secs(5),
             key_resend_max: Duration::from_secs(300),
             key_sends: 6,
+            epoch_cap_base: 1 << 24,
+            epoch_cap_origin_ms: EPOCH_CAP_ORIGIN_MS,
+            epoch_cap_step: Duration::from_secs(60),
+            rotate_margin: 1,
+            cap_grace: 60,
+            raise_gap: Duration::from_secs(60),
         }
     }
 }

@@ -90,6 +90,9 @@ pub fn fast_params() -> DiscoveryParams {
         review_interval: secs(2),
         tick: ms(100),
         request_timeout: secs(10),
+        // The raise gap is tested on its own (rules.rs); here keys
+        // rise as fast as the tests hand them on.
+        raise_gap: std::time::Duration::ZERO,
         ..DiscoveryParams::default()
     }
 }
