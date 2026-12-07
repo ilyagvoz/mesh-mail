@@ -10,7 +10,11 @@
 //! - [`devauth`]: device sessions, and the node authenticator that tells
 //!   devices from nodes.
 //! - [`proto`]: the device operations on the wire.
+//! - [`wiring`]: a node with its mail service, and a client device.
+//! - [`allied`]: a mail node in an allied mesh: admission, the trust
+//!   store and discovery.
 
+pub mod allied;
 pub mod client;
 pub mod devauth;
 pub mod node;

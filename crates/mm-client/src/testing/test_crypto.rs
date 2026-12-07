@@ -71,6 +71,7 @@ impl TestCrypto {
             StatementKind::Rejected { code },
             mail.msg_id.0,
             entry.map(|e| e.mailbox),
+            entry.map(|_| wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             dseq,
@@ -85,12 +86,11 @@ impl TestCrypto {
 
 fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
     let m = sealed.decode()?;
-    let mailboxes =
-        m.to.iter()
-            .chain(&m.cc)
-            .chain(&m.bcc)
-            .map(|a| (a.clone(), MailboxId(wire::mailbox_of(a))))
-            .collect();
+    let all = || m.to.iter().chain(&m.cc).chain(&m.bcc);
+    let mailboxes = all()
+        .map(|a| (a.clone(), MailboxId(wire::mailbox_of(a))))
+        .collect();
+    let homes = all().map(|a| (a.clone(), wire::home_of(a))).collect();
     Some(OpenedMessage {
         oid: Oid(sealed.oid()),
         uid: m.uid,
@@ -99,6 +99,7 @@ fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
         cc: m.cc,
         bcc: m.bcc,
         mailboxes,
+        homes,
         subject: m.subject,
         body: m.body,
         date_ms: m.date_ms,
@@ -115,6 +116,7 @@ fn info(s: &Statement, oid_of: &[u8]) -> StatementInfo {
         kind: s.kind.clone(),
         oid: Oid(wire::sha(&[b"test-oid", oid_of])),
         mailbox: s.mailbox.map(MailboxId),
+        home: s.home,
         device: s.device,
         at_ms: s.at_ms,
     }
@@ -184,6 +186,10 @@ impl MailCrypto for TestCrypto {
             };
             out.push(SealedVariant {
                 msg_id: MessageId(msg_id),
+                homes: recipients
+                    .iter()
+                    .map(|(a, _)| (a.clone(), wire::home_of(a)))
+                    .collect(),
                 recipients: recipients
                     .into_iter()
                     .map(|(a, m)| (a, MailboxId(m)))
@@ -227,6 +233,7 @@ impl MailCrypto for TestCrypto {
             StatementKind::Delivery,
             mail.msg_id.0,
             Some(entry.mailbox),
+            Some(wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             dseq,
@@ -280,6 +287,7 @@ impl MailCrypto for TestCrypto {
             StatementKind::CertifiedOpen,
             mail.msg_id.0,
             Some(entry.mailbox),
+            Some(wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             counter.next_dseq()?,
@@ -318,6 +326,7 @@ impl MailCrypto for TestCrypto {
             StatementKind::Read,
             mail.msg_id.0,
             Some(entry.mailbox),
+            Some(wire::home_of(&self.address)),
             Some(device_kid(&self.address)),
             self.clock.now_ms(),
             counter.next_dseq()?,

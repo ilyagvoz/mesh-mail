@@ -366,6 +366,8 @@ pub enum ContactSource {
     Config,
     PeerRecord,
     Beacon,
+    /// The peer dialled this node first.
+    Inbound,
 }
 
 /// The first authenticated session a node made.
@@ -401,6 +403,26 @@ pub struct StoredReceipt {
     pub msg: Option<MsgId>,
     /// The ReceiptEnvelope's bytes exactly as the node stores them.
     pub bytes: Vec<u8>,
+}
+
+/// Mail work a node or device still has in hand, read after the links heal
+/// to end the run's waits once nothing moves any more (see
+/// [`NodeImpl::backlog`], [`ClientImpl::backlog`]). Reading it must not
+/// change anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backlog {
+    /// Items not yet where they are going. For a node: mail and receipts
+    /// waiting for their chunks, queued for a next hop, offered or sent to a
+    /// neighbour that has not taken custody yet, and origin copies still
+    /// waiting for their acceptance (a lost one is sent again). For a
+    /// device: mail still to seal or submit, received mail still to open,
+    /// receipts still to hand to its node, plus one if its last sync pass
+    /// moved anything, stopped early, or failed.
+    pub moving: u64,
+    /// For a device: sync passes completed so far. A pass that began before
+    /// the last filing can't vouch for it, so the run wants two inside its
+    /// quiet time. Zero for a node.
+    pub passes: u64,
 }
 
 /// What a node holds now. Reading it must not change the node.
@@ -490,6 +512,13 @@ pub trait NodeImpl: Send + Sync {
 
     /// What the node holds now. May fail while it is stopped.
     fn inspect(&self, spec: &NodeSpec) -> BoxFut<'_, Result<NodeView, Error>>;
+
+    /// The node's mail work in hand ([`Backlog`]). `None`: not reported, and
+    /// the run waits out its full bound after healing.
+    fn backlog(&self, spec: &NodeSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
+        let _ = spec;
+        Box::pin(std::future::ready(Ok(None)))
+    }
 
     /// Make the node's disk full, or free it again ([`Part::DiskFull`]).
     fn set_disk_full(&self, spec: &NodeSpec, full: bool) -> Result<(), Error> {
@@ -753,6 +782,13 @@ pub trait ClientImpl: Send + Sync {
 
     /// What the device holds now.
     fn inspect(&self, spec: &ClientSpec) -> BoxFut<'_, Result<ClientView, Error>>;
+
+    /// The device's mail work in hand ([`Backlog`]). `None`: not reported,
+    /// and the run waits out its full bound after healing.
+    fn backlog(&self, spec: &ClientSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
+        let _ = spec;
+        Box::pin(std::future::ready(Ok(None)))
+    }
 
     /// Export the evidence bundle (`.mmevidence`) for one sent message and
     /// one recipient address, disclosing that recipient's wrap secret. Any

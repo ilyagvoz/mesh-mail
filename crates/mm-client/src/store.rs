@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -172,14 +172,25 @@ CREATE TABLE own_certs (
 ALTER TABLE messages ADD COLUMN first_release_ms INTEGER;
 ";
 
-/// Version 3: certified read (design §11.5) and its drafts.
+/// Version 3: each recipient's home node beside its mailbox. Mailbox ids
+/// are unique only per node, so a receipt counts for the recipient with
+/// both (design v1.4 row 34 (a)). Rows stored before hold none, and are
+/// matched by mailbox alone, as they were.
+const SCHEMA_V3: &str = "
+-- CBOR [(address, home node id)], one per recipient of the variant.
+ALTER TABLE submissions ADD COLUMN homes BLOB;
+-- The home node of the recipient mailbox a receipt is about.
+ALTER TABLE receipts ADD COLUMN home BLOB;
+";
+
+/// Version 4: certified read (design §11.5) and its drafts.
 ///
 /// A certified message moves awaiting_release -> certified (K2 held,
 /// waiting for the user) -> opening (the user opened it: the status-2
 /// receipt is signed and stored) -> open. The user may also open it before
 /// its K2 comes: the receipt is stored and the message goes straight to
 /// opening when K2 arrives.
-const SCHEMA_V3: &str = "
+const SCHEMA_V4: &str = "
 -- The K2 grant of a certified message, kept until K3 comes.
 ALTER TABLE messages ADD COLUMN k2_grant BLOB;
 -- The oid of the own certificate that grant was sealed to (key 23): K3 is
@@ -195,9 +206,9 @@ ALTER TABLE messages ADD COLUMN open_claim_ms INTEGER;
 ALTER TABLE drafts ADD COLUMN certified_read INTEGER NOT NULL DEFAULT 0;
 ";
 
-/// What version 2 noted on certified mail it set aside; version 3 checks
-/// that mail again, from the start.
-const V2_CERTIFIED_NOTE: &str =
+/// What versions 2 and 3 noted on certified mail they set aside; version 4
+/// checks that mail again, from the start.
+const OLD_CERTIFIED_NOTE: &str =
     "a certified message is waiting; this version cannot open certified mail yet";
 
 /// The local database.
@@ -280,7 +291,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=2 => {
+            0..=3 => {
                 let tx = self.conn.transaction()?;
                 if version == 0 {
                     tx.execute_batch(SCHEMA_V1)?;
@@ -288,14 +299,17 @@ impl Store {
                 if version <= 1 {
                     tx.execute_batch(SCHEMA_V2)?;
                 }
-                tx.execute_batch(SCHEMA_V3)?;
+                if version <= 2 {
+                    tx.execute_batch(SCHEMA_V3)?;
+                }
+                tx.execute_batch(SCHEMA_V4)?;
                 // Certified mail an older version set aside, before it
                 // signed anything for it, is checked again.
                 tx.execute(
                     "UPDATE messages SET state = 'new', note = NULL
                      WHERE folder = 'inbox' AND state = 'unavailable'
                        AND delivery_receipt IS NULL AND note = ?1",
-                    [V2_CERTIFIED_NOTE],
+                    [OLD_CERTIFIED_NOTE],
                 )?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
@@ -514,48 +528,153 @@ mod tests {
         }
     }
 
-    /// Certified mail that schema version 2 set aside (it could not open
-    /// it) is checked again after the upgrade; other unavailable mail
+    /// A database written at `version` (2 or 3), as that version made it,
+    /// holding one inbox message per `(id, note)`, all set aside as
+    /// unavailable, and one receipt.
+    fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[(i64, &str)]) {
+        sqlcipher_ready().unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+            .unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(SCHEMA_V2).unwrap();
+        if version >= 3 {
+            conn.execute_batch(SCHEMA_V3).unwrap();
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {version};"))
+            .unwrap();
+        for &(id, note) in set_aside {
+            conn.execute(
+                "INSERT INTO messages (id, msg_id, folder, state, note, incoming)
+                 VALUES (?1, ?2, 'inbox', 'unavailable', ?3, x'00')",
+                params![id, vec![id as u8; 32], note],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO receipts (oid, msg_id, kind, at_ms, statement)
+                 VALUES (x'01', x'02', 'accept', 0, x'');",
+        )
+        .unwrap();
+        if version >= 3 {
+            conn.execute_batch("UPDATE receipts SET home = x'0707';")
+                .unwrap();
+        }
+    }
+
+    fn user_version(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// The columns version 4 adds are there and readable.
+    fn assert_certified_columns(store: &Store) {
+        store
+            .conn
+            .query_row(
+                "SELECT count(k2_grant), count(k2_cert), count(open_receipt),
+                        count(k3_grant), count(open_claim_ms) FROM messages",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM drafts WHERE certified_read = 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+    }
+
+    /// Certified mail that schema version 2 or 3 set aside (it could not
+    /// open it) is checked again after the upgrade; other unavailable mail
     /// stays as it was.
     #[test]
     fn the_upgrade_checks_set_aside_certified_mail_again() {
-        let path = temp_db();
-        let key = DbKey::generate(&mut SeededRng::new(9));
-        {
-            sqlcipher_ready().unwrap();
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
-                .unwrap();
-            conn.execute_batch(SCHEMA_V1).unwrap();
-            conn.execute_batch(SCHEMA_V2).unwrap();
-            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
-            for (id, note) in [(1, V2_CERTIFIED_NOTE), (2, "your server could not release")] {
-                conn.execute(
-                    "INSERT INTO messages (id, msg_id, folder, state, note, incoming)
-                     VALUES (?1, ?2, 'inbox', 'unavailable', ?3, x'00')",
-                    params![id, vec![id as u8; 32], note],
-                )
-                .unwrap();
-            }
+        for from in [2, 3] {
+            let path = temp_db();
+            let key = DbKey::generate(&mut SeededRng::new(9));
+            seed_old_db(
+                &path,
+                &key,
+                from,
+                &[
+                    (1, OLD_CERTIFIED_NOTE),
+                    (2, "your server could not release"),
+                ],
+            );
+            let store = Store::open(&path, &key).unwrap();
+            let state = |id: i64| -> (String, Option<String>) {
+                store
+                    .conn
+                    .query_row(
+                        "SELECT state, note FROM messages WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(state(1), ("new".into(), None), "from version {from}");
+            assert_eq!(state(2).0, "unavailable", "from version {from}");
+            assert_eq!(user_version(&store), SCHEMA_VERSION);
+            drop(store);
+            remove_db(&path);
         }
+    }
+
+    /// A database of schema 2 opens, and gains each recipient's home node
+    /// beside its mailbox (design v1.4 row 34 (a)) and the certified-read
+    /// columns; its rows stay.
+    #[test]
+    fn a_schema_2_database_gains_the_home_columns() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(7));
+        seed_old_db(&path, &key, 2, &[]);
         let store = Store::open(&path, &key).unwrap();
-        let state = |id: i64| -> (String, Option<String>) {
-            store
-                .conn
-                .query_row(
-                    "SELECT state, note FROM messages WHERE id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap()
-        };
-        assert_eq!(state(1), ("new".into(), None));
-        assert_eq!(state(2).0, "unavailable");
-        let version: i64 = store
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        let (n, home): (i64, Option<Vec<u8>>) = store
             .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .query_row("SELECT count(*), max(home) FROM receipts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!((n, home), (1, None));
+        store
+            .conn
+            .query_row("SELECT count(homes) FROM submissions", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_certified_columns(&store);
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// A database of schema 3 (with the home columns) opens, gains the
+    /// certified-read columns, and keeps its home nodes.
+    #[test]
+    fn a_schema_3_database_gains_the_certified_columns() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(8));
+        seed_old_db(&path, &key, 3, &[]);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        let (n, home): (i64, Option<Vec<u8>>) = store
+            .conn
+            .query_row("SELECT count(*), max(home) FROM receipts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((n, home), (1, Some(vec![7, 7])));
+        assert_certified_columns(&store);
+        // Opening again at the current version changes nothing.
+        drop(store);
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
         drop(store);
         remove_db(&path);
     }

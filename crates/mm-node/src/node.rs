@@ -21,14 +21,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use mm_net::auth::AuthError;
 use mm_net::backoff::{Backoff, TokenBucket};
 use mm_net::cbor::Value;
 use mm_net::rng::Rng;
 use mm_net::rpc::{close, op, prio, status};
 use mm_net::session::{AdmitError, CallError, TransportError};
 use mm_net::{
-    Authenticator, EndpointSettings, IncomingRequest, LinkClass, LinkSettings, NodeId, PeerId,
-    Request, Response, Session, Transport,
+    Authenticator, EndpointSettings, Hold, IncomingRequest, LinkClass, LinkSettings, NodeId,
+    PeerId, Redial, Request, Response, Session, Transport,
 };
 use tokio::sync::Notify;
 
@@ -165,6 +166,8 @@ pub enum NodeError {
     Trust(TrustError),
     /// The node runs without a trust store.
     NoTrust,
+    /// `NodeConfig::id` is not the id the authenticator proves.
+    IdMismatch,
 }
 
 impl fmt::Display for NodeError {
@@ -177,6 +180,9 @@ impl fmt::Display for NodeError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Trust(e) => write!(f, "{e}"),
             Self::NoTrust => f.write_str("the node has no trust store"),
+            Self::IdMismatch => {
+                f.write_str("the configured node id is not the one the authenticator proves")
+            }
         }
     }
 }
@@ -233,6 +239,9 @@ pub struct NodeStats {
     /// PutObjects batches pushed to Ready peers (design §9.4 "Eager
     /// push"), one per peer and batch.
     pub trust_pushes: u64,
+    /// Times the per-host refusal bound blocked a whole host
+    /// ([`NodeParams::refusals_per_minute_per_host`]).
+    pub hosts_blocked: u64,
 }
 
 #[derive(Default)]
@@ -291,6 +300,7 @@ impl Stats {
             chunks_served_bytes: g(&self.chunks_served_bytes),
             sessions_ready: g(&self.sessions_ready),
             trust_pushes: g(&self.trust_pushes),
+            hosts_blocked: 0,
         }
     }
 }
@@ -300,10 +310,11 @@ struct Peer {
     addr: Option<SocketAddr>,
     link_rate_kbps: Option<u64>,
     sessions: Vec<Session>,
-    /// Sessions this node dialled, or was dialled on, while another with a
-    /// different dialler was held, when the peer has the lower id: they
-    /// wait for the peer's decision (see [`Inner::judge`]).
-    deferred: Vec<Session>,
+    /// New sessions that arrived while one with the other dialler was
+    /// held, and wait: for the peer's decision when the peer has the lower
+    /// id, or for this node's probe of the held one (see
+    /// [`Inner::judge`]).
+    pending: Vec<Session>,
     backoff: Backoff,
     /// Failures counted before the current session came up: restored, plus
     /// one, if it does not last (see [`Peer::session_ended`]).
@@ -314,6 +325,14 @@ struct Peer {
     /// Recent contact windows: when each ended and how long it lasted.
     contacts: VecDeque<(Instant, Duration)>,
     dialer: bool,
+    /// How long the QUIC handshake took on the last session with the
+    /// peer, whichever end dialled: what a dial expects (see
+    /// [`Inner::dial_plan`]).
+    handshake: Option<Duration>,
+    /// How long one connection attempt keeps the link to the peer busy,
+    /// as the last session with it showed (see [`Peer::learn_airtime`]),
+    /// with that session's id.
+    airtime: Option<(u64, Duration)>,
 }
 
 impl Peer {
@@ -323,7 +342,7 @@ impl Peer {
             addr: None,
             link_rate_kbps: None,
             sessions: Vec::new(),
-            deferred: Vec::new(),
+            pending: Vec::new(),
             backoff: Backoff::new(params.backoff_base, params.backoff_cap),
             failures_at_up: 0,
             credit: params.max_queue_bytes,
@@ -331,6 +350,8 @@ impl Peer {
             pull_wake: Arc::new(Notify::new()),
             contacts: VecDeque::new(),
             dialer: false,
+            handshake: None,
+            airtime: None,
         }
     }
 
@@ -351,9 +372,10 @@ impl Peer {
     /// `stable` with no other session left is no successful contact: the
     /// failures counted before it come back, plus one, so a peer that
     /// authenticates and then drops each time is not redialled at once.
-    /// True if the backoff changed.
+    /// A session waiting to replace it counts as one left: the node
+    /// closed the old one for it. True if the backoff changed.
     fn session_ended(&mut self, lived: Duration, stable: Duration) -> bool {
-        if lived >= stable || self.live().is_some() {
+        if lived >= stable || self.busy() {
             return false;
         }
         self.backoff
@@ -362,9 +384,34 @@ impl Peer {
         true
     }
 
-    /// A session is up, or one waits for the peer's decision: no dial.
+    /// Learns from session `id`, whose handshake took `handshake` and
+    /// whose round trip is now `rtt`, how long one connection attempt
+    /// keeps the link busy: the difference. Both include the link's
+    /// delay, but the handshake also carries a full-size datagram each
+    /// way, while the round trips of a quiet session are of small
+    /// packets. On a link whose bandwidth is the bottleneck the
+    /// difference is about the airtime of the two datagrams; elsewhere it
+    /// is about nothing. The round trip only falls as a session settles,
+    /// so the largest value a session gives is kept, until a newer
+    /// session's replaces it. A handshake that `lost` packets also took
+    /// the wait for their resending: it tells nothing of the link's
+    /// bandwidth, and teaches nothing.
+    fn learn_airtime(&mut self, id: u64, handshake: Duration, rtt: Duration, lost: bool) {
+        if lost {
+            return;
+        }
+        let est = handshake.saturating_sub(rtt);
+        self.airtime = Some(match self.airtime {
+            Some((old, a)) if old == id => (id, a.max(est)),
+            // An older session, closing after a newer one came up.
+            Some((old, a)) if old > id => (old, a),
+            _ => (id, est),
+        });
+    }
+
+    /// A session is up, or one waits for a decision: no dial.
     fn busy(&self) -> bool {
-        self.live().is_some() || self.deferred.iter().any(|s| !s.is_closed())
+        self.live().is_some() || self.pending.iter().any(|s| !s.is_closed())
     }
 
     /// Half the shortest contact window of the last 7 days (design §8.7).
@@ -403,9 +450,41 @@ struct Inner {
     trust_wake: Notify,
     /// Signalled when a session becomes Ready (its trust sync done).
     trust_ready_changed: Notify,
+    /// Close codes of the latest refusals, oldest first (§8.3 logs every
+    /// refusal; this keeps the last [`REFUSAL_LOG`]).
+    refusal_log: Mutex<RefusalLog>,
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+    /// The catch-up pulls of each Ready session, by id (see
+    /// [`Inner::catch_up_trust`]).
+    catch_ups: Mutex<HashMap<u64, CatchUp>>,
+    /// Signalled when a catch-up pull ends.
+    catch_up_ended: Notify,
+}
+
+/// The catch-up pulls of one session (design §7.3, row 37): one runs at a
+/// time, to its end, whoever waits for it.
+#[derive(Debug, Default)]
+struct CatchUp {
+    /// Pulls started, the running one included.
+    started: u64,
+    /// The last pull that finished whole.
+    done: u64,
+    /// One runs now.
+    running: bool,
+    /// One more is wanted once it ends: a request came while it ran.
+    again: bool,
+}
+
+/// How long one connection attempt keeps a link of `rate_kbps` busy: a
+/// full-size datagram each way (a QUIC Initial and the peer's answer),
+/// nothing if the rate is not known.
+fn attempt_airtime(rate_kbps: Option<u64>) -> Duration {
+    const BITS: u64 = 2 * 1200 * 8;
+    rate_kbps
+        .filter(|&r| r > 0)
+        .map_or(Duration::ZERO, |r| Duration::from_millis(BITS / r))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -428,6 +507,44 @@ impl fmt::Debug for NodeHandle {
             .field("name", &self.name)
             .field("id", &self.id)
             .finish()
+    }
+}
+
+/// Refusals [`NodeHandle::refusals`] keeps.
+pub const REFUSAL_LOG: usize = 1024;
+
+/// The close codes of a node's latest refusals, oldest first: 0x10 for a
+/// peer that proved no allied identity, 0x11 to 0x13 for a known key whose
+/// status forbids service (design §8.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefusalLog {
+    /// Refusals since the node started that no longer fit: `codes[0]` is
+    /// refusal number `dropped` (from 0), so a reader that saw `n` of them
+    /// finds the new ones from `codes[n - dropped]`.
+    pub dropped: u64,
+    pub codes: VecDeque<u32>,
+}
+
+impl RefusalLog {
+    fn push(&mut self, code: u32) {
+        if self.codes.len() >= REFUSAL_LOG {
+            self.codes.pop_front();
+            self.dropped += 1;
+        }
+        self.codes.push_back(code);
+    }
+
+    /// Refusals since the node started.
+    pub fn total(&self) -> u64 {
+        self.dropped + self.codes.len() as u64
+    }
+
+    /// The codes of refusals number `from` onwards that are still kept,
+    /// and how many of those asked for were dropped before.
+    pub fn since(&self, from: u64) -> (u64, Vec<u32>) {
+        let lost = self.dropped.saturating_sub(from);
+        let skip = from.saturating_sub(self.dropped) as usize;
+        (lost, self.codes.iter().skip(skip).copied().collect())
     }
 }
 
@@ -460,6 +577,12 @@ impl Node {
         spawn: Spawner,
         service: Option<Arc<dyn Service>>,
     ) -> Result<NodeHandle, NodeError> {
+        // The session tie-break compares this id with the peer's proven
+        // one, and the peer compares the id this node proves: were they
+        // different, the two ends would judge by different orders.
+        if config.id != auth.local_id() {
+            return Err(NodeError::IdMismatch);
+        }
         std::fs::create_dir_all(&config.data_dir).map_err(NodeError::Io)?;
         let store = Store::open(&config.data_dir.join("node.db"))?;
         let p = &config.params;
@@ -471,6 +594,7 @@ impl Node {
         }
         endpoint.max_streams = p.max_streams;
         endpoint.auth_timeout_min = p.auth_timeout_min;
+        endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
@@ -503,7 +627,10 @@ impl Node {
             trust_ready: Mutex::new(HashMap::new()),
             trust_wake: Notify::new(),
             trust_ready_changed: Notify::new(),
+            refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
+            catch_ups: Mutex::new(HashMap::new()),
+            catch_up_ended: Notify::new(),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -595,6 +722,12 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).item_view(eid)?)
     }
 
+    /// The latest refusals of incoming sessions (design §8.3), at most
+    /// [`REFUSAL_LOG`]: see [`RefusalLog`].
+    pub fn refusals(&self) -> Result<RefusalLog, NodeError> {
+        Ok(lock(&self.get()?.refusal_log).clone())
+    }
+
     /// Items held and their bytes.
     /// Mail this node still holds as origin, awaiting its acceptance.
     pub fn origin_copies(&self) -> Result<u64, NodeError> {
@@ -612,12 +745,20 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).held_receipts()?)
     }
 
+    /// Items in each state (see [`crate::store::Store::state_counts`]).
+    pub fn state_counts(&self) -> Result<[u64; 5], NodeError> {
+        Ok(lock(&self.get()?.store).state_counts()?)
+    }
+
     pub fn queue_size(&self) -> Result<(u64, u64), NodeError> {
         Ok(lock(&self.get()?.store).queue_size()?)
     }
 
     pub fn stats(&self) -> Result<NodeStats, NodeError> {
-        Ok(self.get()?.stats.snapshot())
+        let inner = self.get()?;
+        let mut stats = inner.stats.snapshot();
+        stats.hosts_blocked = inner.transport.hosts_blocked();
+        Ok(stats)
     }
 
     /// Neighbours with a live session.
@@ -655,8 +796,8 @@ impl NodeHandle {
         if let Err(w) = wait {
             tokio::time::sleep(w).await;
         }
-        let link = inner.dial_link(peer.id);
-        let limit = link.idle_timeout + inner.params.auth_timeout_min.max(link.initial_rtt * 4);
+        let link = inner.dial_plan(peer.id).0;
+        let limit = inner.dial_limit(&link);
         match tokio::time::timeout(limit, inner.transport.dial(peer.addr, peer.id, link)).await {
             Ok(Ok(s)) => {
                 inner.register_session(s);
@@ -796,23 +937,86 @@ impl Inner {
             .is_some_and(|l| l.id() == s.id())
     }
 
-    /// The link settings to dial a peer with: its class from what is
-    /// remembered, the node's overrides, and its remembered RTT.
-    fn dial_link(&self, peer: NodeId) -> LinkSettings {
+    /// How to dial a peer: the link settings (its class from what is
+    /// remembered, the node's overrides, and its remembered RTT), and when
+    /// to start fresh attempts.
+    ///
+    /// A handshake is expected to take what the last one with the peer
+    /// took, whichever end dialled (see [`Transport::dial_with`] for how a
+    /// dial times its fresh attempts by it). On an intermittent link an
+    /// attempt then gets through within about one and a half handshakes
+    /// of the link coming back, where QUIC's own retransmission would wait
+    /// three round trips and then double. Without one (first contact) the
+    /// dial goes by the first handshake it measures itself: a remembered
+    /// round trip alone says nothing of the link's bandwidth.
+    ///
+    /// On a slow link fresh attempts at that pace would crowd each other
+    /// out, and the round trips a handshake measures do not show it, as
+    /// each packet's time on the wire is in them. So attempts keep to an
+    /// eighth of the link's rate where the operator gave it, and else to
+    /// an eighth of what the last session showed one attempt to take (see
+    /// [`Peer::learn_airtime`]); and no fresh attempt joins an
+    /// authentication that still hears from the peer.
+    ///
+    /// Nor does a fresh attempt start while a session with the peer is up
+    /// or waits for a decision, as when the peer's own dial came through
+    /// first: the two crossed sessions are settled by the tie-break, and
+    /// on a slow link a spare attempt delays that until both time out.
+    fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
-        let rate = lock(&self.peers).get(&peer).and_then(|p| p.link_rate_kbps);
+        let (rate, handshake, learned) =
+            lock(&self.peers)
+                .get(&peer)
+                .map_or((None, None, Duration::ZERO), |p| {
+                    let learned = p.airtime.map_or(Duration::ZERO, |(_, a)| a);
+                    (p.link_rate_kbps, p.handshake, learned)
+                });
         let srtt = row.srtt_ms.map(Duration::from_millis);
         let class = LinkClass::classify(&mm_net::LinkEstimate {
             srtt,
             bw_kbps: rate,
             loss: None,
         });
-        class.settings().adjusted(&self.params.link, srtt)
+        let link = class.settings().adjusted(&self.params.link, srtt);
+        let expected = handshake.map(|h| h.max(link.initial_rtt));
+        let redial = Redial {
+            handshake: expected,
+            min_wait: self
+                .params
+                .redial_min_wait
+                .max(attempt_airtime(rate).max(learned) * 8),
+            max_wait: self.params.redial_max_wait,
+            give_up: self.dial_limit(&link),
+            hold: Some(Hold::new({
+                let inner = Arc::downgrade(self);
+                move || {
+                    inner
+                        .upgrade()
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                }
+            })),
+        };
+        (link, redial)
+    }
+
+    /// How long one dial may take before it counts as failed: the idle
+    /// timeout plus the authentication timeout.
+    fn dial_limit(&self, link: &LinkSettings) -> Duration {
+        link.idle_timeout
+            + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
+    }
+
+    /// See [`Peer::learn_airtime`].
+    fn learn_airtime(&self, s: &Session) {
+        if let Some(p) = lock(&self.peers).get_mut(&s.peer()) {
+            p.learn_airtime(s.id(), s.handshake_time(), s.rtt(), s.handshake_lost());
+        }
     }
 
     /// Re-classifies a session from live measurements (design §14.1) and
     /// remembers the RTT for the next dial.
     fn reclassify(&self, s: &Session) {
+        self.learn_airtime(s);
         let mut est = s.estimate();
         let (rate, backoff) = lock(&self.peers)
             .get(&s.peer())
@@ -910,12 +1114,22 @@ impl Inner {
             self.go(device_loop(self.clone(), service.clone(), s));
             return;
         }
+        let dialler = self.initiator(&s);
         let (losers, dial_wake) = {
             let mut peers = lock(&self.peers);
             let p = peers
                 .entry(peer)
                 .or_insert_with(|| Peer::new(peer.to_string(), &self.params));
             p.sessions.retain(|e| !e.is_closed());
+            p.pending.retain(|e| !e.is_closed());
+            // Between sessions of one dialler the newer wins, also over
+            // one still waiting for a decision: otherwise two waiting
+            // sessions of one dialler could be decided in either order,
+            // and this end could keep the one the dialler gave up.
+            let superseded: Vec<Session> = p
+                .pending
+                .extract_if(.., |e| e.id() < s.id() && self.initiator(e) == dialler)
+                .collect();
             let held = p.sessions.iter().find_map(|e| match self.judge(&s, e) {
                 Verdict::Replace => None,
                 v => Some((v, e.clone())),
@@ -925,19 +1139,27 @@ impl Inner {
                     drop(peers);
                     tracing::debug!(node = %self.name, %peer, "duplicate session refused");
                     s.close(close::DUPLICATE_SESSION, b"");
-                } else if verdict == Verdict::Defer {
-                    p.deferred.retain(|e| !e.is_closed());
-                    p.deferred.push(s.clone());
-                    drop(peers);
-                    self.go(defer_to_peer(self.clone(), s, old));
                 } else {
+                    if !p.pending.iter().any(|e| e.id() == s.id()) {
+                        p.pending.push(s.clone());
+                    }
                     drop(peers);
-                    self.go(probe_then_register(self.clone(), s, old));
+                    tracing::debug!(node = %self.name, %peer, ?verdict, "session waits");
+                    if verdict == Verdict::Defer {
+                        self.go(defer_to_peer(self.clone(), s, old));
+                    } else {
+                        self.go(probe_then_register(self.clone(), s, old));
+                    }
+                }
+                for l in superseded {
+                    l.close(close::DUPLICATE_SESSION, b"");
                 }
                 return;
             }
             p.session_up();
-            let losers = std::mem::take(&mut p.sessions);
+            p.handshake = Some(s.handshake_time());
+            let mut losers = std::mem::take(&mut p.sessions);
+            losers.extend(superseded);
             p.sessions.push(s.clone());
             p.credit = self.params.max_queue_bytes;
             (losers, p.dial_wake.clone())
@@ -946,7 +1168,14 @@ impl Inner {
             l.close(close::DUPLICATE_SESSION, b"");
         }
         add(&self.stats.sessions_opened, 1);
-        tracing::debug!(node = %self.name, %peer, outbound = s.initiated_by_us(), "session up");
+        tracing::debug!(
+            node = %self.name,
+            %peer,
+            outbound = s.initiated_by_us(),
+            handshake = ?s.handshake_time(),
+            rtt = ?s.rtt(),
+            "session up"
+        );
         self.reclassify(&s);
         let _ = self.store().requeue_handed_to(peer);
         if self.trust.is_none() {
@@ -1960,6 +2189,22 @@ impl Inner {
         req.finish();
     }
 
+    /// `s` has been decided, registered or closed: it no longer waits.
+    /// Only now: until then, no redial, and a close of the session it
+    /// replaces is no failed contact.
+    fn done_waiting(&self, s: &Session) {
+        let wake = {
+            let mut peers = lock(&self.peers);
+            peers.get_mut(&s.peer()).map(|p| {
+                p.pending.retain(|e| e.id() != s.id());
+                p.dial_wake.clone()
+            })
+        };
+        if let Some(w) = wake {
+            w.notify_one();
+        }
+    }
+
     fn dial_failed(&self, peer: NodeId) {
         add(&self.stats.dial_failures, 1);
         let failures = {
@@ -2193,37 +2438,16 @@ impl Inner {
                 .filter_map(|o| Some((o, nt.signer_of(&o)?)))
                 .collect();
             for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
-                self.push_batch(&targets, &batch);
+                self.push_batch(&targets, &batch, true);
             }
             for s in &targets {
-                let mut send = Vec::new();
-                let mut owed = Vec::new();
-                for (o, origin) in &records {
-                    if nt.pace_record(kid(s.peer()), *origin, slow_link(s)) {
-                        // The newest held of its origin: one stored
-                        // meanwhile supersedes `o`.
-                        send.push((nt.peer_record_of(origin).unwrap_or(*o), *origin));
-                    } else {
-                        owed.push(*origin);
-                    }
-                }
+                let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
                 for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
-                    self.push_batch(std::slice::from_ref(s), &batch);
+                    self.push_batch(std::slice::from_ref(s), &batch, false);
                 }
-                // What went out clears what was owed of its origin; a record
-                // superseded before it was encoded leaves it owed, so the
-                // backlog sends the newest (§7.1, row 35 (c)).
                 let mut b = lock(&self.record_backlog);
-                let backlog = b.entry(s.peer()).or_default();
-                for (o, origin) in send {
-                    if nt.contains(&o) {
-                        backlog.remove(&origin);
-                    } else {
-                        backlog.insert(origin);
-                    }
-                }
-                backlog.extend(owed);
+                nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
             }
         }
         if standing {
@@ -2231,15 +2455,43 @@ impl Inner {
         }
     }
 
-    /// Sends one PutObjects batch to each of `targets`.
-    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>]) {
+    /// Sends one PutObjects batch to each of `targets`. With `resend`, a
+    /// send that gets no answer (it timed out, or its stream failed) is
+    /// sent again while the session lives, after `backoff_base`, doubling
+    /// up to `backoff_cap`, at most `trust_push_sends` sends in all: a
+    /// revocation must reach every Ready peer (§8.6, §9.4), not only those
+    /// whose link kept the first send. Any answer ends it (12: the peer
+    /// held it). PeerRecords go once: the pace sends the newest later. A
+    /// push may still arrive after requests sent after it, so what a peer
+    /// must hold before it takes a discovery key it pulls (see
+    /// [`Self::catch_up_trust`]).
+    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>], resend: bool) {
         let req = trust::put_request(batch);
+        let p = &self.params;
+        let sends = if resend { p.trust_push_sends.max(1) } else { 1 };
+        let (timeout, first, cap) = (p.request_timeout, p.backoff_base, p.backoff_cap);
+        let (delay, drops) = (p.trust_push_delay, p.trust_push_drops);
         for s in targets {
             let (s, req) = (s.clone(), req.clone());
-            let timeout = self.params.request_timeout;
             add(&self.stats.trust_pushes, 1);
             self.go(async move {
-                let _ = s.call(&req, prio::AUTH, timeout).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut wait = first;
+                for n in 1..=sends {
+                    // A dropped send stands for one that got no answer.
+                    let answered = u32::try_from(n).map_or(true, |n| n > drops)
+                        && s.call(&req, prio::AUTH, timeout).await.is_ok();
+                    if answered || n == sends || s.is_closed() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = s.closed() => return,
+                    }
+                    wait = (wait * 2).min(cap);
+                }
             });
         }
     }
@@ -2282,7 +2534,7 @@ impl Inner {
                 }
             }
             for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
-                self.push_batch(std::slice::from_ref(s), &batch);
+                self.push_batch(std::slice::from_ref(s), &batch, false);
             }
         }
     }
@@ -2296,7 +2548,7 @@ impl Inner {
         };
         let live: Vec<Session> = lock(&self.peers)
             .values()
-            .flat_map(|p| p.sessions.iter().chain(&p.deferred))
+            .flat_map(|p| p.sessions.iter().chain(&p.pending))
             .filter(|s| !s.is_closed())
             .cloned()
             .collect();
@@ -2333,6 +2585,16 @@ impl Inner {
             self.enforce_trust();
             return Response::error(status::FORBIDDEN);
         }
+        // The log is what StateDelta serves: first write into it what the
+        // authenticator stored behind the store's back (a bundle it
+        // absorbed, a revocation a refused peer's credentials resolved),
+        // so a peer that catches up before a discovery key gets every
+        // revocation this node acts on (§7.3, row 37).
+        if req.op == trust::op::STATE_DELTA
+            && let Ok(new) = nt.sweep()
+        {
+            self.after_trust_store(new, None);
+        }
         match nt.serve(kid(peer), req, self.params.trust_page_bytes) {
             Some(served) => {
                 self.after_trust_store(served.stored, Some(peer));
@@ -2356,13 +2618,13 @@ fn is_item_op(o: u64) -> bool {
 }
 
 impl Inner {
-    /// With a trust store, waits until `s` is Ready, for at most half the
-    /// request timeout. False if it is not Ready by then or closes.
-    async fn wait_trust_ready(&self, s: &Session) -> bool {
+    /// With a trust store, waits until `s` is Ready, until `deadline`.
+    /// False if it is not Ready by then or closes.
+    async fn wait_trust_ready(&self, s: &Session, deadline: tokio::time::Instant) -> bool {
         if self.trust.is_none() {
             return true;
         }
-        let deadline = tokio::time::sleep(self.params.request_timeout / 2);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             let changed = self.trust_ready_changed.notified();
@@ -2377,6 +2639,114 @@ impl Inner {
                 _ = &mut deadline => return false,
                 _ = s.closed() => return false,
             }
+        }
+    }
+
+    /// With a trust store, before a hooked op from a Ready peer is served
+    /// (discovery's op 13, design §7.3, §9.4, row 37): waits, until
+    /// `deadline`, for a pull of the peer's log from the bookmark kept for
+    /// it, as the trust sync makes, that started after the request came.
+    /// So this node has then been served every object the peer's log held
+    /// when it asked, whether its eager push arrived, is still on its way,
+    /// or was lost: a key a node made after storing a revocation reaches
+    /// only nodes that pulled the revocation, so none of them hands it on
+    /// to the node it revokes.
+    ///
+    /// One pull runs per session at a time, to its end, whether or not
+    /// anyone still waits: a request that comes while one runs asks for
+    /// one more after it. A pull not done by `deadline` gets BUSY, and the
+    /// asker offers again later, by when it may be done. So a slow link
+    /// still moves on page by page, and a peer slow to answer, or
+    /// answering for ever, holds up only its own requests. A pull that
+    /// breaks the sync's rules (§9.4) closes the session, as in the sync.
+    async fn catch_up_trust(self: &Arc<Self>, s: &Session, deadline: tokio::time::Instant) -> bool {
+        let Some(nt) = self.trust.clone() else {
+            return true;
+        };
+        let (want, start) = {
+            let mut m = lock(&self.catch_ups);
+            // Closed: the close watcher may have forgotten this session's
+            // catch-ups already, and nothing would forget a new entry.
+            if s.is_closed() {
+                return false;
+            }
+            let c = m.entry(s.id()).or_default();
+            if c.running {
+                c.again = true;
+                (c.started + 1, false)
+            } else {
+                c.started += 1;
+                c.running = true;
+                (c.started, true)
+            }
+        };
+        if start {
+            self.go(catch_up_loop(self.clone(), nt, s.clone()));
+        }
+        let deadline = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline);
+        loop {
+            let ended = self.catch_up_ended.notified();
+            match lock(&self.catch_ups).get(&s.id()) {
+                Some(c) if c.done >= want => return !s.is_closed(),
+                // It ended short of `want`: the pull failed.
+                Some(c) if !c.running => return false,
+                None => return false,
+                Some(_) => {}
+            }
+            tokio::select! {
+                _ = ended => {}
+                _ = &mut deadline => return false,
+                _ = s.closed() => return false,
+            }
+        }
+    }
+}
+
+/// Runs the catch-up pulls of session `s`, one after another, while more
+/// are wanted (see [`Inner::catch_up_trust`]).
+async fn catch_up_loop(inner: Arc<Inner>, nt: NodeTrust, s: Session) {
+    let peer = s.peer();
+    loop {
+        let n = match lock(&inner.catch_ups).get(&s.id()) {
+            Some(c) => c.started,
+            None => return,
+        };
+        let ok = match inner.pull_trust(&nt, &s, &mut Vec::new()).await {
+            Ok(()) => true,
+            Err(e) if e.by_peer() => {
+                tracing::info!(node = %inner.name, %peer, "trust catch-up refused: {e}");
+                s.close(close::PROTOCOL_VIOLATION, b"");
+                false
+            }
+            Err(e) => {
+                tracing::debug!(node = %inner.name, %peer, "trust catch-up failed: {e}");
+                false
+            }
+        };
+        let more = {
+            let mut m = lock(&inner.catch_ups);
+            match m.get_mut(&s.id()) {
+                None => false,
+                Some(c) => {
+                    if ok {
+                        c.done = n;
+                    }
+                    if ok && c.again && !s.is_closed() {
+                        c.again = false;
+                        c.started += 1;
+                        true
+                    } else {
+                        c.running = false;
+                        c.again = false;
+                        false
+                    }
+                }
+            }
+        };
+        inner.catch_up_ended.notify_waiters();
+        if !more {
+            return;
         }
     }
 }
@@ -2550,6 +2920,11 @@ async fn accept_loop(inner: Arc<Inner>) {
                 Ok(s) => me.register_session(s),
                 Err(AdmitError::Auth(e)) => {
                     add(&me.stats.auth_refusals, 1);
+                    let code = match e {
+                        AuthError::Status(code) => code,
+                        _ => close::REFUSED,
+                    };
+                    lock(&me.refusal_log).push(code);
                     tracing::info!(node = %me.name, "refused a connection: {e}");
                 }
                 Err(e) => tracing::debug!(node = %me.name, "incoming connection failed: {e}"),
@@ -2637,6 +3012,7 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
         };
         if !first {
             let delay = backoff.delay(&mut lock(&inner.rng), cap_hint);
+            tracing::debug!(node = %inner.name, %peer, ?delay, "redial after backoff");
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => {}
@@ -2662,9 +3038,13 @@ async fn dial_loop(inner: Arc<Inner>, peer: NodeId) {
                 Err(w) => tokio::time::sleep(w).await,
             }
         }
-        let link = inner.dial_link(peer);
-        let limit = link.idle_timeout + inner.params.auth_timeout_min.max(link.initial_rtt * 4);
-        match tokio::time::timeout(limit, inner.transport.dial(addr, peer, link)).await {
+        let (link, redial) = inner.dial_plan(peer);
+        // The dial gives up by itself once the peer has been silent for
+        // the limit, and starts no attempt after three times it. The outer
+        // limit only guards against a dial that never returns.
+        let limit = inner.dial_limit(&link) * 5;
+        let dial = inner.transport.dial_with(addr, peer, link, Some(redial));
+        match tokio::time::timeout(limit, dial).await {
             Ok(Ok(s)) => inner.register_session(s),
             Ok(Err(e)) => {
                 tracing::debug!(node = %inner.name, %peer, "dial failed: {e}");
@@ -2694,18 +3074,23 @@ async fn probe_then_register(inner: Arc<Inner>, new: Session, old: Session) {
     let req = Request::new(op::STATUS, Value::map([(0, Value::Array(Vec::new()))]));
     let timeout = inner.probe_timeout(&old);
     let alive = tokio::select! {
-        r = old.call(&req, prio::AUTH, timeout) => r.is_ok(),
+        r = old.call(&req, prio::AUTH, timeout) => Some(r.is_ok()),
         // Closed by the peer meanwhile: nothing to decide.
-        _ = new.closed() => return,
+        _ = new.closed() => None,
     };
-    if alive && !old.is_closed() {
-        tracing::debug!(node = %inner.name, peer = %new.peer(), "duplicate session refused");
-        new.close(close::DUPLICATE_SESSION, b"");
-    } else {
-        tracing::debug!(node = %inner.name, peer = %new.peer(), "held session did not answer; replacing it");
-        old.close(close::DUPLICATE_SESSION, b"");
-        inner.register_session_after(new, true);
+    match alive {
+        Some(true) if !old.is_closed() => {
+            tracing::debug!(node = %inner.name, peer = %new.peer(), "duplicate session refused");
+            new.close(close::DUPLICATE_SESSION, b"");
+        }
+        Some(_) => {
+            tracing::debug!(node = %inner.name, peer = %new.peer(), "held session did not answer; replacing it");
+            old.close(close::DUPLICATE_SESSION, b"");
+            inner.register_session_after(new.clone(), true);
+        }
+        None => {}
     }
+    inner.done_waiting(&new);
 }
 
 /// `new`, our own dial, arrived while `old`, dialled by the peer, is held.
@@ -2730,23 +3115,15 @@ async fn defer_to_peer(inner: Arc<Inner>, new: Session, old: Session) {
     } else {
         new.close(close::DUPLICATE_SESSION, b"");
     }
-    // Only now: until `new` is registered or closed, no redial.
-    let wake = {
-        let mut peers = lock(&inner.peers);
-        peers.get_mut(&new.peer()).map(|p| {
-            p.deferred.retain(|e| e.id() != new.id());
-            p.dial_wake.clone()
-        })
-    };
-    if let Some(w) = wake {
-        w.notify_one();
-    }
+    inner.done_waiting(&new);
 }
 
 async fn watch_close(inner: Arc<Inner>, s: Session) {
     let reason = s.closed().await;
     add(&inner.stats.sessions_closed, 1);
+    inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
+    lock(&inner.catch_ups).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -2785,13 +3162,22 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            let held = is_item_op(req.request.op) || me.is_hooked(req.request.op);
-            if held && !me.wait_trust_ready(&session).await {
-                // Design §9.4: items flow only once the trust sync with
-                // this peer is done; a peer that holds it up gets nothing.
-                // Hooked ops (discovery's op 13, §7.3) wait too: a key
-                // taken before the sync could be handed on to a node whose
-                // revocation the sync would have brought.
+            let hooked = me.is_hooked(req.request.op);
+            // One wait for both steps below, half the request timeout, so
+            // the answer reaches the asker within its own.
+            let deadline = tokio::time::Instant::now() + me.params.request_timeout / 2;
+            // Design §9.4: items flow only once the trust sync with this
+            // peer is done; a peer that holds it up gets nothing. Hooked
+            // ops (discovery's op 13, §7.3) wait too: a key taken before
+            // the sync could be handed on to a node whose revocation the
+            // sync would have brought. On a Ready session they also wait
+            // until this node holds the peer's log as it is now, for the
+            // same reason: an eager push of that revocation can be lost or
+            // overtaken, and is sent again only after a wait.
+            let busy = ((is_item_op(req.request.op) || hooked)
+                && !me.wait_trust_ready(&session, deadline).await)
+                || (hooked && !me.catch_up_trust(&session, deadline).await);
+            if busy {
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
@@ -3001,5 +3387,240 @@ mod tests {
         p.session_up();
         assert!(p.session_ended(Duration::from_secs(1), stable));
         assert_eq!(p.backoff.failures(), 1);
+    }
+
+    fn loopback(name: &str) -> (std::net::UdpSocket, Arc<mm_net::SharedSecretTrust>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let me = PeerId::for_test_name(name);
+        (
+            socket,
+            Arc::new(mm_net::SharedSecretTrust::new(me, [1; 32], [2; 32])),
+        )
+    }
+
+    /// A session dialled over loopback, and the other end's.
+    async fn session_pair() -> (Session, Session) {
+        let (sa, auth_a) = loopback("a");
+        let (sb, auth_b) = loopback("b");
+        let addr_b = sb.local_addr().unwrap();
+        let ta = Transport::new(sa, EndpointSettings::new(mm_net::ALPN), auth_a, 1).unwrap();
+        let tb =
+            Arc::new(Transport::new(sb, EndpointSettings::new(mm_net::ALPN), auth_b, 2).unwrap());
+        let accept = tokio::spawn({
+            let tb = tb.clone();
+            async move { tb.admit(tb.incoming().await.unwrap()).await.unwrap() }
+        });
+        let dialled = ta
+            .dial(
+                addr_b,
+                PeerId::for_test_name("b"),
+                LinkClass::Lan.settings(),
+            )
+            .await
+            .unwrap();
+        (dialled, accept.await.unwrap())
+    }
+
+    /// Tester's note on #21: the old session's close, while the session
+    /// that replaces it waited on the peer's decision or this node's
+    /// probe, raced that session's registration, and could count a failed
+    /// contact the node had caused itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_while_a_session_waits_to_replace_it_is_no_failure() {
+        let (waiting, _other_end) = session_pair().await;
+        let params = NodeParams::for_tests();
+        let mut p = Peer::new("p".into(), &params);
+        p.backoff.record_failure();
+        p.session_up();
+        p.pending.push(waiting.clone());
+        assert!(!p.session_ended(Duration::from_secs(1), Duration::from_secs(30)));
+        assert_eq!(p.backoff.failures(), 0);
+        // Once it no longer waits, a short contact counts again.
+        waiting.close(close::NORMAL, b"");
+        assert!(p.session_ended(Duration::from_secs(1), Duration::from_secs(30)));
+        assert_eq!(p.backoff.failures(), 2);
+    }
+
+    /// Tester's note on #21: the node's id must be the one its
+    /// authenticator proves, or the two ends judge sessions by different
+    /// orders.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_whose_id_is_not_the_proven_one_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth_b) = loopback("b");
+        let config = NodeConfig::new("a", PeerId::for_test_name("a"), dir.path());
+        let r = Node::start(
+            config,
+            socket,
+            auth_b,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        );
+        assert!(matches!(r, Err(NodeError::IdMismatch)), "{r:?}");
+    }
+
+    /// Tester's second look at #35: two crossed dials on a slow lossy
+    /// link, where this node's dial kept starting fresh attempts after
+    /// the peer's dial had come through, until both sessions closed. A
+    /// dial holds its fresh attempts while a session with the peer is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_fresh_attempts_while_a_session_with_the_peer_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+        assert!(!hold.held());
+        // `a` dialled; this is `b`'s end of it.
+        let (_dialled, accepted) = session_pair().await;
+        inner.register_session(accepted.clone());
+        assert!(hold.held());
+        accepted.close(close::NORMAL, b"");
+        assert!(!hold.held());
+        node.shutdown();
+    }
+
+    /// A session the peer dialled measures the handshake too, and the
+    /// next dial expects it: on a slow link the first session is often
+    /// the peer's, and without it every dial would start blind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_the_peer_dialled_gives_the_next_dial_its_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        assert_eq!(inner.dial_plan(a).1.handshake, None);
+        // `a` dialled; this is `b`'s end of it.
+        let (_dialled, accepted) = session_pair().await;
+        assert!(!accepted.initiated_by_us());
+        inner.register_session(accepted.clone());
+        let stored = lock(&inner.peers).get(&a).and_then(|p| p.handshake);
+        assert_eq!(stored, Some(accepted.handshake_time()));
+        assert!(inner.dial_plan(a).1.handshake.is_some());
+        node.shutdown();
+    }
+
+    /// Fresh attempts (see [`Inner::dial_plan`]) need a measured
+    /// handshake, not a remembered round trip, and keep to an eighth of a
+    /// link whose rate is known, or else of what the last session showed
+    /// an attempt to take.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_attempts_need_a_measured_handshake_and_keep_to_the_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("a");
+        let config = NodeConfig::new("a", PeerId::for_test_name("a"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let b = PeerId::for_test_name("b");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(b, Peer::new("b".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(3000),
+            backoff: 0,
+        };
+        inner.store().save_peer(b, row).unwrap();
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.handshake, None, "a round trip alone starts none");
+        assert_eq!(r.min_wait, params.redial_min_wait);
+
+        let h = Duration::from_millis(3100);
+        lock(&inner.peers).get_mut(&b).unwrap().handshake = Some(h);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.handshake, Some(h));
+        assert_eq!(r.min_wait, params.redial_min_wait);
+
+        // 9 kbit/s: an attempt's two datagrams take 2.1 s.
+        lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, Duration::from_millis(8 * 2133));
+
+        // No rate: a session whose handshake took 2.6 s, and whose round
+        // trip came down to 0.7 s as it settled, showed 1.9 s.
+        let ms = Duration::from_millis;
+        {
+            let mut peers = lock(&inner.peers);
+            let p = peers.get_mut(&b).unwrap();
+            p.link_rate_kbps = None;
+            for rtt in [2500, 700, 900] {
+                p.learn_airtime(7, ms(2600), ms(rtt), false);
+            }
+        }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, ms(8 * 1900));
+        // A rate known as well: the longer of the two.
+        lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, ms(8 * 2133));
+        // The next session's measure replaces it, smaller or not; the
+        // older one, closing after it, does not come back.
+        {
+            let mut peers = lock(&inner.peers);
+            let p = peers.get_mut(&b).unwrap();
+            p.link_rate_kbps = None;
+            p.learn_airtime(8, ms(300), ms(280), false);
+            p.learn_airtime(7, ms(2600), ms(700), false);
+        }
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        // A handshake that lost packets teaches nothing: its time holds
+        // the wait for their resending.
+        lock(&inner.peers)
+            .get_mut(&b)
+            .unwrap()
+            .learn_airtime(9, ms(5000), ms(300), true);
+        let (_, r) = inner.dial_plan(b);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        node.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod refusal_log_tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_log_keeps_the_latest_and_counts_what_it_drops() {
+        let mut log = RefusalLog::default();
+        for i in 0..REFUSAL_LOG as u32 + 3 {
+            log.push(0x10 + i % 2);
+        }
+        assert_eq!(log.codes.len(), REFUSAL_LOG);
+        assert_eq!(log.dropped, 3);
+        assert_eq!(log.total(), REFUSAL_LOG as u64 + 3);
+        // A reader that saw all but the last two gets exactly those.
+        let (lost, new) = log.since(log.total() - 2);
+        assert_eq!((lost, new.len()), (0, 2));
+        // One that saw only the first gets the two dropped since as lost.
+        let (lost, new) = log.since(1);
+        assert_eq!((lost, new.len()), (2, REFUSAL_LOG));
     }
 }

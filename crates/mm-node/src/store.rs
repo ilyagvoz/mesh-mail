@@ -1573,6 +1573,24 @@ impl Store {
         Ok(out)
     }
 
+    /// How many items are in each state, indexed by [`state`]; index 0
+    /// counts any state not known here. What a test reads to tell a node
+    /// still moving mail from an idle one.
+    pub fn state_counts(&self) -> Result<[u64; 5]> {
+        let mut out = [0u64; 5];
+        let mut q = self
+            .conn
+            .prepare("SELECT state, COUNT(*) FROM items GROUP BY state")?;
+        for row in q.query_map([], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, u64>(1)?)))? {
+            let (st, n) = row?;
+            match out.get_mut(usize::from(st)) {
+                Some(slot) if st != 0 => *slot += n,
+                _ => out[0] += n,
+            }
+        }
+        Ok(out)
+    }
+
     /// Items held and their bytes.
     pub fn queue_size(&self) -> Result<(u64, u64)> {
         Ok(self.conn.query_row(

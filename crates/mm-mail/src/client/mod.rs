@@ -5,6 +5,7 @@
 mod crypto;
 mod directory;
 mod link;
+pub mod linking;
 
 pub use crypto::{CoreCrypto, DeviceSecrets, device_name, normalize_text};
 pub use directory::{ClientDirectory, Record};

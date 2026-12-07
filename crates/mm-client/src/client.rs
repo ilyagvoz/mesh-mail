@@ -115,6 +115,10 @@ pub struct StoredReceipt {
     pub oid: Oid,
     pub kind: StatementKind,
     pub mailbox: Option<MailboxId>,
+    /// That mailbox's home node, where known: mailbox ids are unique only
+    /// per node (design v1.4 row 34 (a)). None for receipts stored before
+    /// homes were kept.
+    pub home: Option<[u8; 32]>,
     /// The device key id the statement names, where it names one.
     pub device: Option<[u8; 32]>,
     pub at_ms: u64,
@@ -559,6 +563,25 @@ impl Client {
             .collect())
     }
 
+    /// Work this device still has in hand for a sync pass: messages waiting
+    /// for recipients' keys, sealed variants not yet signed for, received
+    /// mail not yet opened (new, or waiting for its release), and receipts
+    /// not yet handed to the node. Zero when a pass would move nothing of
+    /// its own; mail the node holds and this device has not pulled yet is
+    /// not counted (a pass's report shows it).
+    pub fn backlog(&self) -> Result<usize, ClientError> {
+        let n: i64 = self.store.conn.query_row(
+            "SELECT (SELECT count(*) FROM outbox WHERE state = 'awaiting_keys')
+                  + (SELECT count(*) FROM submissions WHERE state = 'sealed')
+                  + (SELECT count(*) FROM messages
+                     WHERE folder = 'inbox' AND state IN ('new', 'awaiting_release'))
+                  + (SELECT count(*) FROM send_queue)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Counts for the folder list: unseen inbox mail, and mail waiting to go.
     pub fn counts(&self) -> Result<(usize, usize), ClientError> {
         let unseen: i64 = self.store.conn.query_row(
@@ -635,9 +658,10 @@ impl Client {
             i64,
             Vec<u8>,
             Option<Vec<u8>>,
+            Option<Vec<u8>>,
         );
         let mut stmt = self.store.conn.prepare(
-            "SELECT oid, kind, code, mailbox, device, at_ms, statement, stamp FROM receipts
+            "SELECT oid, kind, code, mailbox, device, at_ms, statement, stamp, home FROM receipts
              WHERE msg_id = ?1 ORDER BY at_ms, rowid",
         )?;
         let rows: Vec<Row> = stmt
@@ -651,17 +675,19 @@ impl Client {
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             })?
             .collect::<Result<_, _>>()?;
         Ok(rows
             .into_iter()
             .filter_map(
-                |(oid, kind, code, mailbox, device, at_ms, statement, stamp)| {
+                |(oid, kind, code, mailbox, device, at_ms, statement, stamp, home)| {
                     Some(StoredReceipt {
                         oid: Oid(oid.try_into().ok()?),
                         kind: statement_kind_from_tag(&kind, code)?,
                         mailbox: mailbox.and_then(|m| m.try_into().ok()).map(MailboxId),
+                        home: home.and_then(|h| h.try_into().ok()),
                         device: device.and_then(|d| d.try_into().ok()),
                         at_ms: u64::try_from(at_ms).unwrap_or(0),
                         statement,
@@ -886,7 +912,8 @@ impl Client {
         // Variant by variant: which recipients it went to, and whether the
         // origin signed for it.
         let mut stmt = self.store.conn.prepare(
-            "SELECT msg_id, recipients, state, last_error FROM submissions WHERE outbox_id = ?1",
+            "SELECT msg_id, recipients, state, last_error, homes FROM submissions
+             WHERE outbox_id = ?1",
         )?;
         let variants = stmt
             .query_map([outbox_id], |r| {
@@ -895,17 +922,25 @@ impl Client {
                     r.get::<_, Vec<u8>>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
         for address in all {
             let mut state = DeliveryState::Waiting;
-            for (msg_id, recipients, sub_state, last_error) in &variants {
+            for (msg_id, recipients, sub_state, last_error, homes) in &variants {
                 let recipients: Vec<(String, MailboxId)> = from_cbor(recipients)?;
                 let Some((_, mailbox)) = recipients.iter().find(|(a, _)| *a == address) else {
                     continue;
                 };
+                // The recipient is (home node, mailbox); a variant stored
+                // before homes were kept has none (design v1.4 row 34 (a)).
+                let homes: Vec<(String, [u8; 32])> = match homes {
+                    Some(h) => from_cbor(h)?,
+                    None => Vec::new(),
+                };
+                let home = homes.iter().find(|(a, _)| *a == address).map(|(_, h)| *h);
                 state = if sub_state == "failed" {
                     DeliveryState::Failed(
                         last_error
@@ -913,7 +948,7 @@ impl Client {
                             .unwrap_or_else(|| "refused by your server".into()),
                     )
                 } else {
-                    self.state_from_receipts(msg_id, mailbox, sub_state == "submitted")?
+                    self.state_from_receipts(msg_id, mailbox, home, sub_state == "submitted")?
                 };
             }
             out.push(RecipientStatus { address, state });
@@ -921,27 +956,42 @@ impl Client {
         Ok(out)
     }
 
+    /// The state of the recipient (`home`, `mailbox`) of one variant, from
+    /// its receipts. Mailbox ids are unique only per node, so a receipt
+    /// about a namesake on another node never counts here (design v1.4 row
+    /// 34 (a)); only where either side was stored without its home does
+    /// the mailbox alone decide, as it did before.
     fn state_from_receipts(
         &self,
         msg_id: &[u8],
         mailbox: &MailboxId,
+        home: Option<[u8; 32]>,
         submitted: bool,
     ) -> Result<DeliveryState, ClientError> {
         let mut stmt = self
             .store
             .conn
-            .prepare("SELECT kind, code, mailbox, device FROM receipts WHERE msg_id = ?1")?;
+            .prepare("SELECT kind, code, mailbox, device, home FROM receipts WHERE msg_id = ?1")?;
         let rows = stmt
             .query_map([msg_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    (
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(4)?,
+                    ),
                     r.get::<_, Option<Vec<u8>>>(3)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mine = |m: &Option<Vec<u8>>| m.as_deref() == Some(&mailbox.0[..]);
+        let mine = |(m, h): &(Option<Vec<u8>>, Option<Vec<u8>>)| {
+            m.as_deref() == Some(&mailbox.0[..])
+                && match (home, h) {
+                    (Some(home), Some(h)) => h.as_slice() == home.as_slice(),
+                    _ => true,
+                }
+        };
         let mut sent = submitted;
         let mut accepted = false;
         let mut read = false;
@@ -955,7 +1005,7 @@ impl Client {
                 "submission" => sent = true,
                 "bounce" if mine(mb) => bounced = Some(bounce_text(reason(code))),
                 // A bounce naming no mailbox is about the whole variant.
-                "bounce" if mb.is_none() => bounced_all = Some(bounce_text(reason(code))),
+                "bounce" if mb.0.is_none() => bounced_all = Some(bounce_text(reason(code))),
                 "rejected" if mine(mb) => {
                     refused = Some(format!(
                         "their device refused it (reason code {})",
@@ -1369,14 +1419,16 @@ impl Client {
             .collect();
         for v in &variants {
             tx.execute(
-                "INSERT INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'sealed')",
+                "INSERT INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state,
+                     homes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'sealed', ?6)",
                 params![
                     id_blob(&v.msg_id),
                     outbox_id,
                     to_cbor(&v.recipients),
                     v.submission,
-                    to_cbor(&v.blobs)
+                    to_cbor(&v.blobs),
+                    to_cbor(&v.homes)
                 ],
             )?;
         }
@@ -2350,8 +2402,8 @@ fn insert_receipt(
     let (kind, code) = statement_kind_tag(&info.kind);
     tx.execute(
         "INSERT OR IGNORE INTO receipts (oid, msg_id, kind, code, mailbox, device, at_ms, statement,
-             stamp)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             stamp, home)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             info.oid.0.to_vec(),
             id_blob(&info.msg_id),
@@ -2362,6 +2414,7 @@ fn insert_receipt(
             now_i(info.at_ms),
             statement,
             stamp,
+            info.home.map(|h| h.to_vec()),
         ],
     )?;
     Ok(())
@@ -2514,6 +2567,12 @@ fn apply_sent_copy(
         })
         .cloned()
         .collect();
+    let homes: Vec<(String, [u8; 32])> = m
+        .homes
+        .iter()
+        .filter(|(a, _)| recipients.iter().any(|(r, _)| r == a))
+        .cloned()
+        .collect();
     // Variants of one message share its uid: they become one sent message.
     let existing: Option<(i64, Vec<u8>)> = tx
         .query_row(
@@ -2584,9 +2643,16 @@ fn apply_sent_copy(
     };
     // The node filed it, so it was submitted; receipts attach by msg_id.
     tx.execute(
-        "INSERT OR IGNORE INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state)
-         VALUES (?1, ?2, ?3, x'', ?4, 'submitted')",
-        params![id, outbox_id, to_cbor(&recipients), to_cbor(&Vec::<SealedBlob>::new())],
+        "INSERT OR IGNORE INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state,
+             homes)
+         VALUES (?1, ?2, ?3, x'', ?4, 'submitted', ?5)",
+        params![
+            id,
+            outbox_id,
+            to_cbor(&recipients),
+            to_cbor(&Vec::<SealedBlob>::new()),
+            to_cbor(&homes)
+        ],
     )?;
     Ok(())
 }
@@ -2604,4 +2670,75 @@ fn keep_raw(
         params![epoch.to_vec(), seq, kind, body, note],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
+    use crate::{MemoryVault, Params};
+
+    fn open(node: &FakeNode, clock: &ManualClock, address: &str, vault: &MemoryVault) -> Client {
+        let dir =
+            std::env::temp_dir().join(format!("mm-client-ut-{}-{}", std::process::id(), unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = unique() + 1;
+        let parts = ClientParts {
+            node: Box::new(node.link(address)),
+            crypto: Box::new(TestCrypto::new(
+                address,
+                Box::new(clock.clone()),
+                Box::new(SeededRng::new(seed)),
+            )),
+            clock: Box::new(clock.clone()),
+            rng: Box::new(SeededRng::new(seed ^ 0xabcdef)),
+            params: Params::default(),
+        };
+        Client::open(&dir.join("mailbox.db"), address, vault, parts).unwrap()
+    }
+
+    fn settle(c: &mut Client) {
+        for _ in 0..20 {
+            let r = c.sync_now().unwrap();
+            if r.submitted == 0 && r.pulled == 0 && r.opened == 0 && r.receipts_sent == 0 {
+                return;
+            }
+        }
+        panic!("sync did not settle");
+    }
+
+    /// Sent mail and receipts stored before homes were kept (schema 2)
+    /// still count by mailbox alone, so an upgrade loses no state (design
+    /// v1.4 row 34 (a)).
+    #[test]
+    fn rows_stored_without_homes_match_by_mailbox() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south"] {
+            node.add_user(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let (va, vb) = (MemoryVault::default(), MemoryVault::default());
+        let mut a = open(&node, &clock, "alice@north", &va);
+        let mut b = open(&node, &clock, "bob@south", &vb);
+        let id = a
+            .send(&Draft {
+                to: "bob@south".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        settle(&mut b);
+        settle(&mut a);
+        let state = |a: &Client| a.message(id).unwrap().recipients[0].state.clone();
+        assert_eq!(state(&a), DeliveryState::Delivered(1));
+        for forget in [
+            "UPDATE receipts SET home = NULL",
+            "UPDATE submissions SET homes = NULL",
+        ] {
+            a.store.conn.execute_batch(forget).unwrap();
+            assert_eq!(state(&a), DeliveryState::Delivered(1), "after {forget}");
+        }
+    }
 }
