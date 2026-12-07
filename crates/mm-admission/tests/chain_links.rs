@@ -27,6 +27,7 @@ use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{
     HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender, TrustSet,
+    Undecided,
 };
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
@@ -215,7 +216,7 @@ fn gap_a_pruned_vote_holds_n4_back_until_it_is_fetched() {
     assert_eq!(d[0].last_good, s.e5.oid());
     let mut below = vec![s.m.nodes["n3"].cert.oid(), s.moved.oid(), s.rev.oid()];
     below.sort();
-    assert_eq!(d[0].undecided, below);
+    assert_eq!(d[0].undecided.to_sorted_vec(), below);
     fetch_links(&mut t, &full);
     assert!(t.missing_links(TAU).is_empty());
     let j = t.judge(TAU, SYNCED);
@@ -661,7 +662,7 @@ fn missing(oid: u8, key: u8, kind: LinkKind) -> MissingLink {
         oid: Oid([oid; 32]),
         key: Kid([key; 32]),
         last_good: Oid([oid; 32]),
-        undecided: vec![],
+        undecided: Undecided::default(),
         kind,
         senders: if kind == LinkKind::LastGood {
             vec![Sender::Other(Kid([key; 32]))]
@@ -716,7 +717,7 @@ fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
         oid: Oid([oid; 32]),
         key: p(1),
         last_good: Oid([oid; 32]),
-        undecided: vec![],
+        undecided: Undecided::default(),
         kind: LinkKind::LastGood,
         senders,
     };

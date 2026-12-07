@@ -2536,12 +2536,21 @@ impl TrustSet {
     /// evidence (§6.8 "Chain links"): for each link, the revoked key, the
     /// `last_good` whose walk breaks there, and the key's held statements
     /// the gap leaves undecided. One entry per (key, `last_good`).
+    ///
+    /// A key's held chain is listed once, and its links share it
+    /// ([`Undecided`]): what this takes is bounded by what the node holds
+    /// plus what waits, not by the two multiplied. A thief of an operator
+    /// key can grow its chain and send thousands of Revocations of the key
+    /// that wait for made-up `last_good`s; with a copy of the chain for
+    /// each, 3744 of them and a chain of 8194 statements took 1.8 GB and
+    /// 68 s a fetch round (a debug build).
     pub fn missing_link_details(&self, tau_ms: u64) -> Vec<MissingLink> {
         let view = self.view();
         let j = self.judge(tau_ms, ClockState::Synced);
         let plan = self.plan_with(&j, tau_ms);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        let mut chains = HeldChains::default();
         for key in revoked_operator_keys(&view) {
             let (revs, _) = j.deciding(&key);
             for r in revs {
@@ -2564,7 +2573,7 @@ impl TrustSet {
                     WalkEnd::NoHead(oid) if plan.fetches_head(&key, r) => (oid, u64::MAX),
                     _ => continue,
                 };
-                let undecided = held_at_or_below(&view, &key, below);
+                let undecided = chains.at_or_below(&view, &key, below);
                 if !undecided.is_empty() {
                     out.push(MissingLink {
                         oid,
@@ -2594,7 +2603,7 @@ impl TrustSet {
                     oid: lg,
                     key: signer,
                     last_good: lg,
-                    undecided: held_at_or_below(&view, &signer, u64::MAX),
+                    undecided: chains.at_or_below(&view, &signer, u64::MAX),
                     kind: LinkKind::LastGood,
                     senders: Vec::new(),
                 });
@@ -4085,16 +4094,113 @@ fn revoked_operator_keys(view: &View<'_>) -> Vec<Kid> {
     keys
 }
 
-/// The held chain statements of `key` at or below `cseq`, sorted.
-fn held_at_or_below(view: &View<'_>, key: &Kid, cseq: u64) -> Vec<Oid> {
-    let mut v: Vec<Oid> = view
-        .chain(key)
-        .into_iter()
-        .filter(|s| s.header.signer == *key && s.header.chain.is_some_and(|p| p.cseq <= cseq))
-        .map(Statement::oid)
-        .collect();
-    v.sort();
-    v
+/// Each key's held chain statements, listed once and shared by every
+/// [`Undecided`] of the key.
+#[derive(Default)]
+struct HeldChains(HashMap<Kid, Arc<[(u64, Oid)]>>);
+
+impl HeldChains {
+    /// The held chain statements of `key` at or below `cseq`.
+    fn at_or_below(&mut self, view: &View<'_>, key: &Kid, cseq: u64) -> Undecided {
+        let chain = self
+            .0
+            .entry(*key)
+            .or_insert_with(|| {
+                let mut v: Vec<(u64, Oid)> = view
+                    .chain(key)
+                    .into_iter()
+                    .filter(|s| s.header.signer == *key)
+                    .filter_map(|s| s.header.chain.map(|p| (p.cseq, s.oid())))
+                    .collect();
+                v.sort();
+                v.dedup();
+                v.into()
+            })
+            .clone();
+        let len = chain.partition_point(|(c, _)| *c <= cseq);
+        Undecided { chain, len }
+    }
+}
+
+/// A revoked key's held statements that a missing link leaves undecided
+/// (§6.8 "Chain links"): those of its chain at or below a position, in
+/// chain order (`cseq`, then `oid`). Every link of one key shares one list
+/// of the key's chain, so thousands of links of a long chain take the
+/// chain once, not once each.
+#[derive(Clone, Default)]
+pub struct Undecided {
+    /// The key's held chain statements, by `cseq` then `oid`.
+    chain: Arc<[(u64, Oid)]>,
+    /// How many of them, from the lowest, are undecided.
+    len: usize,
+}
+
+impl Undecided {
+    /// How many statements are undecided.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The undecided statements, in chain order.
+    pub fn iter(&self) -> impl Iterator<Item = &Oid> {
+        self.chain[..self.len].iter().map(|(_, o)| o)
+    }
+
+    /// Whether `oid` is among them.
+    pub fn contains(&self, oid: &Oid) -> bool {
+        self.iter().any(|o| o == oid)
+    }
+
+    /// The undecided statements, sorted by `oid`.
+    pub fn to_sorted_vec(&self) -> Vec<Oid> {
+        let mut v: Vec<Oid> = self.iter().copied().collect();
+        v.sort();
+        v
+    }
+
+    /// Whether both list the same statements. Each pair of shared chains
+    /// is compared once, however many links share them: `common` keeps,
+    /// for each pair already compared, how many statements they agree on
+    /// from the lowest.
+    fn same_as(&self, other: &Self, common: &mut HashMap<(usize, usize), usize>) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if Arc::ptr_eq(&self.chain, &other.chain) {
+            return true;
+        }
+        let pair = (
+            Arc::as_ptr(&self.chain).cast::<()>() as usize,
+            Arc::as_ptr(&other.chain).cast::<()>() as usize,
+        );
+        let agree = *common.entry(pair).or_insert_with(|| {
+            self.chain
+                .iter()
+                .zip(other.chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        self.len <= agree
+    }
+}
+
+impl PartialEq for Undecided {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_as(other, &mut HashMap::new())
+    }
+}
+
+impl Eq for Undecided {}
+
+impl std::fmt::Debug for Undecided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
 }
 
 /// What a walk's unknown part asks of the node (§6.8, design v1.4 rows 27
@@ -4165,8 +4271,9 @@ pub struct MissingLink {
     pub key: Kid,
     /// The `last_good` whose walk down breaks at it.
     pub last_good: Oid,
-    /// The key's held statements left undecided until it arrives.
-    pub undecided: Vec<Oid>,
+    /// The key's held statements left undecided until it arrives, shared
+    /// with the key's other links.
+    pub undecided: Undecided,
     /// What names it: a walk down a revoked key's chain, or a key's
     /// Revocation of itself that waits for it.
     pub kind: LinkKind,
@@ -4191,6 +4298,38 @@ pub enum LinkKind {
 }
 
 impl MissingLink {
+    /// How many statement ids `links` keep in memory as evidence: each
+    /// chain that links share once, and one place a link. Bounded by the
+    /// chains the node holds plus the links, however many links share a
+    /// chain.
+    pub fn held_size(links: &[MissingLink]) -> usize {
+        let mut chains = HashSet::new();
+        links.len()
+            + links
+                .iter()
+                .filter(|m| chains.insert(Arc::as_ptr(&m.undecided.chain).cast::<()>() as usize))
+                .map(|m| m.undecided.chain.len())
+                .sum::<usize>()
+    }
+
+    /// Whether `a` and `b` are equal, as `a == b` is, in time bounded by
+    /// their lengths plus the chains they share, however many links share
+    /// each chain: a node compares its alert with the new one each round
+    /// with this. `a == b` compares each link's statements afresh, so on
+    /// lists built in different rounds it takes links times chain.
+    pub fn same_lists(a: &[MissingLink], b: &[MissingLink]) -> bool {
+        let mut common = HashMap::new();
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.oid == y.oid
+                    && x.key == y.key
+                    && x.last_good == y.last_good
+                    && x.kind == y.kind
+                    && x.senders == y.senders
+                    && x.undecided.same_as(&y.undecided, &mut common)
+            })
+    }
+
     /// The order to ask for `links` in, without repeats (design v1.4 row
     /// 35 (e)): in turns, each turn the next walk link of each key, then
     /// the next `last_good` of each key that a Revocation of the key by
@@ -6317,10 +6456,54 @@ impl<'a> Judge<'a> {
 mod tests {
     use super::*;
     use crate::mint::{self, Chain};
+
     use crate::object::SuspensionVote;
     use crate::rng::SeededRng;
     use crate::sig::{Signer, SigningKey};
 
+    /// [`Undecided`] lists compare by what they list, whichever chains
+    /// they share, and two lists of one chain compare as their prefixes
+    /// do.
+    #[test]
+    fn undecided_lists_compare_by_their_statements() {
+        let o = |i: u8| Oid([i; 32]);
+        let chain =
+            |v: &[(u64, u8)]| -> Arc<[(u64, Oid)]> { v.iter().map(|(c, i)| (*c, o(*i))).collect() };
+        let at = |chain: &Arc<[(u64, Oid)]>, len: usize| Undecided {
+            chain: chain.clone(),
+            len,
+        };
+        let a = chain(&[(1, 1), (2, 2), (3, 3)]);
+        // Agrees with `a` on its two lowest, then differs.
+        let b = chain(&[(1, 1), (2, 2), (3, 9), (4, 4)]);
+        let c = chain(&[(1, 1), (2, 2), (3, 3)]);
+        let mut common = HashMap::new();
+        assert!(at(&a, 2).same_as(&at(&b, 2), &mut common));
+        // The same pair, now past where they agree: not equal.
+        assert!(!at(&a, 3).same_as(&at(&b, 3), &mut common));
+        assert!(!at(&a, 2).same_as(&at(&a, 3), &mut common));
+        assert_eq!(at(&a, 3), at(&c, 3));
+        assert_ne!(at(&a, 3), at(&b, 3));
+        assert_eq!(at(&b, 3).to_sorted_vec(), vec![o(1), o(2), o(9)]);
+        assert_eq!(at(&a, 2).iter().copied().collect::<Vec<_>>(), [o(1), o(2)]);
+        assert!(at(&b, 4).contains(&o(4)) && !at(&b, 3).contains(&o(4)));
+        let link = |u: Undecided| MissingLink {
+            oid: o(7),
+            key: Kid([7; 32]),
+            last_good: o(7),
+            undecided: u,
+            kind: LinkKind::LastGood,
+            senders: Vec::new(),
+        };
+        let x: Vec<_> = (0..3).map(|_| link(at(&a, 3))).collect();
+        let y: Vec<_> = (0..3).map(|_| link(at(&c, 3))).collect();
+        let z: Vec<_> = (0..3).map(|_| link(at(&b, 3))).collect();
+        assert!(MissingLink::same_lists(&x, &y));
+        assert!(!MissingLink::same_lists(&x, &z));
+        assert!(!MissingLink::same_lists(&x, &y[..2]));
+        // Three links of one chain keep it once.
+        assert_eq!(MissingLink::held_size(&x), 3 + 3);
+    }
     /// Finding M3 of the review of pull request #13: a waiting vote waits
     /// for its signer's OperatorCert only, so a NodeCert that the same key
     /// signs never retries it; an operator's own revocation still waits for

@@ -65,7 +65,9 @@ use mm_admission::ids::{Kid, NodeId, Oid};
 use mm_admission::kit::JoinKit;
 use mm_admission::net::{Clock, system_clock};
 use mm_admission::object::{Body, MAX_OBJECT_BYTES, ObjectType, SignedObject, Statement};
-use mm_admission::trust::{ChainAlert, ClockState, Inserted, MissingLink, Source, TrustSet};
+use mm_admission::trust::{
+    ChainAlert, ClockState, Inserted, LinkKind, MissingLink, Source, TrustSet,
+};
 use mm_net::cbor::Value;
 use mm_net::rng::Rng;
 use mm_net::rpc::{Request, Response, status};
@@ -1378,14 +1380,35 @@ impl NodeTrust {
                     })
                     .collect();
                 let mut a = lock(&self.shared.alerts);
-                if a.missing_links != unheld {
-                    for m in &unheld {
+                // Compared and logged in time bounded by the links and the
+                // chains they share (thousands of links can share one): a
+                // new link is logged on its own, and the links already
+                // alerted on whose evidence changed as one line, so a thief
+                // that grows a chain each round cannot fill the log.
+                if !MissingLink::same_lists(&a.missing_links, &unheld) {
+                    let old: HashSet<(Oid, Kid, Oid, LinkKind)> = a
+                        .missing_links
+                        .iter()
+                        .map(|m| (m.oid, m.key, m.last_good, m.kind))
+                        .collect();
+                    let (known, new): (Vec<&MissingLink>, Vec<&MissingLink>) = unheld
+                        .iter()
+                        .partition(|m| old.contains(&(m.oid, m.key, m.last_good, m.kind)));
+                    for m in new {
                         tracing::warn!(
                             key = %m.key,
                             last_good = %m.last_good,
                             link = %m.oid,
                             undecided = m.undecided.len(),
                             "operator chain link held by no Ready peer"
+                        );
+                    }
+                    if !known.is_empty() {
+                        tracing::warn!(
+                            links = known.len(),
+                            undecided = known.iter().map(|m| m.undecided.len()).max(),
+                            "operator chain links held by no Ready peer, alerted on before; \
+                             their evidence may have changed"
                         );
                     }
                     a.missing_links = unheld;
