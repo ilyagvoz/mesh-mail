@@ -192,6 +192,8 @@ pub struct MailCore {
     /// message for [`MailCore::relayed_receipts`].
     envelope_msgs: Mutex<HashMap<ItemId, (MessageId, u64)>>,
     stats: Mutex<MailStats>,
+    /// Held while a pass of [`MailCore::retry_release_sends`] runs.
+    retrying: Mutex<()>,
     /// Failures and interleavings that tests inject.
     #[cfg(test)]
     faults: tests::Faults,
@@ -296,6 +298,7 @@ impl MailCore {
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
             stats: Mutex::new(MailStats::default()),
+            retrying: Mutex::new(()),
             #[cfg(test)]
             faults: tests::Faults::default(),
         }))
@@ -314,6 +317,9 @@ impl MailCore {
         if let Err(Refuse(_, why)) = result {
             tracing::warn!(node = %self.me.name, "cannot queue stored submissions: {why}");
         }
+        // A crash or a failure after a release was stored left its
+        // receipts unsent.
+        self.retry_release_sends();
     }
 
     /// Queues again the Envelopes among `stored` that have not expired and
@@ -837,6 +843,13 @@ impl MailCore {
         ttl: u64,
         items: Vec<ReceiptItem>,
     ) -> Result<(), Refuse> {
+        #[cfg(test)]
+        if tests::take(&self.faults.send_receipts) {
+            return Err(Refuse(
+                status::NOT_FOUND,
+                "no release key for that node".into(),
+            ));
+        }
         if *origin == self.me.id() {
             return self.file_receipt_items(&items);
         }
@@ -1318,11 +1331,12 @@ impl MailCore {
             .store()
             .release(&m, &d.mailbox, device, Which::K2 as u8)
             .map_err(|e| (m, e.into()))?;
+        let key = (m, d.mailbox, *device, Which::K2 as u8);
         if let Some(g) = cached {
             // A repeat: the device did not get the grant, or the receipts
             // may not have been queued before a failure or a crash. Send
             // them again; the origin files each once.
-            self.resend_release_receipts(&m, d, &obj, &g)
+            self.resend_release_receipts(&key, d, &obj, &g)
                 .map_err(|e| (m, e))?;
             return Ok((m, g.grant));
         }
@@ -1362,7 +1376,7 @@ impl MailCore {
             {
                 drop(tx);
                 drop(st);
-                self.resend_release_receipts(&m, d, &obj, &g)
+                self.resend_release_receipts(&key, d, &obj, &g)
                     .map_err(|e| (m, e))?;
                 return Ok((m, g.grant));
             }
@@ -1378,31 +1392,32 @@ impl MailCore {
                 &obj.to_bytes(),
             )
             .map_err(|e| (m, e.into()))?;
+            // Marked as unsent in the same transaction: a crash before the
+            // send below leaves the mark, and the retry sends them.
+            store::put_release_send(&tx, &key).map_err(|e| (m, e.into()))?;
             tx.commit().map_err(|e| (m, e.into()))?;
         }
         lock(&self.stats).releases += 1;
-        let ttl = self.clock.now_ms() + 30 * DAY_MS;
-        self.send_receipts(
+        #[cfg(test)]
+        if tests::take(&self.faults.stop_after_release) {
+            return Err((m, Refuse(status::INTERNAL, "injected stop".into())));
+        }
+        // Once the grant is stored, the device gets it whatever becomes of
+        // this send (§11.4: flush, answer, then send): a failure here is
+        // the node's to retry, not the device's, and must not read to the
+        // device as a refusal of its mail.
+        let item = |data: Vec<u8>| ReceiptItem {
+            msg_id: m,
+            kind: ReceiptItemKind::Statement,
+            data,
+            stamp: None,
+            mailbox: Some(d.mailbox),
+        };
+        self.send_release(
+            &key,
             &row.origin,
-            ttl,
-            vec![
-                ReceiptItem {
-                    msg_id: m,
-                    kind: ReceiptItemKind::Statement,
-                    data: obj.to_bytes(),
-                    stamp: None,
-                    mailbox: Some(d.mailbox),
-                },
-                ReceiptItem {
-                    msg_id: m,
-                    kind: ReceiptItemKind::Statement,
-                    data: rr.to_bytes(),
-                    stamp: None,
-                    mailbox: Some(d.mailbox),
-                },
-            ],
-        )
-        .map_err(|e| (m, e))?;
+            vec![item(obj.to_bytes()), item(rr.to_bytes())],
+        );
         Ok((m, grant_bytes))
     }
 
@@ -1413,47 +1428,162 @@ impl MailCore {
     /// origin gets it even when the first send was lost and the device has
     /// signed its receipt again since; a re-signed one is not a second
     /// delivery, and is not sent. A row stored before the store kept the
-    /// DeliveryReceipt sends the repeat's only if it is the answered one.
+    /// DeliveryReceipt sends the repeat's only if it is the answered one,
+    /// and keeps it from then on.
+    ///
+    /// Only a receipt that does not match the filing, or a stored grant
+    /// that does not read, is refused: a failed send is held for the
+    /// node's retry, and the device gets its grant.
     fn resend_release_receipts(
         &self,
-        m: &MessageId,
+        key: &store::ReleaseKey,
         d: &DeliveryReceipt,
         delivery: &SignedObject,
         stored: &store::StoredRelease,
     ) -> Result<(), Refuse> {
-        let grant_bytes = &stored.grant;
-        let row = self.store().escrow(m, &d.mailbox)?;
+        let row = self.store().escrow(&key.0, &d.mailbox)?;
         let Some(row) = row else {
             return Ok(());
         };
         if row.accept_oid != d.accept || row.wrap_hash != d.wrap_hash {
             return Err(invalid("receipt does not match the filing"));
         }
-        let grant = mm_core::cbor::decode(grant_bytes, self.limits.max_object_bytes)
-            .ok()
-            .and_then(|v| Grant::from_value(&v, &self.limits).ok())
-            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))?;
-        let answers = grant
+        let mut stored = stored.clone();
+        if stored.delivery.is_none()
+            && Self::answered_delivery(&stored, &self.limits)? == delivery.oid()
+        {
+            let bytes = delivery.to_bytes();
+            if let Err(e) = self.store().fill_release_delivery(key, &bytes) {
+                tracing::warn!(node = %self.me.name, "cannot keep a release's receipt: {e}");
+            }
+            stored.delivery = Some(bytes);
+        }
+        let items = self.release_items(key, &stored)?;
+        self.send_release(key, &row.origin, items);
+        Ok(())
+    }
+
+    /// The oid of the DeliveryReceipt that a stored grant's
+    /// ReleaseReceipt answers.
+    fn answered_delivery(stored: &store::StoredRelease, limits: &Limits) -> Result<Oid, Refuse> {
+        Ok(Self::stored_grant(stored, limits)?
             .release
-            .parse::<mm_core::types::ReleaseReceipt>(&self.limits)
+            .parse::<mm_core::types::ReleaseReceipt>(limits)
             .map_err(|e| Refuse(status::INTERNAL, format!("stored release: {e}")))?
             .body
-            .predecessor;
+            .predecessor)
+    }
+
+    fn stored_grant(stored: &store::StoredRelease, limits: &Limits) -> Result<Grant, Refuse> {
+        mm_core::cbor::decode(&stored.grant, limits.max_object_bytes)
+            .ok()
+            .and_then(|v| Grant::from_value(&v, limits).ok())
+            .ok_or_else(|| Refuse(status::INTERNAL, "stored grant does not decode".into()))
+    }
+
+    /// The receipt items of a stored release: its DeliveryReceipt, when
+    /// the row keeps it, and its ReleaseReceipt.
+    fn release_items(
+        &self,
+        key: &store::ReleaseKey,
+        stored: &store::StoredRelease,
+    ) -> Result<Vec<ReceiptItem>, Refuse> {
+        let grant = Self::stored_grant(stored, &self.limits)?;
         let item = |data: Vec<u8>| ReceiptItem {
-            msg_id: *m,
+            msg_id: key.0,
             kind: ReceiptItemKind::Statement,
             data,
             stamp: None,
-            mailbox: Some(d.mailbox),
+            mailbox: Some(key.1),
         };
         let mut items = Vec::with_capacity(2);
-        match &stored.delivery {
-            Some(original) => items.push(item(original.clone())),
-            None if answers == delivery.oid() => items.push(item(delivery.to_bytes())),
-            None => {}
+        if let Some(original) = &stored.delivery {
+            items.push(item(original.clone()));
         }
         items.push(item(grant.release.to_bytes()));
-        self.send_receipts(&row.origin, self.clock.now_ms() + 30 * DAY_MS, items)
+        Ok(items)
+    }
+
+    /// Sends a release's receipts to its origin. Sent, nothing waits; not
+    /// sent (the origin's release key is not known yet, or queuing
+    /// failed), the release is held for [`MailCore::retry_release_sends`].
+    /// Whether they were sent.
+    fn send_release(
+        &self,
+        key: &store::ReleaseKey,
+        origin: &NodeId,
+        items: Vec<ReceiptItem>,
+    ) -> bool {
+        let sent = self.send_receipts(origin, self.clock.now_ms() + 30 * DAY_MS, items);
+        let marked = match &sent {
+            Ok(()) => self.store().release_sent(key),
+            Err(Refuse(code, why)) => {
+                tracing::warn!(
+                    node = %self.me.name,
+                    code,
+                    "release receipts held for a retry: {why}"
+                );
+                self.store().hold_release_send(key)
+            }
+        };
+        if let Err(e) = marked {
+            tracing::warn!(node = %self.me.name, "cannot mark a release's receipts: {e}");
+        }
+        sent.is_ok()
+    }
+
+    /// Sends the receipts of every release still held (§11.4): at attach,
+    /// on each device's Pull, and when new directory records may have
+    /// brought an origin's release key. One pass at a time; a pass skips
+    /// the rest of an origin whose send just failed.
+    pub fn retry_release_sends(&self) {
+        let _pass = match self.retrying.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let held = self.store().release_sends();
+        match held {
+            Ok(held) => {
+                let mut failed = HashSet::new();
+                for key in held {
+                    if let Err(Refuse(_, why)) = self.retry_one(&key, &mut failed) {
+                        tracing::warn!(node = %self.me.name, "cannot retry a release: {why}");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(node = %self.me.name, "cannot read held releases: {e}"),
+        }
+    }
+
+    fn retry_one(
+        &self,
+        key: &store::ReleaseKey,
+        failed: &mut HashSet<NodeId>,
+    ) -> Result<(), Refuse> {
+        let (m, mailbox, device, which) = key;
+        let stored = self.store().release(m, mailbox, device, *which)?;
+        let row = self.store().escrow(m, mailbox)?;
+        let (Some(stored), Some(row)) = (stored, row) else {
+            // Nothing left to send for.
+            self.store().release_sent(key)?;
+            return Ok(());
+        };
+        if failed.contains(&row.origin) {
+            return Ok(());
+        }
+        let items = match self.release_items(key, &stored) {
+            Ok(items) => items,
+            Err(e) => {
+                // A stored grant that does not read never will.
+                self.store().release_sent(key)?;
+                return Err(e);
+            }
+        };
+        if !self.send_release(key, &row.origin, items) {
+            failed.insert(row.origin);
+        }
+        Ok(())
     }
 
     // ----- read receipts (design §11.5) -----
@@ -1599,6 +1729,9 @@ impl MailCore {
             .store()
             .device(device)?
             .ok_or_else(|| Refuse(status::FORBIDDEN, "device not enrolled".into()))?;
+        // Each device's sync also retries the receipts of releases whose
+        // send failed: a queue failure has no other prompt.
+        self.retry_release_sends();
         let fresh: [u8; 8] = Sha256::new()
             .chain_update(b"MM1-LOG-EPOCH\0")
             .chain_update(dev.mailbox.0)
@@ -1676,6 +1809,11 @@ impl MailCore {
                     ));
                 }
                 let fresh = self.absorb(&records);
+                if !fresh.is_empty() {
+                    // They may carry the release key of an origin that
+                    // held receipts wait for.
+                    self.retry_release_sends();
+                }
                 self.flood(fresh);
                 Ok(Value::Null)
             }
