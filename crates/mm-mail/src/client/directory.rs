@@ -46,6 +46,9 @@ struct Inner {
     nodes: BTreeMap<NodeId, (PublicKey, String)>,
     records: BTreeMap<String, Record>,
     wanted: BTreeSet<String>,
+    /// Addresses a lookup did not find: asked again at the next timed
+    /// refresh, not at every pass that wants them.
+    missed: BTreeSet<String>,
 }
 
 /// The device's shared view of the mesh.
@@ -184,6 +187,7 @@ impl ClientDirectory {
         };
         let mut i = self.lock();
         i.wanted.remove(&record.address);
+        i.missed.remove(&record.address);
         i.records.insert(record.address.clone(), record.clone());
         Ok(record)
     }
@@ -235,9 +239,35 @@ impl ClientDirectory {
         self.lock().records.values().cloned().collect()
     }
 
-    /// Asks the link to look `address` up at its next chance.
+    /// Asks the link to look `address` up at its next pull, unless it is
+    /// held already or a lookup missed it since the last timed refresh.
     pub fn want(&self, address: &str) {
-        self.lock().wanted.insert(address.to_owned());
+        let mut i = self.lock();
+        if !i.records.contains_key(address) && !i.missed.contains(address) {
+            i.wanted.insert(address.to_owned());
+        }
+    }
+
+    /// Notes that a lookup of `addresses` did not find these.
+    pub fn missed(&self, addresses: impl IntoIterator<Item = String>) {
+        let mut i = self.lock();
+        for a in addresses {
+            if !i.records.contains_key(&a) {
+                i.missed.insert(a);
+            }
+        }
+    }
+
+    /// Addresses a lookup missed, to ask for again at a timed refresh.
+    pub fn take_missed(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().missed)
+            .into_iter()
+            .collect()
+    }
+
+    /// Whether an address waits for a lookup.
+    pub fn has_wanted(&self) -> bool {
+        !self.lock().wanted.is_empty()
     }
 
     /// Addresses wanted and not yet looked up.

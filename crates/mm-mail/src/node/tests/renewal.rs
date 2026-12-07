@@ -819,6 +819,9 @@ struct LinkControl {
     fake_publish: Option<Vec<u64>>,
     /// Op 28 calls that reached the node or the fake.
     publishes: u32,
+    /// Answer this many more Lookups with no record (a record not found
+    /// yet).
+    hide_lookups: u32,
 }
 
 /// Bob's client over an in-process link to the fixture's node, with its
@@ -827,6 +830,16 @@ fn bob_client(
     f: &Fixture,
     clock: Arc<TestClock>,
     vault: &MemoryVault,
+) -> (Client, Arc<Mutex<LinkControl>>) {
+    bob_client_on(f, clock, vault, mm_net::link::LinkClass::Lan)
+}
+
+/// [`bob_client`] over a link of `class`.
+fn bob_client_on(
+    f: &Fixture,
+    clock: Arc<TestClock>,
+    vault: &MemoryVault,
+    class: mm_net::link::LinkClass,
 ) -> (Client, Arc<Mutex<LinkControl>>) {
     let control = Arc::new(Mutex::new(LinkControl::default()));
     let core = f.core().clone();
@@ -846,7 +859,15 @@ fn bob_client(
                 )])));
             }
         }
-        let r = core.handle_now(PeerId(kid.0), req);
+        let mut r = core.handle_now(PeerId(kid.0), req);
+        if req.op == proto::op::LOOKUP && c.hide_lookups > 0 {
+            c.hide_lookups -= 1;
+            // The records are left out; the trust feed still comes.
+            if let Value::Map(m) = &mut r.body {
+                m.retain(|(k, _)| *k != Value::Uint(0));
+                m.insert(0, (Value::Uint(0), Value::Array(vec![])));
+            }
+        }
         if req.op == proto::op::RELEASE && std::mem::take(&mut c.lose_release_answer) {
             return None;
         }
@@ -859,7 +880,7 @@ fn bob_client(
         dial_timeout: std::time::Duration::from_secs(1),
         call_timeout: std::time::Duration::from_secs(1),
         refresh: std::time::Duration::from_millis(0),
-        link: mm_net::link::LinkClass::Lan.settings(),
+        link: class.settings(),
     };
     let (cert, _) = f.bob.secrets.enrolment(&f.mesh, f.bob_issued());
     let crypto = CoreCrypto::new(
@@ -1207,4 +1228,34 @@ fn a_node_whose_clock_is_behind_takes_a_renewal_at_once() {
     let m = f.send();
     let g = Fixture::release(f.core(), &f.bob.kid(), &f.delivery_for(&m)).unwrap();
     assert_eq!(cert_of(&g).0, renewal.oid.0);
+}
+
+/// Row 45: a device on a slow link holds only the records it needs, so
+/// the sender's may be missing when a message that asks for a read
+/// receipt is shown. Showing it then neither fails nor loses the receipt:
+/// the device looks the sender up and sends the receipt at a later sync.
+#[test]
+fn a_read_receipt_waits_for_the_senders_record() {
+    let f = Fixture::new();
+    let clock = Arc::new(TestClock::default());
+    let vault = MemoryVault::default();
+    let (mut client, link) = bob_client_on(&f, clock, &vault, mm_net::link::LinkClass::Severe);
+    // Every Lookup until the message is shown finds nothing.
+    link.lock().unwrap().hide_lookups = u32::MAX;
+    let m = f.send();
+    client.sync_now().unwrap();
+    let id = client
+        .list(mm_client::Folder::Inbox)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.msg_id == Some(m))
+        .unwrap()
+        .id;
+    let shown = client.open_message(id).unwrap();
+    assert!(shown.read_receipt_requested);
+    assert!(!shown.read_receipt_sent, "made without the sender's record");
+    link.lock().unwrap().hide_lookups = 0;
+    client.sync_now().unwrap();
+    assert!(client.message(id).unwrap().read_receipt_sent);
+    assert_eq!(f.log(&f.alice.mailbox(), kind::READ_CAPSULE).len(), 1);
 }

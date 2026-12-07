@@ -1048,6 +1048,9 @@ impl Client {
     /// Shows a message: marks it seen and, if the sender asked and this
     /// device has not yet, signs a read receipt and queues it for the node
     /// (§11.5). Works offline; the receipt goes out with the next sync.
+    /// A receipt that cannot be made yet, because the sender's keys are
+    /// not known here (a device on a slow link looks them up only when it
+    /// needs them, §12.9), is made by a later sync pass instead.
     pub fn open_message(&mut self, id: LocalId) -> Result<MessageDetail, ClientError> {
         let detail = self.detail(id)?;
         if detail.folder != Folder::Inbox || detail.locked_reason.is_some() {
@@ -1057,28 +1060,10 @@ impl Client {
             .conn
             .execute("UPDATE messages SET seen = 1 WHERE id = ?1", [id.0])?;
         if detail.read_receipt_requested && !detail.read_receipt_sent {
-            let (incoming, opened, delivery): (Vec<u8>, Vec<u8>, Vec<u8>) =
-                self.store.conn.query_row(
-                    "SELECT incoming, opened, delivery_receipt FROM messages WHERE id = ?1",
-                    [id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-            let incoming: IncomingMail = from_cbor(&incoming)?;
-            let opened: OpenedMessage = from_cbor(&opened)?;
-            let receipt = self.crypto.read_receipt(
-                &incoming,
-                &opened,
-                &delivery,
-                &mut self.store.counter(),
-            )?;
-            let now = self.clock.now_ms();
-            let tx = self.store.conn.transaction()?;
-            tx.execute(
-                "INSERT INTO send_queue (msg_id, receipt, created_ms) VALUES (?1, ?2, ?3)",
-                params![id_blob(&incoming.msg_id), to_cbor(&receipt), now_i(now)],
-            )?;
-            tx.execute("UPDATE messages SET read_sent = 1 WHERE id = ?1", [id.0])?;
-            tx.commit()?;
+            match self.queue_read_receipt(id) {
+                Ok(()) | Err(ClientError::Crypto(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.detail(id)
     }
@@ -1161,6 +1146,55 @@ impl Client {
             params![id.0, receipt],
         )?;
         self.detail(id)
+    }
+
+    /// Signs the read receipt of a shown message and queues it for the
+    /// node.
+    fn queue_read_receipt(&mut self, id: LocalId) -> Result<(), ClientError> {
+        let (incoming, opened, delivery): (Vec<u8>, Vec<u8>, Vec<u8>) = self.store.conn.query_row(
+            "SELECT incoming, opened, delivery_receipt FROM messages WHERE id = ?1",
+            [id.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let incoming: IncomingMail = from_cbor(&incoming)?;
+        let opened: OpenedMessage = from_cbor(&opened)?;
+        let receipt =
+            self.crypto
+                .read_receipt(&incoming, &opened, &delivery, &mut self.store.counter())?;
+        let now = self.clock.now_ms();
+        let tx = self.store.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO send_queue (msg_id, receipt, created_ms) VALUES (?1, ?2, ?3)",
+            params![id_blob(&incoming.msg_id), to_cbor(&receipt), now_i(now)],
+        )?;
+        tx.execute("UPDATE messages SET read_sent = 1 WHERE id = ?1", [id.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Makes the read receipts of shown messages that could not be made
+    /// when they were shown. Returns how many were queued.
+    fn retry_read_receipts(&mut self) -> Result<usize, Halt> {
+        let ids: Vec<i64> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT id FROM messages WHERE folder = 'inbox' AND seen = 1
+                 AND read_requested = 1 AND read_sent = 0 AND opened IS NOT NULL
+                 AND delivery_receipt IS NOT NULL ORDER BY id",
+            )?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        let mut queued = 0;
+        for id in ids {
+            match self.queue_read_receipt(LocalId(id)) {
+                Ok(()) => queued += 1,
+                // Still waiting for the sender's keys.
+                Err(ClientError::Crypto(_)) => {}
+                Err(e) => return Err(Halt::Local(e)),
+            }
+        }
+        Ok(queued)
     }
 
     // ----- Drafts -------------------------------------------------------
@@ -1578,6 +1612,7 @@ impl Client {
         self.check_new_incoming()?;
         report.opened += self.release_pending()?;
         report.opened += self.open_pending()?;
+        self.retry_read_receipts()?;
         report.receipts_sent += self.send_receipts()?;
         self.ack()?;
         Ok(())

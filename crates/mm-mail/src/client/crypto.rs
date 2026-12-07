@@ -583,9 +583,12 @@ impl CoreCrypto {
                 &recipients,
                 &dests,
                 &own_mb,
+                // The sender compresses before padding and encryption
+                // (design §11.3 step 2, §14.3): inside this one message
+                // only, so no other message's text shapes its size.
                 SealOptions {
                     certified,
-                    ..SealOptions::default()
+                    compress: true,
                 },
                 self.limits(),
             )
@@ -687,6 +690,15 @@ impl MailCrypto for CoreCrypto {
         let dir = self.sender_directory();
         let opened = open::open_mail(&ctx, &entry, &accepted, &k2.key, None, &dir)
             .map_err(|c| self.reject(mail.msg_id, &entry, Some(d_oid), c, releases, counter))?;
+        // A read receipt is sealed to the sender's mailbox key, from its
+        // directory record. A device that syncs the directory lazily
+        // (§12.9) may not hold it: ask for it now, so that it is here by
+        // the time the message is shown.
+        let m = opened.sender.message.body();
+        if (m.receipts.read || m.receipts.certified_read) && self.dir.record(&m.from.addr).is_none()
+        {
+            self.dir.want(&m.from.addr);
+        }
         Ok(self.opened(
             opened.sender.message.body(),
             opened.message_oid(),

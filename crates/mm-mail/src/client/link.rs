@@ -5,10 +5,13 @@
 //!
 //! The link also keeps the device's [`ClientDirectory`] fresh: on each new
 //! session, and then every `refresh` on pull, it reads the trust feed and
-//! every directory record the node holds. Lookups made while the node is
-//! out of reach are answered from those records, so mail to known
-//! addresses seals offline.
+//! the directory: every record the node holds on LAN and WAN links, and on
+//! constrained and severe links only what changed among the records the
+//! device keeps, its own node's users and the addresses it wants (design
+//! §12.9). Lookups made while the node is out of reach are answered from
+//! those records, so mail to known addresses seals offline.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,9 +22,9 @@ use mm_client::{
 };
 use mm_core::MessageId;
 use mm_core::ids::NodeId;
-use mm_core::types::AcceptReceipt;
+use mm_core::types::{AcceptReceipt, Submission, Submit};
 use mm_net::cbor::Value;
-use mm_net::link::LinkSettings;
+use mm_net::link::{LinkClass, LinkSettings};
 use mm_net::{PeerId, Request, Response, Session, Transport};
 
 use super::directory::ClientDirectory;
@@ -55,6 +58,23 @@ pub struct QuicHomeNode {
     cfg: LinkConfig,
     dir: ClientDirectory,
     refreshed: Option<Instant>,
+    /// The digest of the trust feed last read.
+    feed: Option<[u8; 8]>,
+    /// A DeviceAck to send with the next Pull.
+    ack: Option<Vec<u8>>,
+    /// This device's recent submissions whose statements its log has not
+    /// brought back yet, named in Pull key 6 so they come in brief.
+    own: VecDeque<OwnSubmission>,
+}
+
+/// One of this device's submissions, as its log will file it: the kind-2
+/// bodies of its Submit and of the node's SubmissionReceipt.
+struct OwnSubmission {
+    msg_id: MessageId,
+    submit: Vec<u8>,
+    receipt: Vec<u8>,
+    /// Which of the two came back in brief (bit 0 Submit, bit 1 receipt).
+    seen: u8,
 }
 
 /// A node's answer to one request, handed over in the same process;
@@ -109,6 +129,9 @@ impl QuicHomeNode {
             cfg,
             dir,
             refreshed: None,
+            feed: None,
+            ack: None,
+            own: VecDeque::new(),
         }
     }
 
@@ -120,6 +143,9 @@ impl QuicHomeNode {
             cfg,
             dir,
             refreshed: None,
+            feed: None,
+            ack: None,
+            own: VecDeque::new(),
         }
     }
 
@@ -238,34 +264,165 @@ impl QuicHomeNode {
         Ok(out)
     }
 
-    /// Reads the trust feed and every record the node holds.
+    /// Whether directory sync is lazy on this link (design §12.9, §14.1):
+    /// on constrained and severe links the device keeps only its own
+    /// node's users, the addresses it has looked up, and what it asks for.
+    fn lazy(&self) -> bool {
+        let class = match &self.wire {
+            Wire::Quic {
+                session: Some(s), ..
+            } if !s.is_closed() => s.link().class,
+            _ => self.cfg.link.class,
+        };
+        matches!(class, LinkClass::Constrained | LinkClass::Severe)
+    }
+
+    /// Reads the trust feed, then the directory: on LAN and WAN links every
+    /// record the node holds; on constrained and severe links only what
+    /// changed among the records this device keeps, its own node's users,
+    /// and the addresses it wants (design §12.9).
     pub fn refresh(&mut self) -> Result<Vec<DirectoryRecord>, NodeError> {
-        let feed = self.call(op::GET_OBJECTS, Value::map([]))?;
-        let nodes: Vec<NodeEntry> = proto::array_at(&feed, 0, "nodes")
-            .map_err(malformed)?
-            .iter()
-            .filter_map(|v| NodeEntry::from_value(v).ok())
-            .collect();
-        self.dir.set_nodes(&nodes);
-        let body = self.call(op::LOOKUP, Value::map([(0, Value::Array(vec![]))]))?;
+        self.refresh_as(true)
+    }
+
+    /// A refresh; `timed` when its interval has passed (or none was made
+    /// on this session yet), not only because an address is wanted.
+    fn refresh_as(&mut self, timed: bool) -> Result<Vec<DirectoryRecord>, NodeError> {
+        // With no trust feed held, records cannot be checked: read all.
+        let timed = timed || !self.dir.has_nodes();
+        let mut wanted = self.dir.take_wanted();
+        if timed {
+            wanted.extend(self.dir.take_missed());
+        }
+        if !timed && wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let request = if !timed {
+            // Only what this pass wants.
+            Value::map([(
+                0,
+                Value::Array(wanted.iter().cloned().map(Value::text).collect()),
+            )])
+        } else if self.lazy() {
+            self.lazy_lookup(&wanted)
+        } else {
+            Value::map([(0, Value::Array(vec![]))])
+        };
+        // A timed refresh names the trust feed it holds (key 3), and gets
+        // the feed along only if it changed (design §12.9).
+        let request = if timed {
+            let held = self.feed.filter(|_| self.dir.has_nodes());
+            match request {
+                Value::Map(mut m) => {
+                    m.push((
+                        Value::Uint(3),
+                        Value::bytes(held.map(|d| d.to_vec()).unwrap_or_default()),
+                    ));
+                    Value::Map(m)
+                }
+                other => other,
+            }
+        } else {
+            request
+        };
+        let body = match self.call(op::LOOKUP, request) {
+            Ok(b) => b,
+            Err(e) => {
+                // Asked again at the next refresh.
+                for a in &wanted {
+                    self.dir.want(a);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(list) = body.get(1) {
+            let nodes: Vec<NodeEntry> = list
+                .as_array()
+                .ok_or_else(|| malformed("nodes"))?
+                .iter()
+                .filter_map(|v| NodeEntry::from_value(v).ok())
+                .collect();
+            self.dir.set_nodes(&nodes);
+            self.feed = Some(proto::feed_digest(list));
+        }
         let records = self.records_from(&body)?;
-        self.dir.take_wanted();
-        self.refreshed = Some(Instant::now());
+        self.dir.missed(
+            wanted
+                .into_iter()
+                .filter(|a| !records.iter().any(|r| r.address == *a)),
+        );
+        if timed {
+            self.refreshed = Some(Instant::now());
+        }
         Ok(records)
     }
 
+    /// The body of a lazy refresh's Lookup (design §12.9): key 0 names the
+    /// held records of other nodes' users and the wanted addresses, key 2
+    /// asks for this node's own users, and key 1 names the digests of the
+    /// records already held, which the node leaves out of its answer.
+    fn lazy_lookup(&self, wanted: &[String]) -> Value {
+        let held = self.dir.records();
+        let mut addrs: Vec<String> = held
+            .iter()
+            .filter(|r| r.home != self.cfg.home)
+            .map(|r| r.address.clone())
+            .collect();
+        for a in wanted {
+            if !addrs.contains(a) {
+                addrs.push(a.clone());
+            }
+        }
+        let have: Vec<Value> = held
+            .iter()
+            .take(proto::MAX_LOOKUP_HAVE)
+            .map(|r| Value::bytes(proto::record_digest(&r.material)))
+            .collect();
+        Value::map([
+            (
+                0,
+                Value::Array(addrs.into_iter().map(Value::text).collect()),
+            ),
+            (1, Value::Array(have)),
+            (2, Value::Bool(true)),
+        ])
+    }
+
     fn refresh_if_due(&mut self) -> Result<(), NodeError> {
-        let due = self
+        let timed = self
             .refreshed
-            .is_none_or(|t| t.elapsed() >= self.cfg.refresh)
-            || !self.dir.take_wanted().is_empty();
-        if due {
-            self.refresh()?;
+            .is_none_or(|t| t.elapsed() >= self.cfg.refresh);
+        if timed || self.dir.has_wanted() {
+            self.refresh_as(timed)?;
         }
         Ok(())
     }
 
-    fn entry(&self, v: &Value) -> Result<LogEntry, NodeError> {
+    /// Keeps a submission's two statements as the log will file them, so
+    /// the next Pull can ask for them in brief. One this link cannot read
+    /// is simply not kept: its statements then come whole.
+    fn remember_own(&mut self, submission: &[u8], receipt: &[u8]) {
+        let Ok(s) = Submission::decode(submission, submission.len(), self.dir.limits()) else {
+            return;
+        };
+        let Ok(submit) = s.submit.parse::<Submit>(self.dir.limits()) else {
+            return;
+        };
+        if self.own.iter().any(|o| o.msg_id == submit.body.msg_id) {
+            return;
+        }
+        if self.own.len() >= proto::MAX_PULL_OWN {
+            self.own.pop_front();
+        }
+        self.own.push_back(OwnSubmission {
+            msg_id: submit.body.msg_id,
+            submit: proto::statement_body(&s.submit.to_bytes(), None),
+            receipt: proto::statement_body(receipt, None),
+            seen: 0,
+        });
+    }
+
+    fn entry(&self, v: &Value, own: &[usize], seen: &mut [u8]) -> Result<LogEntry, NodeError> {
         let w = WireEntry::from_value(v).map_err(malformed)?;
         let limits = self.dir.limits();
         let body = match w.kind {
@@ -285,7 +442,25 @@ impl QuicHomeNode {
                 })
             }
             kind::STATEMENT => {
-                let (statement, stamp) = proto::read_statement_body(&w.body).map_err(malformed)?;
+                // One of this device's own statements in brief: the index
+                // into Pull key 6, and which of its two (design §12.1).
+                let whole = match proto::read_brief_own_statement(&w.body) {
+                    Some((i, which)) => {
+                        let at = *own
+                            .get(i)
+                            .ok_or_else(|| malformed("brief statement index"))?;
+                        let o = &self.own[at];
+                        let (body, bit) = match which {
+                            proto::OWN_SUBMIT => (&o.submit, 1),
+                            proto::OWN_SUBMISSION_RECEIPT => (&o.receipt, 2),
+                            _ => return Err(malformed("brief statement kind")),
+                        };
+                        seen[i] |= bit;
+                        body.clone()
+                    }
+                    None => w.body,
+                };
+                let (statement, stamp) = proto::read_statement_body(&whole).map_err(malformed)?;
                 EntryBody::Statement { statement, stamp }
             }
             kind::READ_CAPSULE => {
@@ -296,6 +471,15 @@ impl QuicHomeNode {
                     capsule,
                     stamp,
                 }
+            }
+            kind::SENT_COPY if proto::read_brief_sent_copy(&w.body).is_some() => {
+                // One of this device's own submissions, in brief: the
+                // device holds the rest.
+                let msg_id = proto::read_brief_sent_copy(&w.body).expect("checked");
+                EntryBody::SentCopy(SentCopy {
+                    msg_id,
+                    entry: w.body,
+                })
             }
             kind::SENT_COPY => {
                 let v =
@@ -329,12 +513,45 @@ impl HomeNode for QuicHomeNode {
         if let Some(st) = &request.state {
             body.push((0, Value::bytes(st.log_epoch)));
             body.push((1, Value::Uint(st.seq)));
+            // Pulling on from a state this device holds: the Sent copies
+            // of its own submissions may come in brief (design §12.1).
+            body.push((4, Value::Bool(true)));
         }
-        let r = self.call(op::PULL, Value::map(body))?;
+        // The most recent of this device's submissions whose statements
+        // have not come back, by msg_id: those come in brief.
+        let own: Vec<usize> = if request.state.is_some() {
+            (0..self.own.len()).collect()
+        } else {
+            Vec::new()
+        };
+        if !own.is_empty() {
+            body.push((
+                6,
+                Value::Array(
+                    own.iter()
+                        .map(|&i| Value::bytes(self.own[i].msg_id.0))
+                        .collect(),
+                ),
+            ));
+        }
+        let ack = self.ack.take();
+        if let Some(a) = &ack {
+            body.push((5, Value::bytes(a.clone())));
+        }
+        let r = match self.call(op::PULL, Value::map(body)) {
+            Ok(r) => r,
+            Err(e) => {
+                if self.ack.is_none() {
+                    self.ack = ack;
+                }
+                return Err(e);
+            }
+        };
+        let mut seen = vec![0u8; own.len()];
         let entries = proto::array_at(&r, 0, "entries")
             .map_err(malformed)?
             .iter()
-            .map(|v| self.entry(v))
+            .map(|v| self.entry(v, &own, &mut seen))
             .collect::<Result<Vec<_>, _>>()?;
         let log_epoch: [u8; 8] = proto::fixed_at(&r, 1, "log epoch").map_err(malformed)?;
         let seq = proto::u64_at(&r, 2, "seq").map_err(malformed)?;
@@ -348,6 +565,11 @@ impl HomeNode for QuicHomeNode {
                     .collect()
             })
             .unwrap_or_default();
+        // A submission whose two statements both came back is settled.
+        for (&at, bits) in own.iter().zip(&seen) {
+            self.own[at].seen |= bits;
+        }
+        self.own.retain(|o| o.seen != 3);
         Ok(PullPage {
             entries,
             state: SyncState { log_epoch, seq },
@@ -368,7 +590,9 @@ impl HomeNode for QuicHomeNode {
             op::SUBMIT,
             Value::map([(0, Value::bytes(submission.to_vec()))]),
         )?;
-        proto::bytes_at(&r, 0, "receipt").map_err(malformed)
+        let receipt = proto::bytes_at(&r, 0, "receipt").map_err(malformed)?;
+        self.remember_own(submission, &receipt);
+        Ok(receipt)
     }
 
     fn release(&mut self, delivery_receipts: &[Vec<u8>]) -> Result<Vec<ReleaseOutcome>, NodeError> {
@@ -438,11 +662,11 @@ impl HomeNode for QuicHomeNode {
         }
     }
 
+    /// Keeps the DeviceAck for the next Pull, which carries it (design
+    /// §12.2): an Ack call of its own costs a round trip and two packets
+    /// on every sync pass.
     fn ack(&mut self, device_ack: &[u8]) -> Result<(), NodeError> {
-        self.call(
-            op::ACK,
-            Value::map([(0, Value::bytes(device_ack.to_vec()))]),
-        )?;
+        self.ack = Some(device_ack.to_vec());
         Ok(())
     }
 
