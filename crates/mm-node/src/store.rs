@@ -148,6 +148,13 @@ pub struct CustodyOutcome {
 /// 3: `custody_owed.ttl_ms` (custody owed is kept to the item's ttl + 30 d).
 const SCHEMA_VERSION: i64 = 3;
 
+/// Partial manifests kept aside per root for fetches whose items state
+/// other counts (see [`Store::put_manifest_page`]). With the one in
+/// `manifests`, a root holds partial pages for at most this many + 1 counts,
+/// each of at most its count's ids, which the node bounds by
+/// `max_message_bytes` (design §11.6).
+pub const MAX_PARKED_MANIFESTS: usize = 3;
+
 /// How long past an item's ttl custody owed for it is still sent: as long
 /// as the sender keeps custody receipts (design §10.4, "TTL plus 30 days").
 const CUSTODY_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
@@ -213,6 +220,26 @@ CREATE INDEX IF NOT EXISTS manifest_chunks_by_id ON manifest_chunks(chunk_id);
 CREATE TABLE IF NOT EXISTS chunks (
     chunk_id BLOB PRIMARY KEY,
     data BLOB NOT NULL
+);
+-- Partial manifests kept aside: pages fetched for items that state
+-- another count for a root than the partial manifest in `manifests`, so
+-- fetches whose items state different counts don't wipe each other's
+-- pages (design §11.6 item 4). At most MAX_PARKED_MANIFESTS per root;
+-- `parked` orders them by when each last had ids added, and the least
+-- recent goes first.
+CREATE TABLE IF NOT EXISTS parked_manifests (
+    root BLOB NOT NULL,
+    total INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    parked INTEGER NOT NULL,
+    PRIMARY KEY (root, total)
+);
+CREATE TABLE IF NOT EXISTS parked_manifest_ids (
+    root BLOB NOT NULL,
+    total INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    chunk_id BLOB NOT NULL,
+    PRIMARY KEY (root, total, idx)
 );
 CREATE TABLE IF NOT EXISTS chunk_parts (
     root BLOB NOT NULL,
@@ -914,6 +941,7 @@ impl Store {
         tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [root])?;
         tx.execute("DELETE FROM manifests WHERE root = ?1", [root])?;
         tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [root])?;
+        Self::drop_parked(tx, root)?;
         for id in ids {
             tx.execute(
                 "DELETE FROM chunks WHERE chunk_id = ?1
@@ -1069,6 +1097,11 @@ impl Store {
         chunks: &[Vec<u8>],
     ) -> Result<()> {
         let tx = self.tx()?;
+        // The whole object replaces any partial manifest of the root, its
+        // pages for another count included.
+        tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [&root[..]])?;
+        tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
+        Self::drop_parked(&tx, &root[..])?;
         tx.execute(
             "INSERT OR REPLACE INTO manifests (root, chunk_size, total, complete) VALUES (?1, ?2, ?3, 1)",
             params![&root[..], chunk_size, ids.len() as u64],
@@ -1125,20 +1158,71 @@ impl Store {
         Ok(ids)
     }
 
+    /// Ids held so far of the partial manifest being fetched for an item
+    /// that states `count` chunks of `root`: where its next page starts.
+    /// The chunk size plays no part: the ids are the root's whatever size
+    /// an item states, so items that differ only in size share one fetch.
+    pub fn manifest_progress(&self, root: &Root, count: u64) -> Result<u64> {
+        let active: Option<(u64, bool)> = self
+            .conn
+            .query_row(
+                "SELECT total, complete FROM manifests WHERE root = ?1",
+                [&root[..]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((total, complete)) = active
+            && total == count
+        {
+            return Ok(if complete {
+                total
+            } else {
+                self.conn.query_row(
+                    "SELECT COUNT(*) FROM manifest_chunks WHERE root = ?1",
+                    [&root[..]],
+                    |r| r.get(0),
+                )?
+            });
+        }
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM parked_manifest_ids WHERE root = ?1 AND total = ?2",
+            params![&root[..], count],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Adds a page of a manifest being fetched for `object`, whose count
     /// and chunk size come from the item that references it, never from
     /// the node serving the pages. Pages must arrive in order (`start` =
-    /// ids held); others are ignored. A partial manifest begun with other
-    /// values (by an item that misstated them) is started over. When the
-    /// last page is in, the ids are checked against the root: on a
-    /// mismatch the manifest is discarded and `Err` explains.
+    /// ids held for `object`'s count, [`Self::manifest_progress`]); others
+    /// are ignored. When the last page is in, the ids are checked against
+    /// the root: on a mismatch that count's pages are discarded and `Err`
+    /// explains.
+    ///
+    /// Items may misstate the count or the chunk size (by mistake, or a
+    /// rogue peer's), and fetches for several items of one root can run at
+    /// once, so one claim does not wipe another's pages (design §11.6
+    /// item 4):
+    /// - The ids do not depend on the chunk size, so a fetch whose item
+    ///   states the same count shares the pages, and the manifest keeps
+    ///   the largest size stated (as [`Self::widen_chunk_size`] would once
+    ///   it is complete).
+    /// - The first count begun keeps the partial manifest in `manifests`;
+    ///   pages for other counts are kept aside (parked) until theirs is
+    ///   checked. Nothing is moved while fetches interleave: a verified
+    ///   parked manifest is copied in once, and a parked one is taken up
+    ///   when the one in `manifests` fails its check.
+    /// - At most [`MAX_PARKED_MANIFESTS`] are parked per root, so a peer
+    ///   cannot grow them without limit; past that the one least recently
+    ///   added to goes. A parked page is only stored at the count's own
+    ///   next index, so ignored pages start nothing.
     pub fn put_manifest_page(
         &mut self,
         object: &ChunkRef,
         start: u64,
         ids: &[ChunkId],
     ) -> Result<ManifestInfo> {
-        let (root, chunk_size, total) = (&object.root, object.chunk_size, object.count);
+        let (root, total) = (&object.root, object.count);
         let tx = self.tx()?;
         let held: Option<(u64, u64, bool)> = tx
             .query_row(
@@ -1147,7 +1231,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        match held {
+        let chunk_size = match held {
             Some((_, _, true)) => {
                 // Verified already: the root fixed its ids, but not the
                 // chunk size, which only caps the pieces held.
@@ -1157,22 +1241,22 @@ impl Store {
                     .manifest(root)?
                     .ok_or_else(|| StoreError("manifest vanished".into()));
             }
-            Some((cs, t, false)) if (cs, t) != (chunk_size, total) => {
-                tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [&root[..]])?;
-                tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
+            Some((cs, t, false)) if t == total => {
+                let cs = cs.max(object.chunk_size);
                 tx.execute(
-                    "UPDATE manifests SET chunk_size = ?2, total = ?3 WHERE root = ?1",
-                    params![&root[..], chunk_size, total],
+                    "UPDATE manifests SET chunk_size = ?2 WHERE root = ?1",
+                    params![&root[..], cs],
                 )?;
+                cs
             }
-            Some(_) => {}
-            None => {
-                tx.execute(
-                    "INSERT INTO manifests (root, chunk_size, total, complete) VALUES (?1, ?2, ?3, 0)",
-                    params![&root[..], chunk_size, total],
-                )?;
+            Some((_, _, false)) => {
+                let info = Self::put_parked_page(&tx, object, start, ids);
+                // A failed check commits the discarding of its pages.
+                tx.commit()?;
+                return info;
             }
-        }
+            None => Self::take_up_manifest(&tx, object)?,
+        };
         let have: u64 = tx.query_row(
             "SELECT COUNT(*) FROM manifest_chunks WHERE root = ?1",
             [&root[..]],
@@ -1205,7 +1289,10 @@ impl Store {
                     .collect::<std::result::Result<_, _>>()?
             };
             if merkle_root(&all) != *root {
+                // Only this count's pages go: a parked fetch for another
+                // count is taken up by its next page.
                 tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [&root[..]])?;
+                tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
                 tx.execute("DELETE FROM manifests WHERE root = ?1", [&root[..]])?;
                 tx.commit()?;
                 return Err(StoreError("manifest does not match its root".into()));
@@ -1214,6 +1301,7 @@ impl Store {
                 "UPDATE manifests SET complete = 1 WHERE root = ?1",
                 [&root[..]],
             )?;
+            Self::drop_parked(&tx, root)?;
             complete = true;
         }
         tx.commit()?;
@@ -1223,6 +1311,166 @@ impl Store {
             have,
             complete,
         })
+    }
+
+    /// Adds a page for a count other than the partial manifest's in
+    /// `manifests`, to that count's parked pages. Once they are all in and
+    /// match the root, they replace the partial one (whose count the root
+    /// has shown to be wrong) as the verified manifest.
+    fn put_parked_page(
+        tx: &Transaction<'_>,
+        object: &ChunkRef,
+        start: u64,
+        ids: &[ChunkId],
+    ) -> Result<ManifestInfo> {
+        let (root, total) = (&object.root, object.count);
+        let parked: Option<u64> = tx
+            .query_row(
+                "SELECT chunk_size FROM parked_manifests WHERE root = ?1 AND total = ?2",
+                params![&root[..], total],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let have: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM parked_manifest_ids WHERE root = ?1 AND total = ?2",
+            params![&root[..], total],
+            |r| r.get(0),
+        )?;
+        let chunk_size = parked.map_or(object.chunk_size, |cs| cs.max(object.chunk_size));
+        let info = |have, complete| ManifestInfo {
+            chunk_size,
+            total,
+            have,
+            complete,
+        };
+        if start != have || ids.is_empty() {
+            return Ok(info(have, false));
+        }
+        let order: u64 = tx.query_row(
+            "SELECT COALESCE(MAX(parked), 0) + 1 FROM parked_manifests WHERE root = ?1",
+            [&root[..]],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO parked_manifests (root, total, chunk_size, parked) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (root, total) DO UPDATE SET chunk_size = ?3, parked = ?4",
+            params![&root[..], total, chunk_size, order],
+        )?;
+        for (i, id) in ids.iter().enumerate() {
+            let idx = start + i as u64;
+            if idx >= total {
+                break;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO parked_manifest_ids (root, total, idx, chunk_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&root[..], total, idx, &id[..]],
+            )?;
+        }
+        Self::trim_parked(tx, root)?;
+        let have: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM parked_manifest_ids WHERE root = ?1 AND total = ?2",
+            params![&root[..], total],
+            |r| r.get(0),
+        )?;
+        if have < total {
+            return Ok(info(have, false));
+        }
+        let all: Vec<ChunkId> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT chunk_id FROM parked_manifest_ids WHERE root = ?1 AND total = ?2
+                 ORDER BY idx",
+            )?;
+            stmt.query_map(params![&root[..], total], |r| Ok(id32(r.get(0)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        if merkle_root(&all) != *root {
+            Self::drop_parked_count(tx, root, total)?;
+            return Err(StoreError("manifest does not match its root".into()));
+        }
+        tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [&root[..]])?;
+        tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO manifests (root, chunk_size, total, complete)
+             VALUES (?1, ?2, ?3, 1)",
+            params![&root[..], chunk_size, total],
+        )?;
+        tx.execute(
+            "INSERT INTO manifest_chunks (root, idx, chunk_id)
+             SELECT root, idx, chunk_id FROM parked_manifest_ids WHERE root = ?1 AND total = ?2",
+            params![&root[..], total],
+        )?;
+        Self::drop_parked(tx, root)?;
+        Ok(info(have, true))
+    }
+
+    /// Begins the partial manifest in `manifests` for `object`'s count:
+    /// with that count's parked pages if any, else empty. Returns the
+    /// chunk size it keeps, the larger of the parked one's and `object`'s.
+    fn take_up_manifest(tx: &Transaction<'_>, object: &ChunkRef) -> Result<u64> {
+        let (root, total) = (&object.root, object.count);
+        let parked: Option<u64> = tx
+            .query_row(
+                "SELECT chunk_size FROM parked_manifests WHERE root = ?1 AND total = ?2",
+                params![&root[..], total],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let chunk_size = parked.map_or(object.chunk_size, |cs| cs.max(object.chunk_size));
+        tx.execute(
+            "INSERT INTO manifests (root, chunk_size, total, complete) VALUES (?1, ?2, ?3, 0)",
+            params![&root[..], chunk_size, total],
+        )?;
+        if parked.is_some() {
+            tx.execute(
+                "INSERT INTO manifest_chunks (root, idx, chunk_id)
+                 SELECT root, idx, chunk_id FROM parked_manifest_ids
+                 WHERE root = ?1 AND total = ?2",
+                params![&root[..], total],
+            )?;
+            Self::drop_parked_count(tx, root, total)?;
+        }
+        Ok(chunk_size)
+    }
+
+    /// Drops the parked pages of `root` for `total` chunks.
+    fn drop_parked_count(tx: &Transaction<'_>, root: &Root, total: u64) -> Result<()> {
+        tx.execute(
+            "DELETE FROM parked_manifest_ids WHERE root = ?1 AND total = ?2",
+            params![&root[..], total],
+        )?;
+        tx.execute(
+            "DELETE FROM parked_manifests WHERE root = ?1 AND total = ?2",
+            params![&root[..], total],
+        )?;
+        Ok(())
+    }
+
+    /// Drops every parked manifest of `root`: once one is verified, the
+    /// root has fixed the count and every other was misstated.
+    fn drop_parked(tx: &Transaction<'_>, root: &[u8]) -> Result<()> {
+        tx.execute("DELETE FROM parked_manifest_ids WHERE root = ?1", [root])?;
+        tx.execute("DELETE FROM parked_manifests WHERE root = ?1", [root])?;
+        Ok(())
+    }
+
+    /// Drops the least recently added to parked manifests of `root` past
+    /// [`MAX_PARKED_MANIFESTS`].
+    fn trim_parked(tx: &Transaction<'_>, root: &Root) -> Result<()> {
+        let over: Vec<u64> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT total FROM parked_manifests WHERE root = ?1
+                 ORDER BY parked DESC LIMIT -1 OFFSET ?2",
+            )?;
+            stmt.query_map(params![&root[..], MAX_PARKED_MANIFESTS as u64], |r| {
+                r.get(0)
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
+        for total in over {
+            Self::drop_parked_count(tx, root, total)?;
+        }
+        Ok(())
     }
 
     /// Raises a complete manifest's chunk size to `object`'s, if `object`
@@ -2129,6 +2377,326 @@ mod tests {
         let info = s.put_manifest_page(&object, 0, &ids).unwrap();
         assert!(info.complete, "{info:?}");
         assert_eq!((info.total, info.have), (3, 3));
+    }
+
+    /// One step of a manifest fetch for `object`, as the node's fetch loop
+    /// takes it: done if the manifest is verified, else ask the holder for
+    /// the page where this count stopped and store what it serves
+    /// (`served`, `per_page` ids at a time). True once verified.
+    fn fetch_step(s: &mut Store, object: &ChunkRef, served: &[ChunkId], per_page: usize) -> bool {
+        if s.manifest(&object.root)
+            .unwrap()
+            .is_some_and(|m| m.complete)
+        {
+            s.widen_chunk_size(object).unwrap();
+            return true;
+        }
+        let start = s.manifest_progress(&object.root, object.count).unwrap() as usize;
+        let page = &served[start.min(served.len())..(start + per_page).min(served.len())];
+        s.put_manifest_page(object, start as u64, page)
+            .is_ok_and(|m| m.complete)
+    }
+
+    fn parked_rows(s: &Store, root: &Root) -> (u64, u64) {
+        let claims = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM parked_manifests WHERE root = ?1",
+                [&root[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ids = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM parked_manifest_ids WHERE root = ?1",
+                [&root[..]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (claims, ids)
+    }
+
+    /// The Tester's review of #21, item 3: two fetches of one root whose
+    /// items state different chunk sizes, interleaved page by page (two
+    /// sessions on a slow link, a manifest of many pages). The ids do not
+    /// depend on the size, so they share the pages, and both finish; each
+    /// used to wipe the other's partial manifest, so neither ever did.
+    #[test]
+    fn interleaved_fetches_stating_other_chunk_sizes_both_finish() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 239) as u8).collect();
+        let (chunks, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        assert_eq!(object.count, 10);
+        let larger = ChunkRef {
+            chunk_size: 8192,
+            ..object
+        };
+        let (mut a, mut b) = (false, false);
+        for _ in 0..12 {
+            b = fetch_step(&mut s, &larger, &ids, 1);
+            a = fetch_step(&mut s, &object, &ids, 1);
+        }
+        assert!(a && b, "both fetches finish");
+        // The larger size stated with the right count is kept, as once
+        // the manifest is verified, so the honest item's chunks fit.
+        let m = s.manifest(&root).unwrap().unwrap();
+        assert_eq!((m.total, m.have, m.chunk_size), (10, 10, 8192));
+        for (i, c) in chunks.iter().enumerate() {
+            s.put_piece(&root, i as u64, 0, c, true).unwrap();
+        }
+        assert_eq!(s.read_blob(&root).unwrap().unwrap(), data);
+    }
+
+    fn junk_ids(n: u32) -> Vec<ChunkId> {
+        (0..n)
+            .map(|i| {
+                let mut id = [0xEE; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                id
+            })
+            .collect()
+    }
+
+    /// The same, against an item that misstates the count, its pages
+    /// served by a peer that backs it, begun first: the honest fetch keeps
+    /// its own pages aside while the other runs, and finishes; the
+    /// misstated pages go then.
+    #[test]
+    fn a_fetch_stating_another_count_does_not_starve_the_honest_one() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 233) as u8).collect();
+        let (_, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let larger = ChunkRef {
+            chunk_size: 8192,
+            ..object
+        };
+        let rogue = ChunkRef {
+            count: 1_000,
+            chunk_size: 16_384,
+            ..object
+        };
+        let junk = junk_ids(1_000);
+        let mut honest = false;
+        for round in 0..12 {
+            assert!(!fetch_step(&mut s, &rogue, &junk, 1));
+            // Items stating either size share the honest pages.
+            let item = if round % 2 == 0 { &larger } else { &object };
+            honest = fetch_step(&mut s, item, &ids, 1);
+            if honest {
+                break;
+            }
+        }
+        assert!(honest, "the honest fetch finishes while the other runs");
+        let m = s.manifest(&root).unwrap().unwrap();
+        assert_eq!((m.total, m.have, m.complete), (10, 10, true));
+        assert_eq!(m.chunk_size, 8192);
+        // The root fixed the count: the misstated pages are gone, and the
+        // rogue item widens nothing.
+        assert_eq!(parked_rows(&s, &root), (0, 0));
+        assert!(fetch_step(&mut s, &rogue, &junk, 1));
+        assert_eq!(s.manifest(&root).unwrap().unwrap().chunk_size, 8192);
+    }
+
+    /// Begun first, the honest fetch keeps its partial manifest however
+    /// many other counts are fetched between two of its pages.
+    #[test]
+    fn the_first_partial_manifest_is_never_set_aside() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 231) as u8).collect();
+        let (_, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let junk = junk_ids(64);
+        let mut done = false;
+        for round in 0..10u64 {
+            done = fetch_step(&mut s, &object, &ids, 1);
+            for count in 0..8 {
+                let rogue = ChunkRef {
+                    count: 20 + round * 8 + count,
+                    ..object
+                };
+                fetch_step(&mut s, &rogue, &junk, 4);
+            }
+        }
+        assert!(done || fetch_step(&mut s, &object, &ids, 1));
+        assert_eq!(s.manifest(&root).unwrap().unwrap().have, 10);
+        assert_eq!(parked_rows(&s, &root), (0, 0));
+    }
+
+    /// A misstated count whose pages fail the root loses only its own
+    /// pages: the honest fetch set aside is taken up where it was, and
+    /// keeps the larger size it was begun with.
+    #[test]
+    fn a_failed_check_of_one_count_keeps_another_counts_pages() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 229) as u8).collect();
+        let (_, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let larger = ChunkRef {
+            chunk_size: 8192,
+            ..object
+        };
+        let short = ChunkRef { count: 3, ..object };
+        let junk = junk_ids(3);
+        assert!(s.put_manifest_page(&short, 0, &junk[..1]).is_ok());
+        for _ in 0..5 {
+            assert!(!fetch_step(&mut s, &larger, &ids, 1));
+        }
+        assert_eq!(s.manifest_progress(&root, 10).unwrap(), 5);
+        assert_eq!(s.manifest_progress(&root, 3).unwrap(), 1);
+        assert!(s.put_manifest_page(&short, 1, &junk[1..]).is_err());
+        assert_eq!(s.manifest_progress(&root, 3).unwrap(), 0);
+        assert_eq!(s.manifest_progress(&root, 10).unwrap(), 5);
+        // Taken up again, it goes on where it was.
+        assert!(!fetch_step(&mut s, &object, &ids, 1));
+        assert_eq!(s.manifest_progress(&root, 10).unwrap(), 6);
+        // A parked count whose pages fail goes alone too.
+        let aside = ChunkRef {
+            count: 50,
+            ..object
+        };
+        assert!(s.put_manifest_page(&aside, 0, &junk[..1]).is_ok());
+        let other = ChunkRef { count: 2, ..object };
+        assert!(s.put_manifest_page(&other, 0, &junk[..2]).is_err());
+        assert_eq!(s.manifest_progress(&root, 2).unwrap(), 0);
+        assert_eq!(s.manifest_progress(&root, 50).unwrap(), 1);
+        assert_eq!(s.manifest_progress(&root, 10).unwrap(), 6);
+        let mut done = false;
+        for _ in 0..4 {
+            done = fetch_step(&mut s, &object, &ids, 1);
+        }
+        assert!(done);
+        let m = s.manifest(&root).unwrap().unwrap();
+        assert_eq!((m.have, m.chunk_size), (10, 8192));
+    }
+
+    /// A peer stating ever new counts for one root cannot grow what the
+    /// node keeps of it: at most MAX_PARKED_MANIFESTS partial manifests
+    /// are kept aside, the one least recently added to going first; a page
+    /// at another index than a count's next starts nothing.
+    #[test]
+    fn partial_manifests_kept_per_root_are_bounded() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 227) as u8).collect();
+        let (_, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let rogue_first = ChunkRef {
+            count: 500,
+            ..object
+        };
+        let junk = junk_ids(64);
+        assert!(!fetch_step(&mut s, &rogue_first, &junk, 1));
+        for _ in 0..4 {
+            assert!(!fetch_step(&mut s, &object, &ids, 1));
+        }
+        for count in 20..40u64 {
+            let rogue = ChunkRef { count, ..object };
+            for _ in 0..3 {
+                fetch_step(&mut s, &rogue, &junk, 4);
+            }
+            let (claims, held) = parked_rows(&s, &root);
+            assert!(claims <= MAX_PARKED_MANIFESTS as u64, "{claims} parked");
+            assert!(
+                held <= 12 * MAX_PARKED_MANIFESTS as u64,
+                "{held} ids parked"
+            );
+        }
+        // The last counts added to are kept; the first went long ago.
+        assert_eq!(s.manifest_progress(&root, 39).unwrap(), 12);
+        assert_eq!(s.manifest_progress(&root, 38).unwrap(), 12);
+        assert_eq!(s.manifest_progress(&root, 20).unwrap(), 0);
+        assert_eq!(s.manifest_progress(&root, 10).unwrap(), 0);
+        assert_eq!(s.manifest_progress(&root, 500).unwrap(), 1);
+        // Pages out of order start nothing.
+        let before = parked_rows(&s, &root);
+        s.put_manifest_page(
+            &ChunkRef {
+                count: 77,
+                ..object
+            },
+            3,
+            &junk[..2],
+        )
+        .unwrap();
+        s.put_manifest_page(
+            &ChunkRef {
+                count: 78,
+                ..object
+            },
+            0,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(parked_rows(&s, &root), before);
+        // An honest fetch that keeps going is never the one that goes, with
+        // one other count between two of its pages.
+        let mut done = false;
+        for count in 40..60u64 {
+            let rogue = ChunkRef { count, ..object };
+            fetch_step(&mut s, &rogue, &junk, 4);
+            done = fetch_step(&mut s, &object, &ids, 1);
+            if done {
+                break;
+            }
+        }
+        assert!(done);
+        assert_eq!(parked_rows(&s, &root), (0, 0));
+    }
+
+    /// Parked pages go with the root once nothing references it, and a
+    /// whole object stored here replaces every partial manifest of it.
+    #[test]
+    fn parked_manifests_are_collected_with_their_root() {
+        let mut s = Store::open_in_memory().unwrap();
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 223) as u8).collect();
+        let (chunks, ids, object) = split_ref(&data, 4096);
+        let root = object.root;
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
+            .with_chunks(vec![object]);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
+            .unwrap();
+        fetch_step(&mut s, &object, &ids, 3);
+        fetch_step(
+            &mut s,
+            &ChunkRef {
+                count: 30,
+                ..object
+            },
+            &ids,
+            3,
+        );
+        assert_eq!(parked_rows(&s, &root), (1, 3));
+        s.claim(&[eid], node("b"), 1).unwrap();
+        s.custody_received(&[eid], node("b"), 2, 100).unwrap();
+        assert!(s.manifest(&root).unwrap().is_none());
+        assert_eq!(parked_rows(&s, &root), (0, 0));
+
+        // A partial manifest of more ids than the object has, and one
+        // parked: storing the whole object leaves neither behind.
+        let long = ChunkRef {
+            count: 30,
+            ..object
+        };
+        let junk = junk_ids(12);
+        fetch_step(&mut s, &long, &junk, 12);
+        fetch_step(
+            &mut s,
+            &ChunkRef {
+                count: 40,
+                ..object
+            },
+            &junk,
+            12,
+        );
+        assert_eq!(parked_rows(&s, &root), (1, 12));
+        s.put_blob(&root, 4096, &ids, &chunks).unwrap();
+        assert_eq!(parked_rows(&s, &root), (0, 0));
+        assert!(s.blob_complete(&root).unwrap());
+        assert_eq!(s.read_blob(&root).unwrap().unwrap(), data);
     }
 
     /// The root does not commit to the chunk size: a manifest verified for
