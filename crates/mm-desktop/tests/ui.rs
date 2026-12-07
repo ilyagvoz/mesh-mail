@@ -764,6 +764,14 @@ fn files_chosen_in_the_dialog_are_attached_sent_and_saved_where_chosen() {
     );
     assert_eq!(files_in(&out), ["plan copy.pdf"]);
 
+    // Under a name as long as the file system allows (255 bytes).
+    let long = format!("{}.pdf", "p".repeat(251));
+    picker.will_save(Some(&out.join(&long)));
+    let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
+    assert!(app.status().starts_with("Saved "), "{}", app.status());
+    assert_eq!(std::fs::read(out.join(&long)).unwrap(), vec![7u8; 30_000]);
+    std::fs::remove_file(out.join(&long)).unwrap();
+
     // Onto a folder: an error, and the unfinished copy is taken away.
     std::fs::create_dir_all(out.join("a folder")).unwrap();
     picker.will_save(Some(&out.join("a folder")));
@@ -775,7 +783,7 @@ fn files_chosen_in_the_dialog_are_attached_sent_and_saved_where_chosen() {
     );
     assert_eq!(files_in(&out), ["a folder", "plan copy.pdf"]);
     assert!(files_in(&out.join("a folder")).is_empty());
-    assert_eq!(picker.script().save_names.len(), 5);
+    assert_eq!(picker.script().save_names.len(), 6);
 
     // While a save dialog is open, no other dialog opens.
     let mut app =
@@ -791,7 +799,7 @@ fn files_chosen_in_the_dialog_are_attached_sent_and_saved_where_chosen() {
     let _ = app.update(Message::SaveAttachmentAs(id, plan_index));
     let _ = app.update(Message::NewMessage);
     let _ = app.update(Message::ChooseAttachments);
-    assert_eq!(picker.script().save_names.len(), 6);
+    assert_eq!(picker.script().save_names.len(), 7);
     assert_eq!(picker.script().opened, 2);
     let _ = app.update(Message::SaveAttachmentTo(id, plan_index, None));
     assert!(!app.picking());

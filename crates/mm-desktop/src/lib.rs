@@ -1339,19 +1339,17 @@ fn save_to_downloads(a: &Attachment) -> std::io::Result<std::path::PathBuf> {
 /// failed save never leaves a cut-off file, nor spoils the one it replaces.
 fn save_to(data: &[u8], path: &Path) -> std::io::Result<()> {
     use std::io::Write as _;
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("no file name was given"))?;
+    if path.file_name().is_none() {
+        return Err(std::io::Error::other("no file name was given"));
+    }
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     for n in 0..100 {
-        let part = dir.join(format!(
-            ".{}.{}-{n}.part",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        // A short name of its own: one built from the target's could pass
+        // the file system's limit where the target's name does not.
+        let part = dir.join(format!(".mesh-mail-{}-{n}.part", std::process::id()));
         let mut f = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
