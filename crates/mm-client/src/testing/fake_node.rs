@@ -168,6 +168,36 @@ impl FakeNode {
         }
     }
 
+    /// Files in `to`'s log a statement of kind `kind` about `msg_id` that
+    /// `signer`'s device signs about its own mailbox, as if it had come
+    /// through the mesh, and returns its bytes. For tests.
+    pub fn file_device_statement(
+        &self,
+        to: &str,
+        signer: &str,
+        kind: StatementKind,
+        msg_id: &MessageId,
+    ) -> Vec<u8> {
+        let mut st = self.lock();
+        let bytes = statement(
+            &mut st,
+            kind,
+            msg_id.0,
+            Some(signer),
+            Some(wire::device_kid(signer)),
+            signer,
+        );
+        append(
+            &mut st,
+            to,
+            EntryBody::Statement {
+                statement: bytes.clone(),
+                stamp: None,
+            },
+        );
+        bytes
+    }
+
     /// Queues a fault for the next call of `op`.
     pub fn inject(&self, op: Op, fault: Fault) {
         self.lock().faults.entry(op).or_default().push(fault);

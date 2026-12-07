@@ -517,6 +517,82 @@ fn bad_receipts_are_refused_for_good() {
     );
 }
 
+/// A DeliveryReceipt counts only through the acceptance it names, and only
+/// if it agrees with it: the same mailbox and message, and the very
+/// statement its oid names. Each way it can disagree is refused for good,
+/// with a whole copy of Bob on n3 that would take the receipt if one
+/// slipped through.
+#[test]
+fn a_receipt_must_agree_with_the_acceptance_it_names() {
+    let f = Fixture::new();
+    let s = bob_signs(&f);
+    let l = &f.core().limits;
+    let accept = SignedObject::decode(&s.accept, l).unwrap();
+    let a = accept.parse::<AcceptReceipt>(l).unwrap().body;
+    let bob = &f.bob.secrets;
+    let delivery = |msg_id, accept, mailbox| {
+        sig::sign(
+            &bob.device,
+            &Statement::new(
+                f.mesh,
+                bob.device.kid(),
+                now_ms() << 16,
+                Seq::Device { dseq: 9 },
+                DeliveryReceipt {
+                    msg_id,
+                    accept,
+                    mailbox,
+                    wrap_hash: a.wrap_hash,
+                    nonce: [5; 16],
+                },
+            ),
+        )
+        .unwrap()
+        .to_bytes()
+    };
+    let copy = copied_record(&f, "n3", "aa", Theft::Everything);
+    let (alice, _) = alice_with(&f, &[copy]);
+    let refused = |r: Result<mm_client::StatementInfo, NotCounted>| {
+        let not = r.unwrap_err();
+        assert!(!not.waits, "{not:?}");
+        not.why
+    };
+
+    // Bob's device names his acceptance but another mailbox.
+    let other_mailbox = delivery(s.msg_id, accept.oid(), f.alice.secrets.mailbox);
+    let why = refused(alice.verify_statement(&other_mailbox, None, &s.counted(&f, false)));
+    assert!(why.contains("another mailbox"), "{why}");
+
+    // It names the acceptance of another message to Bob.
+    let second = f.send();
+    let accept2 = acceptance(&f, &second);
+    let mut counted = s.counted(&f, false);
+    counted.insert(oid_of(&f, &accept2), accept2.clone());
+    let named = SignedObject::decode(&accept2, l).unwrap().oid();
+    let other_message = delivery(s.msg_id, named, a.mailbox);
+    refused(alice.verify_statement(&other_message, None, &counted));
+
+    // What this device holds under the oid it names is n3's acceptance of
+    // the same message, for its copy of Bob.
+    let n3 = sign_with(
+        &identity("n3", f.mesh).signing,
+        &f.mesh,
+        now_ms() << 16,
+        a.clone(),
+    )
+    .unwrap()
+    .to_bytes();
+    let mut lying = BTreeMap::new();
+    lying.insert(oid_of(&f, &s.accept), n3);
+    refused(alice.verify_statement(&s.delivery, None, &lying));
+    // The control: with the real acceptance it counts for Bob.
+    assert!(
+        alice
+            .verify_statement(&s.delivery, None, &s.counted(&f, false))
+            .is_ok()
+    );
+}
+
 /// Bob's second device, "bob's phone", admitted to n1.
 fn bob_s_second_device(f: &Fixture) -> DeviceSecrets {
     let bob = &f.bob.secrets;

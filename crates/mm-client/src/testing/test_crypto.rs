@@ -4,7 +4,7 @@
 //! delivery receipts before opening, rejections with reason codes, one
 //! counter value per signed statement.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use super::wire::{self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, device_kid};
@@ -28,34 +28,62 @@ const INLINE_BODY_MAX: usize = 8 * 1024;
 /// Clones share the same view.
 #[derive(Clone, Debug, Default)]
 pub struct TestDirectory {
-    inner: Arc<Mutex<(BTreeSet<String>, u64)>>,
+    inner: Arc<Mutex<Seen>>,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    hidden: BTreeSet<String>,
+    /// Statements (by oid) that name another, which must count first.
+    names: BTreeMap<Oid, Oid>,
+    generation: u64,
 }
 
 impl TestDirectory {
     /// From now on, receipts `address`'s devices sign wait.
     pub fn hide(&self, address: &str) {
         let mut i = self.inner.lock().expect("directory lock");
-        i.0.insert(address.to_owned());
-        i.1 += 1;
+        i.hidden.insert(address.to_owned());
+        i.generation += 1;
     }
 
     /// `address`'s devices are known again: the directory changed.
     pub fn show(&self, address: &str) {
         let mut i = self.inner.lock().expect("directory lock");
-        i.0.remove(address);
-        i.1 += 1;
+        i.hidden.remove(address);
+        i.generation += 1;
+    }
+
+    /// `statement` names `named`, as a ReadReceipt names its
+    /// DeliveryReceipt: it waits until `named` counts on this device. This
+    /// changes no directory.
+    pub fn names(&self, statement: &[u8], named: &[u8]) {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .names
+            .insert(oid(statement), oid(named));
     }
 
     fn hidden(&self, address: &str) -> bool {
         self.inner
             .lock()
             .expect("directory lock")
-            .0
+            .hidden
             .contains(address)
     }
 
+    fn named(&self, statement: &[u8]) -> Option<Oid> {
+        self.inner
+            .lock()
+            .expect("directory lock")
+            .names
+            .get(&oid(statement))
+            .copied()
+    }
+
     fn generation(&self) -> u64 {
-        self.inner.lock().expect("directory lock").1
+        self.inner.lock().expect("directory lock").generation
     }
 }
 
@@ -174,11 +202,16 @@ fn opened(sealed: &Sealed, signature: SignatureState) -> Option<OpenedMessage> {
     })
 }
 
+/// A statement's content id.
+fn oid(statement: &[u8]) -> Oid {
+    Oid(wire::sha(&[b"test-oid", statement]))
+}
+
 fn info(s: &Statement, oid_of: &[u8]) -> StatementInfo {
     StatementInfo {
         msg_id: MessageId(s.msg_id),
         kind: s.kind.clone(),
-        oid: Oid(wire::sha(&[b"test-oid", oid_of])),
+        oid: oid(oid_of),
         mailbox: s.mailbox.map(MailboxId),
         home: s.home,
         device: s.device,
@@ -388,11 +421,21 @@ impl MailCrypto for TestCrypto {
         &self,
         statement: &[u8],
         _stamp: Option<&[u8]>,
-        _counted: &dyn CountedStatements,
+        counted: &dyn CountedStatements,
     ) -> Result<StatementInfo, NotCounted> {
         let s = Statement::verify(statement)
             .ok_or_else(|| NotCounted::refused("signature does not verify"))?;
         self.counts(&s)?;
+        if let Some(named) = self.directory.named(statement)
+            && counted.statement(&named).is_none()
+        {
+            return Err(NotCounted {
+                msg_id: Some(MessageId(s.msg_id)),
+                kind: Some(s.kind.clone()),
+                mailbox: s.mailbox.map(MailboxId),
+                ..NotCounted::waiting("the statement it names has not counted on this computer yet")
+            });
+        }
         Ok(info(&s, statement))
     }
 

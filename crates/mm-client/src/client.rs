@@ -2797,6 +2797,67 @@ mod tests {
         assert_eq!(held, 0, "a receipt that counts is no longer kept aside");
     }
 
+    /// A receipt that waits for the statement it names counts as soon as
+    /// that statement counts, with no change to the directory: when both
+    /// come in one pull, the first naming the second, and when both waited
+    /// and one check of the held receipts counts the second before the
+    /// first (design v1.4 row 38).
+    #[test]
+    fn a_receipt_counts_once_the_statement_it_names_counts() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south"] {
+            node.add_user(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let va = MemoryVault::default();
+        let (mut a, seen) = open_with_directory(&node, &clock, "alice@north", &va);
+        let send = |a: &mut Client| {
+            let id = a
+                .send(&Draft {
+                    to: "bob@south".into(),
+                    subject: "s".into(),
+                    body: "b".into(),
+                    read_receipt: true,
+                    ..Draft::default()
+                })
+                .unwrap();
+            settle(a);
+            (id, a.variants(id).unwrap()[0])
+        };
+        // Bob's device's two receipts, filed in Alice's log, the first
+        // naming the second.
+        let receipts = |msg_id: &MessageId| {
+            let file = |kind| node.file_device_statement("alice@north", "bob@south", kind, msg_id);
+            let first = file(StatementKind::Delivery);
+            let second = file(StatementKind::Read);
+            seen.names(&first, &second);
+        };
+        let state = |a: &Client, id| a.message(id).unwrap().recipients[0].state.clone();
+        let held = |a: &Client| -> i64 {
+            a.store
+                .conn
+                .query_row("SELECT count(*) FROM raw_entries", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let (id, msg_id) = send(&mut a);
+        receipts(&msg_id);
+        a.sync_now().unwrap();
+        assert_eq!(state(&a, id), DeliveryState::Read);
+        assert_eq!(held(&a), 0, "{:?}", a.message(id).unwrap().recipients);
+
+        seen.hide("bob@south");
+        let (id, msg_id) = send(&mut a);
+        receipts(&msg_id);
+        a.sync_now().unwrap();
+        assert_eq!(state(&a, id), DeliveryState::Accepted);
+        assert_eq!(held(&a), 2);
+        seen.show("bob@south");
+        a.sync_now().unwrap();
+        assert_eq!(state(&a, id), DeliveryState::Read);
+        assert_eq!(held(&a), 0, "{:?}", a.message(id).unwrap().recipients);
+    }
+
     /// A receipt that does not count goes on its recipient's line when it
     /// names that recipient's mailbox, or names none in a variant sent to
     /// that recipient alone; otherwise on the message, so it is shown once
