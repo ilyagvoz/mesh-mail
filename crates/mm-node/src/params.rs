@@ -124,6 +124,15 @@ pub struct NodeParams {
     /// While the peer stays silent, the wait between fresh attempts
     /// doubles after every attempt, up to this.
     pub redial_max_wait: Duration,
+    /// Whether a node that keeps mesh time samples its neighbours' clocks
+    /// (design §13.2). Off, it still answers TimeSample, but its offset
+    /// never moves.
+    pub time_sampling: bool,
+    /// Each neighbour's clock is sampled at session start and then this
+    /// often, jittered by a tenth either way (§13.2: 10 minutes).
+    pub time_sample_interval: Duration,
+    /// A sample that failed (timeout, lost link) is tried again after this.
+    pub time_sample_retry: Duration,
 }
 
 impl Default for NodeParams {
@@ -168,6 +177,9 @@ impl Default for NodeParams {
             trust_sync_max_pages: 16 * 1024,
             redial_min_wait: Duration::from_millis(500),
             redial_max_wait: Duration::from_secs(60),
+            time_sampling: true,
+            time_sample_interval: Duration::from_secs(10 * 60),
+            time_sample_retry: Duration::from_secs(30),
         }
     }
 }
