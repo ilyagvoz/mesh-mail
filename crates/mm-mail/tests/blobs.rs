@@ -692,3 +692,60 @@ fn a_submission_naming_anothers_file_is_refused() {
     assert_eq!(status(z.node.submit(&forged)), 8);
     n1.handle.shutdown();
 }
+
+/// The node already holds pages of a file's chunk list for its true count,
+/// kept aside while an item that misstated the count was fetched, and that
+/// fetch has failed its check: no manifest is under way. A device's
+/// upload of the whole, checked list is still kept, both when those pages
+/// were right and when a rogue served wrong ids, and the file completes.
+#[test]
+fn an_upload_is_kept_over_pages_held_from_an_earlier_fetch() {
+    let rt = runtime();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh blobs"));
+    let n1 = start(&rt, mesh, tmp.path());
+    let mut a = device(&rt, mesh, &n1, "a1");
+    a.node.refresh().unwrap();
+
+    for (x, honest) in [(11, true), (12, false)] {
+        let data = noise(40_000, x);
+        let chunks: Vec<Vec<u8>> = data.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
+        let ids: Vec<[u8; 32]> = chunks.iter().map(|c| chunk_id(c)).collect();
+        let blob = SealedBlob {
+            root: merkle_root(&ids),
+            chunk_size: 16 * 1024,
+            chunks,
+        };
+        let object = |count| mm_node::chunks::ChunkRef {
+            root: blob.root,
+            count,
+            chunk_size: 16 * 1024,
+        };
+        // A fetch for a misstated count of 2 begins; pages for the true
+        // count of 3 are kept aside meanwhile; the count of 2 then fails.
+        let held = if honest {
+            ids[..2].to_vec()
+        } else {
+            vec![[0xAB; 32], [0xCD; 32]]
+        };
+        n1.handle
+            .put_manifest_page(&object(2), 0, &[[1; 32]])
+            .unwrap();
+        let info = n1.handle.put_manifest_page(&object(3), 0, &held).unwrap();
+        assert_eq!((info.have, info.complete), (2, false));
+        let failed = n1.handle.put_manifest_page(&object(2), 1, &[[2; 32]]);
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("does not match its root")
+        );
+        assert!(n1.handle.blob_state(&blob.root).unwrap().is_none());
+
+        a.node.put_blob(&blob).unwrap();
+        assert_eq!(fetch(&mut a.node, &blob.root, 3).unwrap(), data, "{honest}");
+        let page = a.node.manifest_page(&blob.root, 0).unwrap();
+        assert_eq!((page.total, page.ids), (3, ids));
+    }
+    n1.handle.shutdown();
+}

@@ -745,15 +745,17 @@ impl NodeHandle {
     /// uploader's word until an item that names the root is checked
     /// against them. On a page that completes the manifest the ids are
     /// checked against the root; a mismatch discards it and is an error.
+    /// Returns what is held of the manifest for `object`'s count: a page
+    /// that does not start where those ids end is ignored, so `complete`
+    /// says whether the ids were kept whole.
     pub fn put_manifest_page(
         &self,
         object: &ChunkRef,
         start: u64,
         ids: &[[u8; 32]],
-    ) -> Result<(), NodeError> {
+    ) -> Result<store::ManifestInfo, NodeError> {
         self.check_chunking(object)?;
-        lock(&self.get()?.store).put_manifest_page(object, start, ids)?;
-        Ok(())
+        Ok(lock(&self.get()?.store).put_manifest_page(object, start, ids)?)
     }
 
     /// Whether `object`'s chunking is one this node takes: a chunk size

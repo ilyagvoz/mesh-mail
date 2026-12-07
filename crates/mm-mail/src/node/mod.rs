@@ -1081,7 +1081,34 @@ impl MailCore {
             if mm_node::chunks::merkle_root(&ids) != root {
                 return Err(invalid("the upload's chunk list does not match its root"));
             }
-            node.put_manifest_page(&object, 0, &ids).map_err(refused)?;
+            // The node may hold pages of this root's list for the same
+            // count already, from a fetch whose item stated it (kept aside
+            // while another count was fetched, design §11.6 item 4): a
+            // page at 0 is then ignored. The list is checked, so it goes
+            // on where those pages end; if they were wrong, the root check
+            // discards them, and the whole list goes in on its own. A fetch
+            // may add or discard pages between two calls, so a few tries.
+            let mut info = node.put_manifest_page(&object, 0, &ids).map_err(refused)?;
+            for _ in 0..3 {
+                if info.complete {
+                    break;
+                }
+                let rest = ids.get(info.have as usize..).unwrap_or_default();
+                info = match node.put_manifest_page(&object, info.have, rest) {
+                    Err(mm_node::NodeError::Store(e))
+                        if e.0.contains("does not match its root") =>
+                    {
+                        node.put_manifest_page(&object, 0, &ids).map_err(refused)?
+                    }
+                    r => r.map_err(refused)?,
+                };
+            }
+            if !info.complete {
+                return Err(Refuse(
+                    status::INTERNAL,
+                    "the upload's chunk list was not kept".into(),
+                ));
+            }
             // This mailbox's upload: pinned for it once it has sent every
             // chunk's bytes.
             node.begin_upload(&root, &dev.mailbox.0).map_err(refused)?;
