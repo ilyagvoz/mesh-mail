@@ -462,6 +462,7 @@ impl Authenticator for AlliedAuthenticator {
                     return Err(e);
                 }
             };
+            mm_net::read_to_fin(recv);
             let accepted = state.finish(&accept, &e_r).map_err(|r| refused(r.reason))?;
             if accepted.responder.0 != expected.0 {
                 return Err(refused("responder is not the expected node"));

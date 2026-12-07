@@ -119,6 +119,7 @@ impl Authenticator for DeviceAuth {
                 .await
                 .map_err(conn_err)?
                 .ok_or_else(|| refused("no AuthNode"))?;
+            mm_net::read_to_fin(recv);
             let node_pk: [u8; 32] =
                 fixed_at(&answer, 1, "node key").map_err(|_| refused("malformed AuthNode"))?;
             let sig: [u8; 64] =

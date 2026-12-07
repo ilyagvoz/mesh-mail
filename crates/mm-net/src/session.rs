@@ -1275,9 +1275,21 @@ impl Confirmed {
                 *watch = None;
                 true
             }
-            // Stopped by the peer before that (its sign-in gave up and
-            // dropped the stream), or the connection is gone.
-            Poll::Ready(_) => {
+            // The peer stopped the stream before acknowledging all of it.
+            // An initiator of this build reads its stream to the end
+            // (`auth::read_to_fin`); an older one drops it after the frame,
+            // and its STOP_SENDING can overtake the acknowledgement. Not
+            // known yet, then: watch on with a fresh stopped future, which
+            // gives `Ok(None)` once the rest is acknowledged and the stream
+            // freed. This side never resets the stream while it watches.
+            Poll::Ready(Ok(Some(_))) => {
+                if let Some((send, stopped)) = watch.as_mut() {
+                    *stopped = Box::pin(send.stopped());
+                }
+                false
+            }
+            // The connection is gone: never confirmed.
+            Poll::Ready(Err(_)) => {
                 *watch = None;
                 false
             }
@@ -2040,6 +2052,60 @@ mod tests {
             tokio::time::sleep(ms(20)).await;
         }
         assert!(!admitted.is_closed());
+    }
+
+    /// Honest sign-ins, one after another as fast as they go: every
+    /// admitted session is confirmed soon after it is up. An initiator
+    /// that dropped its sign-in stream after the AuthAccept frame sent
+    /// STOP_SENDING, which now and then overtook the acknowledgement, and
+    /// the session stayed unconfirmed while it was open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_honest_sign_in_is_confirmed() {
+        use crate::SharedSecretTrust;
+        // Without the fix, 4 to 15 of 300 stayed unconfirmed here.
+        let pairs: u64 = 300;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let mut never = Vec::new();
+        for i in 0..pairs {
+            let (dialler, peer) = (transport(a, 100 + i), Arc::new(transport(b, 7 + i)));
+            let to = peer.local_addr().unwrap();
+            let dial = tokio::spawn(async move {
+                let s = dialler.dial(to, b, LinkClass::Lan.settings()).await;
+                (s, dialler)
+            });
+            let admitted = tokio::time::timeout(
+                Duration::from_secs(10),
+                peer.admit(peer.incoming().await.unwrap()),
+            )
+            .await
+            .expect("admit returns")
+            .expect("admitted");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !admitted.peer_confirmed() && Instant::now() < deadline {
+                tokio::time::sleep(ms(1)).await;
+            }
+            let (dialled, _dialler) = dial.await.unwrap();
+            let _dialled = dialled.expect("dial succeeds");
+            assert!(!admitted.is_closed());
+            if !admitted.peer_confirmed() {
+                never.push(i);
+            }
+        }
+        assert!(
+            never.is_empty(),
+            "{} of {pairs} honest sessions never confirmed: {never:?}",
+            never.len()
+        );
     }
 
     /// A handshake whose packets had to be resent says so: its time holds

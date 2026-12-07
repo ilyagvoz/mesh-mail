@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
-use quinn::{Connection, SendStream};
+use quinn::{Connection, RecvStream, SendStream};
 use sha2::Sha256;
 
 use crate::PeerId;
@@ -74,7 +74,9 @@ pub struct Authenticated {
 /// finished signing in on its end (see
 /// [`crate::Session::peer_confirmed`]). On a link that drops, the
 /// responder's session can be up while the initiator's sign-in on it
-/// never ends. `None` counts as acknowledged at once.
+/// never ends. `None` counts as acknowledged at once. The initiator reads
+/// that stream to its end ([`read_to_fin`]) rather than drop it, so its
+/// STOP_SENDING never overtakes the acknowledgement.
 #[derive(Debug)]
 pub struct Responded {
     pub peer: PeerId,
@@ -88,6 +90,28 @@ impl From<Authenticated> for Responded {
             last: None,
         }
     }
+}
+
+/// How long [`read_to_fin`] waits for the end of a sign-in stream.
+const FIN_WAIT: Duration = Duration::from_secs(30);
+
+/// For an initiator, once it has read the responder's last sign-in frame:
+/// reads the stream on to its end in the background, then drops it.
+///
+/// Dropping a stream before its end sends STOP_SENDING, even when the
+/// FIN has already arrived. That can reach the responder before the
+/// acknowledgement of its frame, and then the responder never learns
+/// that this side got it (see [`Responded`]). The responder finishes the
+/// stream right after the frame, so this normally ends at once; it gives
+/// up after 30 s, or when the connection closes. Outside a Tokio runtime
+/// the stream is dropped.
+pub fn read_to_fin(mut recv: RecvStream) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        let _ = tokio::time::timeout(FIN_WAIT, recv.read_to_end(0)).await;
+    });
 }
 
 /// Proves this node's identity and checks the peer's, over an established
@@ -214,6 +238,7 @@ impl Authenticator for SharedSecretTrust {
                 .await
                 .map_err(conn_err)?
                 .ok_or_else(|| refused("no AuthAccept"))?;
+            read_to_fin(recv);
             let responder: [u8; 32] = accept
                 .req_array_n(1)
                 .map_err(|_| refused("malformed AuthAccept"))?;

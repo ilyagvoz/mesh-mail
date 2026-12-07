@@ -25,7 +25,7 @@ pub mod varint;
 
 use std::fmt;
 
-pub use auth::{Authenticated, Authenticator, Responded, SharedSecretTrust};
+pub use auth::{Authenticated, Authenticator, Responded, SharedSecretTrust, read_to_fin};
 pub use cbor::Value;
 pub use link::{LinkClass, LinkEstimate, LinkOverrides, LinkSettings};
 pub use rpc::{Request, Response};
