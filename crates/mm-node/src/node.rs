@@ -2568,18 +2568,14 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
-            } else if trust::is_trust_op(req.request.op)
-                && !(me.service.is_some() && is_directory_push(&req.request))
-            {
-                // Before the service: `is_node_op` leaves out the trust
-                // ops, so the service would take a peer's trust sync.
-                req.set_priority(prio::AUTH);
-                let resp = me.serve_trust(peer, &req.request);
-                let _ = req.respond(&resp).await;
-            } else if !is_node_op(req.request.op)
+            } else if !me.claims(&req.request)
                 && let Some(service) = me.service.clone()
             {
                 let resp = service.handle(peer, req.request.clone()).await;
+                let _ = req.respond(&resp).await;
+            } else if trust::is_trust_op(req.request.op) {
+                req.set_priority(prio::AUTH);
+                let resp = me.serve_trust(peer, &req.request);
                 let _ = req.respond(&resp).await;
             } else {
                 if req.request.op == op::STATUS {
@@ -2604,6 +2600,17 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
 /// joins the mesh-state store (design §9.1); this tells them apart.
 fn is_directory_push(req: &Request) -> bool {
     req.op == trust::op::STATE_DELTA && req.body.get(0).and_then(Value::as_array).is_some()
+}
+
+impl Inner {
+    /// Whether a neighbour's request is the node's own to serve: its
+    /// store-and-forward ops and its trust store's ops 2, 4 and 5 (bar the
+    /// client service's directory push). The one rule for what reaches the
+    /// client service: only requests nothing here claims. An op that
+    /// another part of the node serves (a session hook's) joins it here.
+    fn claims(&self, req: &Request) -> bool {
+        is_node_op(req.op) || (trust::is_trust_op(req.op) && !is_directory_push(req))
+    }
 }
 
 /// The operations the node serves itself.
