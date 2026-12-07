@@ -263,18 +263,26 @@ async fn a_joiner_with_a_stale_key_tries_each_contact_once_at_an_unverified_beac
         contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
         "a beacon at our epoch that we cannot verify is tried like a newer one"
     );
-    // An older epoch is no news of a newer key: nothing.
+    // An older epoch counts too (row 42): the LAN node may not have caught
+    // up with the rotation our kit was made after, and a stated epoch
+    // costs a sender nothing. The same per-contact bound holds.
     let s3 = setup(true, None, p);
     let older = DiscKey {
         epoch: 0,
         key: [9; 32],
     };
-    s3.disc.on_datagram(
-        from("10.0.0.2:51000"),
-        &beacon::build(&older, 0, at, &s3.n2, &mut rng),
+    for _ in 0..20 {
+        s3.disc.on_datagram(
+            from("10.0.0.2:51000"),
+            &beacon::build(&older, 0, at, &s3.n2, &mut rng),
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *s3.dialer.probes.lock().unwrap(),
+        contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
+        "a beacon at an older epoch that we cannot verify is tried too"
     );
-    tokio::task::yield_now().await;
-    assert!(s3.dialer.probes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
