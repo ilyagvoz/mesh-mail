@@ -152,6 +152,21 @@ pub struct NodeParams {
     /// (24 h), and returns to this once an estimate has stood that long.
     pub probe_retry: Duration,
     pub probe_retry_max: Duration,
+    /// `upload_quota` (§16.2): bytes a mailbox's devices may hold here in
+    /// uploads that no message names yet (ChunkPut, §11.6 item 8), all its
+    /// devices together. 64 MiB: room for two messages of the largest
+    /// size with their padding, tags and rounding, so one always fits
+    /// beside another left unsent. The node never applies less than twice
+    /// `max_message_bytes` ([`crate::node::upload_quota`]). A chunk list or
+    /// piece past it is refused with status 13.
+    pub upload_quota: u64,
+    /// `upload_grace` (§16.2): a mailbox's uploads that no message names
+    /// are collected once it has made no progress on any of them (no chunk
+    /// list or whole chunk taken) for this long. A device that comes back
+    /// later uploads them again.
+    pub upload_grace: Duration,
+    /// How often the node looks for uploads past `upload_grace`.
+    pub upload_sweep: Duration,
 }
 
 impl Default for NodeParams {
@@ -206,6 +221,9 @@ impl Default for NodeParams {
             probe_answer_gap: Duration::from_secs(10 * 60),
             probe_retry: Duration::from_secs(10 * 60),
             probe_retry_max: Duration::from_secs(24 * 3600),
+            upload_quota: 64 * 1024 * 1024,
+            upload_grace: Duration::from_secs(7 * 24 * 3600),
+            upload_sweep: Duration::from_secs(10 * 60),
         }
     }
 }

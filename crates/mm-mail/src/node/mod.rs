@@ -147,6 +147,16 @@ impl From<proto::WireError> for Refuse {
     }
 }
 
+/// Status 13: the mailbox's uploads that no message names yet hold all
+/// its `upload_quota` allows (§11.6 item 8). The device submits what it
+/// has uploaded, or waits for an upload it left to be collected.
+fn over_quota() -> Refuse {
+    Refuse(
+        status::QUOTA_EXCEEDED,
+        "the mailbox's unsent uploads are at their quota".into(),
+    )
+}
+
 fn invalid(why: impl fmt::Display) -> Refuse {
     Refuse(status::INVALID_OBJECT, why.to_string())
 }
@@ -802,6 +812,13 @@ impl MailCore {
         // included, is whole here and matches its manifest. Missing chunks
         // are status 20: the device uploads the rest and submits again.
         self.check_attachments_held(&submission.attachments, &dev.mailbox)?;
+        // The message names its uploads now: they leave the mailbox's
+        // upload quota and are never collected. In one step with a last
+        // look that each is still held, so a collection since the check
+        // above is status 20 too, and the device uploads it again. Before
+        // anything is stored: a submission is never kept whose files may
+        // be collected.
+        self.claim_attachments(&submission.attachments, &dev.mailbox)?;
         // The device rebuilds these bodies from its sent copy (§11.3
         // "Rebuilding the Envelopes"): every Envelope at one hlc, the
         // SubmissionReceipt's envelope_hlc.
@@ -1018,9 +1035,10 @@ impl MailCore {
             .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
         let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
         for a in attachments {
-            let held = node.blob_state(&a.root).map_err(internal)?;
-            let mine = node.blob_pinned(&a.root, &mailbox.0).map_err(internal)?;
-            let uploading = node.blob_uploading(&a.root, &mailbox.0).map_err(internal)?;
+            // One read, so a stale upload collected meanwhile is seen
+            // as gone (status 20, upload again), never as held for
+            // another mailbox (status 8, final).
+            let (held, mine, uploading) = node.blob_view(&a.root, &mailbox.0).map_err(internal)?;
             match held {
                 // This mailbox's upload, not finished yet.
                 Some(_) if uploading && !mine => {
@@ -1052,6 +1070,35 @@ impl MailCore {
         Ok(())
     }
 
+    /// Ends the staging of a Submission's attachments, which
+    /// [`Self::check_attachments_held`] found pinned for `mailbox`: from
+    /// now on a message names them (§11.6 item 8).
+    fn claim_attachments(
+        &self,
+        attachments: &[AttachmentInfo],
+        mailbox: &MailboxId,
+    ) -> Result<(), Refuse> {
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        let node = self
+            .node
+            .get()
+            .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
+        let roots: Vec<[u8; 32]> = attachments.iter().map(|a| a.root).collect();
+        if node
+            .claim_uploads(&roots, &mailbox.0)
+            .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?
+        {
+            Ok(())
+        } else {
+            Err(Refuse(
+                status::CHUNKS_MISSING,
+                "an attachment is not wholly uploaded yet".into(),
+            ))
+        }
+    }
+
     /// ChunkPut (op 22): a device uploads a chunked object, a page of its
     /// manifest and pieces of its chunks at a time, resuming at byte
     /// offsets (design §11.6 items 4 and 5). The manifest is gathered
@@ -1074,6 +1121,16 @@ impl MailCore {
     /// the Submission that names the root must state the same (origin
     /// check 4). Answer `{0: bitmap of chunks held whole, 1: manifest ids
     /// held, 2: [{0: index, 1: bytes held}] of chunks begun, 3: complete}`.
+    ///
+    /// Until a message names it, an upload is staged (§11.6 item 8): what
+    /// such uploads of the mailbox's devices take together is bounded by
+    /// the node's `upload_quota`, and a chunk list or piece past it is
+    /// refused with status 13 (an upload once begun has its room held, so
+    /// it is never refused halfway); and an upload that has made no
+    /// progress for `upload_grace` (no chunk list or piece taken) is
+    /// collected, so the device uploads it again if it still wants it. A
+    /// call that only asks what is held is no progress: devices that wait
+    /// on each other's room would otherwise keep their halves for ever.
     fn chunk_put(&self, device: &Kid, body: &Value) -> Result<Value, Refuse> {
         let node = self
             .node
@@ -1139,6 +1196,16 @@ impl MailCore {
             if mm_node::chunks::merkle_root(&ids) != root {
                 return Err(invalid("the upload's chunk list does not match its root"));
             }
+            // This mailbox's upload, staged, and pinned for it once it has
+            // sent every chunk's bytes. Taken before the list goes in, and
+            // checked against the quota in the same step, so another device
+            // of the mailbox that began meanwhile is counted.
+            if !node
+                .begin_upload(&object, &dev.mailbox.0)
+                .map_err(refused)?
+            {
+                return Err(over_quota());
+            }
             // The node may hold pages of this root's list for the same
             // count already, from a fetch whose item stated it (kept aside
             // while another count was fetched, design §11.6 item 4): a
@@ -1167,9 +1234,6 @@ impl MailCore {
                     "the upload's chunk list was not kept".into(),
                 ));
             }
-            // This mailbox's upload: pinned for it once it has sent every
-            // chunk's bytes.
-            node.begin_upload(&root, &dev.mailbox.0).map_err(refused)?;
         }
         let mailbox = &dev.mailbox.0;
         let pinned = node.blob_pinned(&root, mailbox).map_err(refused)?;
@@ -1181,10 +1245,14 @@ impl MailCore {
                 let last = p.get(3).and_then(Value::as_bool).unwrap_or(false);
                 if pinned {
                     node.put_piece(&root, index, offset, &data, last)
-                } else {
-                    node.put_owned_piece(&root, index, offset, &data, last, mailbox)
+                        .map_err(refused)?;
+                } else if node
+                    .put_owned_piece(&root, index, offset, &data, last, mailbox)
+                    .map_err(refused)?
+                    == mm_node::store::OwnedPiece::OverQuota
+                {
+                    return Err(over_quota());
                 }
-                .map_err(refused)?;
             }
         }
         let st = if pinned || node.finish_upload(&root, mailbox).map_err(refused)? {
@@ -1217,6 +1285,18 @@ impl MailCore {
             mm_node::NodeError::Item(e) => invalid(e),
             e => Refuse(status::INTERNAL, e.to_string()),
         })?;
+        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        // A new upload's chunk list is refused before it is gathered when
+        // the room the upload may need is not left in the mailbox's quota:
+        // the device learns at once, and sends nothing more.
+        if !node
+            .upload_staged(&object.root, &mailbox.0)
+            .map_err(internal)?
+            && !node.upload_fits(object, &mailbox.0).map_err(internal)?
+        {
+            lock(&self.uploads).remove(&(*mailbox, object.root));
+            return Err(over_quota());
+        }
         let key = (*mailbox, object.root);
         let mut uploads = lock(&self.uploads);
         let next = uploads.values().map(|u| u.order + 1).max().unwrap_or(0);
