@@ -409,6 +409,101 @@ fn statements_about_namesakes_count_for_their_own_home() {
         home(&delivery(&f.alice.secrets.device)),
         (Some(n1.0), Some(alice.0))
     );
+    // So is its read receipt.
+    let read = |device: &SigningKey| {
+        device_says(
+            &f,
+            device,
+            mm_crypto::receipt::displayed(MessageId([7; 32]), Oid([5; 32]), Oid([6; 32])),
+        )
+    };
+    assert_eq!(home(&read(&twin.device)), (Some(n2.0), Some(alice.0)));
+    assert_eq!(
+        home(&read(&f.alice.secrets.device)),
+        (Some(n1.0), Some(alice.0))
+    );
+}
+
+/// Row 34 (a) through the real crypto end to end: Alice's device seals to
+/// Bob and records his home node with his address; Bob's device opens the
+/// mail and records it too; and his read receipt, sealed back to Alice and
+/// stamped by the node, is filed under his home node. Each is what the app
+/// keys a recipient's receipts by, so a wrong home there would leave every
+/// recipient at Sent.
+#[test]
+fn the_real_crypto_records_each_recipients_home() {
+    let f = Fixture::new();
+    let n1 = f.core().id();
+    let bob = &f.bob.secrets;
+    let material = f
+        .core()
+        .lookup(std::slice::from_ref(&bob.address))
+        .pop()
+        .unwrap();
+    let composed = Composed {
+        from: f.alice.secrets.address.clone(),
+        to: vec![bob.address.clone()],
+        cc: vec![],
+        bcc: vec![],
+        subject: "hello".into(),
+        body: "one message".into(),
+        in_reply_to: None,
+        read_receipt: true,
+        created_ms: now_ms(),
+    };
+    let keys = [DirectoryRecord {
+        address: bob.address.clone(),
+        mailbox: mm_client::MailboxId(bob.mailbox.0),
+        material,
+    }];
+    let variant = f
+        .alice
+        .crypto
+        .seal(&composed, &keys, &mut *f.alice.counter.lock().unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(variant.homes, vec![(bob.address.clone(), n1.0)]);
+
+    // Bob's device opens it.
+    let msg_id = variant.msg_id;
+    Fixture::submit(f.core(), &f.alice.kid(), &variant.submission);
+    let entry = f
+        .log(&f.bob.mailbox(), kind::INCOMING)
+        .pop()
+        .expect("mail filed for Bob");
+    let mail = mm_client::IncomingMail {
+        msg_id,
+        k3_required: false,
+        entry,
+    };
+    let mut counter = f.bob.counter.lock().unwrap();
+    let delivery = f.bob.crypto.check_incoming(&mail, &mut *counter).unwrap();
+    let grant = Fixture::release(f.core(), &f.bob.kid(), &delivery).unwrap();
+    let opened = f
+        .bob
+        .crypto
+        .open_incoming(&mail, &grant, &delivery, &mut *counter)
+        .unwrap();
+    assert_eq!(opened.homes, vec![(bob.address.clone(), n1.0)]);
+
+    // His read receipt comes back to Alice in a capsule.
+    let receipt = f
+        .bob
+        .crypto
+        .read_receipt(&mail, &opened, &delivery, &mut *counter)
+        .unwrap();
+    drop(counter);
+    let capsule = receipt.capsule.expect("a sealed read receipt");
+    let stamp = Fixture::send_receipt(f.core(), &f.bob.kid(), &msg_id, &capsule).unwrap();
+    let info = f
+        .alice
+        .crypto
+        .open_capsule(&msg_id, &capsule, &stamp)
+        .unwrap();
+    assert_eq!(
+        (info.home, info.mailbox.map(|m| m.0)),
+        (Some(n1.0), Some(bob.mailbox.0))
+    );
 }
 
 /// A Submit counts as the user's own only from a device of the user's own
@@ -514,8 +609,46 @@ fn the_node_refuses_small_order_keys_in_certificates() {
     assert!(f.core().check_material(&m).is_err());
     assert!(f.core().check_material(&carol).is_ok());
 
-    // Alice's own devices publishing to n1.
+    // Alice's own devices publishing to n1: at enrolment, and later with
+    // PublishKeys (op 28), where a bundle refused is not stored, so an
+    // honest one for the same epoch is new.
     let (_, alice_uik) = user_keys("alice");
+    let honest_mek = KemSecretKey::from_bytes(seed("a later mek")).public_key();
+    let later = |key: &[u8]| {
+        sign_with(
+            &alice_uik,
+            &f.mesh,
+            now << 16,
+            mm_core::types::KeyBundle {
+                epoch: 3,
+                suite: 1,
+                mek_pk: key.to_vec(),
+                not_before: now - 1000,
+                not_after: now + 1_000_000,
+            },
+        )
+        .unwrap()
+        .to_bytes()
+    };
+    let published = f
+        .core()
+        .publish_keys(
+            &f.alice.kid(),
+            &Value::map([(
+                0,
+                Value::Array(vec![
+                    Value::bytes(later(&point)),
+                    Value::bytes(later(&honest_mek.0)),
+                ]),
+            )]),
+        )
+        .unwrap();
+    let codes: Vec<u64> = proto::array_at(&published, 0, "results")
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(codes, vec![status::UNSUPPORTED_SUITE, status::OK]);
     let honest = KemSecretKey::from_bytes(seed("a device kem")).public_key();
     let cert = device_cert(&alice_uik, f.alice.mailbox(), &honest.0);
     assert!(
