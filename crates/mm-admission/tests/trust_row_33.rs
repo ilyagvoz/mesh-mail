@@ -319,6 +319,9 @@ fn an_undecided_vote_that_alone_stops_a_revocation_holds_its_node_back() {
         hlc(T0 + 3 * DAY),
     )
     .unwrap();
+    // The thief signs beside the retirement, on a branch from s3: one
+    // above it, on its branch, would decide nothing (row 40 (b)).
+    let mut beside = m.ops["op3"].chain.clone();
     let end = retire(&mut m, "op3", s3.oid(), T0 + 4 * DAY);
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
     for o in [&y, &y_root, &s1, &s3, &x, &x1, &x2, &rev, &end] {
@@ -330,7 +333,7 @@ fn an_undecided_vote_that_alone_stops_a_revocation_holds_its_node_back() {
     let o3 = m.ops.get_mut("op3").unwrap();
     let thief = mint::revoke_chained(
         &o3.key,
-        &mut o3.chain,
+        &mut beside,
         mesh,
         op_revocation(o3.key.kid(), n3_cert, revoke::COMPROMISE, T0),
         hlc(T0 + 5 * DAY),
@@ -937,7 +940,11 @@ fn a_loose_judges_twins_use_its_root_view() {
     )
     .unwrap();
     insert(&mut t, &nr);
+    // Two own Revocations that disagree, on two branches from `nr` (one
+    // above the other on a branch would decide nothing: row 40 (b)).
+    let fork = m.ops["op3"].chain.clone();
     insert(&mut t, &retire(&mut m, "op3", n3_cert, T0 + DAY));
+    m.ops.get_mut("op3").unwrap().chain = fork;
     insert(&mut t, &retire(&mut m, "op3", nr.oid(), T0 + DAY + 1));
     let tau = T0 + 5 * DAY;
     assert!(held_back(&t.judge(tau, SYNCED).node(&n3)));
@@ -1833,15 +1840,15 @@ fn the_roots_revocation_releases_what_its_walk_excludes() {
         assert!(t.kept_as_link(&o.oid(), tau), "{o:?}");
     }
     // Row 35 (d): of op3's own Revocations of itself only those that decide
-    // live (`own`, whose `last_good` is highest, and one naming n3's
-    // NodeCert, the lowest), and of its node Revocations of n3 only
-    // `on_walk` (lowest in the chain and earliest in effect); above the
-    // highest `last_good`, no run keeps the rest.
+    // live, and of its node Revocations of n3 only `on_walk` (lowest in the
+    // chain and earliest in effect); above the highest `last_good`, no run
+    // keeps the rest. Row 40 (b, c): the thief's lie above `own` and
+    // `on_walk` on their branch, so none decides, and none is kept.
     let kept = thief
         .iter()
         .filter(|o| t.kept_as_link(&o.oid(), tau))
         .count();
-    assert_eq!(kept, 1, "one of the thief's names the lowest last_good");
+    assert_eq!(kept, 0, "none of the thief's decides");
     let root = root_revokes(&mut m, op3, on_walk.oid(), T0 + 3 * DAY);
     insert(&mut t, &root);
     for o in thief.iter().chain([&own]) {

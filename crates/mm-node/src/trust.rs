@@ -125,6 +125,15 @@ pub const PEER_RECORD_BURST: u64 = 4;
 /// 5 min. On L and W links it is `peer_record_min_interval`.
 pub const PEER_RECORD_SLOW_INTERVAL_MS: u64 = 300_000;
 
+/// A (signer, subject) group of Revocations by a key other than a root
+/// key: what row 40 (a) paces per peer.
+pub type RevocationGroup = (Kid, Kid);
+
+/// A paced group the pace lets go (row 40 (a)): the first of its
+/// Revocations just stored, the group, and what goes in its place: the
+/// group's Revocations that decide now.
+pub type GroupToSend = (Oid, RevocationGroup, Vec<Oid>);
+
 /// Whether a cut-off until `until` holds at `tau`: one that seems to run
 /// longer than [`CUT_OFF_MS`] began at a time the clock has since gone back
 /// from, and ends.
@@ -165,6 +174,9 @@ struct Junk {
     received: HashMap<Kid, Pace>,
     /// PeerRecords this node sends: per (peer, origin).
     sent: HashMap<(Kid, Kid), Pace>,
+    /// Revocations by keys other than root keys this node sends: per
+    /// (peer, signer, subject) (row 40 (a)).
+    revocations_sent: HashMap<(Kid, Kid, Kid), Pace>,
 }
 
 const SCHEMA: &str = "
@@ -719,6 +731,90 @@ impl NodeTrust {
             }
         }
         backlog.extend(owed);
+    }
+
+    /// Whether the node may send `peer` now a Revocation that `group.0`, a
+    /// key other than a root key, signed of `group.1` (row 40 (a)): at
+    /// `peer_record_pace`, [`PEER_RECORD_BURST`] at once, then one per
+    /// `peer_record_min_interval` on L and W links (`slow` false) and one
+    /// per [`PEER_RECORD_SLOW_INTERVAL_MS`] on C and S links. Takes the
+    /// turn when it does. An honest key signs one Revocation of each
+    /// subject, so it goes at once, unless a thief of the key has spent the
+    /// group's turns toward `peer`: then it goes with the group's next turn,
+    /// within one interval and the node's next housekeeping tick.
+    pub fn pace_revocation(&self, peer: Kid, group: RevocationGroup, slow: bool) -> bool {
+        let tau = self.now().0;
+        let interval = if slow {
+            PEER_RECORD_SLOW_INTERVAL_MS
+        } else {
+            self.read().params().peer_record_min_interval
+        };
+        lock(&self.shared.junk)
+            .revocations_sent
+            .entry((peer, group.0, group.1))
+            .or_default()
+            .take(tau, interval, PEER_RECORD_BURST)
+    }
+
+    /// Splits `stored` into the Revocations by keys other than root keys,
+    /// each with its (signer, subject), which go to each peer at
+    /// [`Self::pace_revocation`], and the rest (row 40 (a)).
+    pub fn paced_revocations(&self, stored: &[Oid]) -> (Vec<(Oid, RevocationGroup)>, Vec<Oid>) {
+        let set = self.read();
+        let mut paced = Vec::new();
+        let mut rest = Vec::new();
+        for o in stored {
+            match set.paced_revocation(o) {
+                Some(g) => paced.push((*o, g)),
+                None => rest.push(*o),
+            }
+        }
+        (paced, rest)
+    }
+
+    /// What of `revs`, Revocations just stored with their (signer,
+    /// subject), to send `peer` now (row 40 (a)): the pace
+    /// ([`Self::pace_revocation`]) is asked once per group; when it allows,
+    /// the group goes as the Revocations of it that decide now (row 35
+    /// (d)), so what it owed `peer` goes too, and it is no longer owed.
+    /// Returns, for each group that goes, its first Revocation in `revs`
+    /// with what goes in its place, and the groups held back, owed.
+    pub fn revocations_to_send(
+        &self,
+        peer: Kid,
+        slow: bool,
+        revs: &[(Oid, RevocationGroup)],
+    ) -> (Vec<GroupToSend>, Vec<RevocationGroup>) {
+        let mut send = Vec::new();
+        let mut owed = Vec::new();
+        let mut asked: BTreeSet<RevocationGroup> = BTreeSet::new();
+        for (o, group) in revs {
+            if !asked.insert(*group) {
+                continue;
+            }
+            if self.pace_revocation(peer, *group, slow) {
+                send.push((*o, *group, self.deciding_revocations(*group)));
+            } else {
+                owed.push(*group);
+            }
+        }
+        (send, owed)
+    }
+
+    /// Forgets the pace of every (peer, signer, subject) whose turns are
+    /// all back, as if it had sent none (row 40 (a)).
+    pub fn prune_revocation_paces(&self) {
+        let tau = self.now().0;
+        lock(&self.shared.junk)
+            .revocations_sent
+            .retain(|_, p| p.due > tau);
+    }
+
+    /// The held Revocations of a paced group that decide (row 35 (d)): what
+    /// the node sends a peer it owes the group once the pace allows (row 40
+    /// (a)).
+    pub fn deciding_revocations(&self, group: RevocationGroup) -> Vec<Oid> {
+        self.read().deciding_revocations(&group.0, &group.1)
     }
 
     /// The signer of a stored object.
