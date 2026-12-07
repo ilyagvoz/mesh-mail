@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use mm_net::auth::AuthError;
 use mm_net::backoff::{Backoff, TokenBucket};
 use mm_net::cbor::Value;
 use mm_net::rng::Rng;
@@ -238,6 +239,9 @@ pub struct NodeStats {
     /// PutObjects batches pushed to Ready peers (design §9.4 "Eager
     /// push"), one per peer and batch.
     pub trust_pushes: u64,
+    /// Times the per-host refusal bound blocked a whole host
+    /// ([`NodeParams::refusals_per_minute_per_host`]).
+    pub hosts_blocked: u64,
 }
 
 #[derive(Default)]
@@ -296,6 +300,7 @@ impl Stats {
             chunks_served_bytes: g(&self.chunks_served_bytes),
             sessions_ready: g(&self.sessions_ready),
             trust_pushes: g(&self.trust_pushes),
+            hosts_blocked: 0,
         }
     }
 }
@@ -445,6 +450,9 @@ struct Inner {
     trust_wake: Notify,
     /// Signalled when a session becomes Ready (its trust sync done).
     trust_ready_changed: Notify,
+    /// Close codes of the latest refusals, oldest first (§8.3 logs every
+    /// refusal; this keeps the last [`REFUSAL_LOG`]).
+    refusal_log: Mutex<RefusalLog>,
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
@@ -480,6 +488,44 @@ impl fmt::Debug for NodeHandle {
             .field("name", &self.name)
             .field("id", &self.id)
             .finish()
+    }
+}
+
+/// Refusals [`NodeHandle::refusals`] keeps.
+pub const REFUSAL_LOG: usize = 1024;
+
+/// The close codes of a node's latest refusals, oldest first: 0x10 for a
+/// peer that proved no allied identity, 0x11 to 0x13 for a known key whose
+/// status forbids service (design §8.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefusalLog {
+    /// Refusals since the node started that no longer fit: `codes[0]` is
+    /// refusal number `dropped` (from 0), so a reader that saw `n` of them
+    /// finds the new ones from `codes[n - dropped]`.
+    pub dropped: u64,
+    pub codes: VecDeque<u32>,
+}
+
+impl RefusalLog {
+    fn push(&mut self, code: u32) {
+        if self.codes.len() >= REFUSAL_LOG {
+            self.codes.pop_front();
+            self.dropped += 1;
+        }
+        self.codes.push_back(code);
+    }
+
+    /// Refusals since the node started.
+    pub fn total(&self) -> u64 {
+        self.dropped + self.codes.len() as u64
+    }
+
+    /// The codes of refusals number `from` onwards that are still kept,
+    /// and how many of those asked for were dropped before.
+    pub fn since(&self, from: u64) -> (u64, Vec<u32>) {
+        let lost = self.dropped.saturating_sub(from);
+        let skip = from.saturating_sub(self.dropped) as usize;
+        (lost, self.codes.iter().skip(skip).copied().collect())
     }
 }
 
@@ -529,6 +575,7 @@ impl Node {
         }
         endpoint.max_streams = p.max_streams;
         endpoint.auth_timeout_min = p.auth_timeout_min;
+        endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
@@ -561,6 +608,7 @@ impl Node {
             trust_ready: Mutex::new(HashMap::new()),
             trust_wake: Notify::new(),
             trust_ready_changed: Notify::new(),
+            refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
         });
         let handle = NodeHandle {
@@ -653,6 +701,12 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).item_view(eid)?)
     }
 
+    /// The latest refusals of incoming sessions (design §8.3), at most
+    /// [`REFUSAL_LOG`]: see [`RefusalLog`].
+    pub fn refusals(&self) -> Result<RefusalLog, NodeError> {
+        Ok(lock(&self.get()?.refusal_log).clone())
+    }
+
     /// Items held and their bytes.
     /// Mail this node still holds as origin, awaiting its acceptance.
     pub fn origin_copies(&self) -> Result<u64, NodeError> {
@@ -680,7 +734,10 @@ impl NodeHandle {
     }
 
     pub fn stats(&self) -> Result<NodeStats, NodeError> {
-        Ok(self.get()?.stats.snapshot())
+        let inner = self.get()?;
+        let mut stats = inner.stats.snapshot();
+        stats.hosts_blocked = inner.transport.hosts_blocked();
+        Ok(stats)
     }
 
     /// Neighbours with a live session.
@@ -2696,6 +2753,11 @@ async fn accept_loop(inner: Arc<Inner>) {
                 Ok(s) => me.register_session(s),
                 Err(AdmitError::Auth(e)) => {
                     add(&me.stats.auth_refusals, 1);
+                    let code = match e {
+                        AuthError::Status(code) => code,
+                        _ => close::REFUSED,
+                    };
+                    lock(&me.refusal_log).push(code);
                     tracing::info!(node = %me.name, "refused a connection: {e}");
                 }
                 Err(e) => tracing::debug!(node = %me.name, "incoming connection failed: {e}"),
@@ -3361,5 +3423,27 @@ mod tests {
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, params.redial_min_wait);
         node.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod refusal_log_tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_log_keeps_the_latest_and_counts_what_it_drops() {
+        let mut log = RefusalLog::default();
+        for i in 0..REFUSAL_LOG as u32 + 3 {
+            log.push(0x10 + i % 2);
+        }
+        assert_eq!(log.codes.len(), REFUSAL_LOG);
+        assert_eq!(log.dropped, 3);
+        assert_eq!(log.total(), REFUSAL_LOG as u64 + 3);
+        // A reader that saw all but the last two gets exactly those.
+        let (lost, new) = log.since(log.total() - 2);
+        assert_eq!((lost, new.len()), (0, 2));
+        // One that saw only the first gets the two dropped since as lost.
+        let (lost, new) = log.since(1);
+        assert_eq!((lost, new.len()), (2, REFUSAL_LOG));
     }
 }

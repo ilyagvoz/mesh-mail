@@ -250,6 +250,8 @@ struct Abuse {
     given_up: HashMap<Source, VecDeque<Instant>>,
     blocked: HashMap<Source, Instant>,
     last_prune: Option<Instant>,
+    /// Times a whole host was blocked (its bound, not one address's).
+    hosts_blocked: u64,
 }
 
 /// What [`Abuse::record`] counts.
@@ -327,6 +329,9 @@ impl Abuse {
             if times.len() > bound {
                 times.clear();
                 self.blocked.insert(src, now + settings.refusal_block);
+                if matches!(src, Source::Host(_)) {
+                    self.hosts_blocked += 1;
+                }
             }
         }
         self.sweep(now);
@@ -754,6 +759,14 @@ impl Transport {
 
     fn is_blocked(&self, addr: SocketAddr) -> bool {
         lock(&self.abuse).is_blocked(addr, Instant::now())
+    }
+
+    /// Times a per-host bound (`refusals_per_minute_per_host`, or
+    /// `given_up_per_minute_per_host`) blocked a whole host since this
+    /// endpoint started. Peers behind one NAT or relay share a host, so
+    /// each such block shuts them all out.
+    pub fn hosts_blocked(&self) -> u64 {
+        lock(&self.abuse).hosts_blocked
     }
 
     /// How much the host of `addr` has been heard to send on connections
@@ -1504,6 +1517,7 @@ mod tests {
         let later = start + Duration::from_secs(5);
         let new_port = SocketAddr::from(([198, 51, 100, 7], 50_000));
         assert!(abuse.is_blocked(new_port, later), "the host is blocked");
+        assert_eq!(abuse.hosts_blocked, 1, "one host block counted");
         // Another host is not.
         let other = SocketAddr::from(([198, 51, 100, 8], 50_000));
         assert!(!abuse.is_blocked(other, later));
@@ -1529,6 +1543,8 @@ mod tests {
         }
         let now = start + Duration::from_secs(7);
         assert!(abuse.is_blocked(addr, now));
+        // One address's block is not a host block.
+        assert_eq!(abuse.hosts_blocked, 0);
         // A neighbour behind the same NAT, on another port, is still served.
         let neighbour = SocketAddr::from(([198, 51, 100, 9], 4001));
         assert!(!abuse.is_blocked(neighbour, now));
