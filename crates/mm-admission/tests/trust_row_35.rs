@@ -1882,6 +1882,70 @@ fn f_a_made_up_endorsement_ahead_of_a_real_one_costs_the_honest_nothing() {
     assert!(!t.take_junk().is_empty(), "the junk's own are charged");
 }
 
+/// An honest peer forwards n4's real Endorsement, then n4's NodeCert,
+/// ahead of their endorser's OperatorCert, and its overflow drops both; a
+/// rogue had sent an Endorsement of the same NodeCert under a made-up key
+/// first, which still waits. The NodeCert's charge waits on every signer
+/// that endorsed it, the real one too, so it is forgiven once that one may
+/// endorse, though its Endorsement is gone and the NodeCert never stored
+/// (the Architect's probe of pull request #56: 353 B were charged).
+#[test]
+fn f_a_made_up_endorsement_ahead_of_a_dropped_real_one_costs_the_honest_nothing() {
+    for rogue in [false, true] {
+        let mut m = Mesh::new(35_070);
+        let mut t = TrustSet::new(m.genesis.clone()).unwrap();
+        at_t0(&mut t);
+        let (h, q, r) = (peer(&m, "n1"), peer(&m, "n2"), peer(&m, "n3"));
+        let n4_cert = m.nodes["n4"].cert.clone();
+        if rogue {
+            let f = SigningKey::generate(&mut m.rng);
+            let fake =
+                mint::endorse(&f, &mut Chain::new(), m.mesh, &n4_cert, 3, hlc(T0) + 1).unwrap();
+            assert_eq!(t.insert_from(fake, r).unwrap(), Inserted::Pending);
+        }
+        let real = m.nodes["n4"].endorsements[0].clone();
+        assert_eq!(t.insert_from(real, h).unwrap(), Inserted::Pending);
+        assert_eq!(
+            t.insert_from(n4_cert.clone(), h).unwrap(),
+            Inserted::Pending
+        );
+        // Real pairs that outran their endorser's OperatorCert: h's
+        // overflow drops the real Endorsement and the NodeCert, no more.
+        let pairs = |m: &mut Mesh, op: &str, n: u64, base: u64| -> Vec<SignedObject> {
+            let mut v = Vec::new();
+            for i in 0..n {
+                let k = SigningKey::generate(&mut m.rng);
+                let c = m.cert_for(&k, "late", op, (T0, T0 + 300 * DAY), hlc(T0) + base + 2 * i);
+                v.push(m.endorse(op, &c, hlc(T0) + base + 2 * i + 1));
+                v.push(c);
+            }
+            v
+        };
+        for x in pairs(&mut m, "op1", MAX_PENDING_PER_PEER as u64 / 2, 100) {
+            let _ = t.insert_from(x, h);
+        }
+        assert!(!t.contains(&n4_cert.oid()));
+        assert!(t.take_junk().is_empty());
+        // op1's OperatorCert, from another peer, before the charges are
+        // pushed out; then op2 pairs that outran op2's push them out.
+        let op1 = m.ops["op1"].cert.clone().unwrap();
+        assert!(t.insert_from(op1, q).unwrap().is_stored());
+        let n = (MAX_PENDING_PER_PEER + MAX_UNVOUCHED_PER_PEER) as u64 / 2;
+        for x in pairs(&mut m, "op2", n, 10_000) {
+            let _ = t.insert_from(x, h);
+        }
+        let op2 = m.ops["op2"].cert.clone().unwrap();
+        assert!(t.insert_from(op2, q).unwrap().is_stored());
+        assert!(!t.contains(&n4_cert.oid()), "the NodeCert was dropped");
+        let Source::Peer(hp) = h else { unreachable!() };
+        let junk = t.take_junk();
+        assert!(
+            junk.iter().all(|(p, _)| *p != hp),
+            "rogue {rogue}: {junk:?}"
+        );
+    }
+}
+
 /// Endorsements under made-up keys of a NodeCert that real ones anchor
 /// are junk all the same: only a dropped NodeCert is forgiven by a stored
 /// Endorsement of it.

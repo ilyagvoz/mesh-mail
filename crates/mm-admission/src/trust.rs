@@ -222,12 +222,15 @@ impl Source {
 }
 
 /// What a peer's own pending overflow dropped whose charge waits on
-/// whether `signer`, the signer of a waiting Endorsement (the one dropped,
-/// or one of the NodeCert dropped), may sign Endorsements by the time the
-/// entry is pushed out (row 35 (f)).
-#[derive(Clone, Copy, Debug)]
+/// whether any of `signers` may sign Endorsements by the time the entry is
+/// pushed out (row 35 (f)): the signer of the Endorsement dropped, or, for
+/// a NodeCert dropped, the signers of every Endorsement of it that waited
+/// or was dropped so, by any peer. With only one of them kept, a rogue's
+/// Endorsement under a made-up key, waiting ahead of a real one, would
+/// get an honest sender charged.
+#[derive(Clone, Debug)]
 struct Unvouched {
-    signer: Kid,
+    signers: Vec<Kid>,
     /// The NodeCert the Endorsement named.
     subject: Oid,
     bytes: u64,
@@ -1376,17 +1379,18 @@ impl TrustSet {
         Ok(())
     }
 
-    /// The signer of a pending Endorsement that names NodeCert `cert`,
-    /// whoever sent it.
-    fn waiting_endorser(&self, cert: &Oid) -> Option<Kid> {
+    /// The signers of the pending Endorsements that name NodeCert `cert`,
+    /// whoever sent them.
+    fn waiting_endorsers(&self, cert: &Oid) -> Vec<Kid> {
         self.pending
             .iter()
             .filter(|p| p.obj.object_type() == ObjectType::Endorsement)
-            .find_map(|p| {
+            .filter_map(|p| {
                 let e = Statement::parse(p.obj.clone(), Some(&self.mesh)).ok()?;
                 matches!(&e.body, Body::Endorsement(en) if en.subject == *cert)
                     .then_some(e.header.signer)
             })
+            .collect()
     }
 
     /// Drops the pending entry at `i`, which its sender's own overflow
@@ -1423,7 +1427,7 @@ impl TrustSet {
         let view = self.view();
         let wait = match &s.body {
             Body::Endorsement(en) if !view.can_endorse(&signer) => Unvouched {
-                signer,
+                signers: vec![signer],
                 subject: en.subject,
                 bytes,
                 cert: false,
@@ -1436,18 +1440,17 @@ impl TrustSet {
                         .get(&peer)
                         .is_some_and(|q| q.contains(&oid)) =>
             {
-                let dropped = |from: &VecDeque<Unvouched>| {
-                    from.iter()
-                        .rev()
-                        .find(|u| u.subject == oid)
-                        .map(|u| u.signer)
-                };
-                let endorser = self
-                    .waiting_endorser(&oid)
-                    .or_else(|| self.unvouched.values().find_map(dropped));
-                match endorser {
+                let mut endorsers = self.waiting_endorsers(&oid);
+                for q in self.unvouched.values() {
+                    for u in q.iter().filter(|u| u.subject == oid) {
+                        endorsers.extend(u.signers.iter().copied());
+                    }
+                }
+                endorsers.sort_unstable();
+                endorsers.dedup();
+                match (!endorsers.is_empty()).then_some(endorsers) {
                     Some(e) => Unvouched {
-                        signer: e,
+                        signers: e,
                         subject: oid,
                         bytes,
                         cert: true,
@@ -1475,7 +1478,10 @@ impl TrustSet {
         let view = self.view();
         let charged: Vec<u64> = out
             .into_iter()
-            .filter(|u| !view.can_endorse(&u.signer) && !(u.cert && view.anchored(&u.subject)))
+            .filter(|u| {
+                !u.signers.iter().any(|k| view.can_endorse(k))
+                    && !(u.cert && view.anchored(&u.subject))
+            })
             .map(|u| u.bytes)
             .collect();
         self.junk.extend(charged.into_iter().map(|b| (peer, b)));
