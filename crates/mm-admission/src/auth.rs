@@ -425,6 +425,35 @@ pub struct Responder<'a> {
     pub tau_ms: u64,
     pub clock: ClockState,
     pub hello: Value,
+    /// The rate at which this node receives from a peer, by the peer's
+    /// key id, stated in the Hello as key 2 once the initiator is known
+    /// (§8.4, §14.6). Called while the caller's trust set is locked: it
+    /// must take no lock the trust set's holders take.
+    pub link_rate: Option<&'a LinkRateFn>,
+}
+
+/// See [`Responder::link_rate`].
+pub type LinkRateFn = dyn Fn(&Kid) -> Option<u64> + Send + Sync;
+
+/// `hello` with key 2 (§8.4) stating `kbps`, the rate at which the sender
+/// receives from the peer the Hello goes to (row 44): `{1: bw_kbps}`, the
+/// key left out when there is none. A Hello that is not a map is left as
+/// it is.
+pub fn with_stated_rate(hello: Value, kbps: Option<u64>) -> Value {
+    let Value::Map(mut entries) = hello else {
+        return hello;
+    };
+    entries.retain(|(k, _)| *k != 2);
+    if let Some(kbps) = kbps {
+        let at = entries.partition_point(|(k, _)| *k < 2);
+        entries.insert(at, (2, Value::map([(1, Value::Uint(kbps))])));
+    }
+    Value::Map(entries)
+}
+
+/// The rate a peer's Hello states (key 2, its `bw_kbps`), if any.
+pub fn stated_rate(hello: &Value) -> Option<u64> {
+    hello.as_map()?.get(2)?.as_map()?.get(1)?.as_u64()
 }
 
 impl std::fmt::Debug for Responder<'_> {
@@ -696,7 +725,8 @@ impl Responder<'_> {
         // 5. AuthAccept.
         let mut nonce_r = [0u8; 16];
         rng.fill(&mut nonce_r);
-        let hello_bytes = cbor::encode(&self.hello);
+        let hello = with_stated_rate(self.hello.clone(), self.link_rate.and_then(|f| f(&peer)));
+        let hello_bytes = cbor::encode(&hello);
         let sig_r = self.identity.sign_bytes(&accept_sig_input(
             &mesh,
             &my_id,
@@ -710,7 +740,7 @@ impl Responder<'_> {
             (0, Value::Uint(1)),
             (1, Value::bytes(me.to_bytes())),
             (2, Value::bytes(nonce_r)),
-            (3, self.hello.clone()),
+            (3, hello),
             (4, Value::bytes(sig_r)),
         ]));
         let to_store = to_store

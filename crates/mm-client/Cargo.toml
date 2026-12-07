@@ -24,5 +24,10 @@ rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"]
 # only for it.
 fault-hooks = []
 
+# Larger sizes for some tests, on request only, never in CI (see
+# CLAUDE.md):
+#   cargo test --workspace --locked --features slow-tests
+slow-tests = []
+
 [lints]
 workspace = true

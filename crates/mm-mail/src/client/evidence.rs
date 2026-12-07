@@ -195,11 +195,14 @@ fn held_copy(
         return Ok(None);
     };
     // The Submit, signed by the device the receipt names, which must be one
-    // of this user's own: the one thing here the server cannot write.
-    let Some((_, device)) = dir
-        .device(&receipt.1.device)
-        .filter(|(rec, _)| rec.mailbox == *own)
-    else {
+    // of this user's own: the one thing here the server cannot write. The
+    // user is the one at the receipt's signer, this mailbox's home, and the
+    // key counts only if that user's own record lists it (design v1.4 row
+    // 38: another record may carry the same key).
+    let Ok(home) = receipt.0.header(&limits).map(|h| h.signer) else {
+        return Ok(None);
+    };
+    let Ok((_, device)) = dir.user_device(&home, own, &receipt.1.device) else {
         return Ok(None);
     };
     let Some((submit_obj, submit)) = statements(StatementKind::Submit).find_map(|obj| {

@@ -9,6 +9,8 @@
 //!   noticed.
 //! - [`frame`], [`cbor`], [`varint`], [`rpc`]: frames, the strict CBOR they
 //!   carry, operation numbers and status codes.
+//! - [`rate`]: timing a peer's answers to estimate its link's rate
+//!   (§14.6).
 //! - [`backoff`]: per-peer reconnection backoff with full jitter, and the
 //!   node-wide dial token bucket (§8.7).
 
@@ -17,6 +19,7 @@ pub mod backoff;
 pub mod cbor;
 pub mod frame;
 pub mod link;
+pub mod rate;
 pub mod rng;
 pub mod rpc;
 pub mod session;
@@ -25,7 +28,7 @@ pub mod varint;
 
 use std::fmt;
 
-pub use auth::{Authenticated, Authenticator, SharedSecretTrust};
+pub use auth::{Authenticated, Authenticator, Responded, SharedSecretTrust, read_to_fin};
 pub use cbor::Value;
 pub use link::{LinkClass, LinkEstimate, LinkOverrides, LinkSettings};
 pub use rpc::{Request, Response};

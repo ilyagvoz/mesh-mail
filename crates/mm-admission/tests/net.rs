@@ -69,7 +69,10 @@ async fn connect(
     ));
     let accept = async {
         let conn = srv.accept().await.unwrap().await.unwrap();
-        let r = server.respond(&conn).await;
+        let r = server.respond(&conn).await.map(|r| Authenticated {
+            peer: r.peer,
+            stated_kbps: r.stated_kbps,
+        });
         if r.is_err() {
             conn.close(0x10u32.into(), b"");
         }
@@ -132,6 +135,43 @@ async fn the_hello_is_built_while_the_trust_set_is_free_on_both_sides() {
     assert!(r.is_ok() && i.is_ok(), "{r:?} {i:?}");
     assert_eq!(*initiator.lock().unwrap(), [true], "initiator's Hello");
     assert_eq!(*responder.lock().unwrap(), [true], "responder's Hello");
+}
+
+/// Hello key 2 (§8.4, §14.6, row 44): each side states the rate at which
+/// it receives from the other, in its Hello to that peer, and the other
+/// gets it with the peer's proof. A side with no estimate states none.
+#[tokio::test]
+async fn each_side_states_its_receive_rate_from_the_other_in_its_hello() {
+    let m = Mesh::new(79);
+    let n1 = node_auth_mode1(&m, "n1", m.genesis_trust());
+    let n2 = node_auth_mode1(&m, "n2", m.genesis_trust());
+    let (p1, p2) = (peer(&m, "n1"), peer(&m, "n2"));
+    // n1 receives from n2 at 9 kbit/s; it knows no rate for anyone else.
+    n1.set_link_rate(Arc::new(move |k: &mm_admission::Kid| {
+        (k.0 == p2.0).then_some(9)
+    }));
+    // n1 dials n2, and states it as the initiator; n2 states none.
+    let (r, i) = connect(&n2, &n1, p2).await;
+    let (r, i) = (r.unwrap(), i.unwrap());
+    assert_eq!(r.stated_kbps, Some(9), "n2 hears n1, dialling, state 9");
+    assert_eq!(i.stated_kbps, None, "n2 states none");
+    // The other way round: n2 dials n1, which states it as the responder.
+    n2.set_link_rate(Arc::new(move |k: &mm_admission::Kid| {
+        (k.0 == p1.0).then_some(40)
+    }));
+    let (r, i) = connect(&n1, &n2, p1).await;
+    let (r, i) = (r.unwrap(), i.unwrap());
+    assert_eq!(r.stated_kbps, Some(40), "n1 hears n2, dialling, state 40");
+    assert_eq!(i.stated_kbps, Some(9), "n2 hears n1, responding, state 9");
+    // The Hello keeps its other keys, in order.
+    let hello = mm_admission::cbor::Value::map([(7, mm_admission::cbor::Value::Uint(3))]);
+    let with = mm_admission::auth::with_stated_rate(hello.clone(), Some(12));
+    assert_eq!(mm_admission::auth::stated_rate(&with), Some(12));
+    assert_eq!(
+        mm_admission::auth::with_stated_rate(with, None),
+        hello,
+        "no rate, no key 2"
+    );
 }
 
 #[tokio::test]

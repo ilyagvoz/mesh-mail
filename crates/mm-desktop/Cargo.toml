@@ -18,6 +18,12 @@ mm-client.workspace = true
 # macOS, Credential Manager on Windows, the Secret Service on Linux (pure
 # Rust D-Bus, so no system libraries are needed to build).
 keyring = "4.2"
+# The system's file dialogs, to attach files and save received ones. Only
+# the XDG Desktop Portal backend on Linux and the BSDs: it loads libdbus at
+# run time (or falls back to zenity), so building needs no system
+# libraries, unlike the GTK backends or rfd's "wayland" feature. The portal
+# shows the desktop's own dialog under X11 and Wayland alike.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [dev-dependencies]
 iced_test = "0.14"

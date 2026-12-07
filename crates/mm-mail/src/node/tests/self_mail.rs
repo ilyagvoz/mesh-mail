@@ -29,7 +29,9 @@ fn seal_to_self(f: &Fixture) -> (MessageId, Vec<u8>) {
         body: "remember the milk".into(),
         in_reply_to: None,
         read_receipt: false,
+        certified_read: false,
         created_ms: now_ms(),
+        attachments: Vec::new(),
     };
     let keys = [DirectoryRecord {
         address: me.address.clone(),

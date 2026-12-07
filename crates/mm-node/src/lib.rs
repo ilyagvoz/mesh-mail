@@ -6,11 +6,14 @@
 //! - [`store`]: the SQLite store (queue, custody, mailboxes, chunks).
 //! - [`item`]: how routable items look to the node, behind [`ItemCodec`].
 //! - [`chunks`]: chunk ids and Merkle roots of large objects.
+//! - [`meshtime`]: mesh time from neighbours' signed clock samples, and
+//!   the clock state it gives (design §13.2–§13.4).
 //! - [`hook`]: [`SessionHook`], for node-to-node features kept in their
 //!   own crates (discovery).
 //! - [`trust`]: the trust store kept on disk, its sync, chain-link
 //!   fetches, alerts and pruner (design §9; v1.4 rows 23 and 33).
 //! - [`router`]: next-hop choice.
+//! - [`rate`]: each peer link's rate estimate (design §14.6, row 44).
 //! - [`params`]: every timer and limit, with the design's defaults.
 
 // A lock guard in a match or if-let head lives through the arms, which may
@@ -20,19 +23,22 @@
 pub mod chunks;
 pub mod hook;
 pub mod item;
+pub mod meshtime;
 pub mod node;
 pub mod params;
+pub mod rate;
 pub mod router;
 pub mod store;
 pub mod trust;
 
 pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
+pub use meshtime::{MeshTime, TimeReport, TimeState};
 #[cfg(feature = "fault-hooks")]
 pub use node::LoseFilter;
 pub use node::{
-    BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr, Service,
-    Spawner, SystemClock, tokio_spawner,
+    BlobState, BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr,
+    REFUSAL_LOG, RefusalLog, Service, Spawner, SystemClock, tokio_spawner,
 };
 pub use params::NodeParams;
 pub use store::{FiledEntry, Filing, Held, ItemView, Store};

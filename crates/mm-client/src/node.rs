@@ -10,6 +10,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::SealedBlob;
 use crate::types::MailboxId;
 use mm_core::MessageId;
 
@@ -132,6 +133,26 @@ pub struct OutgoingReceipt {
     pub clear: Option<Vec<u8>>,
 }
 
+/// A page of a blob's manifest (ManifestGet, op 14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestPage {
+    /// Chunk ids from the index asked for.
+    pub ids: Vec<[u8; 32]>,
+    /// The chunk count of the whole manifest.
+    pub total: u64,
+}
+
+/// A piece of an encrypted chunk (ChunkGet, op 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkPiece {
+    pub index: u64,
+    /// Where in the chunk the piece starts.
+    pub offset: u64,
+    pub data: Vec<u8>,
+    /// The chunk ends with this piece.
+    pub last: bool,
+}
+
 /// Why a node call did not succeed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeError {
@@ -183,8 +204,20 @@ pub trait HomeNode: Send {
     /// Pull (op 20).
     fn pull(&mut self, request: &PullRequest) -> Result<PullPage, NodeError>;
     /// Uploads an encrypted blob with ChunkPut (op 22), resuming where a
-    /// previous upload stopped. Uploading a blob the node holds is a no-op.
-    fn put_blob(&mut self, root: &[u8; 32], data: &[u8]) -> Result<(), NodeError>;
+    /// previous upload stopped (the node says what it holds). Uploading a
+    /// blob the node holds is a no-op.
+    fn put_blob(&mut self, blob: &SealedBlob) -> Result<(), NodeError>;
+    /// ManifestGet (op 14): a page of a blob's chunk ids from `start`.
+    fn manifest_page(&mut self, root: &[u8; 32], start: u64) -> Result<ManifestPage, NodeError>;
+    /// ChunkGet (op 9): pieces of the chunks in `want` (index, byte offset
+    /// to start at), each handed to `on_piece` as it arrives, so a cut
+    /// loses at most the piece in flight.
+    fn get_chunks(
+        &mut self,
+        root: &[u8; 32],
+        want: &[(u64, u64)],
+        on_piece: &mut dyn FnMut(ChunkPiece),
+    ) -> Result<(), NodeError>;
     /// Submit (op 23): returns the SubmissionReceipt. The same submission
     /// sent twice gets the same receipt and is queued once.
     fn submit(&mut self, submission: &[u8]) -> Result<Vec<u8>, NodeError>;
@@ -196,6 +229,18 @@ pub trait HomeNode: Send {
     fn lookup(&mut self, addresses: &[String]) -> Result<Vec<DirectoryRecord>, NodeError>;
     /// Ack (op 21) with a signed DeviceAck.
     fn ack(&mut self, device_ack: &[u8]) -> Result<(), NodeError>;
+    /// OpenRelease (op 25, design §11.5 step 2): this device's signed
+    /// status-2 ReadReceipt in, the K3 grant out. The node files the
+    /// receipt for the sender and answers a repeat of it with the same
+    /// grant, so a call whose answer was lost is made again with the same
+    /// bytes.
+    fn open_release(&mut self, read_receipt: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let _ = read_receipt;
+        Err(NodeError::Status {
+            code: 2,
+            detail: "OpenRelease is not supported by this link".into(),
+        })
+    }
     /// PublishKeys (op 28): the user's own certificates in, one status per
     /// object out (0 stored, 12 already held, 23 stored but not yet valid
     /// at the node's clock, design §11.4).

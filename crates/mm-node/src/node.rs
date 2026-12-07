@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use mm_net::auth::AuthError;
 use mm_net::backoff::{Backoff, TokenBucket};
 use mm_net::cbor::Value;
 use mm_net::rng::Rng;
@@ -37,7 +38,9 @@ use tokio::sync::Notify;
 use crate::chunks::{self, ChunkRef, MAX_CHUNK_SIZE, Root};
 use crate::hook::SessionHook;
 use crate::item::{ItemCodec, ItemError, ItemId, ItemKind, ItemMeta, MailboxId};
+use crate::meshtime::{self, MeshTime, NONCE_LEN, TimeResponse};
 use crate::params::NodeParams;
+use crate::rate::{self, PeerRate};
 use crate::router::StaticRouter;
 use crate::store::{self, FiledEntry, Filing, Held, ItemView, Store, StoreError};
 use crate::trust::{self, NodeTrust, TrustAlerts, TrustError};
@@ -83,6 +86,41 @@ pub trait Service: Send + Sync + 'static {
     /// A neighbour node's session came up (for mesh-state sync).
     fn node_session(&self, session: &Session) {
         let _ = session;
+    }
+
+    /// Whether the device `peer` may read the chunked object `root` with
+    /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
+    /// The node serves those reads itself; one this refuses is answered
+    /// "not found", as for an object the node does not hold. Asked only on
+    /// a session [`Self::is_device`] accepted as a device's.
+    fn may_read_blob(&self, peer: &PeerId, root: &Root) -> bool {
+        let _ = (peer, root);
+        false
+    }
+}
+
+/// What a node holds of a chunked object a device is uploading (ChunkPut,
+/// op 22): how much of the manifest, which chunks, and the bytes held of
+/// each chunk still incomplete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlobState {
+    /// Chunk ids held, from index 0.
+    pub manifest_have: u64,
+    /// The manifest is whole and checked against the root.
+    pub manifest_complete: bool,
+    /// The chunk count and chunk size the manifest was begun with.
+    pub count: u64,
+    pub chunk_size: u64,
+    /// Indexes of chunks held whole.
+    pub held: Vec<u64>,
+    /// Chunks still missing, with the bytes already held of each.
+    pub partial: Vec<(u64, u64)>,
+}
+
+impl BlobState {
+    /// Every chunk is held and checked.
+    pub fn complete(&self) -> bool {
+        self.manifest_complete && self.partial.is_empty()
     }
 }
 
@@ -136,6 +174,15 @@ pub struct NodeConfig {
     /// node fetches missing operator chain links, alerts on what it cannot
     /// settle, and prunes what the store does not keep (rows 23 and 33).
     pub trust: Option<NodeTrust>,
+    /// The node's mesh time (design §13.2). With one, the node dates
+    /// everything by it in place of the clock it is started with, answers
+    /// TimeSample (op 1) with it, signed when it has a signer, and samples
+    /// every neighbour at session start and every
+    /// [`NodeParams::time_sample_interval`]. Build it over that clock and
+    /// give the same one to whatever else of the node needs the time; its
+    /// [`MeshTime::admission_clock`] to the authenticator and the trust
+    /// store, so certificates are judged by mesh time and its state.
+    pub mesh_time: Option<Arc<MeshTime>>,
 }
 
 impl NodeConfig {
@@ -151,6 +198,7 @@ impl NodeConfig {
             routes: Vec::new(),
             seed: Rng::from_entropy().next_u64(),
             trust: None,
+            mesh_time: None,
         }
     }
 }
@@ -240,7 +288,8 @@ pub struct NodeStats {
     /// PutObjects batches pushed to Ready peers (design §9.4 "Eager
     /// push"), one per peer and batch.
     pub trust_pushes: u64,
-    /// Times the per-host refusal bound (design §8.3) blocked a host.
+    /// Times the per-host refusal bound blocked a whole host
+    /// ([`NodeParams::refusals_per_minute_per_host`]).
     pub hosts_blocked: u64,
     /// Times this node answered `have` to an Offer from its delivered set
     /// and sent the acceptance it kept back toward the item's origin
@@ -420,6 +469,19 @@ impl Peer {
         self.live().is_some() || self.pending.iter().any(|s| !s.is_closed())
     }
 
+    /// A session the peer has confirmed is up, or waits for a decision: a
+    /// running dial starts no fresh attempt (see [`Inner::dial_plan`]).
+    /// One the peer dialled counts only once the peer has acknowledged
+    /// this node's last sign-in frame (see [`Session::peer_confirmed`]):
+    /// on a flapping link the peer may never have finished signing in on
+    /// it, and gives it up only after its own sign-in times out.
+    fn held(&self) -> bool {
+        self.sessions
+            .iter()
+            .chain(&self.pending)
+            .any(|s| !s.is_closed() && s.peer_confirmed())
+    }
+
     /// Half the shortest contact window of the last 7 days (design §8.7).
     fn cap_hint(&self) -> Option<Duration> {
         let week = Duration::from_secs(7 * 24 * 3600);
@@ -456,6 +518,9 @@ struct Inner {
     trust_wake: Notify,
     /// Signalled when a session becomes Ready (its trust sync done).
     trust_ready_changed: Notify,
+    /// Close codes of the latest refusals, oldest first (§8.3 logs every
+    /// refusal; this keeps the last [`REFUSAL_LOG`]).
+    refusal_log: Mutex<RefusalLog>,
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
@@ -464,8 +529,88 @@ struct Inner {
     /// acceptance back toward their origin, newest last, at most
     /// [`RESENT_LOG`].
     acceptances_resent: Mutex<VecDeque<ItemId>>,
+    /// Revocations by keys other than root keys held back by their pace
+    /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
+    /// deciding Revocations it is still owed.
+    revocation_backlog: Mutex<HashMap<NodeId, BTreeSet<trust::RevocationGroup>>>,
+    /// Mesh time, when the node keeps it (§13.2); then also `clock`.
+    time: Option<Arc<MeshTime>>,
+    /// The catch-up pulls of each Ready session, by id (see
+    /// [`Inner::catch_up_trust`]).
+    catch_ups: Mutex<HashMap<u64, CatchUp>>,
+    /// Signalled when a catch-up pull ends.
+    catch_up_ended: Notify,
     #[cfg(feature = "fault-hooks")]
     faults: Faults,
+    /// Each peer link's rate estimate (§14.6), loaded from the store on
+    /// first use and saved on each change. A leaf lock: nothing else is
+    /// locked while it is held, as the authenticator reads it while the
+    /// trust set is locked.
+    rates: Mutex<HashMap<NodeId, PeerRate>>,
+    /// When each session last had a LinkProbe answered (op 15), by id.
+    probe_answers: Mutex<HashMap<u64, Instant>>,
+}
+
+/// A peer link's rate as the dial rules see it (§8.7, §14.6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LinkRate {
+    /// The operator's `link_rate_kbps`: it sets the whole link class.
+    Configured(u64),
+    /// R, from this node's estimate: it sets only the traffic settings.
+    Estimated(f64),
+    Unknown,
+}
+
+impl LinkRate {
+    fn kbps(self) -> Option<f64> {
+        match self {
+            Self::Configured(k) => Some(k as f64),
+            Self::Estimated(r) => Some(r),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The settings for a link with smoothed RTT `srtt`, loss `loss` and rate
+/// `rate` (§14.1, §8.7 (c)). A configured rate sets the whole class. An
+/// estimated R below "fast" sets only what sizes traffic (windows, frames,
+/// batching); the initial RTT, keep-alive and idle timeout, and so the
+/// authentication and dial limits, come from the class by RTT and loss
+/// alone, so nothing that ends a dial or a session reads an estimate.
+fn link_settings(srtt: Option<Duration>, loss: Option<f64>, rate: LinkRate) -> LinkSettings {
+    let by = |bw: Option<u64>| {
+        LinkClass::classify(&mm_net::LinkEstimate {
+            srtt,
+            bw_kbps: bw,
+            loss,
+        })
+    };
+    match rate {
+        LinkRate::Configured(k) => by(Some(k)).settings(),
+        LinkRate::Estimated(r) if r < rate::FAST => {
+            let timers = by(None).settings();
+            let mut s = by(Some(r.floor() as u64)).settings();
+            s.initial_rtt = timers.initial_rtt;
+            s.keep_alive = timers.keep_alive;
+            s.idle_timeout = timers.idle_timeout;
+            s
+        }
+        _ => by(None).settings(),
+    }
+}
+
+/// The catch-up pulls of one session (design §7.3, row 37): one runs at a
+/// time, to its end, whoever waits for it.
+#[derive(Debug, Default)]
+struct CatchUp {
+    /// Pulls started, the running one included.
+    started: u64,
+    /// The last pull that finished whole.
+    done: u64,
+    /// One runs now.
+    running: bool,
+    /// One more is wanted once it ends: a request came while it ran.
+    again: bool,
 }
 
 /// How many re-sent acceptances a node remembers for its report.
@@ -500,11 +645,11 @@ struct Faults {
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
 /// full-size datagram each way (a QUIC Initial and the peer's answer),
 /// nothing if the rate is not known.
-fn attempt_airtime(rate_kbps: Option<u64>) -> Duration {
-    const BITS: u64 = 2 * 1200 * 8;
-    rate_kbps
-        .filter(|&r| r > 0)
-        .map_or(Duration::ZERO, |r| Duration::from_millis(BITS / r))
+fn attempt_airtime(rate_kbps: Option<f64>) -> Duration {
+    const BITS: f64 = 2.0 * 1200.0 * 8.0;
+    rate_kbps.filter(|&r| r > 0.0).map_or(Duration::ZERO, |r| {
+        Duration::from_secs_f64(BITS / r / 1000.0)
+    })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -527,6 +672,44 @@ impl fmt::Debug for NodeHandle {
             .field("name", &self.name)
             .field("id", &self.id)
             .finish()
+    }
+}
+
+/// Refusals [`NodeHandle::refusals`] keeps.
+pub const REFUSAL_LOG: usize = 1024;
+
+/// The close codes of a node's latest refusals, oldest first: 0x10 for a
+/// peer that proved no allied identity, 0x11 to 0x13 for a known key whose
+/// status forbids service (design §8.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefusalLog {
+    /// Refusals since the node started that no longer fit: `codes[0]` is
+    /// refusal number `dropped` (from 0), so a reader that saw `n` of them
+    /// finds the new ones from `codes[n - dropped]`.
+    pub dropped: u64,
+    pub codes: VecDeque<u32>,
+}
+
+impl RefusalLog {
+    fn push(&mut self, code: u32) {
+        if self.codes.len() >= REFUSAL_LOG {
+            self.codes.pop_front();
+            self.dropped += 1;
+        }
+        self.codes.push_back(code);
+    }
+
+    /// Refusals since the node started.
+    pub fn total(&self) -> u64 {
+        self.dropped + self.codes.len() as u64
+    }
+
+    /// The codes of refusals number `from` onwards that are still kept,
+    /// and how many of those asked for were dropped before.
+    pub fn since(&self, from: u64) -> (u64, Vec<u32>) {
+        let lost = self.dropped.saturating_sub(from);
+        let skip = from.saturating_sub(self.dropped) as usize;
+        (lost, self.codes.iter().skip(skip).copied().collect())
     }
 }
 
@@ -590,6 +773,15 @@ impl Node {
         for (dest, via) in &config.routes {
             router.set_route(*dest, via.clone());
         }
+        // With mesh time, `pt` is the system clock plus the mesh offset
+        // (§13.1): the node reads that.
+        let clock = match &config.mesh_time {
+            Some(t) => {
+                t.set_name(&config.name);
+                t.clone() as Arc<dyn Clock>
+            }
+            None => clock,
+        };
         let inner = Arc::new(Inner {
             id: config.id,
             name: config.name.clone(),
@@ -611,10 +803,17 @@ impl Node {
             trust_ready: Mutex::new(HashMap::new()),
             trust_wake: Notify::new(),
             trust_ready_changed: Notify::new(),
+            refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
             acceptances_resent: Mutex::new(VecDeque::new()),
+            revocation_backlog: Mutex::new(HashMap::new()),
+            time: config.mesh_time.clone(),
+            catch_ups: Mutex::new(HashMap::new()),
+            catch_up_ended: Notify::new(),
             #[cfg(feature = "fault-hooks")]
             faults: Faults::default(),
+            rates: Mutex::new(HashMap::new()),
+            probe_answers: Mutex::new(HashMap::new()),
         });
         let handle = NodeHandle {
             inner: Arc::downgrade(&inner),
@@ -689,6 +888,144 @@ impl NodeHandle {
         Ok(whole * m.chunk_size + partial)
     }
 
+    /// Adds a page of the manifest of `object`, which a device is
+    /// uploading (ChunkPut, op 22). Its count and chunk size are the
+    /// uploader's word until an item that names the root is checked
+    /// against them. On a page that completes the manifest the ids are
+    /// checked against the root; a mismatch discards it and is an error.
+    /// Returns what is held of the manifest for `object`'s count: a page
+    /// that does not start where those ids end is ignored, so `complete`
+    /// says whether the ids were kept whole.
+    pub fn put_manifest_page(
+        &self,
+        object: &ChunkRef,
+        start: u64,
+        ids: &[[u8; 32]],
+    ) -> Result<store::ManifestInfo, NodeError> {
+        self.check_chunking(object)?;
+        Ok(lock(&self.get()?.store).put_manifest_page(object, start, ids)?)
+    }
+
+    /// Whether `object`'s chunking is one this node takes: a chunk size
+    /// that is a power of two within its bounds, and a count within
+    /// `max_message_bytes`.
+    pub fn check_chunking(&self, object: &ChunkRef) -> Result<(), NodeError> {
+        let params = &self.get()?.params;
+        if !object.chunk_size.is_power_of_two()
+            || !(params.min_chunk_size..=MAX_CHUNK_SIZE).contains(&object.chunk_size)
+            || object.count == 0
+            || object.count > params.max_message_bytes / object.chunk_size + 1
+        {
+            return Err(ItemError::Malformed("chunked object out of bounds".into()).into());
+        }
+        Ok(())
+    }
+
+    /// Adds a piece of chunk `index` of `root` at byte `offset` (see
+    /// [`Store::put_piece`]). Returns the bytes now held of the chunk, or
+    /// `None` if the piece was ignored.
+    pub fn put_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_piece(root, index, offset, data, last)?)
+    }
+
+    /// What is held of `root`, or `None` if nothing of it is.
+    pub fn blob_state(&self, root: &Root) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let missing = store.missing_chunks(root)?;
+        let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
+        let held = (0..m.have)
+            .filter(|i| !missing.iter().any(|c| c.index == *i))
+            .collect();
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Keeps `root` for `owner` (a mailbox), whatever items reference it:
+    /// it is not garbage-collected, and the owner's devices may read it.
+    pub fn pin_blob(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).pin_blob(root, owner)?)
+    }
+
+    /// Whether `owner` pinned `root`.
+    pub fn blob_pinned(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).blob_pinned(root, owner)?)
+    }
+
+    /// Records that the mailbox `owner` is uploading `root`, whose chunk
+    /// list is whole and checked. The root is pinned for it only once it
+    /// has sent the bytes of every chunk ([`Self::finish_upload`]).
+    pub fn begin_upload(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).begin_upload(root, owner)?)
+    }
+
+    /// Whether `owner` is uploading `root` and has not finished.
+    pub fn blob_uploading(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).uploading(root, owner)?)
+    }
+
+    /// As [`Self::put_piece`], for `owner`'s upload: a chunk counts as
+    /// held for it only once its bytes came from it, even when the node
+    /// holds the chunk already for another object.
+    pub fn put_owned_piece(
+        &self,
+        root: &Root,
+        index: u64,
+        offset: u64,
+        data: &[u8],
+        last: bool,
+        owner: &[u8],
+    ) -> Result<Option<u64>, NodeError> {
+        Ok(lock(&self.get()?.store).put_owned_piece(root, index, offset, data, last, owner)?)
+    }
+
+    /// What `owner` has sent of `root` in its upload: as
+    /// [`Self::blob_state`], but a chunk is held only if its bytes came
+    /// from `owner`.
+    pub fn owned_blob_state(
+        &self,
+        root: &Root,
+        owner: &[u8],
+    ) -> Result<Option<BlobState>, NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        let Some(m) = store.manifest(root)? else {
+            return Ok(None);
+        };
+        let crate::store::OwnedChunks { held, partial } = store.owned_chunks(root, owner)?;
+        Ok(Some(BlobState {
+            manifest_have: m.have,
+            manifest_complete: m.complete,
+            count: m.total,
+            chunk_size: m.chunk_size,
+            held,
+            partial,
+        }))
+    }
+
+    /// Pins `root` for `owner` once its upload is whole: the chunk list
+    /// checked and every chunk's bytes sent by `owner`. Returns whether
+    /// `root` is pinned for `owner` now.
+    pub fn finish_upload(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).finish_upload(root, owner)?)
+    }
+
     pub fn mailbox(&self, mailbox: &MailboxId) -> Result<Vec<FiledEntry>, NodeError> {
         Ok(lock(&self.get()?.store).mailbox(mailbox)?)
     }
@@ -704,6 +1041,12 @@ impl NodeHandle {
 
     pub fn item_view(&self, eid: &ItemId) -> Result<Option<ItemView>, NodeError> {
         Ok(lock(&self.get()?.store).item_view(eid)?)
+    }
+
+    /// The latest refusals of incoming sessions (design §8.3), at most
+    /// [`REFUSAL_LOG`]: see [`RefusalLog`].
+    pub fn refusals(&self) -> Result<RefusalLog, NodeError> {
+        Ok(lock(&self.get()?.refusal_log).clone())
     }
 
     /// Items held and their bytes.
@@ -792,10 +1135,9 @@ impl NodeHandle {
 
     pub fn stats(&self) -> Result<NodeStats, NodeError> {
         let inner = self.get()?;
-        Ok(NodeStats {
-            hosts_blocked: inner.transport.hosts_blocked(),
-            ..inner.stats.snapshot()
-        })
+        let mut stats = inner.stats.snapshot();
+        stats.hosts_blocked = inner.transport.hosts_blocked();
+        Ok(stats)
     }
 
     /// Neighbours with a live session.
@@ -915,6 +1257,20 @@ impl NodeHandle {
         Ok(v)
     }
 
+    /// The rate this node states in its Hello to `peer` (§8.4 key 2,
+    /// §14.6): its estimate of the rate at which it receives from the
+    /// peer, if it has a current one. Takes only a leaf lock: safe to ask
+    /// while the trust set is locked.
+    pub fn rate_to_state(&self, peer: &NodeId) -> Option<u64> {
+        self.get().ok()?.rate_to_state(peer)
+    }
+
+    /// The rate the dial rules use for `peer`, in kbit/s: the configured
+    /// `link_rate_kbps`, else R of the estimate (§14.6), if any.
+    pub fn link_rate(&self, peer: &NodeId) -> Result<Option<f64>, NodeError> {
+        Ok(self.get()?.link_rate(*peer).kbps())
+    }
+
     /// Closes every connection.
     pub fn shutdown(&self) {
         if let Ok(inner) = self.get() {
@@ -954,6 +1310,8 @@ impl Inner {
             p.dial_wake.notify_one();
             !std::mem::replace(&mut p.dialer, true)
         };
+        // Loaded now, so the first Hello to the peer states it.
+        self.with_rate(peer.id, |_| ((), false));
         if start_dialer {
             self.go(dial_loop(self.clone(), peer.id));
         }
@@ -999,37 +1357,47 @@ impl Inner {
     /// or waits for a decision, as when the peer's own dial came through
     /// first: the two crossed sessions are settled by the tie-break, and
     /// on a slow link a spare attempt delays that until both time out.
+    /// Only a session the peer has confirmed counts (see [`Peer::held`]):
+    /// one whose sign-in the peer may still give up holds nothing back.
     fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
-        let (rate, handshake, learned) =
-            lock(&self.peers)
-                .get(&peer)
-                .map_or((None, None, Duration::ZERO), |p| {
-                    let learned = p.airtime.map_or(Duration::ZERO, |(_, a)| a);
-                    (p.link_rate_kbps, p.handshake, learned)
-                });
+        let (handshake, learned) = lock(&self.peers)
+            .get(&peer)
+            .map_or((None, Duration::ZERO), |p| {
+                (p.handshake, p.airtime.map_or(Duration::ZERO, |(_, a)| a))
+            });
+        let rate = self.link_rate(peer);
+        // An estimate of "fast" changes nothing in §8.7 (§14.6): the dial
+        // rules then stay as before row 44.
+        let r = match rate {
+            LinkRate::Estimated(r) if r >= rate::FAST => None,
+            _ => rate.kbps(),
+        };
         let srtt = row.srtt_ms.map(Duration::from_millis);
-        let class = LinkClass::classify(&mm_net::LinkEstimate {
-            srtt,
-            bw_kbps: rate,
-            loss: None,
-        });
-        let link = class.settings().adjusted(&self.params.link, srtt);
+        let link = link_settings(srtt, None, rate).adjusted(&self.params.link, srtt);
         let expected = handshake.map(|h| h.max(link.initial_rtt));
+        // §8.7 (b): the handshake expected is the last one measured with
+        // the peer, else three remembered round trips.
+        let h = handshake.or(srtt.map(|t| t * 3));
         let redial = Redial {
             handshake: expected,
+            // §8.7 (a): an eighth of the link at most, but never further
+            // apart than the longest wait between attempts.
             min_wait: self
                 .params
                 .redial_min_wait
-                .max(attempt_airtime(rate).max(learned) * 8),
+                .max((attempt_airtime(r).max(learned) * 8).min(self.params.redial_max_wait)),
             max_wait: self.params.redial_max_wait,
+            stuck_after: r
+                .zip(h)
+                .and_then(|(r, h)| rate::stuck_after(r, h, rate::SIGN_IN_BYTES)),
             give_up: self.dial_limit(&link),
             hold: Some(Hold::new({
                 let inner = Arc::downgrade(self);
                 move || {
                     inner
                         .upgrade()
-                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::busy))
+                        .is_some_and(|i| lock(&i.peers).get(&peer).is_some_and(Peer::held))
                 }
             })),
         };
@@ -1051,22 +1419,149 @@ impl Inner {
     }
 
     /// Re-classifies a session from live measurements (design §14.1) and
-    /// remembers the RTT for the next dial.
+    /// remembers the RTT for the next dial. A settled session (Ready, and
+    /// up two keep-alive intervals) also sets the path floor of the rate
+    /// estimate, and shows whether the path changed (§14.6).
     fn reclassify(&self, s: &Session) {
         self.learn_airtime(s);
-        let mut est = s.estimate();
-        let (rate, backoff) = lock(&self.peers)
+        let est = s.estimate();
+        let backoff = lock(&self.peers)
             .get(&s.peer())
-            .map_or((None, 0), |p| (p.link_rate_kbps, p.backoff.failures()));
-        // The congestion window says little about a capped link's rate;
-        // trust only what the operator configured.
-        est.bw_kbps = rate;
-        let class = LinkClass::classify(&est);
-        s.set_link(class.settings().adjusted(&self.params.link, None));
+            .map_or(0, |p| p.backoff.failures());
+        // The congestion window says little about a capped link's rate
+        // (§14.6): the class takes the configured rate, else R.
+        let link = link_settings(est.srtt, est.loss, self.link_rate(s.peer()))
+            .adjusted(&self.params.link, None);
+        s.set_link(link);
+        if self.is_ready(s) && s.established().elapsed() >= link.keep_alive * 2 {
+            let now = self.now();
+            let t = self.params.rate_timers();
+            let min_rtt = s.min_rtt();
+            if self.with_rate(s.peer(), |r| (r.on_settled(s.id(), min_rtt, now, &t), true)) {
+                tracing::debug!(node = %self.name, peer = %s.peer(), ?min_rtt, "path changed: rate estimate stale");
+            }
+        }
         let srtt_ms = est.srtt.map(|d| d.as_millis() as u64);
         let _ = self
             .store()
             .save_peer(s.peer(), store::PeerRow { srtt_ms, backoff });
+    }
+
+    /// Whether a session is Ready (§8.6): its trust sync done, or, with
+    /// no trust store, registered.
+    fn is_ready(&self, s: &Session) -> bool {
+        if self.trust.is_some() {
+            lock(&self.trust_ready).contains_key(&s.id())
+        } else {
+            self.is_current(s)
+        }
+    }
+
+    /// Runs `f` on the peer's rate record, loaded from the store on first
+    /// use; saves the record when `f` returns true with its result.
+    fn with_rate<T>(&self, peer: NodeId, f: impl FnOnce(&mut PeerRate) -> (T, bool)) -> T {
+        let loaded = (!lock(&self.rates).contains_key(&peer))
+            .then(|| self.store().peer_rate(peer).unwrap_or_default());
+        let (out, save) = {
+            let mut rates = lock(&self.rates);
+            let r = rates
+                .entry(peer)
+                .or_insert_with(|| loaded.unwrap_or_default());
+            let (out, save) = f(r);
+            (out, save.then(|| r.clone()))
+        };
+        if let Some(r) = save
+            && let Err(e) = self.store().save_peer_rate(peer, &r)
+        {
+            tracing::warn!(node = %self.name, %peer, "saving the rate estimate: {e}");
+        }
+        out
+    }
+
+    /// The peer link's rate for the dial rules: the operator's, else R.
+    fn link_rate(&self, peer: NodeId) -> LinkRate {
+        let configured = lock(&self.peers).get(&peer).and_then(|p| p.link_rate_kbps);
+        if let Some(k) = configured {
+            return LinkRate::Configured(k);
+        }
+        let now = self.now();
+        let t = self.params.rate_timers();
+        self.with_rate(peer, |r| (r.r(now, &t), false))
+            .map_or(LinkRate::Unknown, LinkRate::Estimated)
+    }
+
+    /// A session became the peer's current one: its answers are timed
+    /// from now on, the rate the peer stated is kept, and a session this
+    /// node dialled shows whether the peer's host changed (§14.6).
+    fn watch_rate(self: &Arc<Self>, s: &Session) {
+        let peer = s.peer();
+        let now = self.now();
+        let weak = Arc::downgrade(self);
+        s.time_answers(Arc::new(move |s: &Session| {
+            if let Some(inner) = weak.upgrade() {
+                inner.on_rate_samples(s);
+            }
+        }));
+        let stated = s.stated_kbps();
+        let host = s
+            .initiated_by_us()
+            .then(|| mm_net::session::host_of(s.remote_address().ip()).to_string());
+        let changed = self.with_rate(peer, |r| {
+            r.on_stated(stated, now);
+            (host.is_some_and(|h| r.on_dialled(h)), true)
+        });
+        if changed {
+            tracing::debug!(node = %self.name, %peer, "peer reached at another host: rate estimate stale");
+        }
+    }
+
+    fn on_rate_samples(&self, s: &Session) {
+        let samples = s.rate_samples();
+        let now = self.now();
+        let t = self.params.rate_timers();
+        let r = self.with_rate(s.peer(), |r| {
+            r.on_samples(s.id(), &samples, now, &t);
+            (r.r(now, &t), true)
+        });
+        tracing::debug!(node = %self.name, peer = %s.peer(), ?samples, ?r, "link rate");
+    }
+
+    /// The rate this node states in its Hello to `peer` (§8.4 key 2): its
+    /// own estimate of the rate at which it receives from the peer. Reads
+    /// only what is loaded, never the store.
+    fn rate_to_state(&self, peer: &NodeId) -> Option<u64> {
+        let now = self.now();
+        let t = self.params.rate_timers();
+        lock(&self.rates).get(peer)?.to_state(now, &t)
+    }
+
+    /// Serves a LinkProbe (op 15, §8.5): `size` zero bytes, at most one
+    /// per session per `probe_answer_gap`.
+    fn on_link_probe(&self, s: &Session, body: &Value) -> Result<Response, ServeError> {
+        let size = body.get(0).and_then(Value::as_u64).ok_or(ServeError::Bad)?;
+        if size > mm_net::rate::MAX_PROBE {
+            return Ok(Response::error(status::TOO_LARGE));
+        }
+        let now = Instant::now();
+        {
+            let mut answered = lock(&self.probe_answers);
+            if let Some(at) = answered.get(&s.id()) {
+                let since = now.duration_since(*at);
+                if since < self.params.probe_answer_gap {
+                    let wait = self.params.probe_answer_gap - since;
+                    return Ok(Response {
+                        status: status::RATE_LIMITED,
+                        body: Value::Null,
+                        retry_after_ms: Some(wait.as_millis() as u64),
+                    });
+                }
+            }
+            answered.insert(s.id(), now);
+        }
+        Ok(Response::ok(Value::map([(
+            0,
+            Value::bytes(vec![0u8; size as usize]),
+        )])))
     }
 
     /// Who dialled a session.
@@ -1213,10 +1708,12 @@ impl Inner {
             rtt = ?s.rtt(),
             "session up"
         );
+        self.watch_rate(&s);
         self.reclassify(&s);
         let _ = self.store().requeue_handed_to(peer);
         if self.trust.is_none() {
             self.hooks_up(&s);
+            self.time_up(&s);
         }
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
@@ -1243,10 +1740,21 @@ impl Inner {
         }
     }
 
+    /// Starts sampling the neighbour's clock (§13.2), on a Ready session
+    /// of a node that keeps mesh time.
+    fn time_up(self: &Arc<Self>, s: &Session) {
+        if let Some(t) = &self.time
+            && self.params.time_sampling
+        {
+            self.go(time_loop(self.clone(), s.clone(), t.clone()));
+        }
+    }
+
     /// Starts what moves over a node session: the send and pull loops and
     /// the service's mesh-state push. With a trust store, only once the
     /// session is Ready.
     fn start_flow(self: &Arc<Self>, s: Session) {
+        self.go(link_probe(self.clone(), s.clone()));
         self.go(send_loop(self.clone(), s.clone()));
         if let Some(service) = &self.service {
             service.node_session(&s);
@@ -1399,7 +1907,12 @@ impl Inner {
         let Some(oldest) = oldest else {
             return Ok(false);
         };
-        let delay = self.params.custody_batch_delay.as_millis() as u64;
+        let delay = if s.link().class == mm_net::link::LinkClass::Severe {
+            self.params.custody_batch_delay_severe
+        } else {
+            self.params.custody_batch_delay
+        };
+        let delay = delay.as_millis() as u64;
         if self.now().saturating_sub(oldest) < delay {
             return Ok(false);
         }
@@ -1668,11 +2181,10 @@ impl Inner {
                 self.store().widen_chunk_size(object)?;
                 break;
             }
-            // A partial manifest begun for another count or size is
-            // started over by the first page stored.
-            let start = info
-                .filter(|m| (m.chunk_size, m.total) == (object.chunk_size, object.count))
-                .map_or(0, |m| m.have);
+            // Where this count's pages stopped: fetches for items that
+            // state another count of this root keep their own pages, and
+            // those that state another size share these (design §11.6).
+            let start = self.store().manifest_progress(&root, object.count)?;
             let req = Request::new(
                 op::MANIFEST_GET,
                 Value::map([(0, Value::bytes(root)), (1, Value::Uint(start))]),
@@ -1887,16 +2399,14 @@ impl Inner {
             return Response::busy(1_000);
         }
         let result = match req.op {
-            op::TIME_SAMPLE => Ok(Response::ok(Value::map([
-                (0, req.body.get(0).cloned().unwrap_or(Value::Null)),
-                (1, Value::Uint(self.now())),
-            ]))),
+            op::TIME_SAMPLE => self.on_time_sample(&req.body),
             op::OFFER => self.on_offer(peer, &req.body),
             op::TRANSFER => self.on_transfer(peer, &req.body),
             op::CUSTODY => self.on_custody(peer, &req.body),
             op::MANIFEST_GET => self.on_manifest_get(s, &req.body),
             op::CHUNK_HAVE => self.on_chunk_have(&req.body),
             op::STATUS => self.on_status(&req.body),
+            op::LINK_PROBE => self.on_link_probe(s, &req.body),
             _ => return self.serve_hook(peer, req),
         };
         result.unwrap_or_else(|e| match e {
@@ -1909,6 +2419,21 @@ impl Inner {
     }
 
     /// A request for an operation the node does not serve itself.
+    /// TimeSample (op 1, §13.2): `{0: nonce bstr(16)}`, answered with a
+    /// TimeResponse.
+    fn on_time_sample(&self, body: &Value) -> Result<Response, ServeError> {
+        let nonce: [u8; NONCE_LEN] = body
+            .get(0)
+            .and_then(Value::as_bytes)
+            .and_then(|b| b.try_into().ok())
+            .ok_or(ServeError::Bad)?;
+        let answer = match &self.time {
+            Some(t) => t.respond(nonce),
+            None => meshtime::plain_response(self.clock.as_ref(), nonce),
+        };
+        Ok(Response::ok(answer.to_value()))
+    }
+
     fn serve_hook(&self, peer: NodeId, req: &Request) -> Response {
         match self.hook_for(req.op) {
             Some(h) => h.serve(peer, req),
@@ -2284,6 +2809,55 @@ impl Inner {
         Ok(Response::ok(Value::map([(0, Value::Array(entries))])))
     }
 
+    /// A device's ChunkHave, ManifestGet or ChunkGet: served as for a
+    /// neighbour if the service lets this device read the object, else
+    /// "not found", as for an object not held, so a device learns nothing
+    /// of objects that are not its own.
+    async fn serve_device_read(&self, s: &Session, service: &dyn Service, req: IncomingRequest) {
+        let root = req.request.body.req_array_n::<32>(0);
+        let allowed = match &root {
+            Ok(root) => service.may_read_blob(&s.peer(), root),
+            Err(_) => {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+        };
+        if !allowed {
+            let _ = req.respond(&Response::error(status::NOT_FOUND)).await;
+            return;
+        }
+        if req.request.op == op::CHUNK_GET {
+            // A device asks for a batch at a time: at most this many
+            // chunks, each once, so one request cannot hold the store.
+            let want = req.request.body.get(1).and_then(Value::as_array);
+            let bounded = want.is_some_and(|w| {
+                let mut seen = HashSet::new();
+                w.len() <= DEVICE_CHUNK_GET_MAX
+                    && w.iter()
+                        .all(|e| seen.insert(e.get(0).and_then(Value::as_u64)))
+            });
+            if !bounded {
+                let _ = req.respond(&Response::error(status::BAD_REQUEST)).await;
+                return;
+            }
+            self.serve_chunk_get(s, req).await;
+            return;
+        }
+        let result = if req.request.op == op::MANIFEST_GET {
+            self.on_manifest_get(s, &req.request.body)
+        } else {
+            self.on_chunk_have(&req.request.body)
+        };
+        let resp = result.unwrap_or_else(|e| match e {
+            ServeError::Bad => Response::error(status::BAD_REQUEST),
+            ServeError::Internal(why) => {
+                tracing::warn!(node = %self.name, "device read failed: {why}");
+                Response::error(status::INTERNAL)
+            }
+        });
+        let _ = req.respond(&resp).await;
+    }
+
     /// ChunkGet streams pieces of at most `max_frame` − 1 KiB, each its own
     /// frame, so a cut loses at most one piece (design §8.5, §14.4).
     async fn serve_chunk_get(&self, s: &Session, mut req: IncomingRequest) {
@@ -2293,7 +2867,10 @@ impl Inner {
             return;
         };
         req.set_priority(prio::CHUNKS);
-        let piece = s.link().piece_size().max(1024) as u64;
+        // Key 2, when given, asks for smaller pieces: a device on a slow
+        // or broken link loses less to a cut.
+        let wanted = body.get(2).and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let piece = (s.link().piece_size() as u64).min(wanted).max(1024);
         for w in want {
             let Ok(index) = w.req_u64(0) else {
                 continue;
@@ -2553,8 +3130,10 @@ impl Inner {
     /// Endorsement can give a stored Revocation rule K's power), then send
     /// them on to every Ready peer still open but the one they came from
     /// (design §9.4 "Eager push"), so a peer the batch revokes is not sent
-    /// it; and when one may change which links are missing, ask for links
-    /// (row 23: "on storing an operator Revocation").
+    /// it, PeerRecords and Revocations by keys other than root keys at
+    /// their pace (rows 35 (c) and 40 (a)); and when one may change which
+    /// links are missing, ask for links (row 23: "on storing an operator
+    /// Revocation").
     fn after_trust_store(self: &Arc<Self>, stored: Vec<Oid>, from: Option<NodeId>) {
         let Some(nt) = &self.trust else {
             return;
@@ -2582,14 +3161,60 @@ impl Inner {
                 .into_iter()
                 .filter_map(|o| Some((o, nt.signer_of(&o)?)))
                 .collect();
-            for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
-                self.push_batch(&targets, &batch);
+            // So do Revocations by keys other than root keys, per (signer,
+            // subject) (row 40 (a)); a group held back goes later as what
+            // decides of it then.
+            let (revs, rest) = nt.paced_revocations(&rest);
+            if revs.is_empty() {
+                for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
+                    self.push_batch(&targets, &batch, true);
+                }
             }
+            let rest_set: HashSet<Oid> = rest.iter().copied().collect();
             for s in &targets {
+                if !revs.is_empty() {
+                    // The groups are taken out of what the peer is owed
+                    // before the pace is asked, and those it holds back put
+                    // back after, so a group another store or the flush owes
+                    // meanwhile stays owed.
+                    {
+                        let mut b = lock(&self.revocation_backlog);
+                        if let Some(owed) = b.get_mut(&s.peer()) {
+                            for (_, group) in &revs {
+                                owed.remove(group);
+                            }
+                        }
+                    }
+                    let (go, rowed) = nt.revocations_to_send(kid(s.peer()), slow_link(s), &revs);
+                    if !rowed.is_empty() {
+                        lock(&self.revocation_backlog)
+                            .entry(s.peer())
+                            .or_default()
+                            .extend(rowed);
+                    }
+                    // In stored order, the rest, and each group the pace lets
+                    // go, whole, as what decides of it now, where its first
+                    // Revocation was (a Revocation may so go before its
+                    // `last_good`, which the peer then asks for); sent again
+                    // until answered, like any revocation (§9.4).
+                    let at: HashMap<Oid, Vec<Oid>> =
+                        go.into_iter().map(|(first, _, d)| (first, d)).collect();
+                    let mut oids: Vec<Oid> = Vec::new();
+                    for o in &stored {
+                        if rest_set.contains(o) {
+                            oids.push(*o);
+                        } else if let Some(d) = at.get(o) {
+                            oids.extend(d);
+                        }
+                    }
+                    for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
+                        self.push_batch(std::slice::from_ref(s), &batch, true);
+                    }
+                }
                 let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
                 for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
-                    self.push_batch(std::slice::from_ref(s), &batch);
+                    self.push_batch(std::slice::from_ref(s), &batch, false);
                 }
                 let mut b = lock(&self.record_backlog);
                 nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
@@ -2600,15 +3225,43 @@ impl Inner {
         }
     }
 
-    /// Sends one PutObjects batch to each of `targets`.
-    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>]) {
+    /// Sends one PutObjects batch to each of `targets`. With `resend`, a
+    /// send that gets no answer (it timed out, or its stream failed) is
+    /// sent again while the session lives, after `backoff_base`, doubling
+    /// up to `backoff_cap`, at most `trust_push_sends` sends in all: a
+    /// revocation must reach every Ready peer (§8.6, §9.4), not only those
+    /// whose link kept the first send. Any answer ends it (12: the peer
+    /// held it). PeerRecords go once: the pace sends the newest later. A
+    /// push may still arrive after requests sent after it, so what a peer
+    /// must hold before it takes a discovery key it pulls (see
+    /// [`Self::catch_up_trust`]).
+    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>], resend: bool) {
         let req = trust::put_request(batch);
+        let p = &self.params;
+        let sends = if resend { p.trust_push_sends.max(1) } else { 1 };
+        let (timeout, first, cap) = (p.request_timeout, p.backoff_base, p.backoff_cap);
+        let (delay, drops) = (p.trust_push_delay, p.trust_push_drops);
         for s in targets {
             let (s, req) = (s.clone(), req.clone());
-            let timeout = self.params.request_timeout;
             add(&self.stats.trust_pushes, 1);
             self.go(async move {
-                let _ = s.call(&req, prio::AUTH, timeout).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut wait = first;
+                for n in 1..=sends {
+                    // A dropped send stands for one that got no answer.
+                    let answered = u32::try_from(n).map_or(true, |n| n > drops)
+                        && s.call(&req, prio::AUTH, timeout).await.is_ok();
+                    if answered || n == sends || s.is_closed() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = s.closed() => return,
+                    }
+                    wait = (wait * 2).min(cap);
+                }
             });
         }
     }
@@ -2651,9 +3304,61 @@ impl Inner {
                 }
             }
             for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
-                self.push_batch(std::slice::from_ref(s), &batch);
+                self.push_batch(std::slice::from_ref(s), &batch, false);
             }
         }
+    }
+
+    /// Sends each Ready peer, for each (signer, subject) group of
+    /// Revocations the pace held back, the group's held Revocations that
+    /// decide, once the pace allows (row 40 (a)).
+    fn flush_revocation_backlog(self: &Arc<Self>) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let ready: HashMap<NodeId, Session> = lock(&self.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(|s| (s.peer(), s.clone()))
+            .collect();
+        let owed: Vec<(NodeId, Vec<trust::RevocationGroup>)> = {
+            let mut b = lock(&self.revocation_backlog);
+            b.retain(|p, o| ready.contains_key(p) && !o.is_empty());
+            b.iter()
+                .map(|(p, o)| (*p, o.iter().copied().collect()))
+                .collect()
+        };
+        for (peer, groups) in owed {
+            let s = &ready[&peer];
+            let mut send = Vec::new();
+            for group in groups {
+                // Taken out first, so a group a store owes meanwhile stays
+                // owed; put back if the pace holds it back.
+                let taken = lock(&self.revocation_backlog)
+                    .get_mut(&peer)
+                    .is_some_and(|o| o.remove(&group));
+                if !taken {
+                    continue;
+                }
+                let (each, open) = nt.deciding_and_open(group);
+                if each.is_empty() && open.is_empty() {
+                    continue;
+                }
+                if nt.pace_revocation(kid(peer), group, slow_link(s)) {
+                    send.extend(nt.group_turn(kid(peer), group, each, open));
+                } else {
+                    lock(&self.revocation_backlog)
+                        .entry(peer)
+                        .or_default()
+                        .insert(group);
+                }
+            }
+            for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
+                self.push_batch(std::slice::from_ref(s), &batch, true);
+            }
+        }
+        let ready: HashSet<Kid> = ready.keys().map(|p| kid(*p)).collect();
+        nt.prune_revocation_paces(|p| ready.contains(p));
     }
 
     /// Closes the session of every peer the trust set no longer finds
@@ -2702,6 +3407,16 @@ impl Inner {
             self.enforce_trust();
             return Response::error(status::FORBIDDEN);
         }
+        // The log is what StateDelta serves: first write into it what the
+        // authenticator stored behind the store's back (a bundle it
+        // absorbed, a revocation a refused peer's credentials resolved),
+        // so a peer that catches up before a discovery key gets every
+        // revocation this node acts on (§7.3, row 37).
+        if req.op == trust::op::STATE_DELTA
+            && let Ok(new) = nt.sweep()
+        {
+            self.after_trust_store(new, None);
+        }
         match nt.serve(kid(peer), req, self.params.trust_page_bytes) {
             Some(served) => {
                 self.after_trust_store(served.stored, Some(peer));
@@ -2725,13 +3440,13 @@ fn is_item_op(o: u64) -> bool {
 }
 
 impl Inner {
-    /// With a trust store, waits until `s` is Ready, for at most half the
-    /// request timeout. False if it is not Ready by then or closes.
-    async fn wait_trust_ready(&self, s: &Session) -> bool {
+    /// With a trust store, waits until `s` is Ready, until `deadline`.
+    /// False if it is not Ready by then or closes.
+    async fn wait_trust_ready(&self, s: &Session, deadline: tokio::time::Instant) -> bool {
         if self.trust.is_none() {
             return true;
         }
-        let deadline = tokio::time::sleep(self.params.request_timeout / 2);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             let changed = self.trust_ready_changed.notified();
@@ -2746,6 +3461,114 @@ impl Inner {
                 _ = &mut deadline => return false,
                 _ = s.closed() => return false,
             }
+        }
+    }
+
+    /// With a trust store, before a hooked op from a Ready peer is served
+    /// (discovery's op 13, design §7.3, §9.4, row 37): waits, until
+    /// `deadline`, for a pull of the peer's log from the bookmark kept for
+    /// it, as the trust sync makes, that started after the request came.
+    /// So this node has then been served every object the peer's log held
+    /// when it asked, whether its eager push arrived, is still on its way,
+    /// or was lost: a key a node made after storing a revocation reaches
+    /// only nodes that pulled the revocation, so none of them hands it on
+    /// to the node it revokes.
+    ///
+    /// One pull runs per session at a time, to its end, whether or not
+    /// anyone still waits: a request that comes while one runs asks for
+    /// one more after it. A pull not done by `deadline` gets BUSY, and the
+    /// asker offers again later, by when it may be done. So a slow link
+    /// still moves on page by page, and a peer slow to answer, or
+    /// answering for ever, holds up only its own requests. A pull that
+    /// breaks the sync's rules (§9.4) closes the session, as in the sync.
+    async fn catch_up_trust(self: &Arc<Self>, s: &Session, deadline: tokio::time::Instant) -> bool {
+        let Some(nt) = self.trust.clone() else {
+            return true;
+        };
+        let (want, start) = {
+            let mut m = lock(&self.catch_ups);
+            // Closed: the close watcher may have forgotten this session's
+            // catch-ups already, and nothing would forget a new entry.
+            if s.is_closed() {
+                return false;
+            }
+            let c = m.entry(s.id()).or_default();
+            if c.running {
+                c.again = true;
+                (c.started + 1, false)
+            } else {
+                c.started += 1;
+                c.running = true;
+                (c.started, true)
+            }
+        };
+        if start {
+            self.go(catch_up_loop(self.clone(), nt, s.clone()));
+        }
+        let deadline = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline);
+        loop {
+            let ended = self.catch_up_ended.notified();
+            match lock(&self.catch_ups).get(&s.id()) {
+                Some(c) if c.done >= want => return !s.is_closed(),
+                // It ended short of `want`: the pull failed.
+                Some(c) if !c.running => return false,
+                None => return false,
+                Some(_) => {}
+            }
+            tokio::select! {
+                _ = ended => {}
+                _ = &mut deadline => return false,
+                _ = s.closed() => return false,
+            }
+        }
+    }
+}
+
+/// Runs the catch-up pulls of session `s`, one after another, while more
+/// are wanted (see [`Inner::catch_up_trust`]).
+async fn catch_up_loop(inner: Arc<Inner>, nt: NodeTrust, s: Session) {
+    let peer = s.peer();
+    loop {
+        let n = match lock(&inner.catch_ups).get(&s.id()) {
+            Some(c) => c.started,
+            None => return,
+        };
+        let ok = match inner.pull_trust(&nt, &s, &mut Vec::new()).await {
+            Ok(()) => true,
+            Err(e) if e.by_peer() => {
+                tracing::info!(node = %inner.name, %peer, "trust catch-up refused: {e}");
+                s.close(close::PROTOCOL_VIOLATION, b"");
+                false
+            }
+            Err(e) => {
+                tracing::debug!(node = %inner.name, %peer, "trust catch-up failed: {e}");
+                false
+            }
+        };
+        let more = {
+            let mut m = lock(&inner.catch_ups);
+            match m.get_mut(&s.id()) {
+                None => false,
+                Some(c) => {
+                    if ok {
+                        c.done = n;
+                    }
+                    if ok && c.again && !s.is_closed() {
+                        c.again = false;
+                        c.started += 1;
+                        true
+                    } else {
+                        c.running = false;
+                        c.again = false;
+                        false
+                    }
+                }
+            }
+        };
+        inner.catch_up_ended.notify_waiters();
+        if !more {
+            return;
         }
     }
 }
@@ -2831,6 +3654,7 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     // The hooks hear of the session before the requests held for Ready
     // (op 13 among them) are let through.
     inner.hooks_up(&s);
+    inner.time_up(&s);
     lock(&inner.trust_ready).insert(s.id(), s.clone());
     inner.trust_ready_changed.notify_waiters();
     add(&inner.stats.sessions_ready, 1);
@@ -2846,6 +3670,73 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     inner.trust_wake.notify_one();
     inner.start_flow(s);
     inner.queue_changed.notify_waiters();
+}
+
+/// Samples one neighbour's clock (§13.2) while its session lasts: at once,
+/// then every `time_sample_interval` (jittered by a tenth either way), or
+/// after `time_sample_retry` when a sample is lost (a timeout, a cut
+/// link). An answer refused or not given (unsigned, forged, malformed, an
+/// error status) waits the full interval, so a neighbour that cannot
+/// answer is not asked every half minute. A sample travels at the
+/// priority of authentication, ahead of mail and chunks, so a busy link
+/// widens its interval less.
+async fn time_loop(inner: Arc<Inner>, s: Session, time: Arc<MeshTime>) {
+    let peer = s.peer();
+    loop {
+        if s.is_closed() {
+            return;
+        }
+        let result = sample_once(&inner, &s, &time).await;
+        let wait = match result {
+            Err(Sampled::Lost(why)) => {
+                tracing::debug!(node = %inner.name, %peer, "time sample lost: {why}");
+                inner.params.time_sample_retry
+            }
+            other => {
+                if let Err(Sampled::Refused(why)) = other {
+                    tracing::info!(node = %inner.name, %peer, "time sample refused: {why}");
+                }
+                let base = inner.params.time_sample_interval;
+                lock(&inner.rng).duration_between(base * 9 / 10, base * 11 / 10)
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = s.closed() => return,
+        }
+    }
+}
+
+/// Why a time sample gave nothing.
+enum Sampled {
+    /// The request or its answer did not get through: try again soon.
+    Lost(String),
+    /// The neighbour answered, but not with a usable time.
+    Refused(String),
+}
+
+async fn sample_once(inner: &Inner, s: &Session, time: &MeshTime) -> Result<(), Sampled> {
+    let mut nonce = [0u8; NONCE_LEN];
+    lock(&inner.rng).fill(&mut nonce);
+    let req = Request::new(
+        op::TIME_SAMPLE,
+        Value::map([(0, Value::bytes(nonce.to_vec()))]),
+    );
+    let sent_ms = time.system_ms();
+    let started = Instant::now();
+    let resp = s
+        .call(&req, prio::AUTH, inner.params.request_timeout)
+        .await
+        .map_err(|e| Sampled::Lost(e.to_string()))?;
+    let rtt = started.elapsed();
+    if resp.status != status::OK {
+        return Err(Sampled::Refused(format!("status {}", resp.status)));
+    }
+    let answer = TimeResponse::from_value(&resp.body)
+        .ok_or_else(|| Sampled::Refused("malformed time answer".into()))?;
+    time.add_sample(s.peer(), &nonce, answer, sent_ms, rtt)
+        .map(|_| ())
+        .map_err(|e| Sampled::Refused(e.to_string()))
 }
 
 /// Asks Ready peers for missing chain links, refreshes the chain alerts,
@@ -2919,6 +3810,11 @@ async fn accept_loop(inner: Arc<Inner>) {
                 Ok(s) => me.register_session(s),
                 Err(AdmitError::Auth(e)) => {
                     add(&me.stats.auth_refusals, 1);
+                    let code = match e {
+                        AuthError::Status(code) => code,
+                        _ => close::REFUSED,
+                    };
+                    lock(&me.refusal_log).push(code);
                     tracing::info!(node = %me.name, "refused a connection: {e}");
                 }
                 Err(e) => tracing::debug!(node = %me.name, "incoming connection failed: {e}"),
@@ -2935,6 +3831,7 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
             return;
         }
         inner.flush_record_backlog();
+        inner.flush_revocation_backlog();
         let now = inner.now();
         let mut changed = false;
         inner.send_unsent_acceptances(now);
@@ -2977,6 +3874,70 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
             if let Err(e) = inner.transport.rotate_certificate() {
                 tracing::warn!(node = %inner.name, "certificate rotation failed: {e}");
             }
+        }
+    }
+}
+
+/// Probes a Ready session's link (op 15, §14.6) while the peer has no
+/// current estimate: one LinkProbe whenever the probe wait has passed. Its
+/// answer is timed like any other. A session with traffic gives samples
+/// for nothing and needs none. The design sends one probe per session; a
+/// second, a probe wait later, lets a long session with no other traffic
+/// set the estimate itself, where a one-sample value would wait for the
+/// next session. A session that outlives its estimate measures afresh.
+async fn link_probe(inner: Arc<Inner>, s: Session) {
+    let peer = s.peer();
+    let t = inner.params.rate_timers();
+    // No probe until the session has settled, up two keep-alive
+    // intervals (§14.6: a link with no other traffic). Just after it
+    // comes up, a dial crossing it may still be signing in over the same
+    // slow link, and a probe's answer, seconds of airtime there, would
+    // hold that sign-in up past its timeout.
+    loop {
+        let settle = (s.link().keep_alive * 2).saturating_sub(s.established().elapsed());
+        if settle.is_zero() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(settle) => {}
+            _ = s.closed() => return,
+        }
+    }
+    loop {
+        if s.is_closed()
+            || !inner.is_current(&s)
+            || matches!(inner.link_rate(peer), LinkRate::Configured(_))
+        {
+            return;
+        }
+        // While an estimate stands this waits until it would go stale by
+        // age; then this session measures afresh, so a session that lasts
+        // longer than `link_est_life` keeps an estimate.
+        let samples = s.rate_samples().len();
+        let now = inner.now();
+        let step = inner.with_rate(peer, |r| {
+            let step = r.probe_step(samples, now, &t);
+            (step, step.wait.is_zero())
+        });
+        if step.clear {
+            s.clear_rate_samples();
+        }
+        if !step.wait.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(step.wait) => {}
+                _ = s.closed() => return,
+            }
+            continue;
+        }
+        let size = mm_net::rate::probe_size(s.path_mtu());
+        let req = Request::new(op::LINK_PROBE, Value::map([(0, Value::Uint(size))]));
+        let timeout = inner.timeout_for(size as usize);
+        match s.call_timed(&req, prio::STATE, timeout).await {
+            Ok(resp) => {
+                tracing::debug!(node = %inner.name, %peer, status = resp.status, "link probe answered");
+            }
+            Err(e) if e.is_connection_lost() => return,
+            Err(e) => tracing::debug!(node = %inner.name, %peer, "link probe failed: {e}"),
         }
     }
 }
@@ -3121,6 +4082,8 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
     add(&inner.stats.sessions_closed, 1);
     inner.learn_airtime(&s);
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
+    lock(&inner.catch_ups).remove(&s.id());
+    lock(&inner.probe_answers).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -3159,13 +4122,22 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
             let Ok(req) = stream.read(me.params.request_timeout).await else {
                 return;
             };
-            let held = is_item_op(req.request.op) || me.is_hooked(req.request.op);
-            if held && !me.wait_trust_ready(&session).await {
-                // Design §9.4: items flow only once the trust sync with
-                // this peer is done; a peer that holds it up gets nothing.
-                // Hooked ops (discovery's op 13, §7.3) wait too: a key
-                // taken before the sync could be handed on to a node whose
-                // revocation the sync would have brought.
+            let hooked = me.is_hooked(req.request.op);
+            // One wait for both steps below, half the request timeout, so
+            // the answer reaches the asker within its own.
+            let deadline = tokio::time::Instant::now() + me.params.sync_hold();
+            // Design §9.4: items flow only once the trust sync with this
+            // peer is done; a peer that holds it up gets nothing. Hooked
+            // ops (discovery's op 13, §7.3) wait too: a key taken before
+            // the sync could be handed on to a node whose revocation the
+            // sync would have brought. On a Ready session they also wait
+            // until this node holds the peer's log as it is now, for the
+            // same reason: an eager push of that revocation can be lost or
+            // overtaken, and is sent again only after a wait.
+            let busy = ((is_item_op(req.request.op) || hooked)
+                && !me.wait_trust_ready(&session, deadline).await)
+                || (hooked && !me.catch_up_trust(&session, deadline).await);
+            if busy {
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
@@ -3179,6 +4151,16 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                 let resp = me.serve_trust(peer, &req.request);
                 let _ = req.respond(&resp).await;
             } else {
+                if req.request.op == op::TIME_SAMPLE {
+                    // A time answer waiting behind chunks would widen the
+                    // asker's interval by the wait (§13.2, row 39).
+                    req.set_priority(prio::AUTH);
+                }
+                if req.request.op == op::LINK_PROBE {
+                    // Its answer goes in one write below the trust sync
+                    // and waiting mail (§14.6).
+                    req.set_priority(prio::STATE);
+                }
                 if req.request.op == op::STATUS {
                     // Status calls are small and also serve as the
                     // duplicate-session probe: answer ahead of bulk sends,
@@ -3216,6 +4198,15 @@ impl Inner {
     }
 }
 
+/// Most chunks a device may ask for in one ChunkGet.
+const DEVICE_CHUNK_GET_MAX: usize = 64;
+
+/// The reads of chunked objects a device may make (ops 8, 9 and 14),
+/// served by the node itself once the service allows them.
+fn is_blob_read(code: u64) -> bool {
+    matches!(code, op::CHUNK_HAVE | op::CHUNK_GET | op::MANIFEST_GET)
+}
+
 /// The operations the node serves itself.
 fn is_node_op(code: u64) -> bool {
     matches!(
@@ -3228,19 +4219,29 @@ fn is_node_op(code: u64) -> bool {
             | op::CHUNK_HAVE
             | op::CHUNK_GET
             | op::STATUS
+            | op::LINK_PROBE
     )
 }
 
-/// Serves one device session: every request goes to the service.
+/// Serves one device session: every request goes to the service, bar
+/// the reads of chunked objects, which the node serves once the service
+/// allows them.
 async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
     let peer = s.peer();
     while let Ok(stream) = s.accept_stream().await {
         let service = service.clone();
         let timeout = inner.params.request_timeout;
+        let session = s.clone();
+        let node = inner.clone();
         inner.go(async move {
             let Ok(req) = stream.read(timeout).await else {
                 return;
             };
+            if is_blob_read(req.request.op) {
+                node.serve_device_read(&session, service.as_ref(), req)
+                    .await;
+                return;
+            }
             let resp = service.handle(peer, req.request.clone()).await;
             let _ = req.respond(&resp).await;
         });
@@ -3472,11 +4473,95 @@ mod tests {
         assert!(!hold.held());
         // `a` dialled; this is `b`'s end of it.
         let (_dialled, accepted) = session_pair().await;
+        confirmed(&accepted).await;
         inner.register_session(accepted.clone());
         assert!(hold.held());
         accepted.close(close::NORMAL, b"");
         assert!(!hold.held());
         node.shutdown();
+    }
+
+    /// Waits until the peer has confirmed `s` (see
+    /// [`Session::peer_confirmed`]).
+    async fn confirmed(s: &Session) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !s.peer_confirmed() {
+            assert!(Instant::now() < deadline, "never confirmed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// On a flapping link, a session the peer dialled can be up here
+    /// while the peer never got this node's AuthAccept: the peer's
+    /// sign-in then times out and closes it with 0x18, which reaches this
+    /// node only once the link is back. Holding fresh attempts for it
+    /// cost the flapping link its speed. A dial holds only for a session
+    /// the peer has confirmed: here the AuthAccept takes 0.6 s to reach
+    /// the peer, and the hold starts only once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_holds_only_for_a_session_the_peer_has_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, auth) = loopback("b");
+        let config = NodeConfig::new("b", PeerId::for_test_name("b"), dir.path());
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        let a = PeerId::for_test_name("a");
+        let hold = inner.dial_plan(a).1.hold.expect("a hold");
+
+        let (sa, auth_a) = loopback("a");
+        let (sb, auth_b) = loopback("b");
+        let ta = Transport::new(sa, EndpointSettings::new(mm_net::ALPN), auth_a, 1).unwrap();
+        let tb =
+            Arc::new(Transport::new(sb, EndpointSettings::new(mm_net::ALPN), auth_b, 2).unwrap());
+        let via = slow_back_relay(tb.local_addr().unwrap(), Duration::from_millis(600)).await;
+        let dial = tokio::spawn(async move {
+            let s = ta
+                .dial(via, PeerId::for_test_name("b"), LinkClass::Lan.settings())
+                .await;
+            (s, ta)
+        });
+        let accepted = tb.admit(tb.incoming().await.unwrap()).await.unwrap();
+        inner.register_session(accepted.clone());
+        assert!(!accepted.is_closed());
+        assert!(!hold.held(), "the peer has not got the AuthAccept yet");
+        let (dialled, _ta) = dial.await.unwrap();
+        let _dialled = dialled.unwrap();
+        confirmed(&accepted).await;
+        assert!(hold.held());
+        node.shutdown();
+    }
+
+    /// A UDP relay to `peer` that passes the dialler's datagrams on at
+    /// once and the peer's after `back`.
+    async fn slow_back_relay(peer: SocketAddr, back: Duration) -> SocketAddr {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut dialler = None;
+            let mut buf = vec![0u8; 65_536];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                let data = buf[..n].to_vec();
+                if from != peer {
+                    dialler = Some(from);
+                    let _ = socket.send_to(&data, peer).await;
+                } else if let Some(d) = dialler {
+                    let socket = socket.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(back).await;
+                        let _ = socket.send_to(&data, d).await;
+                    });
+                }
+            }
+        });
+        addr
     }
 
     /// A session the peer dialled measures the handshake too, and the
@@ -3547,9 +4632,11 @@ mod tests {
         assert_eq!(r.min_wait, params.redial_min_wait);
 
         // 9 kbit/s: an attempt's two datagrams take 2.1 s.
+        let at9 = attempt_airtime(Some(9.0)) * 8;
+        assert_eq!(at9.as_millis(), 17_066);
         lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
         let (_, r) = inner.dial_plan(b);
-        assert_eq!(r.min_wait, Duration::from_millis(8 * 2133));
+        assert_eq!(r.min_wait, at9);
 
         // No rate: a session whose handshake took 2.6 s, and whose round
         // trip came down to 0.7 s as it settled, showed 1.9 s.
@@ -3567,7 +4654,7 @@ mod tests {
         // A rate known as well: the longer of the two.
         lock(&inner.peers).get_mut(&b).unwrap().link_rate_kbps = Some(9);
         let (_, r) = inner.dial_plan(b);
-        assert_eq!(r.min_wait, ms(8 * 2133));
+        assert_eq!(r.min_wait, at9);
         // The next session's measure replaces it, smaller or not; the
         // older one, closing after it, does not come back.
         {
@@ -3588,5 +4675,438 @@ mod tests {
         let (_, r) = inner.dial_plan(b);
         assert_eq!(r.min_wait, params.redial_min_wait);
         node.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A node `b` on loopback, with no trust store, and its inner state.
+    fn node_b(dir: &std::path::Path, auth: Arc<dyn Authenticator>) -> (NodeHandle, Arc<Inner>) {
+        node_b_with(dir, auth, NodeParams::for_tests())
+    }
+
+    /// [`node_b`] with its own parameters.
+    fn node_b_with(
+        dir: &std::path::Path,
+        auth: Arc<dyn Authenticator>,
+        params: NodeParams,
+    ) -> (NodeHandle, Arc<Inner>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut config = NodeConfig::new("b", PeerId::for_test_name("b"), dir);
+        config.params = params;
+        let node = Node::start(
+            config,
+            socket,
+            auth,
+            Arc::new(crate::item::TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        (node, inner)
+    }
+
+    /// The test authenticator, stating `stated` in place of a Hello.
+    #[derive(Debug)]
+    struct Stating(mm_net::SharedSecretTrust, Option<u64>);
+
+    impl Authenticator for Stating {
+        fn local_id(&self) -> PeerId {
+            self.0.local_id()
+        }
+        fn initiate<'a>(
+            &'a self,
+            conn: &'a quinn::Connection,
+            expected: PeerId,
+        ) -> mm_net::auth::BoxFuture<'a, Result<mm_net::Authenticated, AuthError>> {
+            Box::pin(async move {
+                let mut a = self.0.initiate(conn, expected).await?;
+                a.stated_kbps = self.1;
+                Ok(a)
+            })
+        }
+        fn respond<'a>(
+            &'a self,
+            conn: &'a quinn::Connection,
+        ) -> mm_net::auth::BoxFuture<'a, Result<mm_net::auth::Responded, AuthError>> {
+            Box::pin(async move {
+                let mut a = self.0.respond(conn).await?;
+                a.stated_kbps = self.1;
+                Ok(a)
+            })
+        }
+    }
+
+    fn trust(name: &str) -> mm_net::SharedSecretTrust {
+        mm_net::SharedSecretTrust::new(PeerId::for_test_name(name), [1; 32], [2; 32])
+    }
+
+    /// A session `a` dialled to `b` over loopback, with each end's
+    /// authenticator stating `stated`: `b`'s end first.
+    async fn pair(stated: Option<u64>) -> (Session, Session) {
+        let sa = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sb = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr_b = sb.local_addr().unwrap();
+        let ta = Arc::new(
+            Transport::new(
+                sa,
+                EndpointSettings::new(mm_net::ALPN),
+                Arc::new(Stating(trust("a"), stated)),
+                1,
+            )
+            .unwrap(),
+        );
+        let tb = Arc::new(
+            Transport::new(
+                sb,
+                EndpointSettings::new(mm_net::ALPN),
+                Arc::new(Stating(trust("b"), stated)),
+                2,
+            )
+            .unwrap(),
+        );
+        let accept = tokio::spawn({
+            let tb = tb.clone();
+            async move { tb.admit(tb.incoming().await.unwrap()).await.unwrap() }
+        });
+        let dialled = ta
+            .dial(
+                addr_b,
+                PeerId::for_test_name("b"),
+                LinkClass::Lan.settings(),
+            )
+            .await
+            .unwrap();
+        // Keep the transports alive with the sessions.
+        std::mem::forget((ta, tb));
+        (accept.await.unwrap(), dialled)
+    }
+
+    /// Sets the estimate of `peer`'s link to `kbps`, from two samples.
+    fn estimate(inner: &Inner, peer: NodeId, kbps: f64) {
+        let (now, t) = (inner.now(), inner.params.rate_timers());
+        inner.with_rate(peer, |r| {
+            r.on_samples(u64::MAX, &[kbps, kbps], now, &t);
+            ((), true)
+        });
+    }
+
+    /// §14.6: "512 means 'fast': its uses in §8.7 then change nothing".
+    /// An estimate of 512 gives the dial plan of no estimate: no limit on
+    /// a sign-in that still hears the peer (b), and no wait from the
+    /// rate (a), here with the least wait between attempts at zero so
+    /// that (a) would show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fast_estimate_changes_no_dial_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut params = NodeParams::for_tests();
+        params.redial_min_wait = Duration::ZERO;
+        let (node, inner) = node_b_with(dir.path(), Arc::new(trust("b")), params);
+        let a = PeerId::for_test_name("a");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(1000),
+            backoff: 0,
+        };
+        inner.store().save_peer(a, row).unwrap();
+        for handshake in [None, Some(ms(30)), Some(ms(6000))] {
+            lock(&inner.peers).get_mut(&a).unwrap().handshake = handshake;
+            // Any estimate from the round before goes stale.
+            if let Some(r) = lock(&inner.rates).get_mut(&a) {
+                r.est_at = 0;
+            }
+            let (_, none) = inner.dial_plan(a);
+            assert_eq!(none.stuck_after, None);
+            estimate(&inner, a, rate::FAST);
+            assert_eq!(inner.link_rate(a), LinkRate::Estimated(rate::FAST));
+            let (_, fast) = inner.dial_plan(a);
+            assert_eq!(
+                (fast.min_wait, fast.stuck_after, fast.handshake),
+                (none.min_wait, none.stuck_after, none.handshake),
+                "handshake {handshake:?}"
+            );
+            // Just under "fast", both rules apply.
+            estimate(&inner, a, 400.0);
+            let (_, slower) = inner.dial_plan(a);
+            assert!(slower.stuck_after.is_some(), "handshake {handshake:?}");
+            assert!(slower.min_wait > none.min_wait);
+        }
+        node.shutdown();
+    }
+
+    /// §8.7 (c): an estimated R sets only what sizes traffic, and the
+    /// timers that end dials and sessions come from RTT and loss alone; a
+    /// configured rate sets the whole class; "fast" changes nothing.
+    #[test]
+    fn an_estimate_sets_only_the_traffic_settings() {
+        let wan_rtt = Some(ms(300));
+        let wan = LinkClass::Wan.settings();
+        let severe = LinkClass::Severe.settings();
+        let s = link_settings(wan_rtt, None, LinkRate::Estimated(9.6));
+        assert_eq!(s.class, LinkClass::Severe);
+        assert_eq!(
+            (s.max_frame, s.batch_window, s.offer_batch, s.receive_window),
+            (
+                severe.max_frame,
+                severe.batch_window,
+                severe.offer_batch,
+                severe.receive_window
+            )
+        );
+        assert_eq!(
+            (s.initial_rtt, s.keep_alive, s.idle_timeout),
+            (wan.initial_rtt, wan.keep_alive, wan.idle_timeout)
+        );
+        assert_eq!(
+            link_settings(wan_rtt, None, LinkRate::Configured(9)),
+            severe
+        );
+        assert_eq!(
+            link_settings(wan_rtt, None, LinkRate::Estimated(512.0)),
+            wan
+        );
+        // 40 kbit/s is constrained, not severe.
+        let c = link_settings(wan_rtt, None, LinkRate::Estimated(40.0));
+        assert_eq!(c.class, LinkClass::Constrained);
+        assert_eq!(c.idle_timeout, wan.idle_timeout);
+        // With no rate, a short RTT alone makes a LAN (row 44).
+        assert_eq!(
+            link_settings(Some(ms(2)), None, LinkRate::Unknown).class,
+            LinkClass::Lan
+        );
+    }
+
+    /// §8.7 (a) and (b) where no rate is configured: fresh attempts keep
+    /// to an eighth of the estimated rate, never further apart than the
+    /// longest wait; a heard sign-in may be joined past its limit only at
+    /// 32 kbit/s and above, configured or estimated; a stale estimate is
+    /// no rate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_dial_rules_use_the_estimate_where_no_rate_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        let params = inner.params.clone();
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &params));
+        let row = store::PeerRow {
+            srtt_ms: Some(1000),
+            backoff: 0,
+        };
+        inner.store().save_peer(a, row).unwrap();
+
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!(r.min_wait, params.redial_min_wait);
+        assert_eq!(r.stuck_after, None);
+
+        // 9.6 kbit/s: two datagrams take 2 s, attempts 16 s apart; no (b).
+        estimate(&inner, a, 9.6);
+        let (link, r) = inner.dial_plan(a);
+        assert_eq!(r.min_wait, ms(16_000));
+        assert_eq!(r.stuck_after, None);
+        assert_eq!(link.class, LinkClass::Severe);
+        assert_eq!(link.idle_timeout, params.link.idle_timeout.unwrap());
+
+        // 2.4 kbit/s would be 64 s: capped at the longest wait.
+        estimate(&inner, a, 2.4);
+        assert_eq!(inner.dial_plan(a).1.min_wait, params.redial_max_wait);
+
+        // 262 kbit/s: (b) applies. No handshake measured yet: three
+        // remembered round trips, 3 s.
+        estimate(&inner, a, 262.0);
+        let (_, r) = inner.dial_plan(a);
+        let want = rate::stuck_after(262.0, ms(3000), rate::SIGN_IN_BYTES);
+        assert!(want.is_some());
+        assert_eq!(r.stuck_after, want);
+        // With a measured handshake, that one.
+        lock(&inner.peers).get_mut(&a).unwrap().handshake = Some(ms(3500));
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!(
+            r.stuck_after,
+            rate::stuck_after(262.0, ms(3500), rate::SIGN_IN_BYTES)
+        );
+
+        // A configured rate wins over the estimate, also for (b).
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = Some(64);
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!(
+            r.stuck_after,
+            rate::stuck_after(64.0, ms(3500), rate::SIGN_IN_BYTES)
+        );
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = Some(9);
+        assert_eq!(inner.dial_plan(a).1.stuck_after, None);
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = None;
+
+        // A stale estimate is none.
+        lock(&inner.rates).get_mut(&a).unwrap().est_at = 0;
+        let (_, r) = inner.dial_plan(a);
+        assert_eq!((r.min_wait, r.stuck_after), (params.redial_min_wait, None));
+        node.shutdown();
+    }
+
+    /// §8.5 op 15: `size` zero bytes in one answer, at most one per
+    /// session per `probe_answer_gap` (status 4 with `retry_after_ms`
+    /// after), and status 3 above 4500.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_probe_is_answered_once_a_gap_and_never_above_4500() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let (accepted, dialled) = pair(None).await;
+        inner.register_session(accepted);
+        let probe = |size| Request::new(op::LINK_PROBE, Value::map([(0, Value::Uint(size))]));
+        let t = Duration::from_secs(5);
+        let big = dialled.call(&probe(4501), prio::STATE, t).await.unwrap();
+        assert_eq!(big.status, status::TOO_LARGE);
+        let ok = dialled.call(&probe(3480), prio::STATE, t).await.unwrap();
+        assert!(ok.is_ok());
+        assert_eq!(
+            ok.body.get(0).and_then(Value::as_bytes),
+            Some(&[0u8; 3480][..])
+        );
+        let again = dialled.call(&probe(3480), prio::STATE, t).await.unwrap();
+        assert_eq!(again.status, status::RATE_LIMITED);
+        let wait = again.retry_after_ms.unwrap();
+        assert!(wait > 0 && wait <= 5000, "{wait}");
+        node.shutdown();
+    }
+
+    /// §14.6: the rate a peer states counts from the next dial and only
+    /// lowers R; a session this node dialled that reached the peer at
+    /// another host makes the estimate stale, one the peer dialled never.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stated_rate_lowers_r_and_another_dialled_host_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(Stating(trust("b"), Some(5))));
+        let a = PeerId::for_test_name("a");
+        estimate(&inner, a, 50.0);
+        assert_eq!(inner.link_rate(a), LinkRate::Estimated(50.0));
+        // `a` dialled: `b` keeps what `a` stated.
+        let (accepted, _dialled) = pair(Some(5)).await;
+        inner.register_session(accepted.clone());
+        assert_eq!(inner.link_rate(a), LinkRate::Estimated(5.0));
+        // A higher one is ignored.
+        inner.with_rate(a, |r| {
+            r.on_stated(Some(80), 0);
+            ((), false)
+        });
+        assert_eq!(inner.link_rate(a), LinkRate::Estimated(50.0));
+        // A session `b` dialled sets the host; the next one at another
+        // host makes the estimate stale. A session `a` dialled from
+        // anywhere does not.
+        accepted.close(close::NORMAL, b"");
+        let (_, mine) = pair(None).await;
+        let me = PeerId::for_test_name("b");
+        assert!(mine.initiated_by_us() && mine.peer() == me);
+        inner.with_rate(a, |r| {
+            r.last_host = Some("127.0.0.1".into());
+            ((), false)
+        });
+        inner.watch_rate(&accepted);
+        assert!(matches!(inner.link_rate(a), LinkRate::Estimated(_)));
+        inner.with_rate(a, |r| {
+            r.last_host = Some("192.0.2.9".into());
+            ((), false)
+        });
+        inner.watch_rate(&accepted);
+        assert!(
+            matches!(inner.link_rate(a), LinkRate::Estimated(_)),
+            "a session the peer dialled never changes the host"
+        );
+        // A session this side dialled, at the host it reached last: the
+        // estimate stands. At another host it goes stale.
+        estimate(&inner, me, 50.0);
+        inner.with_rate(me, |r| {
+            r.last_host = Some("127.0.0.1".into());
+            ((), false)
+        });
+        inner.watch_rate(&mine);
+        assert_eq!(inner.link_rate(me), LinkRate::Estimated(50.0));
+        inner.with_rate(me, |r| {
+            r.last_host = Some("192.0.2.9".into());
+            ((), false)
+        });
+        inner.watch_rate(&mine);
+        assert_eq!(inner.link_rate(me), LinkRate::Unknown);
+        node.shutdown();
+    }
+
+    /// §14.6: probes go on a link with no other traffic, so none until
+    /// the session has settled (up two keep-alive intervals).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_probe_waits_until_the_session_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        let (accepted, _dialled) = pair(None).await;
+        inner.register_session(accepted.clone());
+        let probed = |inner: &Inner| lock(&inner.rates).get(&a).and_then(|r| r.last_probe);
+        tokio::spawn(link_probe(inner.clone(), accepted.clone()));
+        // Two keep-alive intervals are 1.4 s in tests.
+        tokio::time::sleep(ms(300)).await;
+        assert_eq!(probed(&inner), None, "no probe on a session just up");
+        tokio::time::sleep(ms(1200)).await;
+        assert!(probed(&inner).is_some(), "a settled session probes");
+        node.shutdown();
+    }
+
+    /// §14.6: a settled session (Ready, up two keep-alive intervals) sets
+    /// the path floor; a settled one whose minimum RTT is under half
+    /// another session's floor makes the estimate stale.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settled_session_sets_the_floor_and_shows_a_changed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        estimate(&inner, a, 9.6);
+        let (accepted, _dialled) = pair(None).await;
+        inner.register_session(accepted.clone());
+        // Not settled yet: no floor.
+        inner.reclassify(&accepted);
+        assert_eq!(lock(&inner.rates).get(&a).unwrap().floor_us, None);
+        // Two keep-alive intervals (1.4 s in tests) later it is.
+        tokio::time::sleep(ms(1500)).await;
+        inner.reclassify(&accepted);
+        let floor = lock(&inner.rates).get(&a).unwrap().floor_us;
+        assert!(floor.is_some_and(|f| f < 50_000), "{floor:?}");
+        assert!(matches!(inner.link_rate(a), LinkRate::Estimated(_)));
+        // Another session's floor far above this one's minimum RTT (under
+        // half of it): the path changed.
+        inner.with_rate(a, |r| {
+            r.floor_us = Some(10_000_000);
+            r.floor_session = None;
+            ((), false)
+        });
+        inner.reclassify(&accepted);
+        assert_eq!(inner.link_rate(a), LinkRate::Unknown);
+        node.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod refusal_log_tests {
+    use super::*;
+
+    #[test]
+    fn the_refusal_log_keeps_the_latest_and_counts_what_it_drops() {
+        let mut log = RefusalLog::default();
+        for i in 0..REFUSAL_LOG as u32 + 3 {
+            log.push(0x10 + i % 2);
+        }
+        assert_eq!(log.codes.len(), REFUSAL_LOG);
+        assert_eq!(log.dropped, 3);
+        assert_eq!(log.total(), REFUSAL_LOG as u64 + 3);
+        // A reader that saw all but the last two gets exactly those.
+        let (lost, new) = log.since(log.total() - 2);
+        assert_eq!((lost, new.len()), (0, 2));
+        // One that saw only the first gets the two dropped since as lost.
+        let (lost, new) = log.since(1);
+        assert_eq!((lost, new.len()), (2, REFUSAL_LOG));
     }
 }

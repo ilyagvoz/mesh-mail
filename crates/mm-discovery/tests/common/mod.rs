@@ -76,20 +76,23 @@ pub fn plan(seed: u64) -> Plan {
     }
 }
 
-/// Discovery timers for tests: beacons every 200 ms, quick reviews.
+/// Discovery timers for tests: beacons every 100 ms, quick reviews.
 pub fn fast_params() -> DiscoveryParams {
     DiscoveryParams {
-        beacon_fast: ms(200),
+        beacon_fast: ms(100),
         beacon_fast_for: secs(600),
         beacon_slow: ms(400),
         beacon_redial: secs(2),
         allied_refresh: ms(500),
         rotation_jitter: ms(300),
-        stale_gap: ms(300),
+        stale_gap: ms(150),
         contact_fallback: ms(300),
         review_interval: secs(2),
         tick: ms(100),
         request_timeout: secs(10),
+        // The adoption gap is tested on its own (rules.rs); here keys
+        // rise as fast as the tests hand them on.
+        adopt_gap: std::time::Duration::ZERO,
         ..DiscoveryParams::default()
     }
 }
@@ -234,7 +237,7 @@ impl Net {
             lan: LanSegment::new("lan1"),
             founding,
             names: Arc::new(names),
-            dir: tempfile::tempdir().unwrap(),
+            dir: tempdir(),
             reg: Arc::default(),
         }
     }
@@ -402,7 +405,9 @@ async fn run_node(
         .key
         .clone()
         .unwrap_or_else(|| boot.kit.disc_key.clone());
-    let disc = Discovery::new(dc, key, trust.clone(), system_clock());
+    // Kept in the node's data directory, as a node keeps it (§18.1).
+    std::fs::create_dir_all(&dir).unwrap();
+    let disc = Discovery::open(dc, key, trust.clone(), system_clock(), &dir).unwrap();
     auth.set_hello(hello_source(&disc));
 
     let socket = ctx.bind_udp_std().unwrap();
@@ -445,4 +450,19 @@ async fn run_node(
         },
     );
     std::future::pending::<()>().await;
+}
+
+/// A temporary folder for a test's stores: in `/dev/shm` (memory) where
+/// it exists, else the system's. The stores sync every write to disk
+/// (`synchronous = FULL`), and on a CI disk those syncs took most of the
+/// time of the tests that write thousands of rows; no test here checks
+/// that a write survives a power cut, so memory serves them alike.
+pub fn tempdir() -> tempfile::TempDir {
+    let shm = std::path::Path::new("/dev/shm");
+    if shm.is_dir()
+        && let Ok(dir) = tempfile::tempdir_in(shm)
+    {
+        return dir;
+    }
+    tempfile::tempdir().unwrap()
 }
