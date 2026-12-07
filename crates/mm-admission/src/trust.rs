@@ -361,6 +361,11 @@ struct Index {
     /// signs is checked under it, and parsing a key costs a point
     /// decompression. NodeCerts never leave an index.
     node_pks: HashMap<Oid, PublicKey>,
+    /// Each Charter's root key and each OperatorCert's operator key, parsed
+    /// once when it is added, by its oid, for the same reason: every
+    /// statement's signer is looked up under them. Neither kind leaves an
+    /// index.
+    named_pks: HashMap<Oid, PublicKey>,
     /// Kit key 9 (design v1.4 row 33 (c)): subjects whose Revocations the
     /// kit left out, held back until the first trust sync.
     withheld: BTreeSet<Kid>,
@@ -415,12 +420,21 @@ impl Index {
             self.chains.entry(h.signer).or_default().push(oid);
         }
         match &s.body {
-            Body::Charter(_) => self.charters.push(oid),
-            Body::OperatorCert(o) => self
-                .op_certs
-                .entry(crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk))
-                .or_default()
-                .push(oid),
+            Body::Charter(c) => {
+                if let Ok(pk) = PublicKey::from_bytes(&c.root_pk) {
+                    self.named_pks.insert(oid, pk);
+                }
+                self.charters.push(oid)
+            }
+            Body::OperatorCert(o) => {
+                if let Ok(pk) = PublicKey::from_bytes(&o.op_pk) {
+                    self.named_pks.insert(oid, pk);
+                }
+                self.op_certs
+                    .entry(crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk))
+                    .or_default()
+                    .push(oid)
+            }
             Body::NodeCert(n) => {
                 if let Ok(pk) = PublicKey::from_bytes(&n.node_pk) {
                     self.node_pks.insert(oid, pk);
@@ -516,15 +530,26 @@ impl<'a> View<'a> {
     }
 
     fn list(&self, pick: impl Fn(&'a Index) -> Option<&'a Vec<Oid>>) -> Vec<&'a Statement> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for l in self.layers() {
-            if let Some(v) = pick(l) {
-                for oid in v {
-                    if seen.insert(*oid)
-                        && let Some(s) = self.get(oid)
-                    {
-                        out.push(s);
+        // One index lists an oid once: `Index::add` takes only what it does
+        // not hold, and a list keeps an oid only while its statement is
+        // held or replaced for good. So only a second layer can repeat
+        // what the first lists, and only then is a seen-set needed (it is
+        // the hot path of every judgement: no hashing on a lone index).
+        let picks: Vec<&'a Vec<Oid>> = self.layers().filter_map(&pick).collect();
+        let mut out = Vec::with_capacity(picks.iter().map(|v| v.len()).sum());
+        match picks.as_slice() {
+            [] => {}
+            [only] => out.extend(only.iter().filter_map(|oid| self.get(oid))),
+            [first, rest @ ..] => {
+                let mut seen: HashSet<Oid> = first.iter().copied().collect();
+                out.extend(first.iter().filter_map(|oid| self.get(oid)));
+                for v in rest {
+                    for oid in v.iter() {
+                        if seen.insert(*oid)
+                            && let Some(s) = self.get(oid)
+                        {
+                            out.push(s);
+                        }
                     }
                 }
             }
@@ -676,16 +701,23 @@ impl<'a> View<'a> {
             Body::Charter(ch)
                 if crate::ids::kid(crate::ids::KeyAlg::Ed25519, &ch.root_pk) == *kid =>
             {
-                PublicKey::from_bytes(&ch.root_pk).ok()
+                self.named_pk(c)
             }
             _ => None,
         })
     }
 
+    /// The key a Charter or OperatorCert names, as parsed when it was
+    /// added ([`Index::named_pks`]); `None` if it did not parse.
+    fn named_pk(&self, s: &Statement) -> Option<PublicKey> {
+        let oid = s.oid();
+        self.layers().find_map(|l| l.named_pks.get(&oid).copied())
+    }
+
     /// An operator key known from an OperatorCert.
     fn certified_operator_key(&self, kid: &Kid) -> Option<PublicKey> {
         self.op_certs(kid).into_iter().find_map(|s| match &s.body {
-            Body::OperatorCert(o) => PublicKey::from_bytes(&o.op_pk).ok(),
+            Body::OperatorCert(_) => self.named_pk(s),
             _ => None,
         })
     }
@@ -738,7 +770,7 @@ impl<'a> View<'a> {
         self.charters()
             .into_iter()
             .filter_map(|c| match &c.body {
-                Body::Charter(ch) => PublicKey::from_bytes(&ch.root_pk).ok().map(|pk| pk.kid()),
+                Body::Charter(_) => self.named_pk(c).map(|pk| pk.kid()),
                 _ => None,
             })
             .collect()
@@ -1111,13 +1143,20 @@ impl TrustSet {
     /// ([`branch_of`]); whether any was new.
     fn note_branches(&mut self, key: &Kid) -> bool {
         let view = self.view();
-        let new: Vec<(Oid, Branch)> = view
-            .revocations(key)
+        // The set's own index alone, as `view.revocations(key)` lists it,
+        // skipping those already recorded before fetching each: this runs
+        // on every chained statement a key signs.
+        let new: Vec<(Oid, Branch)> = self
+            .index
+            .revocations
+            .get(key)
             .into_iter()
+            .flatten()
+            .filter(|oid| !self.index.branch.contains_key(oid))
+            .filter_map(|oid| view.get(oid))
             .filter(|r| {
                 r.header.signer == *key
                     && r.header.chain.is_some()
-                    && !self.index.branch.contains_key(&r.oid())
                     && matches!(&r.body, Body::Revocation(rv) if rv.subject_kind == revoke::OPERATOR)
             })
             .filter_map(|r| branch_of(&view, r).map(|b| (r.oid(), b)))
@@ -2276,6 +2315,9 @@ impl TrustSet {
         let mut items: Vec<(Kid, Item<'_>)> = Vec::new();
         // Each run: the revoked key and its `last_good`.
         let mut runs: Vec<(Kid, Oid)> = Vec::new();
+        // What the kit carries of each operator key, worked out once per
+        // key: each of its Revocations asks.
+        let mut carried_of: HashMap<Kid, HashSet<Oid>> = HashMap::new();
         for oid in &self.index.order {
             let Some(s) = self.index.stmts.get(oid) else {
                 continue;
@@ -2285,7 +2327,12 @@ impl TrustSet {
             let subject = match &s.body {
                 Body::Revocation(r) => {
                     if r.subject_kind == revoke::OPERATOR
-                        && !j.carried(&r.subject).iter().any(|d| d.oid() == s.oid())
+                        && !carried_of
+                            .entry(r.subject)
+                            .or_insert_with(|| {
+                                j.carried(&r.subject).iter().map(|d| d.oid()).collect()
+                            })
+                            .contains(oid)
                     {
                         continue;
                     }

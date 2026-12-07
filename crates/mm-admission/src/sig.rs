@@ -32,6 +32,28 @@ impl fmt::Debug for PublicKey {
 
 impl PublicKey {
     pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self> {
+        // The same key is parsed several times as a statement goes through
+        // intake (its body's check, its signer's lookup, the index), and
+        // each parse costs two point decompressions and a scalar
+        // multiplication. A small per-thread table of keys that passed,
+        // one slot per first byte, answers a repeat; a key is taken from
+        // it only when all 32 bytes match, so the answer is the same. A key
+        // that fails is never stored, and one that evicts another costs
+        // only the next parse of that one.
+        thread_local! {
+            static PASSED: std::cell::RefCell<Vec<Option<PublicKey>>> =
+                std::cell::RefCell::new(vec![None; 256]);
+        }
+        let slot = usize::from(bytes[0]);
+        if let Some(pk) = PASSED.with(|t| t.borrow()[slot].filter(|k| k.bytes == *bytes)) {
+            return Ok(pk);
+        }
+        let pk = Self::parse(bytes)?;
+        PASSED.with(|t| t.borrow_mut()[slot] = Some(pk));
+        Ok(pk)
+    }
+
+    fn parse(bytes: &[u8; 32]) -> Result<Self> {
         // Canonical, not the identity, no torsion: rules out every
         // small-order point too.
         CompressedEdwardsY(*bytes)
