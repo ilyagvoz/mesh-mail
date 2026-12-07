@@ -224,6 +224,18 @@ pub trait HomeNode: Send {
     fn lookup(&mut self, addresses: &[String]) -> Result<Vec<DirectoryRecord>, NodeError>;
     /// Ack (op 21) with a signed DeviceAck.
     fn ack(&mut self, device_ack: &[u8]) -> Result<(), NodeError>;
+    /// OpenRelease (op 25, design §11.5 step 2): this device's signed
+    /// status-2 ReadReceipt in, the K3 grant out. The node files the
+    /// receipt for the sender and answers a repeat of it with the same
+    /// grant, so a call whose answer was lost is made again with the same
+    /// bytes.
+    fn open_release(&mut self, read_receipt: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let _ = read_receipt;
+        Err(NodeError::Status {
+            code: 2,
+            detail: "OpenRelease is not supported by this link".into(),
+        })
+    }
     /// PublishKeys (op 28): the user's own certificates in, one status per
     /// object out (0 stored, 12 already held, 23 stored but not yet valid
     /// at the node's clock, design §11.4).

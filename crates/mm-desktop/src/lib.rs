@@ -23,8 +23,9 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Font, Subscription, Task, Theme};
 use mm_client::{
-    Attachment, AttachmentState, Client, Connectivity, DeliveryState, Draft, DraftId, Folder,
-    LocalId, MessageDetail, MessageSummary, Oid, OutboxState, Params, SignatureState, SyncReport,
+    Attachment, AttachmentState, Certified, Client, Connectivity, DeliveryState, Draft, DraftId,
+    Folder, LocalId, MessageDetail, MessageSummary, Oid, OutboxState, Params, SignatureState,
+    SyncReport,
 };
 
 /// The window title.
@@ -96,6 +97,9 @@ pub struct Compose {
     pub subject: String,
     pub body: text_editor::Content,
     pub read_receipt: bool,
+    /// Certified read (design §11.5): recipients sign that they open it
+    /// before they can read it.
+    pub certified_read: bool,
     pub in_reply_to: Option<Oid>,
     /// Files to send, read from disk when attached.
     pub attachments: Vec<Attachment>,
@@ -114,6 +118,7 @@ impl Compose {
             subject: String::new(),
             body: text_editor::Content::new(),
             read_receipt: false,
+            certified_read: false,
             in_reply_to: None,
             attachments: Vec::new(),
             attach_path: String::new(),
@@ -130,6 +135,7 @@ impl Compose {
             subject: d.subject.clone(),
             body: text_editor::Content::with_text(&d.body),
             read_receipt: d.read_receipt,
+            certified_read: d.certified_read,
             in_reply_to: d.in_reply_to,
             attachments: d.attachments.clone(),
             attach_path: String::new(),
@@ -153,6 +159,7 @@ impl Compose {
             body,
             in_reply_to: self.in_reply_to,
             read_receipt: self.read_receipt,
+            certified_read: self.certified_read,
             updated_ms: 0,
             attachments: self.attachments.clone(),
         }
@@ -199,6 +206,9 @@ impl Compose {
 pub enum Message {
     ShowView(View),
     Select(LocalId),
+    /// The user opens a certified message: this signs the receipt the
+    /// sender gets (design §11.5).
+    OpenCertified(LocalId),
     SearchChanged(String),
     ClearSearch,
     NewMessage,
@@ -215,6 +225,7 @@ pub enum Message {
     RemoveAttachment(usize),
     /// Saves a received or sent file to the Downloads folder.
     SaveAttachment(LocalId, u32),
+    ComposeCertified(bool),
     SaveDraft,
     Send,
     CloseCompose,
@@ -363,6 +374,7 @@ impl App {
 
     /// Reloads everything shown from the client.
     fn refresh(&mut self) {
+        let reader_shown = self.compose.is_none();
         let result = (|| -> Result<(), mm_client::ClientError> {
             let mut client = self.client();
             // While the reader is on screen (no message being written in
@@ -372,7 +384,6 @@ impl App {
             // receipted then, and not while it is hidden. Opening an open
             // message again changes nothing. First, so the list and the
             // counts below show what it marks.
-            let reader_shown = self.compose.is_none();
             let detail = match self.selected {
                 Some(id) if reader_shown => {
                     client.open_message(id).or_else(|_| client.message(id)).ok()
@@ -490,6 +501,30 @@ impl App {
                     }
                 }
             }
+            Message::OpenCertified(id) => {
+                self.selected = Some(id);
+                // Signed and kept on this computer at once; the key comes
+                // with the next sync that reaches the server.
+                let opened = self.client().open_certified(id);
+                match opened {
+                    Ok(d) if d.certified == Some(Certified::Opening) => {
+                        self.status = if self.connectivity.is_online() {
+                            "Opening the certified message…".into()
+                        } else {
+                            "Your receipt is signed. The message opens when your server is reachable."
+                                .into()
+                        };
+                        task = self.start_sync(true);
+                    }
+                    Ok(d) => {
+                        self.status = match d.locked_reason {
+                            Some(why) => format!("The message cannot be opened: {why}"),
+                            None => String::new(),
+                        }
+                    }
+                    Err(e) => self.status = format!("Could not open the message: {e}"),
+                }
+            }
             Message::SearchChanged(query) => self.search = query,
             Message::ClearSearch => self.search.clear(),
             Message::NewMessage => {
@@ -543,6 +578,7 @@ impl App {
                     Err(e) => format!("Could not save the file: {e}"),
                 };
             }
+            Message::ComposeCertified(on) => self.edit(|c| c.certified_read = on),
             Message::SaveDraft => {
                 if let Some(compose) = &self.compose {
                     let draft = compose.to_draft();
@@ -820,7 +856,9 @@ impl App {
                 .size(14)
                 .font(if m.seen { Font::DEFAULT } else { BOLD });
         let date = text(format::datetime(m.date_ms)).size(11);
-        let subject = if m.locked {
+        let subject = if matches!(m.certified, Some(Certified::Waiting | Certified::Opening)) {
+            "(certified message)"
+        } else if m.locked {
             "(locked message)"
         } else if m.subject.is_empty() {
             "(no subject)"
@@ -993,6 +1031,13 @@ impl App {
         }
         if let Some(why) = &d.locked_reason {
             page = page.push(text(why.as_str()).style(text::warning));
+            if d.certified == Some(Certified::Waiting) {
+                page = page.push(
+                    button("Open and sign a receipt")
+                        .on_press(Message::OpenCertified(d.id))
+                        .style(button::primary),
+                );
+            }
         } else if d.body_pending {
             page = page.push(rule::horizontal(1)).push(
                 text("The text is long and is still being fetched from your server.")
@@ -1042,6 +1087,9 @@ impl App {
             checkbox(c.read_receipt)
                 .label("Ask for a read receipt")
                 .on_toggle(Message::ComposeReadReceipt),
+            checkbox(c.certified_read)
+                .label("Certified: recipients must sign that they open it before they can read it")
+                .on_toggle(Message::ComposeCertified),
             row![
                 text("Attach").size(13).width(60),
                 text_input("Path of a file on this computer", &c.attach_path)

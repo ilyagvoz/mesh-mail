@@ -1,8 +1,10 @@
 //! The desktop app's logic, driven headlessly: every test runs the real
 //! client core against the in-memory test server, with sync inline.
 
-use mm_client::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
-use mm_client::{Client, ClientParts, Connectivity, DeliveryState, Draft, MemoryVault, Params};
+use mm_client::testing::{FakeNode, ManualClock, Op, SeededRng, TestCrypto, unique};
+use mm_client::{
+    Certified, Client, ClientParts, Connectivity, DeliveryState, Draft, MemoryVault, Params,
+};
 use mm_desktop::{App, Message, SyncMode, View};
 
 use iced::widget::text_editor;
@@ -426,6 +428,77 @@ fn the_view_renders_and_its_buttons_send_messages() {
     let mut ui = simulator(app.view());
     assert!(ui.find("Sender's signature verified").is_ok());
     assert!(ui.find("Hello from the north.").is_ok());
+}
+
+/// A certified message (design §11.5): the reader says it waits and offers
+/// the open; looking at it signs nothing. The user opens it while working
+/// offline: the receipt is signed and kept, and the message opens, and its
+/// read receipt goes, once the app is back online.
+#[test]
+fn a_certified_message_opens_with_its_button() {
+    let rig = Rig::new();
+    rig.node
+        .deliver_certified_from("ada@north", &[ME], "Lease", "The terms, signed for.");
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    assert_eq!(app.list()[0].certified, Some(Certified::Waiting));
+    let _ = app.update(Message::Select(id));
+    assert_eq!(app.detail().unwrap().certified, Some(Certified::Waiting));
+    let mut ui = simulator(app.view());
+    assert!(ui.find("(certified message)").is_ok());
+    assert!(ui.find("Open and sign a receipt").is_ok());
+    let _ = ui.click("Open and sign a receipt").unwrap();
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(matches!(messages[0], Message::OpenCertified(m) if m == id));
+    let _ = app.update(Message::SyncNow);
+    assert_eq!(rig.node.calls(Op::OpenRelease), 0);
+
+    let _ = app.update(Message::SetWorkOffline(true));
+    let _ = app.update(Message::OpenCertified(id));
+    let d = app.detail().unwrap();
+    assert_eq!(d.certified, Some(Certified::Opening));
+    assert!(d.body.is_empty());
+    assert!(
+        app.status().starts_with("Your receipt is signed"),
+        "{}",
+        app.status()
+    );
+
+    let _ = app.update(Message::SetWorkOffline(false));
+    let d = app.detail().unwrap();
+    assert_eq!(d.body, "The terms, signed for.");
+    assert!(d.read_receipt_sent, "shown, but no read receipt");
+    assert_eq!(rig.node.open_requests().len(), 1);
+    let mut ui = simulator(app.view());
+    assert!(ui.find("The terms, signed for.").is_ok());
+}
+
+/// A certified message whose key arrives while the compose form covers
+/// the reader is not shown yet, so its status-1 receipt waits until it is.
+#[test]
+fn a_certified_message_is_signed_as_read_only_once_on_screen() {
+    let rig = Rig::new();
+    rig.node
+        .deliver_certified_from("ada@north", &[ME], "Lease", "The terms.");
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let _ = app.update(Message::SetWorkOffline(true));
+    let _ = app.update(Message::OpenCertified(id));
+    let _ = app.update(Message::NewMessage);
+    let _ = app.update(Message::SetWorkOffline(false));
+    let d = app.detail().unwrap();
+    assert_eq!(d.certified, Some(Certified::Opened));
+    assert!(
+        !d.read_receipt_sent,
+        "signed as read behind the compose form"
+    );
+    let _ = app.update(Message::CloseCompose);
+    assert!(app.detail().unwrap().read_receipt_sent);
 }
 
 /// Renders the main screens to PNG files under `target/screenshots`, for

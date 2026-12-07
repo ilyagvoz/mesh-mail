@@ -6,6 +6,7 @@
 //!
 //! From the review of #26 (findings 1–5).
 
+mod certified;
 mod renewal;
 mod row_34;
 
@@ -392,6 +393,7 @@ impl Fixture {
             body: "one message".into(),
             in_reply_to: None,
             read_receipt: true,
+            certified_read: false,
             created_ms: now_ms(),
             attachments: Vec::new(),
         };

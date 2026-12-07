@@ -251,8 +251,11 @@ pub enum StatementKind {
     Delivery,
     /// ReleaseReceipt (t = 37).
     Release,
-    /// ReadReceipt status 1 (from a capsule) or 2 (certified open).
+    /// ReadReceipt status 1 (from a capsule).
     Read,
+    /// ReadReceipt status 2: a recipient's device opens a certified
+    /// message (design §11.5), sent in clear.
+    CertifiedOpen,
     /// ReadReceipt status 3, with its reason code.
     Rejected { code: u8 },
     /// ReadReceipt status 4.
@@ -448,6 +451,67 @@ pub trait MailCrypto: Send {
     /// it by the node's clock, not this device's.
     fn send_with_cert(&self, cert: Option<Oid>) {
         let _ = cert;
+    }
+
+    /// Checks the K2 grant of a certified-read message (§11.4 decryption
+    /// step 1) when it comes, before the user is asked to open it: a grant
+    /// that does not match is rejected at once (code 4), and nobody signs
+    /// for a message that could not open. `delivery_receipt` is the one
+    /// [`check_incoming`](Self::check_incoming) returned.
+    fn check_certified(
+        &self,
+        mail: &IncomingMail,
+        grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<(), IncomingError> {
+        let _ = (mail, grant, delivery_receipt, counter);
+        Err(IncomingError::Local(CryptoError(
+            "this device cannot open certified mail".into(),
+        )))
+    }
+
+    /// Signs the status-2 ReadReceipt for a certified-read message (§11.5
+    /// step 2): this device opens it. Key 18 names `delivery_receipt`, the
+    /// DeliveryReceipt its K2 was released against. The receipt is
+    /// non-repudiable: the client calls this only when the user opens the
+    /// message, and stores the result before it is sent.
+    fn certified_open(
+        &self,
+        mail: &IncomingMail,
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let _ = (mail, delivery_receipt, counter);
+        Err(CryptoError("this device cannot open certified mail".into()))
+    }
+
+    /// Opens a certified-read message with both grants (§11.5 step 2): K2
+    /// against `delivery_receipt`, K3 against `read_receipt` (the status-2
+    /// receipt [`certified_open`](Self::certified_open) signed) and sealed
+    /// to the certificate the K2 grant names. Failures are as for
+    /// [`open_incoming`](Self::open_incoming); a K3 that does not match is
+    /// code 4.
+    fn open_certified(
+        &self,
+        mail: &IncomingMail,
+        k2_grant: &[u8],
+        read_receipt: &[u8],
+        k3_grant: &[u8],
+        delivery_receipt: &[u8],
+        counter: &mut dyn DeviceCounter,
+    ) -> Result<OpenedMessage, IncomingError> {
+        let _ = (
+            mail,
+            k2_grant,
+            read_receipt,
+            k3_grant,
+            delivery_receipt,
+            counter,
+        );
+        Err(IncomingError::Local(CryptoError(
+            "this device cannot open certified mail".into(),
+        )))
     }
 
     /// The certificate a grant was sealed to, read from the ReleaseReceipt

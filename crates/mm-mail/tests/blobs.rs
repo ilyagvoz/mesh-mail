@@ -272,6 +272,7 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
         body: "a long plan, line after line.\n".repeat(700),
         in_reply_to: None,
         read_receipt: false,
+        certified_read: false,
         created_ms: now_ms(),
         attachments: vec![Attachment {
             name: "plan.bin".into(),
@@ -405,6 +406,7 @@ fn with_file(from: &str, to: &str, seed: u64) -> Composed {
         body: "see the file".into(),
         in_reply_to: None,
         read_receipt: false,
+        certified_read: false,
         created_ms: now_ms(),
         attachments: vec![Attachment {
             name: "f.bin".into(),
