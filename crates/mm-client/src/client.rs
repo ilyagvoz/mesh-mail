@@ -9,8 +9,8 @@ use crate::address::{normalize_address, parse_address_list};
 use crate::backoff::Backoff;
 use crate::clock::{Clock, Rng};
 use crate::crypto::{
-    CryptoError, IncomingError, MailCrypto, OpenedMessage, SealedBlob, SealedVariant,
-    SignatureState, StatementInfo, StatementKind,
+    CryptoError, GrantCert, IncomingError, MailCrypto, OpenedMessage, OwnCert, SealedBlob,
+    SealedVariant, SignatureState, StatementInfo, StatementKind,
 };
 use crate::error::ClientError;
 use crate::node::{
@@ -35,6 +35,33 @@ const META_ACCOUNT: &str = "account";
 /// Most DeliveryReceipts sent in one Release.
 const RELEASE_BATCH: usize = 16;
 
+/// How often a certificate the home node has not accepted is published
+/// again while connected (design §11.4, v1.4 row 31).
+const REPUBLISH_MS: u64 = 10 * 60_000;
+
+/// How long an own certificate's KEM key is kept past its `not_after`
+/// (design §9.1: a certificate is live until `not_after` + 30 d).
+const OWN_KEY_GRACE_MS: u64 = 30 * 86_400_000;
+
+/// What the user is told when the home node sealed a key to an older
+/// certificate of this device after accepting a newer one (§11.4).
+const OLDER_KEY_NOTICE: &str = "your server used an older device key for this message";
+
+/// One of this device's renewed certificates, as [`Client::device_certs`]
+/// lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertState {
+    pub oid: Oid,
+    pub hlc: u64,
+    pub not_before_ms: u64,
+    pub not_after_ms: u64,
+    /// When the home node accepted it (op 28 answered 0 or 12): the
+    /// renewal is done from then on (design §11.4).
+    pub accepted_ms: Option<u64>,
+    /// The last status op 28 answered, if it was published.
+    pub last_status: Option<u16>,
+}
+
 /// Whether the client can reach its home node, as far as it knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connectivity {
@@ -57,6 +84,20 @@ impl Connectivity {
     pub fn is_online(&self) -> bool {
         matches!(self, Self::Online { .. })
     }
+}
+
+/// A receipt as the client keeps it (see [`Client::receipts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredReceipt {
+    pub oid: Oid,
+    pub kind: StatementKind,
+    pub mailbox: Option<MailboxId>,
+    /// The device key id the statement names, where it names one.
+    pub device: Option<[u8; 32]>,
+    pub at_ms: u64,
+    /// The statement as filed; for a read receipt, the sealed capsule.
+    pub statement: Vec<u8>,
+    pub stamp: Option<Vec<u8>>,
 }
 
 /// What one sync pass did.
@@ -89,6 +130,9 @@ pub struct Client {
     address: String,
     connectivity: Connectivity,
     work_offline: bool,
+    /// Unaccepted certificates were published in this session (design
+    /// §11.4: at the start of each session, before any Release).
+    certs_published: bool,
 }
 
 impl std::fmt::Debug for Client {
@@ -200,7 +244,7 @@ impl Client {
             Some(_) => {}
             None => Store::meta_set(&store.conn, META_ACCOUNT, &address)?,
         }
-        Ok(Self {
+        let client = Self {
             store,
             node: parts.node,
             crypto: parts.crypto,
@@ -210,7 +254,200 @@ impl Client {
             address,
             connectivity: Connectivity::Unknown,
             work_offline: false,
-        })
+            certs_published: false,
+        };
+        client.load_own_certs()?;
+        Ok(client)
+    }
+
+    // ----- own certificates (design §11.4) -----
+
+    /// Hands the crypto layer this device's renewed certificates and their
+    /// keys, after dropping those past `not_after` + 30 d.
+    fn load_own_certs(&self) -> Result<(), ClientError> {
+        let now = self.clock.now_ms();
+        self.store.conn.execute(
+            "DELETE FROM own_certs WHERE not_after < ?1",
+            [now_i(now.saturating_sub(OWN_KEY_GRACE_MS))],
+        )?;
+        let certs = self.own_certs()?;
+        self.crypto.add_own_certs(&certs);
+        Ok(())
+    }
+
+    fn own_certs(&self) -> Result<Vec<OwnCert>, ClientError> {
+        let mut stmt = self.store.conn.prepare(
+            "SELECT oid, cert, secret, hlc, not_before, not_after FROM own_certs ORDER BY hlc",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (oid, cert, secret, hlc, nb, na) = row?;
+            out.push(OwnCert {
+                oid: Oid(oid_of(&oid)?),
+                cert,
+                secret,
+                hlc: hlc as u64,
+                not_before_ms: nb as u64,
+                not_after_ms: na as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Renews this device's certificate with a fresh KEM key (design
+    /// §11.4) and returns the new certificate's `oid`. The new key opens
+    /// grants at once; the certificate goes to the home node (PublishKeys,
+    /// op 28) at the next sync pass, before any Release, and again at each
+    /// session start and every 10 minutes until the node accepts it. The
+    /// renewal is done once [`device_certs`](Self::device_certs) shows it
+    /// accepted.
+    pub fn renew_device(&mut self) -> Result<Oid, ClientError> {
+        let now = self.clock.now_ms();
+        let cert = self.crypto.renew_device(now)?;
+        self.store.conn.execute(
+            "INSERT OR IGNORE INTO own_certs
+                 (oid, cert, secret, hlc, not_before, not_after, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                cert.oid.0.to_vec(),
+                cert.cert,
+                cert.secret,
+                now_i(cert.hlc),
+                now_i(cert.not_before_ms),
+                now_i(cert.not_after_ms),
+                now_i(now),
+            ],
+        )?;
+        self.crypto.add_own_certs(std::slice::from_ref(&cert));
+        Ok(cert.oid)
+    }
+
+    /// This device's renewed certificates, oldest first, and whether the
+    /// home node has accepted each.
+    pub fn device_certs(&self) -> Result<Vec<CertState>, ClientError> {
+        let mut stmt = self.store.conn.prepare(
+            "SELECT oid, hlc, not_before, not_after, accepted_ms, last_status FROM own_certs
+             ORDER BY hlc, not_before, oid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (oid, hlc, nb, na, accepted, status) = row?;
+            out.push(CertState {
+                oid: Oid(oid_of(&oid)?),
+                hlc: hlc as u64,
+                not_before_ms: nb as u64,
+                not_after_ms: na as u64,
+                accepted_ms: accepted.map(|a| a as u64),
+                last_status: status.and_then(|s| u16::try_from(s).ok()),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The `oid` of the certificate a release first made now should use:
+    /// the newest renewal the home node has accepted, else the one this
+    /// device enrolled with (design §11.4).
+    pub fn current_cert(&self) -> Result<Option<Oid>, ClientError> {
+        let accepted = self
+            .device_certs()?
+            .into_iter()
+            .filter(|c| c.accepted_ms.is_some())
+            .max_by_key(|c| (c.hlc, c.not_before_ms, c.oid.0));
+        Ok(accepted
+            .map(|c| c.oid)
+            .or_else(|| self.crypto.enrolled_cert()))
+    }
+
+    /// Publishes the renewed certificates the home node has not accepted
+    /// (PublishKeys, op 28): at the start of each session, before any
+    /// Release, and every 10 minutes while connected, until the answer is
+    /// success (design §11.4, v1.4 row 31). Status 23 (not yet valid at
+    /// the node's clock) leaves it waiting; so does any other refusal.
+    fn publish_certs(&mut self) -> Result<(), Halt> {
+        let now = self.clock.now_ms();
+        let pending: Vec<(Vec<u8>, Vec<u8>, Option<i64>)> = {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT oid, cert, last_publish_ms FROM own_certs
+                 WHERE accepted_ms IS NULL AND not_after >= ?1 ORDER BY hlc",
+            )?;
+            stmt.query_map([now_i(now)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()
+                .map_err(ClientError::from)?
+        };
+        let due: Vec<(Vec<u8>, Vec<u8>)> = pending
+            .into_iter()
+            .filter(|(_, _, last)| {
+                !self.certs_published
+                    || last.is_none_or(|t| now.saturating_sub(t as u64) >= REPUBLISH_MS)
+            })
+            .map(|(oid, cert, _)| (oid, cert))
+            .collect();
+        if due.is_empty() {
+            self.certs_published = true;
+            return Ok(());
+        }
+        let objects: Vec<Vec<u8>> = due.iter().map(|(_, c)| c.clone()).collect();
+        let results = match self.node.publish_keys(&objects) {
+            Ok(r) => r,
+            Err(e) if halts(&e) => return Err(Halt::Node(e)),
+            // A refusal of the whole call counts for each certificate, and
+            // waits as status 23 does.
+            Err(NodeError::Status { code, .. }) => vec![code; due.len()],
+            Err(_) => vec![15; due.len()],
+        };
+        let tx = self.store.conn.transaction()?;
+        for ((oid, _), code) in due.iter().zip(results) {
+            let accepted = matches!(code, 0 | 12);
+            tx.execute(
+                "UPDATE own_certs SET last_publish_ms = ?2, last_status = ?3,
+                     accepted_ms = CASE WHEN ?4 THEN ?2 ELSE accepted_ms END
+                 WHERE oid = ?1",
+                params![oid, now_i(now), i64::from(code), accepted],
+            )?;
+        }
+        tx.commit()?;
+        self.certs_published = true;
+        Ok(())
+    }
+
+    /// The design's notice (§11.4, v1.4 row 31): the node had accepted a
+    /// newer certificate of this device before the first Release for this
+    /// message went out, that certificate was valid when the node signed
+    /// the release, and the grant was sealed to an older one.
+    fn used_older_key(
+        &self,
+        first_release_ms: Option<u64>,
+        granted: &GrantCert,
+    ) -> Result<bool, ClientError> {
+        let Some(first) = first_release_ms else {
+            return Ok(false);
+        };
+        Ok(self.device_certs()?.iter().any(|c| {
+            c.accepted_ms.is_some_and(|a| a <= first)
+                && (c.hlc, c.not_before_ms, c.oid.0) > granted.rank()
+                && c.not_before_ms <= granted.release_ms
+                && granted.release_ms <= c.not_after_ms
+        }))
     }
 
     pub fn address(&self) -> &str {
@@ -356,6 +593,69 @@ impl Client {
         self.detail(id)
     }
 
+    /// Every receipt held for one sent variant, oldest first: the
+    /// statements as filed (a read capsule as it came) and their Stamps,
+    /// for evidence and for tools that check the chain.
+    pub fn receipts(&self, msg_id: &MessageId) -> Result<Vec<StoredReceipt>, ClientError> {
+        type Row = (
+            Vec<u8>,
+            String,
+            Option<i64>,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            i64,
+            Vec<u8>,
+            Option<Vec<u8>>,
+        );
+        let mut stmt = self.store.conn.prepare(
+            "SELECT oid, kind, code, mailbox, device, at_ms, statement, stamp FROM receipts
+             WHERE msg_id = ?1 ORDER BY at_ms, rowid",
+        )?;
+        let rows: Vec<Row> = stmt
+            .query_map([id_blob(msg_id)], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(oid, kind, code, mailbox, device, at_ms, statement, stamp)| {
+                    Some(StoredReceipt {
+                        oid: Oid(oid.try_into().ok()?),
+                        kind: statement_kind_from_tag(&kind, code)?,
+                        mailbox: mailbox.and_then(|m| m.try_into().ok()).map(MailboxId),
+                        device: device.and_then(|d| d.try_into().ok()),
+                        at_ms: u64::try_from(at_ms).unwrap_or(0),
+                        statement,
+                        stamp,
+                    })
+                },
+            )
+            .collect())
+    }
+
+    /// The content ids of a sent message's variants (one, plus one per Bcc
+    /// recipient), once sealed.
+    pub fn variants(&self, id: LocalId) -> Result<Vec<MessageId>, ClientError> {
+        let mut stmt = self.store.conn.prepare(
+            "SELECT s.msg_id FROM submissions s JOIN messages m ON m.outbox_id = s.outbox_id
+             WHERE m.id = ?1 ORDER BY s.rowid",
+        )?;
+        let rows: Vec<Vec<u8>> = stmt
+            .query_map([id.0], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        rows.iter().map(|b| blob_id(b)).collect()
+    }
+
     fn detail(&self, id: LocalId) -> Result<MessageDetail, ClientError> {
         type Row = (
             Option<Vec<u8>>,
@@ -435,6 +735,9 @@ impl Client {
             Some(bytes) => from_cbor(&bytes)?,
             None => SignatureState::Unverified("not opened yet".into()),
         };
+        let notice = (folder == "inbox" && state == "open")
+            .then(|| note.clone())
+            .flatten();
         let (folder, locked_reason, recipients, outbox) = if folder == "inbox" {
             let locked = match state.as_str() {
                 "open" => None,
@@ -472,6 +775,7 @@ impl Client {
             date_ms: u64::try_from(date_ms).unwrap_or(0),
             signature,
             locked_reason,
+            notice,
             read_receipt_requested: read_requested,
             read_receipt_sent: read_sent,
             recipients,
@@ -863,6 +1167,8 @@ impl Client {
             )?;
             return Ok(false);
         }
+        // New mail carries the newest certificate the node has accepted.
+        self.crypto.send_with_cert(self.current_cert()?);
         let variants = match self
             .crypto
             .seal(&composed, &records, &mut self.store.counter())
@@ -1041,6 +1347,10 @@ impl Client {
                     Connectivity::Offline { since_ms, .. } if e.is_unreachable() => *since_ms,
                     _ => now,
                 };
+                if e.is_unreachable() {
+                    // The next contact is a new session (design §11.4).
+                    self.certs_published = false;
+                }
                 self.connectivity = if e.is_unreachable() {
                     Connectivity::Offline {
                         since_ms,
@@ -1058,6 +1368,12 @@ impl Client {
     }
 
     fn exchange(&mut self, report: &mut SyncReport) -> Result<(), Halt> {
+        // Keys another connection to this mailbox renewed open grants here
+        // too.
+        self.crypto.add_own_certs(&self.own_certs()?);
+        // Before any Release (design §11.4): the node seals new deliveries
+        // to the newest certificate it holds.
+        self.publish_certs()?;
         self.resolve_keys()?;
         report.submitted += self.submit_outbox()?;
         report.more = self.pull(&mut report.pulled)?;
@@ -1440,6 +1756,21 @@ impl Client {
         let mut opened = 0;
         for batch in pending.chunks(RELEASE_BATCH) {
             let receipts: Vec<Vec<u8>> = batch.iter().map(|(_, _, dr)| dr.clone()).collect();
+            // When each DeliveryReceipt's first Release went out, stored
+            // before it goes (design §11.4): a repeat after a lost answer
+            // keeps the first time.
+            let now = now_i(self.clock.now_ms());
+            {
+                let tx = self.store.conn.transaction()?;
+                for (id, _, _) in batch {
+                    tx.execute(
+                        "UPDATE messages SET first_release_ms = ?2
+                         WHERE id = ?1 AND first_release_ms IS NULL",
+                        params![id, now],
+                    )?;
+                }
+                tx.commit()?;
+            }
             let outcomes = self.node.release(&receipts)?;
             for (id, incoming, delivery) in batch {
                 let incoming: IncomingMail = from_cbor(incoming)?;
@@ -1455,8 +1786,25 @@ impl Client {
                             &mut self.store.counter(),
                         ) {
                             Ok(message) => {
+                                let older = match self.crypto.grant_cert(grant) {
+                                    Some(g) => {
+                                        let first: Option<i64> = self.store.conn.query_row(
+                                            "SELECT first_release_ms FROM messages WHERE id = ?1",
+                                            [id],
+                                            |r| r.get(0),
+                                        )?;
+                                        self.used_older_key(first.map(|t| t as u64), &g)?
+                                    }
+                                    None => false,
+                                };
                                 let tx = self.store.conn.transaction()?;
                                 store_opened(&tx, *id, &message)?;
+                                if older {
+                                    tx.execute(
+                                        "UPDATE messages SET note = ?2 WHERE id = ?1",
+                                        params![id, OLDER_KEY_NOTICE],
+                                    )?;
+                                }
                                 tx.commit()?;
                                 opened += 1;
                             }
@@ -1467,7 +1815,10 @@ impl Client {
                         }
                     }
                     Err(code) => {
-                        let permanent = matches!(code, 5 | 6 | 17 | 18 | 21);
+                        // 8: the stored DeliveryReceipt does not decode or
+                        // does not match what the node filed; the same bytes
+                        // go every time, so a retry cannot succeed.
+                        let permanent = matches!(code, 5 | 6 | 8 | 17 | 18 | 21);
                         let note = format!("your server could not release its key (status {code})");
                         self.store.conn.execute(
                             "UPDATE messages SET note = ?2,
@@ -1584,6 +1935,12 @@ impl From<rusqlite::Error> for Halt {
     }
 }
 
+fn oid_of(bytes: &[u8]) -> Result<[u8; 32], ClientError> {
+    bytes
+        .try_into()
+        .map_err(|_| ClientError::Store("bad stored certificate id".into()))
+}
+
 fn now_i(ms: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
@@ -1673,6 +2030,7 @@ fn store_opened(tx: &Transaction<'_>, id: i64, m: &OpenedMessage) -> Result<(), 
 
 fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
     match kind {
+        StatementKind::Submit => ("submit", None),
         StatementKind::Submission => ("submission", None),
         StatementKind::Accept => ("accept", None),
         StatementKind::Delivery => ("delivery", None),
@@ -1682,6 +2040,22 @@ fn statement_kind_tag(kind: &StatementKind) -> (&'static str, Option<i64>) {
         StatementKind::Declined => ("declined", None),
         StatementKind::Bounce { reason } => ("bounce", Some(i64::from(*reason))),
     }
+}
+
+fn statement_kind_from_tag(tag: &str, code: Option<i64>) -> Option<StatementKind> {
+    let code = || code.and_then(|c| u8::try_from(c).ok());
+    Some(match tag {
+        "submit" => StatementKind::Submit,
+        "submission" => StatementKind::Submission,
+        "accept" => StatementKind::Accept,
+        "delivery" => StatementKind::Delivery,
+        "release" => StatementKind::Release,
+        "read" => StatementKind::Read,
+        "rejected" => StatementKind::Rejected { code: code()? },
+        "declined" => StatementKind::Declined,
+        "bounce" => StatementKind::Bounce { reason: code()? },
+        _ => return None,
+    })
 }
 
 fn insert_receipt(

@@ -178,6 +178,10 @@ pub struct MessageDetail {
     pub signature: SignatureState,
     /// Why a received message is not readable yet, if it is not.
     pub locked_reason: Option<String>,
+    /// A warning about an opened message, such as that the user's server
+    /// sealed its key to an older certificate of this device after it had
+    /// accepted a newer one (design §11.4).
+    pub notice: Option<String>,
     pub read_receipt_requested: bool,
     pub read_receipt_sent: bool,
     /// For sent mail: one line per recipient.

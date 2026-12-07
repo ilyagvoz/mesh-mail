@@ -107,6 +107,41 @@ fn a_wrong_key_from_the_node_is_rejected_after_delivery() {
     assert!(detail.locked_reason.unwrap().contains("code 4"));
 }
 
+/// Status 8 on a Release says the DeliveryReceipt itself is wrong for the
+/// filing; the device sends the same stored bytes every time, so it stops
+/// asking. A status that may pass (15) is asked again.
+#[test]
+fn a_release_refused_as_invalid_is_not_asked_again() {
+    let (node, clock) = mesh();
+    let (alice, bob) = (
+        Device::new("alice@north", &clock),
+        Device::new("bob@south", &clock),
+    );
+    let (mut a, mut b) = (alice.open(&node), bob.open(&node));
+    a.send(&draft("bob@south", "x", "y")).unwrap();
+    settle(&mut a);
+    node.refuse_next_release(8);
+    settle(&mut b);
+    settle(&mut b);
+    assert_eq!(node.calls(Op::Release), 1, "asked again after status 8");
+    let detail = b.message(b.list(Folder::Inbox).unwrap()[0].id).unwrap();
+    assert!(detail.locked_reason.unwrap().contains("status 8"));
+
+    a.send(&draft("bob@south", "x", "z")).unwrap();
+    settle(&mut a);
+    node.refuse_next_release(15);
+    settle(&mut b);
+    settle(&mut b);
+    assert_eq!(node.calls(Op::Release), 3);
+    let opened = b
+        .list(Folder::Inbox)
+        .unwrap()
+        .iter()
+        .filter(|m| !m.locked)
+        .count();
+    assert_eq!(opened, 1);
+}
+
 #[test]
 fn bcc_recipients_get_their_own_variant_and_stay_hidden() {
     let (node, clock) = mesh();
