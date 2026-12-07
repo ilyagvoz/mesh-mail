@@ -73,6 +73,12 @@ pub fn ephemeral_certificate() -> Result<(CertificateDer<'static>, PrivateKeyDer
 
 /// Server-side QUIC crypto with a new ephemeral certificate.
 pub fn server_crypto(alpn: &[u8]) -> Result<Arc<QuicServerConfig>, TlsError> {
+    server_crypto_multi(&[alpn.to_vec()])
+}
+
+/// Server-side QUIC crypto that accepts any of `alpns` (a node serves
+/// nodes on one and devices on another).
+pub fn server_crypto_multi(alpns: &[Vec<u8>]) -> Result<Arc<QuicServerConfig>, TlsError> {
     let (cert, key) = ephemeral_certificate()?;
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -80,7 +86,7 @@ pub fn server_crypto(alpn: &[u8]) -> Result<Arc<QuicServerConfig>, TlsError> {
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(err)?;
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.alpn_protocols = alpns.to_vec();
     tls.max_early_data_size = 0;
     Ok(Arc::new(QuicServerConfig::try_from(tls).map_err(err)?))
 }
@@ -143,6 +149,14 @@ impl ServerCertVerifier for AnyCertificate {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
     }
+}
+
+/// The application protocol a connection negotiated, if any.
+pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?
+        .protocol
 }
 
 #[cfg(test)]

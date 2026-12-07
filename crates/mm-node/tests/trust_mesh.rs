@@ -15,6 +15,8 @@ mod common;
 mod trust_common;
 
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,8 +36,8 @@ use mm_net::{
 };
 use mm_node::trust::class;
 use mm_node::{
-    Clock, Node, NodeConfig, NodeHandle, NodeParams, NodeTrust, PeerAddr, Spawner, SystemClock,
-    TestCodec,
+    BoxFuture, Clock, Node, NodeConfig, NodeHandle, NodeParams, NodeTrust, PeerAddr, Service,
+    Spawner, SystemClock, TestCodec,
 };
 use trust_common::{FAR, TAU, revoke_by, revoke_n3, store, story};
 
@@ -135,6 +137,19 @@ fn start_with(
     params: NodeParams,
     clock: Arc<dyn Clock>,
 ) -> Running {
+    start_served(m, name, nt, peers, params, clock, None)
+}
+
+/// As [`start_with`], with a [`Service`] beside the trust store.
+fn start_served(
+    m: &Mesh,
+    name: &str,
+    nt: NodeTrust,
+    peers: Vec<PeerAddr>,
+    params: NodeParams,
+    clock: Arc<dyn Clock>,
+    service: Option<Arc<dyn Service>>,
+) -> Running {
     let a = Arc::new(auth(m, name, nt.set()));
     // The store judges sessions with the authenticator's clock state.
     nt.set_clock(system_clock());
@@ -146,13 +161,14 @@ fn start_with(
     config.trust = Some(nt);
     let tasks = Tasks::default();
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let handle = Node::start(
+    let handle = Node::start_with(
         config,
         socket,
         a,
         Arc::new(TestCodec),
         clock,
         tasks.spawner(),
+        service,
     )
     .unwrap();
     Running { handle, tasks }
@@ -919,4 +935,180 @@ async fn a_store_error_keeps_the_bookmark_before_a_waiting_revocation() {
         1,
         "the waiting Revocation was lost"
     );
+}
+
+/// A client service as mm-mail's is to the node: it pushes its own
+/// StateDelta (`{0: [records]}`) to each neighbour whose session it hears
+/// of, and records what reaches it.
+#[derive(Default)]
+struct Pusher {
+    /// Each request served: its op, and whether its key 0 is an array
+    /// (a directory push) rather than anything else (a trust request).
+    seen: Mutex<Vec<(u64, bool)>>,
+    /// The node sessions it heard of.
+    sessions: AtomicU64,
+}
+
+/// The service's directory push, as mm-mail sends it.
+fn directory_push() -> Request {
+    Request::new(
+        mm_node::trust::op::STATE_DELTA,
+        Value::map([(
+            0,
+            Value::Array(vec![Value::map([
+                (0, Value::Uint(1)),
+                (1, Value::bytes(vec![7; 16])),
+            ])]),
+        )]),
+    )
+}
+
+fn is_push(r: &Request) -> bool {
+    r.op == mm_node::trust::op::STATE_DELTA && r.body.get(0).and_then(Value::as_array).is_some()
+}
+
+impl Pusher {
+    fn pushes(&self) -> usize {
+        self.seen.lock().unwrap().iter().filter(|(_, a)| *a).count()
+    }
+
+    fn trust_requests(&self) -> usize {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|(o, a)| mm_node::trust::is_trust_op(*o) && !*a)
+            .count()
+    }
+
+    fn sessions(&self) -> u64 {
+        self.sessions.load(SeqCst)
+    }
+}
+
+impl Service for Pusher {
+    fn is_device(&self, _: &PeerId) -> bool {
+        false
+    }
+
+    fn handle(&self, _: PeerId, request: Request) -> BoxFuture<Response> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.op, is_push(&request)));
+        Box::pin(std::future::ready(Response::ok(Value::Null)))
+    }
+
+    fn node_session(&self, session: &Session) {
+        self.sessions.fetch_add(1, SeqCst);
+        let s = session.clone();
+        tokio::spawn(async move {
+            let _ = s
+                .call(&directory_push(), prio::STATE, Duration::from_secs(10))
+                .await;
+        });
+    }
+}
+
+/// Two nodes that each run a client service beside their trust store:
+/// the trust sync reaches the trust store, not the service (which would
+/// answer it with nothing a sync can read, so neither would be Ready),
+/// and each service's own StateDelta push reaches the other's service,
+/// not the trust store (which would refuse it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_a_service_serves_trust_sync_and_passes_on_its_push() {
+    let m = Mesh::new(31_161);
+    let dir = tempfile::tempdir().unwrap();
+    let (p1, p2) = (Arc::new(Pusher::default()), Arc::new(Pusher::default()));
+    let nt1 = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let n1 = start_served(
+        &m,
+        "n1",
+        nt1,
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+        Some(p1.clone()),
+    );
+    let nt2 = open(&m, "n2", &dir.path().join("n2"), m.genesis_trust());
+    let n2 = start_served(
+        &m,
+        "n2",
+        nt2,
+        vec![n1.addr(&m, "n1")],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+        Some(p2.clone()),
+    );
+    let (h1, h2) = (n1.handle.clone(), n2.handle.clone());
+    wait_for("both ready", || {
+        h2.trust_ready().unwrap() == vec![peer_id(&m, "n1")]
+            && h1.trust_ready().unwrap() == vec![peer_id(&m, "n2")]
+    })
+    .await;
+    wait_for("each service's push", || {
+        p1.pushes() == 1 && p2.pushes() == 1
+    })
+    .await;
+    assert_eq!((p1.trust_requests(), p2.trust_requests()), (0, 0));
+    assert_eq!((p1.sessions(), p2.sessions()), (1, 1));
+    n1.stop();
+    n2.stop();
+}
+
+/// The service hears of a node session only once its trust sync is done
+/// (§8.6: nothing but the sync moves before Ready), and its push then
+/// goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_hears_of_a_node_session_only_once_it_is_ready() {
+    let m = Mesh::new(31_162);
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = Arc::new(Pusher::default());
+    let nt = open(&m, "n1", &dir.path().join("n1"), m.genesis_trust());
+    let n1 = start_served(
+        &m,
+        "n1",
+        nt,
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+        Some(p1.clone()),
+    );
+    let addr = n1.handle.local_addr().unwrap();
+    let (tr, s) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    let pushed = Arc::new(AtomicU64::new(0));
+    let server = fake(&s, {
+        let (asked, go, pushed) = (asked.clone(), go.clone(), pushed.clone());
+        move |req| {
+            let (asked, go, pushed) = (asked.clone(), go.clone(), pushed.clone());
+            async move {
+                if is_push(&req) {
+                    pushed.fetch_add(1, SeqCst);
+                    return Response::ok(Value::Null);
+                }
+                if req.op != mm_node::trust::op::STATE_DELTA {
+                    return Response::error(status::INTERNAL);
+                }
+                let wait = go.notified();
+                asked.notify_one();
+                wait.await;
+                page(vec![], ([3; 8], 0), false)
+            }
+        }
+    });
+    asked.notified().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(p1.sessions(), 0, "no node session before Ready");
+    assert_eq!(pushed.load(SeqCst), 0);
+    go.notify_one();
+    let h1 = n1.handle.clone();
+    wait_for("ready", || {
+        h1.trust_ready().unwrap() == vec![peer_id(&m, "n2")]
+    })
+    .await;
+    wait_for("the push", || pushed.load(SeqCst) == 1).await;
+    assert_eq!(p1.sessions(), 1);
+    server.abort();
+    tr.shutdown();
+    n1.stop();
 }
