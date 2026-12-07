@@ -20,6 +20,11 @@ slow-tests = []
 name = "links"
 required-features = ["slow-tests"]
 
+# Long runs of the epoch-bound model (some tens of seconds).
+[[test]]
+name = "epoch_bound_mesh"
+required-features = ["slow-tests"]
+
 [dependencies]
 mm-admission.workspace = true
 mm-net.workspace = true

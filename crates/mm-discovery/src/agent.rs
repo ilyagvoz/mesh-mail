@@ -104,7 +104,7 @@ pub struct DiscoveryStats {
     /// Op-13 requests refused (not allied, malformed, or an epoch above
     /// the cap, §7.3).
     pub keys_refused: u64,
-    /// Op-13 keys answered "later" (status 4): the raise gap or the cap.
+    /// Op-13 keys answered "later" (status 4): the adoption gap or the cap.
     pub keys_deferred: u64,
     pub rotations: u64,
     pub reviews: u64,
@@ -209,6 +209,9 @@ pub struct Discovery {
     /// that the Hello needs no lock. Written under `state` whenever the
     /// ring changes.
     epoch_plus_one: Arc<AtomicU64>,
+    /// The first 8 bytes of the newest key, written with `epoch_plus_one`,
+    /// so a resend stops once an equal-epoch key replaced the one sent.
+    key_tag: Arc<AtomicU64>,
     /// Set by the first `start`; a later call does nothing.
     started: AtomicBool,
     dialer: OnceLock<Arc<dyn Dialer>>,
@@ -266,6 +269,7 @@ impl Discovery {
             }),
             counters: Counters::default(),
             epoch_plus_one: Arc::new(AtomicU64::new(0)),
+            key_tag: Arc::new(AtomicU64::new(0)),
             started: AtomicBool::new(false),
             dialer: OnceLock::new(),
             resolver: OnceLock::new(),
@@ -303,6 +307,8 @@ impl Discovery {
     /// `state` after every change to the ring.
     fn note_epoch(&self, st: &State) {
         let e = st.ring.as_ref().map_or(0, |r| u64::from(r.epoch()) + 1);
+        let tag = st.ring.as_ref().map_or(0, |r| key_tag(r.current()));
+        self.key_tag.store(tag, Ordering::Release);
         self.epoch_plus_one.store(e, Ordering::Release);
     }
 
@@ -694,23 +700,23 @@ impl Discovery {
         let req = wire::key_request(&key);
         let p = &self.config.params;
         let (timeout, backoff) = (p.request_timeout, Backoff::of(p));
-        let held = self.epoch_plus_one.clone();
-        let sent = u64::from(key.epoch) + 1;
+        let (held, held_tag) = (self.epoch_plus_one.clone(), self.key_tag.clone());
+        let (sent, sent_tag) = (u64::from(key.epoch) + 1, key_tag(&key));
         self.go(async move {
             let call = || {
                 let (s, req) = (s.clone(), req.clone());
                 async move {
                     match s.call(&req, prio::AUTH, timeout).await {
-                        // §7.3: the peer takes it later (raise gap or cap).
-                        Ok(r) if r.status == status::RATE_LIMITED => {
-                            Answer::Later(r.retry_after_ms.unwrap_or(0))
-                        }
-                        Ok(_) => Answer::Answered,
+                        Ok(r) => answer_of(&r),
                         Err(_) => Answer::None,
                     }
                 }
             };
-            let moot = || s.is_closed() || held.load(Ordering::Acquire) != sent;
+            let moot = || {
+                s.is_closed()
+                    || held.load(Ordering::Acquire) != sent
+                    || held_tag.load(Ordering::Acquire) != sent_tag
+            };
             send_until_answered(call, moot, backoff).await;
         });
     }
@@ -774,7 +780,7 @@ impl Discovery {
                 self.spread(Some(peer));
             }
             Offer::Kept => {}
-            // §7.3: the epoch cap and the raise gap (row 36).
+            // §7.3: the epoch cap and the adoption gap (row 36).
             Offer::Later { retry_after_ms } => {
                 add(&self.counters.keys_deferred);
                 return Response {
@@ -901,6 +907,9 @@ struct Backoff {
     first: Duration,
     max: Duration,
     sends: usize,
+    /// The wait before a key refused as above the peer's cap is offered
+    /// again.
+    refused: Duration,
 }
 
 impl Backoff {
@@ -909,6 +918,7 @@ impl Backoff {
             first: p.key_resend,
             max: p.key_resend_max,
             sends: p.key_sends.max(1),
+            refused: p.key_reoffer,
         }
     }
 }
@@ -916,40 +926,72 @@ impl Backoff {
 /// What became of one op-13 call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
-    /// Any answer but "later": the peer adopted, kept or refused the key.
+    /// The peer adopted or kept the key, or refused it for a reason that
+    /// time does not change.
     Answered,
     /// Status 4: the peer takes the key after this many ms (§7.3).
     Later(u64),
+    /// Status 22: the key is above the peer's epoch cap, whose clock runs
+    /// behind this node's (§7.3, row 36).
+    Refused,
     /// No answer: the call timed out or its stream failed.
     None,
 }
 
+/// What an op-13 response means for the sender (§7.3, row 36).
+fn answer_of(r: &Response) -> Answer {
+    match r.status {
+        // The peer takes it later: its adoption gap, or just above its cap.
+        status::RATE_LIMITED => Answer::Later(r.retry_after_ms.unwrap_or(0)),
+        // Above the peer's cap: offered again hourly.
+        status::POLICY_REFUSED => Answer::Refused,
+        _ => Answer::Answered,
+    }
+}
+
 /// Calls until one is answered, `moot` says the call no longer matters,
-/// or `b.sends` calls were made. A "later" answer is called again after
-/// the wait it asks for (at most `b.max`), or the backoff's if longer.
-/// Returns the calls made.
+/// or `b.sends` calls got no answer or "later". A "later" answer is
+/// called again after the wait it asks for (at most `b.max`), or the
+/// backoff's if longer. A refusal as above the peer's cap is called again
+/// after `b.refused`, without end while the call matters, and is not
+/// counted in `b.sends`. Returns the calls made.
 async fn send_until_answered<C, F>(mut call: C, moot: impl Fn() -> bool, b: Backoff) -> usize
 where
     C: FnMut() -> F,
     F: std::future::Future<Output = Answer>,
 {
-    let mut wait = b.first;
-    for n in 1..=b.sends {
+    let (mut wait, mut calls, mut counted) = (b.first, 0, 0);
+    loop {
         let answer = call().await;
-        if answer == Answer::Answered || n == b.sends {
-            return n;
-        }
+        calls += 1;
         let pause = match answer {
-            Answer::Later(ms) => wait.max(Duration::from_millis(ms)).min(b.max),
-            _ => wait,
+            Answer::Answered => return calls,
+            Answer::Refused => b.refused,
+            Answer::Later(_) | Answer::None => {
+                counted += 1;
+                if counted >= b.sends {
+                    return calls;
+                }
+                let pause = match answer {
+                    Answer::Later(ms) => wait.max(Duration::from_millis(ms)).min(b.max),
+                    _ => wait,
+                };
+                wait = (wait * 2).min(b.max);
+                pause
+            }
         };
         tokio::time::sleep(pause).await;
-        wait = (wait * 2).min(b.max);
         if moot() {
-            return n;
+            return calls;
         }
     }
-    0
+}
+
+/// The first 8 bytes of a key, to tell two keys of one epoch apart.
+fn key_tag(k: &DiscKey) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&k.key[..8]);
+    u64::from_le_bytes(b)
 }
 
 /// Revocations and suspension votes held.
@@ -1010,6 +1052,7 @@ mod tests {
             first: Duration::from_millis(1),
             max: Duration::from_millis(4),
             sends,
+            refused: Duration::from_millis(30),
         }
     }
 
@@ -1053,23 +1096,44 @@ mod tests {
 
     #[tokio::test]
     async fn a_later_answer_is_sent_again_after_the_wait_it_asks_for() {
-        // Answered "later" twice (status 4), then taken: three calls, and
-        // the waits follow the answers, not only the backoff.
+        let b = Backoff {
+            first: Duration::from_millis(1),
+            max: Duration::from_millis(60),
+            sends: 6,
+            refused: Duration::from_millis(30),
+        };
+        // Answered "later" twice (status 4) with a 25 ms wait, then taken:
+        // three calls, and the waits follow the answers (the backoff alone
+        // would wait 1 and 2 ms).
         let calls = AtomicUsize::new(0);
         let call = || {
             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
                 if n < 3 {
-                    Answer::Later(20)
+                    Answer::Later(25)
                 } else {
                     Answer::Answered
                 }
             }
         };
         let started = Instant::now();
-        let made = send_until_answered(call, || false, quick(6)).await;
-        assert_eq!(made, 3);
-        assert!(started.elapsed() >= Duration::from_millis(8));
+        assert_eq!(send_until_answered(call, || false, b).await, 3);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // A wait asked for beyond the resend cap is cut to it.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n < 2 {
+                    Answer::Later(60_000)
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, b).await, 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
         // Still bounded by the number of sends.
         let calls = AtomicUsize::new(0);
         let call = || {
@@ -1077,5 +1141,70 @@ mod tests {
             async { Answer::Later(1) }
         };
         assert_eq!(send_until_answered(call, || false, quick(4)).await, 4);
+    }
+
+    #[test]
+    fn op_13_answers_map_to_taken_later_or_refused() {
+        let ok = Response::ok(Value::map(Vec::<(u64, Value)>::new()));
+        assert_eq!(answer_of(&ok), Answer::Answered);
+        let later = Response {
+            status: status::RATE_LIMITED,
+            body: Value::Null,
+            retry_after_ms: Some(42_000),
+        };
+        assert_eq!(answer_of(&later), Answer::Later(42_000));
+        let refused = Response::error(status::POLICY_REFUSED);
+        assert_eq!(answer_of(&refused), Answer::Refused);
+        // A refusal that time does not change ends the calls.
+        assert_eq!(
+            answer_of(&Response::error(status::NOT_ALLIED)),
+            Answer::Answered
+        );
+        assert_eq!(
+            answer_of(&Response::error(status::BAD_REQUEST)),
+            Answer::Answered
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_above_the_peers_cap_is_offered_again_until_taken_or_moot() {
+        // Refused (status 22) ten times, more than `sends`, then taken:
+        // each refusal waits `refused` and none is counted.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n <= 10 {
+                    Answer::Refused
+                } else {
+                    Answer::Answered
+                }
+            }
+        };
+        let started = Instant::now();
+        assert_eq!(send_until_answered(call, || false, quick(4)).await, 11);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        // Refusals and silence together: only the silences are counted.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n % 2 == 1 {
+                    Answer::Refused
+                } else {
+                    Answer::None
+                }
+            }
+        };
+        assert_eq!(send_until_answered(call, || false, quick(3)).await, 6);
+        // It stops once the key is no longer the newest, or the session
+        // closed.
+        let calls = AtomicUsize::new(0);
+        let call = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Answer::Refused }
+        };
+        let moot = || calls.load(Ordering::SeqCst) >= 5;
+        assert_eq!(send_until_answered(call, moot, quick(2)).await, 5);
     }
 }

@@ -578,12 +578,46 @@ async fn op_13_refuses_an_epoch_above_the_cap_and_paces_raises() {
     assert!(wait > 50_000 && wait <= 60_000, "{wait}");
     assert_eq!(s.disc.epoch(), cap - 10);
     assert_eq!(s.disc.stats().keys_deferred, 1);
-    // Just above the cap: later, until the cap reaches it.
+    // Just above the cap: later, until the cap reaches it. Three above,
+    // so a minute that turns during the test still leaves two.
     let above = DiscKey {
-        epoch: cap + 2,
+        epoch: cap + 3,
         key: [9; 32],
     };
     let r = s.disc.serve(PeerId(s.n2.0), &wire::key_request(&above));
     assert_eq!(r.status, status::RATE_LIMITED);
     assert!(r.retry_after_ms.unwrap() > 60_000);
+}
+
+#[tokio::test]
+async fn a_node_without_a_key_takes_its_first_within_the_cap() {
+    // §7.3 (row 36): a node that starts with no key takes the first one
+    // offered within the cap, and that adoption starts the gap.
+    let net = Net::new(43, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let dc = DiscoveryConfig::new(boot.identity().kid());
+    let trust = Arc::new(std::sync::RwLock::new(boot.kit.trust_set().unwrap()));
+    let disc = Discovery::new(dc, None, trust, system_clock());
+    let n2 = net.id("N2");
+    assert_eq!(disc.epoch(), 0);
+    let top = DiscKey {
+        epoch: u32::MAX,
+        key: [0x42; 32],
+    };
+    let r = disc.serve(PeerId(n2.0), &wire::key_request(&top));
+    assert_eq!(r.status, status::POLICY_REFUSED);
+    assert_eq!(disc.current_key(), None);
+    let cap = mm_discovery::keys::epoch_cap(now_ms(), &DiscoveryParams::default());
+    let first = DiscKey {
+        epoch: cap - 10,
+        key: [3; 32],
+    };
+    assert!(disc.serve(PeerId(n2.0), &wire::key_request(&first)).is_ok());
+    assert_eq!(disc.current_key(), Some(first));
+    let next = DiscKey {
+        epoch: cap - 9,
+        key: [3; 32],
+    };
+    let r = disc.serve(PeerId(n2.0), &wire::key_request(&next));
+    assert_eq!(r.status, status::RATE_LIMITED);
 }

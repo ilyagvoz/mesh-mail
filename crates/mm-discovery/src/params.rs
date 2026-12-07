@@ -66,10 +66,17 @@ pub struct DiscoveryParams {
     pub key_resend_max: Duration,
     /// Op-13 calls on one session for one key, the first included.
     pub key_sends: usize,
+    /// A key that a peer refused as above its cap (status 22) is offered
+    /// again on the same session this often, while it is still the newest
+    /// key held and the session lives. These offers are not counted in
+    /// `key_sends` (§7.3: one hour).
+    pub key_reoffer: Duration,
     /// The epoch cap (§7.3): no key above `cap(t)` is adopted or made,
     /// where `cap(t) = epoch_cap_base + (t − epoch_cap_origin_ms) /
     /// epoch_cap_step` (at most `u32::MAX`; `epoch_cap_base` before the
-    /// origin). Protocol constants: 2^24, 2026-01-01T00:00:00Z, one minute.
+    /// origin). Protocol constants, the same at every node: 2^24,
+    /// 2026-01-01T00:00:00Z, one minute. A node keeps the defaults and
+    /// never reads them from its configuration; only tests change them.
     pub epoch_cap_base: u32,
     pub epoch_cap_origin_ms: u64,
     pub epoch_cap_step: Duration,
@@ -79,12 +86,13 @@ pub struct DiscoveryParams {
     pub rotate_margin: u32,
     /// An offered epoch at most this many steps above the cap is answered
     /// "later" (status 4, until the cap reaches it); one further above is
-    /// refused (status 22) (§7.3: 60, an hour of clock difference).
+    /// refused (status 22) (§7.3: 20, so a sender's resends, waiting at
+    /// most `key_resend_max` each, outlast the wait).
     pub cap_grace: u32,
-    /// A node adopts a greater epoch from a peer at most once per this
-    /// (`disc_raise_gap`, §7.3, §16.2: 60 s). Its own rotations and keys of
-    /// an equal epoch are not counted.
-    pub raise_gap: Duration,
+    /// A node adopts a key from its peers at most once per this
+    /// (`disc_adopt_gap`, §7.3, §16.2: 60 s), whether its epoch or only its
+    /// hash is greater. Its own rotations are not counted.
+    pub adopt_gap: Duration,
 }
 
 impl Default for DiscoveryParams {
@@ -113,12 +121,13 @@ impl Default for DiscoveryParams {
             key_resend: Duration::from_secs(5),
             key_resend_max: Duration::from_secs(300),
             key_sends: 6,
+            key_reoffer: Duration::from_secs(3600),
             epoch_cap_base: 1 << 24,
             epoch_cap_origin_ms: EPOCH_CAP_ORIGIN_MS,
             epoch_cap_step: Duration::from_secs(60),
             rotate_margin: 1,
-            cap_grace: 60,
-            raise_gap: Duration::from_secs(60),
+            cap_grace: 20,
+            adopt_gap: Duration::from_secs(60),
         }
     }
 }

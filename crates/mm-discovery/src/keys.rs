@@ -18,11 +18,12 @@
 //! the top epoch: whatever it hands on, a rotation made after its
 //! revocation can always take a greater epoch. A rotation waits until
 //! epoch + 2 is within the cap (at most two minutes when an insider pushed
-//! the mesh to the cap). And a node adopts a greater epoch from a peer at
-//! most once per `raise_gap` (60 s), so an allied node cannot make the
-//! mesh spread a stream of rising keys. No step bound: two halves of a
-//! mesh that were apart for long converge in one adoption, however far
-//! apart their epochs.
+//! the mesh to the cap). A key held above the cap (from a kit, or from a
+//! clock that ran ahead) counts as no key. And a node adopts a key from its
+//! peers at most once per `adopt_gap` (60 s), whether its epoch or only its
+//! hash is greater, so an allied node cannot make the mesh spread a stream
+//! of keys. No step bound: two halves of a mesh that were apart for long
+//! converge in one adoption, however far apart their epochs.
 
 use mm_admission::beacon::DiscKey;
 use mm_admission::rng::Rng;
@@ -37,9 +38,9 @@ pub struct KeyRing {
     began_ms: u64,
     /// The key `current` replaced, and when it was replaced.
     previous: Option<(DiscKey, u64)>,
-    /// When a greater epoch from a peer was last adopted, in ms. Own
-    /// rotations and equal-epoch adoptions leave it.
-    raised_ms: Option<u64>,
+    /// When a key from a peer was last adopted, in ms. Own rotations
+    /// leave it.
+    adopted_ms: Option<u64>,
 }
 
 /// The epoch cap at `now_ms` (§7.3): `epoch_cap_base` plus one per
@@ -88,7 +89,7 @@ pub enum Offer {
     Adopted,
     /// The ring already holds it, or something greater.
     Kept,
-    /// It would be adopted after `retry_after_ms`: the raise gap has not
+    /// It would be adopted after `retry_after_ms`: the adoption gap has not
     /// passed, or the cap reaches its epoch within `cap_grace` steps
     /// (op 13 answers status 4 with `retry_after_ms`).
     Later { retry_after_ms: u64 },
@@ -103,15 +104,15 @@ impl KeyRing {
             current,
             began_ms: now_ms,
             previous: None,
-            raised_ms: None,
+            adopted_ms: None,
         }
     }
 
     /// A ring whose first key came from a peer (a node that started
-    /// without one): that adoption counts as a raise.
+    /// without one): that adoption counts toward the gap.
     pub fn adopted(current: DiscKey, now_ms: u64) -> Self {
         Self {
-            raised_ms: Some(now_ms),
+            adopted_ms: Some(now_ms),
             ..Self::new(current, now_ms)
         }
     }
@@ -151,28 +152,31 @@ impl KeyRing {
     }
 
     /// A key offered by an allied peer (op 13): adopted when its
-    /// (epoch, SHA-256(key)) is greater than the newest held, its epoch is
-    /// within the cap, and, if its epoch is greater, `raise_gap` has
-    /// passed since the last greater epoch adopted from a peer (§7.3).
+    /// (epoch, SHA-256(key)) is greater than the newest held, or the newest
+    /// held is above the cap; its epoch is within the cap; and `adopt_gap`
+    /// has passed since the last key adopted from a peer (§7.3).
     pub fn offer(&mut self, offered: DiscKey, now_ms: u64, p: &DiscoveryParams) -> Offer {
-        if !self.current.is_superseded_by(&offered) {
+        // A key held above the cap (a kit's, or kept while the clock ran
+        // ahead) counts as none: any key within the cap replaces it.
+        let held_over = self.current.epoch > epoch_cap(now_ms, p);
+        if !held_over && !self.current.is_superseded_by(&offered) {
             return Offer::Kept;
         }
         if let Some(answer) = over_cap(offered.epoch, now_ms, p) {
             return answer;
         }
-        let raises = offered.epoch > self.current.epoch;
-        if raises && let Some(at) = self.raised_ms {
-            let next = at.saturating_add(p.raise_gap.as_millis() as u64);
-            if now_ms < next {
-                return Offer::Later {
-                    retry_after_ms: next - now_ms,
-                };
-            }
+        // A gap that would end more than `adopt_gap` from now means the
+        // clock went back: it counts as passed.
+        let gap = p.adopt_gap.as_millis() as u64;
+        if let Some(at) = self.adopted_ms
+            && now_ms >= at
+            && now_ms < at.saturating_add(gap)
+        {
+            return Offer::Later {
+                retry_after_ms: at + gap - now_ms,
+            };
         }
-        if raises {
-            self.raised_ms = Some(now_ms);
-        }
+        self.adopted_ms = Some(now_ms);
         let old = std::mem::replace(&mut self.current, offered);
         self.previous = Some((old, now_ms));
         self.began_ms = now_ms;
@@ -214,34 +218,41 @@ impl KeyRing {
 /// A pending rotation (§7.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rotation {
-    /// When to rotate, and the epoch held when the rotation was planned.
+    /// When to rotate, and the plan's baseline: the newest epoch held when
+    /// the rotation was planned or last triggered.
     pending: Option<(u64, u32)>,
 }
 
 impl Rotation {
-    /// Plans a rotation after a random wait, unless one is pending.
+    /// Plans a rotation after a random wait. If one is already planned,
+    /// keeps its time and raises its baseline to the epoch held now
+    /// (row 36): a revocation learned after the node took a key from the
+    /// revoked node must still rotate past that key, so only an epoch
+    /// above the key held when the node learned of it cancels the plan.
     pub fn trigger(&mut self, ring: &KeyRing, now_ms: u64, rng: &mut dyn Rng, p: &DiscoveryParams) {
-        if self.pending.is_none() {
-            let jitter = p.rotation_jitter.as_millis() as u64;
-            let mut b = [0u8; 8];
-            rng.fill(&mut b);
-            let wait = if jitter == 0 {
-                0
-            } else {
-                u64::from_le_bytes(b) % (jitter + 1)
-            };
-            self.pending = Some((now_ms.saturating_add(wait), ring.epoch()));
+        if let Some((at, planned)) = self.pending {
+            self.pending = Some((at, planned.max(ring.epoch())));
+            return;
         }
+        let jitter = p.rotation_jitter.as_millis() as u64;
+        let mut b = [0u8; 8];
+        rng.fill(&mut b);
+        let wait = if jitter == 0 {
+            0
+        } else {
+            u64::from_le_bytes(b) % (jitter + 1)
+        };
+        self.pending = Some((now_ms.saturating_add(wait), ring.epoch()));
     }
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
 
-    /// Whether to rotate now. A newer epoch that arrived while waiting
-    /// cancels the rotation; a newest epoch older than `key_rotation`
-    /// plans one; a rotation that the epoch cap does not yet allow stays
-    /// planned.
+    /// Whether to rotate now. An epoch above the plan's baseline that
+    /// arrived while waiting cancels the rotation; a newest epoch older
+    /// than `key_rotation` plans one; a rotation that the epoch cap does
+    /// not yet allow stays planned.
     pub fn due(
         &mut self,
         ring: &KeyRing,
@@ -415,15 +426,25 @@ mod tests {
         );
         assert_eq!(r.epoch(), 7);
         assert_eq!(r.offer(key(cap + 3, 2), t + 3 * 60_000, &p), Offer::Adopted);
+        // The grace's edge: `cap_grace` above is later, one more refused.
+        let mut r = KeyRing::new(key(7, 1), t);
+        assert!(matches!(
+            r.offer(key(cap + p.cap_grace, 2), t, &p),
+            Offer::Later { .. }
+        ));
+        assert_eq!(
+            r.offer(key(cap + p.cap_grace + 1, 2), t, &p),
+            Offer::Refused
+        );
         // A node with no key yet: the same bound.
         assert_eq!(first_key(&key(u32::MAX, 1), t, &p), Offer::Refused);
         assert_eq!(first_key(&key(cap, 1), t, &p), Offer::Adopted);
     }
 
     #[test]
-    fn a_greater_epoch_from_a_peer_at_most_once_per_raise_gap() {
+    fn a_key_from_a_peer_at_most_once_per_adopt_gap() {
         let p = DiscoveryParams::default();
-        let gap = p.raise_gap.as_millis() as u64;
+        let gap = p.adopt_gap.as_millis() as u64;
         let mut r = KeyRing::new(key(3, 1), 0);
         assert_eq!(r.offer(key(4, 1), 1000, &p), Offer::Adopted);
         assert_eq!(
@@ -432,25 +453,134 @@ mod tests {
                 retry_after_ms: gap - 1
             }
         );
-        // Keys of the held epoch are not raises: concurrent rotations
-        // still converge at once.
+        // A key of the held epoch with a greater hash counts too: else an
+        // allied node could make the mesh spread keys of rising hash, made
+        // in advance and sent in order, with no pause.
         let best = (2..=20u8)
             .map(|b| key(4, b))
             .reduce(|a, b| if a.is_superseded_by(&b) { b } else { a })
             .unwrap();
         assert!(key(4, 1).is_superseded_by(&best));
-        assert_eq!(r.offer(best, 1002, &p), Offer::Adopted);
-        assert_eq!(r.offer(key(5, 1), 1000 + gap, &p), Offer::Adopted);
-        // Its own rotations are not counted.
-        let mut rng = SeededRng::new(3);
-        r.rotate(&mut rng, 1000 + gap + 1);
-        assert_eq!(r.epoch(), 6);
         assert_eq!(
-            r.offer(key(7, 1), 1000 + gap + 2, &p),
+            r.offer(best.clone(), 1002, &p),
             Offer::Later {
                 retry_after_ms: gap - 2
             }
         );
+        assert_eq!(r.offer(best.clone(), 1000 + gap, &p), Offer::Adopted);
+        assert_eq!(r.current(), &best);
+        assert_eq!(
+            r.offer(key(5, 1), 1000 + gap + 1, &p),
+            Offer::Later {
+                retry_after_ms: gap - 1
+            }
+        );
+        assert_eq!(r.offer(key(5, 1), 1000 + 2 * gap, &p), Offer::Adopted);
+        // Its own rotations are not counted.
+        let mut rng = SeededRng::new(3);
+        r.rotate(&mut rng, 1000 + 2 * gap + 1);
+        assert_eq!(r.epoch(), 6);
+        assert_eq!(
+            r.offer(key(7, 1), 1000 + 2 * gap + 2, &p),
+            Offer::Later {
+                retry_after_ms: gap - 2
+            }
+        );
+        // A ring whose first key came from a peer counts that adoption.
+        let mut f = KeyRing::adopted(key(4, 1), 1000);
+        assert_eq!(
+            f.offer(key(5, 1), 1000, &p),
+            Offer::Later {
+                retry_after_ms: gap
+            }
+        );
+    }
+
+    #[test]
+    fn a_clock_that_went_back_does_not_hold_the_gap() {
+        // A node a day ahead adopts a key, then its clock steps back a day
+        // (§13.2: an unsynced node steps once). The gap counts as passed.
+        let p = DiscoveryParams::default();
+        let mut r = KeyRing::new(key(3, 1), 0);
+        assert_eq!(r.offer(key(4, 1), 1000 + DAY, &p), Offer::Adopted);
+        assert_eq!(r.offer(key(5, 1), 1000, &p), Offer::Adopted);
+        // And the gap runs again from the new clock.
+        assert!(matches!(r.offer(key(6, 1), 1001, &p), Offer::Later { .. }));
+    }
+
+    #[test]
+    fn a_key_held_above_the_cap_counts_as_none() {
+        // A kit made before the cap, or a key kept while the clock ran
+        // ahead: any key within the cap replaces it, also a lower one, and
+        // it is never rotated.
+        let p = DiscoveryParams {
+            rotation_jitter: std::time::Duration::ZERO,
+            ..DiscoveryParams::default()
+        };
+        let cap = (1 << 24) + 1000;
+        let t = when_cap_is(cap, &p);
+        let mut rng = SeededRng::new(5);
+        let mut r = KeyRing::new(key(u32::MAX, 0x42), t);
+        let mut rot = Rotation::default();
+        rot.trigger(&r, t, &mut rng, &p);
+        assert!(!rot.due(&r, t + DAY, &mut rng, &p));
+        assert_eq!(r.offer(key(u32::MAX - 5, 1), t, &p), Offer::Refused);
+        assert_eq!(r.offer(key(9, 1), t, &p), Offer::Adopted);
+        assert_eq!(r.current(), &key(9, 1));
+        // From then on the usual order holds.
+        assert_eq!(r.offer(key(8, 1), t + DAY, &p), Offer::Kept);
+    }
+
+    #[test]
+    fn a_revocation_learned_while_a_rotation_is_planned_still_rotates_past_the_key_taken() {
+        // A rotation is already planned (an earlier revocation, or the
+        // 30-day timer) when the insider hands on a key at the cap. The
+        // node takes it, and only then learns that the insider is revoked.
+        let p = DiscoveryParams {
+            rotation_jitter: std::time::Duration::from_secs(600),
+            ..DiscoveryParams::default()
+        };
+        let cap = (1 << 24) + 3000;
+        let t = when_cap_is(cap, &p);
+        let mut rng = SeededRng::new(6);
+        let mut ring = KeyRing::new(key(cap - 500, 1), t - DAY);
+        let mut rot = Rotation::default();
+        rot.trigger(&ring, t, &mut rng, &p);
+        assert_eq!(ring.offer(key(cap, 0x42), t + 1000, &p), Offer::Adopted);
+        rot.trigger(&ring, t + 2000, &mut rng, &p);
+        // The plan stands, and fires once the cap leaves room.
+        let mut fired = None;
+        for s in (t + 2000..=t + 2000 + 900_000).step_by(1000) {
+            if rot.due(&ring, s, &mut rng, &p) {
+                fired = Some(s);
+                break;
+            }
+        }
+        let s = fired.expect("the planned rotation still fires");
+        assert_eq!(ring.rotate(&mut rng, s).epoch, cap + 1);
+    }
+
+    #[test]
+    fn a_key_above_the_baseline_cancels_the_plan_but_an_equal_one_does_not() {
+        let p = DiscoveryParams::default();
+        let cap = (1 << 24) + 3000;
+        let t = when_cap_is(cap, &p);
+        let mut rng = SeededRng::new(7);
+        let mut ring = KeyRing::new(key(cap - 500, 1), t - DAY);
+        let mut rot = Rotation {
+            pending: Some((t + 300_000, cap - 500)),
+        };
+        // An equal epoch with a greater hash is taken, and the plan stands.
+        assert_eq!(ring.offer(key(cap - 500, 9), t + 1000, &p), Offer::Adopted);
+        assert!(!rot.due(&ring, t + 1000, &mut rng, &p));
+        assert!(rot.is_pending());
+        // A rotation from elsewhere, above the baseline, cancels it.
+        assert_eq!(
+            ring.offer(key(cap - 499, 1), t + 70_000, &p),
+            Offer::Adopted
+        );
+        assert!(!rot.due(&ring, t + 70_000, &mut rng, &p));
+        assert!(!rot.is_pending());
     }
 
     #[test]
