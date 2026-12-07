@@ -732,7 +732,7 @@ impl NodeTrust {
     }
 
     /// Charges what one insert from `from` found as junk (§9.4): a
-    /// refusal on content alone, the dropped NodeCerts the set reports,
+    /// refusal on content alone, the dropped objects the set reports,
     /// and the peer's own PeerRecords beyond `peer_record_pace`. Counted on
     /// the most lenient pace, one per `peer_record_min_interval`, as the
     /// sender may class the link otherwise than this node does.
@@ -1102,6 +1102,8 @@ impl NodeTrust {
         db.refused = load_rows(&db.conn, &mut fresh)?;
         fresh.end_withheld();
         fresh.hold_withheld(&set.withheld());
+        // What each peer sent that the store does not keep (row 35 (f)).
+        fresh.carry_peer_notes(&mut set);
         *set = fresh;
         db.reindex(&set)?;
         Ok(drop.len())

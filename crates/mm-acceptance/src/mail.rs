@@ -47,9 +47,10 @@
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
-//! 31), but [`crate::sut::Part::DeviceRenewal`] is not declared: its check
-//! also needs certified read on the client (a draft's `certified_read`, and
-//! the certified open at display) and the verifier's `grant_certs`.
+//! 31), and so is certified read (a draft's `certified_read`, and the
+//! certified open at display, design §11.5), but
+//! [`crate::sut::Part::DeviceRenewal`] is not declared: its check also
+//! needs the verifier's `grant_certs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -433,7 +434,10 @@ impl Drop for StopNode {
 /// Discovery's timers in the run. The run compresses protocol time
 /// ([`NodeSpec::time_scale`]), so beacons and reviews come sooner than the
 /// design's defaults; the stale-key gap stays, as it keeps a joiner under
-/// a responder's per-address refusal bound (5 a minute).
+/// a responder's per-address refusal bound (5 a minute). The op-13
+/// timeout is left at its default: [`start_allied_node`] never lets it
+/// below the node's own request timeout, as a peer holds an op 13 for up
+/// to half that before it answers BUSY (§7.3).
 fn discovery_params() -> DiscoveryParams {
     DiscoveryParams {
         beacon_fast: Duration::from_secs(1),
@@ -445,8 +449,15 @@ fn discovery_params() -> DiscoveryParams {
         contact_fallback: Duration::from_secs(2),
         review_interval: Duration::from_secs(10),
         tick: Duration::from_millis(500),
-        request_timeout: Duration::from_secs(30),
         ..DiscoveryParams::default()
+    }
+}
+
+/// The node's parameters in the run.
+fn node_params(refusal_host_limit: u32) -> NodeParams {
+    NodeParams {
+        refusals_per_minute_per_host: refusal_host_limit as usize,
+        ..NodeParams::default()
     }
 }
 
@@ -510,10 +521,7 @@ async fn run_node(
         sctx.spawn(f);
     });
     let socket = ctx.bind_udp_std().map_err(|e| format!("bind: {e}"))?;
-    let params = NodeParams {
-        refusals_per_minute_per_host: spec.refusal_host_limit as usize,
-        ..NodeParams::default()
-    };
+    let params = node_params(spec.refusal_host_limit);
     // Every peer sits behind a relay whose address differs per viewer, so
     // no PeerRecord can carry a dialable address (see the note on
     // `NodeImpl`): kit contacts and allied nodes are dialled by node id at
@@ -671,6 +679,25 @@ fn read_refusals(seen: &mut (Vec<u64>, u64), log: &mm_node::RefusalLog) {
     seen.0.extend(std::iter::repeat_n(0, lost as usize));
     seen.0.extend(new.into_iter().map(u64::from));
     seen.1 = log.total();
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    /// In the run, a node's op-13 calls wait longer than a peer holds an
+    /// op 13 for its trust sync (§7.3): a BUSY answer is never taken for
+    /// no answer, which would end the key's offers on that link after
+    /// `key_sends` of them.
+    #[test]
+    fn the_runs_op13_calls_outwait_a_peers_hold() {
+        let node = node_params(crate::scenario::REFUSAL_HOST_LIMIT);
+        let configured = discovery_params().request_timeout;
+        let t = mm_mail::allied::op13_timeout(&node, configured);
+        assert!(t > node.sync_hold(), "{t:?} vs {:?}", node.sync_hold());
+        // Not only through the raise in the wiring: the run asks for it.
+        assert!(configured > node.sync_hold(), "{configured:?}");
+    }
 }
 
 #[cfg(test)]
@@ -1308,6 +1335,7 @@ impl DeviceLoop {
                 body: String::from_utf8_lossy(&d.body).into_owned(),
                 in_reply_to: None,
                 read_receipt: d.want_read_receipt,
+                certified_read: d.certified_read,
                 updated_ms: now_ms(),
             })
             .map_err(|e| e.to_string())?;
@@ -1340,6 +1368,13 @@ impl DeviceLoop {
         let (id, _) = self.inbox_entry(msg)?;
         let mut last = String::new();
         for _ in 0..10 {
+            // A certified message is opened first (design §11.5 step 2):
+            // the client signs its status-2 receipt once, however often
+            // this asks, and the sync passes below fetch K3.
+            let detail = self.client.message(id).map_err(|e| e.to_string())?;
+            if detail.certified == Some(mm_client::Certified::Waiting) {
+                self.client.open_certified(id).map_err(|e| e.to_string())?;
+            }
             match self.client.open_message(id) {
                 Ok(d) if d.locked_reason.is_none() => return Ok(()),
                 Ok(d) => last = d.locked_reason.unwrap_or_default(),
@@ -1562,6 +1597,13 @@ impl DeviceLoop {
                                 |d| has(&deliveries, &d),
                             )
                         }),
+                    ),
+                    StatementKind::CertifiedOpen => (
+                        ReceiptKind::ReadReceipt,
+                        Some(2),
+                        None,
+                        statement::<ReadReceipt>(&r.statement, &limits)
+                            .is_some_and(|x| x.delivery.is_some_and(|d| has(&deliveries, &d))),
                     ),
                     StatementKind::Declined => (
                         ReceiptKind::ReadReceipt,
