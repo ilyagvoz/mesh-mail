@@ -55,6 +55,10 @@ pub const SLEW_MS_PER_MINUTE: u64 = 500;
 /// A sample counts this long; then the neighbour is no source until it
 /// is sampled again.
 pub const SAMPLE_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// With no new sample, the sources are looked at again on a read of the
+/// time's state this long after the last look, so a node cut off from its
+/// neighbours falls to unsynced once their samples age out.
+pub const REDECIDE_AFTER: Duration = Duration::from_secs(60);
 /// A sample's interval widens by its age over this (100 ppm), for the
 /// drift of both clocks since.
 pub const DRIFT_DIVISOR: u64 = 10_000;
@@ -487,6 +491,8 @@ struct State {
     lying: VecDeque<LyingClock>,
     samples: u64,
     refused: u64,
+    /// When the sources were last looked at; `None` before the first.
+    decided_at: Option<Instant>,
 }
 
 impl State {
@@ -576,8 +582,20 @@ impl State {
         v
     }
 
+    /// Looks at the sources again when the last look is older than
+    /// [`REDECIDE_AFTER`]: samples age out and widen as time passes.
+    fn fresh(&mut self, now: Instant, node: &str) {
+        if self
+            .decided_at
+            .is_some_and(|d| now.saturating_duration_since(d) >= REDECIDE_AFTER)
+        {
+            self.decide(now, node);
+        }
+    }
+
     /// Applies §13.2's rules to the sources held at `now`.
     fn decide(&mut self, now: Instant, node: &str) {
+        self.decided_at = Some(now);
         let applied = self.applied_at(now);
         let live = self.live_sources(now);
         let intervals: Vec<Interval> = live.iter().map(|(_, i, _)| *i).collect();
@@ -702,8 +720,13 @@ impl MeshTime {
 
     /// The time in force and its state, read together.
     pub fn now_and_state(&self) -> (u64, ClockState) {
+        self.now_and_state_at(Instant::now())
+    }
+
+    fn now_and_state_at(&self, now: Instant) -> (u64, ClockState) {
         let mut st = self.lock();
-        let applied = st.applied_at(Instant::now());
+        st.fresh(now, self.name());
+        let applied = st.applied_at(now);
         (
             self.base.now_ms().saturating_add_signed(applied),
             st.effective(applied).clock_state(),
@@ -718,7 +741,9 @@ impl MeshTime {
     }
 
     pub fn time_state(&self) -> TimeState {
-        self.lock().time
+        let mut st = self.lock();
+        st.fresh(Instant::now(), self.name());
+        st.time
     }
 
     /// The answer to a TimeSample with `nonce`.
@@ -726,8 +751,10 @@ impl MeshTime {
         // Time and radius under one lock: a step between them would sign
         // an old time with a new radius.
         let (midp, radi) = {
+            let now = Instant::now();
             let mut st = self.lock();
-            let applied = st.applied_at(Instant::now());
+            st.fresh(now, self.name());
+            let applied = st.applied_at(now);
             (
                 self.base.now_ms().saturating_add_signed(applied),
                 st.radius_ms(applied),
@@ -840,6 +867,7 @@ impl MeshTime {
     pub fn report(&self) -> TimeReport {
         let now = Instant::now();
         let mut st = self.lock();
+        st.fresh(now, self.name());
         let applied_ms = st.applied_at(now);
         TimeReport {
             state: st.time,
@@ -888,6 +916,9 @@ pub fn plain_response(clock: &dyn Clock, nonce: [u8; NONCE_LEN]) -> TimeResponse
 /// Two answers whose intervals, carried across the time between them,
 /// do not meet (§13.4). The time between is measured here, allowing the
 /// round trips and 100 ppm of drift.
+/// `at` is when an answer came back; the neighbour read its clock at some
+/// point of the round trip before, so each answer may be up to its whole
+/// round trip older than `at`.
 fn contradiction(node: NodeId, first: &Source, second: &Source) -> Option<LyingClock> {
     let elapsed = second.at.saturating_duration_since(first.at);
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX / 4);
@@ -895,8 +926,8 @@ fn contradiction(node: NodeId, first: &Source, second: &Source) -> Option<LyingC
     let gap = (moved - i128::from(elapsed_ms)).unsigned_abs();
     let allowed = u128::from(first.response.radi)
         + u128::from(second.response.radi)
-        + u128::from(first.rtt_ms.div_ceil(2))
-        + u128::from(second.rtt_ms.div_ceil(2))
+        + u128::from(first.rtt_ms)
+        + u128::from(second.rtt_ms)
         + u128::from(elapsed_ms / DRIFT_DIVISOR)
         + 1;
     (gap > allowed).then(|| LyingClock {
@@ -1179,6 +1210,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(me.report().lying.len(), 1);
+    }
+
+    /// A node cut off from its neighbours: no sample comes, yet once theirs
+    /// age out a read of its state finds it unsynced.
+    #[test]
+    fn an_isolated_node_falls_unsynced_when_its_samples_expire() {
+        let t = Instant::now();
+        let me = MeshTime::new(clock(T0));
+        let ahead = MeshTime::new(clock(T0 - 2 * DAY as u64));
+        let rtt = Duration::from_millis(10);
+        let nonce = [3; NONCE_LEN];
+        for i in 0..2 {
+            me.add_sample_at(node(i), &nonce, ahead.respond(nonce), T0, rtt, t)
+                .unwrap();
+        }
+        let half = me.now_and_state_at(t + SAMPLE_MAX_AGE / 2).1;
+        assert_ne!(half, ClockState::Unsynced);
+        let late = t + SAMPLE_MAX_AGE + REDECIDE_AFTER + Duration::from_secs(1);
+        assert_eq!(me.now_and_state_at(late).1, ClockState::Unsynced);
+        assert_eq!(me.lock().time, TimeState::Unsynced);
+    }
+
+    /// An honest neighbour whose first answer took 2 s to come back and
+    /// whose second came at once: their times, 10 s apart, arrive 8 s
+    /// apart. That is no lie.
+    #[test]
+    fn a_slow_return_is_no_lie() {
+        let t = Instant::now();
+        let source = |midp: u64, at: Instant, rtt_ms: u64| Source {
+            interval: Interval::around(0, 1),
+            at,
+            response: TimeResponse {
+                midp,
+                radi: 1,
+                nonce: [0; NONCE_LEN],
+                sig: None,
+            },
+            rtt_ms,
+        };
+        let first = source(T0, t + Duration::from_secs(2), 2_000);
+        let second = source(T0 + 10_000, t + Duration::from_secs(10), 1);
+        assert!(contradiction(node(7), &first, &second).is_none());
+        // Ten seconds' more disagreement than the round trips allow is.
+        let lie = source(T0 + 20_000, t + Duration::from_secs(10), 1);
+        assert!(contradiction(node(7), &first, &lie).is_some());
     }
 
     #[test]
