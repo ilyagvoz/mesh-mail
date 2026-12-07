@@ -1280,3 +1280,108 @@ async fn a_service_hears_of_a_node_session_only_once_it_is_ready() {
     tr.shutdown();
     n1.stop();
 }
+
+/// Row 40 (a): through n3, the thief of n4's key pushes ten Revocations
+/// of it, best last, one after another; n1 stores each (each displaces the
+/// one before) and sends n2 only what the pace allows (four at once), then,
+/// an interval on, what decides of the group, and only it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocations_go_on_at_the_pace() {
+    // `peer_record_min_interval` of 4 s, so what was held back goes within
+    // the test, and not before the first four are counted.
+    let m = Mesh::new_with(40_951, vec![(39, mm_admission::cbor::Value::Uint(4_000))]);
+    let dir = tempfile::tempdir().unwrap();
+    let nt = open(
+        &m,
+        "n1",
+        &dir.path().join("n1"),
+        m.trust(&["n1", "n2", "n3", "n4"]),
+    );
+    let n1 = start_with(
+        &m,
+        "n1",
+        nt.clone(),
+        vec![],
+        NodeParams::for_tests(),
+        Arc::new(SystemClock),
+    );
+    let addr = n1.handle.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let (tr2, s2) = dial(&m, "n2", "n1", addr).await.expect("n2 is allied");
+    let server2 = fake(&s2, {
+        let seen = seen.clone();
+        move |req| {
+            let seen = seen.clone();
+            async move {
+                if req.op == mm_node::trust::op::PUT_OBJECTS {
+                    if let Some(a) = req.body.get(0).and_then(Value::as_array) {
+                        let mut s = seen.lock().unwrap();
+                        for o in a {
+                            if let Some(b) = o.as_bytes() {
+                                s.push(b.to_vec());
+                            }
+                        }
+                    }
+                    return Response::ok(Value::map([(0, Value::Array(vec![]))]));
+                }
+                page(vec![], ([2; 8], 0), false)
+            }
+        }
+    });
+    let (tr3, s3) = dial(&m, "n3", "n1", addr).await.expect("n3 is allied");
+    let server3 = fake(&s3, |_| async { page(vec![], ([3; 8], 0), false) });
+    wait_for("both ready", || {
+        n1.handle.stats().unwrap().sessions_ready == 2
+    })
+    .await;
+    let k4 = SigningKey::from_seed(&m.nodes["n4"].key.to_seed());
+    let mut revs: Vec<SignedObject> = (0..10u64)
+        .map(|i| {
+            mint::revoke_self(
+                &k4,
+                m.mesh,
+                mm_admission::object::Revocation {
+                    subject: k4.kid(),
+                    subject_kind: mm_admission::object::revoke::NODE,
+                    reason: mm_admission::object::revoke::COMPROMISE,
+                    effective: T0,
+                    last_good: None,
+                    evidence: vec![],
+                },
+                hlc(T0) + i,
+            )
+            .unwrap()
+        })
+        .collect();
+    revs.sort_by_key(|r| std::cmp::Reverse(r.oid()));
+    for r in &revs {
+        let resp = s3
+            .call(
+                &mm_node::trust::put_request(&[r.encode()]),
+                prio::AUTH,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(resp.is_ok());
+    }
+    let count = || seen.lock().unwrap().len();
+    wait_for("four pushed", || count() >= 4).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count(), 4);
+    let last = revs.last().unwrap();
+    assert!(nt.contains(&last.oid()));
+    assert_eq!(revs.iter().filter(|r| nt.contains(&r.oid())).count(), 1);
+    // An interval on, the one held goes, and only it: the group is owed no
+    // more, so nothing goes at the turn after.
+    wait_for("the kept one pushed", || count() == 5).await;
+    tokio::time::sleep(Duration::from_millis(5_000)).await;
+    assert_eq!(count(), 5);
+    assert_eq!(seen.lock().unwrap()[4], last.encode());
+    assert!(!nt.cut_off(&m.nodes["n3"].key.kid()));
+    server2.abort();
+    server3.abort();
+    tr2.shutdown();
+    tr3.shutdown();
+    n1.stop();
+}

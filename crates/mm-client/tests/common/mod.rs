@@ -25,8 +25,7 @@ pub struct Device {
 
 impl Device {
     pub fn new(address: &str, clock: &ManualClock) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("mm-client-it-{}-{}", std::process::id(), unique()));
+        let dir = temp_root().join(format!("mm-client-it-{}-{}", std::process::id(), unique()));
         std::fs::create_dir_all(&dir).unwrap();
         Self {
             address: address.to_owned(),
@@ -99,4 +98,18 @@ pub fn settle(client: &mut Client) {
 
 pub fn exists(path: &Path) -> bool {
     path.exists()
+}
+
+/// Where a test's databases go: `/dev/shm` (memory) where it exists, else
+/// the system's temporary folder. The client's database syncs its writes
+/// to disk, and on a CI disk those syncs took most of the time of the
+/// tests that write many rows; no test here checks that a write survives
+/// a power cut, so memory serves them alike.
+pub fn temp_root() -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
 }

@@ -19,11 +19,17 @@ pub struct NodeParams {
     pub server_idle_timeout: Duration,
     /// Lower bound of `auth_timeout` (§8.3).
     pub auth_timeout_min: Duration,
+    /// Refusals before authentication a minute from one source address
+    /// before that address is ignored for `refusal_block` (§8.3
+    /// `refusal_limit`).
+    pub refusals_per_minute: usize,
     /// Refusals a minute from one host, whatever its ports, before the
     /// whole host is ignored for a while (§8.3 `refusal_limit` by host).
     /// Peers behind one NAT or relay share a host: set it above what they
     /// and the attackers among them can reach together.
     pub refusals_per_minute_per_host: usize,
+    /// How long an address or host over its refusal bound is ignored.
+    pub refusal_block: Duration,
     /// `backoff_base` / `backoff_cap` (§8.7).
     pub backoff_base: Duration,
     pub backoff_cap: Duration,
@@ -35,8 +41,10 @@ pub struct NodeParams {
     /// `retry_bucket`: dials per second and burst (§8.7).
     pub retry_rate: f64,
     pub retry_burst: u32,
-    /// `custody_batch_delay` (§10.4, Charter 43).
+    /// `custody_batch_delay` (§10.4, Charter 43), and its value on severe
+    /// links, where each CustodyReceipt saved is a round trip.
     pub custody_batch_delay: Duration,
+    pub custody_batch_delay_severe: Duration,
     /// Re-offer an item handed to a neighbour that sent no custody in
     /// this long (the neighbour answers "have" if it holds it).
     pub custody_wait: Duration,
@@ -142,13 +150,16 @@ impl Default for NodeParams {
             server_initial_rtt: Duration::from_secs(1),
             server_idle_timeout: Duration::from_secs(600),
             auth_timeout_min: Duration::from_secs(10),
+            refusals_per_minute: 5,
             refusals_per_minute_per_host: 20,
+            refusal_block: Duration::from_secs(600),
             backoff_base: Duration::from_secs(2),
             backoff_cap: Duration::from_secs(15 * 60),
             stable_session: Duration::from_secs(30),
             retry_rate: 10.0,
             retry_burst: 50,
             custody_batch_delay: Duration::from_secs(2),
+            custody_batch_delay_severe: Duration::from_secs(10),
             custody_wait: Duration::from_secs(10 * 60),
             e2e_timeout: Duration::from_secs(60 * 60),
             spray_budget: 2,
@@ -200,6 +211,7 @@ impl NodeParams {
             backoff_cap: Duration::from_secs(2),
             retry_rate: 50.0,
             custody_batch_delay: Duration::from_millis(100),
+            custody_batch_delay_severe: Duration::from_millis(500),
             custody_wait: Duration::from_secs(20),
             e2e_timeout: Duration::from_secs(40),
             request_timeout: Duration::from_secs(15),

@@ -46,6 +46,12 @@ struct Inner {
     nodes: BTreeMap<NodeId, (PublicKey, String)>,
     records: BTreeMap<String, Record>,
     wanted: BTreeSet<String>,
+    /// Addresses a lookup did not find: asked again at the next timed
+    /// refresh, not at every pass that wants them.
+    missed: BTreeSet<String>,
+    /// Records the client stored, handed back at start and not checked
+    /// yet (the trust feed may not be here): by address.
+    kept: BTreeMap<String, Vec<u8>>,
 }
 
 /// The device's shared view of the mesh.
@@ -184,6 +190,7 @@ impl ClientDirectory {
         };
         let mut i = self.lock();
         i.wanted.remove(&record.address);
+        i.missed.remove(&record.address);
         i.records.insert(record.address.clone(), record.clone());
         Ok(record)
     }
@@ -224,20 +231,100 @@ impl ClientDirectory {
     }
 
     /// The user and device a device key belongs to.
+    ///
+    /// `None` if no record holds the key, and also if records of two users,
+    /// two (home node, mailbox) pairs, both hold it. A DeviceCert proves no
+    /// possession of its key, so any allied node can publish a user of its
+    /// own whose certificate carries another user's device key, and can
+    /// even copy that user's mailbox id, identity key and certificates
+    /// whole. Nothing then tells the true holder from the copy, so a
+    /// statement that key signed is credited to neither: never to the
+    /// first namesake in address order.
     pub fn device(&self, kid: &Kid) -> Option<(Record, DeviceIdentity)> {
         let i = self.lock();
-        i.records
-            .values()
-            .find_map(|r| r.device(kid).map(|d| (r.clone(), d.clone())))
+        let mut found: Option<(&Record, &DeviceIdentity)> = None;
+        for r in i.records.values() {
+            let Some(d) = r.device(kid) else { continue };
+            match found {
+                None => found = Some((r, d)),
+                Some((f, _)) if (f.home, f.mailbox) == (r.home, r.mailbox) => {}
+                Some(_) => return None,
+            }
+        }
+        found.map(|(r, d)| (r.clone(), d.clone()))
     }
 
     pub fn records(&self) -> Vec<Record> {
         self.lock().records.values().cloned().collect()
     }
 
-    /// Asks the link to look `address` up at its next chance.
+    /// Asks the link to look `address` up at its next pull, unless it is
+    /// held already or a lookup missed it since the last timed refresh.
     pub fn want(&self, address: &str) {
-        self.lock().wanted.insert(address.to_owned());
+        let mut i = self.lock();
+        if !i.records.contains_key(address) && !i.missed.contains(address) {
+            i.wanted.insert(address.to_owned());
+        }
+    }
+
+    /// Notes that a lookup of `addresses` did not find these.
+    pub fn missed(&self, addresses: impl IntoIterator<Item = String>) {
+        let mut i = self.lock();
+        for a in addresses {
+            if !i.records.contains_key(&a) {
+                i.missed.insert(a);
+            }
+        }
+    }
+
+    /// Addresses a lookup missed, to ask for again at a timed refresh.
+    pub fn take_missed(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().missed)
+            .into_iter()
+            .collect()
+    }
+
+    /// Keeps a record the client stored earlier, to check and hold once
+    /// the trust feed is here ([`Self::settle_kept`]). One held already
+    /// stays as it is.
+    pub fn keep(&self, address: &str, material: Vec<u8>) {
+        let mut i = self.lock();
+        if !i.records.contains_key(address) {
+            i.kept.insert(address.to_owned(), material);
+        }
+    }
+
+    /// The kept records not checked yet: (address, material).
+    pub fn kept(&self) -> Vec<(String, Vec<u8>)> {
+        let i = self.lock();
+        i.kept
+            .iter()
+            .filter(|(a, _)| !i.records.contains_key(*a))
+            .map(|(a, m)| (a.clone(), m.clone()))
+            .collect()
+    }
+
+    /// Checks and holds the kept records, once the trust feed is here. A
+    /// record held meanwhile (fresh from a lookup) wins; one that does not
+    /// check is dropped.
+    pub fn settle_kept(&self) {
+        if !self.has_nodes() {
+            return;
+        }
+        let kept = std::mem::take(&mut self.lock().kept);
+        for (address, material) in kept {
+            if self.record(&address).is_some() {
+                continue;
+            }
+            if let Err(why) = self.add(&material) {
+                tracing::debug!("stored record of {address} refused: {why}");
+            }
+        }
+    }
+
+    /// Whether an address waits for a lookup.
+    pub fn has_wanted(&self) -> bool {
+        !self.lock().wanted.is_empty()
     }
 
     /// Addresses wanted and not yet looked up.

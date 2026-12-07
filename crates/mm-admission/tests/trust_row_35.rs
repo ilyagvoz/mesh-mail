@@ -1011,6 +1011,9 @@ fn d_revocations_that_place_nothing_or_are_displaced_do_not_pile_up() {
     let kept = kept_of(&t, &revs, far).len();
     assert!(kept <= 1, "{kept}");
     assert!(t.kept_links(far).len() <= before + 1);
+    // Row 40 (c): the rest are not stored as links either.
+    assert!(revs.iter().filter(|r| t.contains(&r.oid())).count() <= 1);
+    let _ = t.take_displaced();
     // A node's own, unchained: one stays stored.
     let k = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
     let mut own: Vec<SignedObject> = (0..50u64)
@@ -1049,11 +1052,15 @@ fn d_an_operator_keeps_its_lowest_and_highest_last_good() {
         .collect();
     let o1 = m.ops.get_mut("op1").unwrap();
     let key = SigningKey::from_seed(&o1.key.to_seed());
-    let mut chain = o1.chain.clone();
+    // On three branches: of one branch only the lowest decides (row 40 (b)).
+    let chain = o1.chain.clone();
     let revs: Vec<SignedObject> = es
         .iter()
         .enumerate()
-        .map(|(i, e)| op_self_revocation(&key, &mut chain, &m, e.oid(), hlc(T0 + DAY) + i as u64))
+        .map(|(i, e)| {
+            let mut c = chain.clone();
+            op_self_revocation(&key, &mut c, &m, e.oid(), hlc(T0 + DAY) + i as u64)
+        })
         .collect();
     let from = peer(&m, "n2");
     let base = |m: &Mesh| {

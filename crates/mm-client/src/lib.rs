@@ -38,7 +38,9 @@ pub mod testing;
 
 pub use address::{AddressError, normalize_address, parse_address_list};
 pub use backoff::Backoff;
-pub use client::{CertState, Client, ClientParts, Connectivity, StoredReceipt, SyncReport};
+pub use client::{
+    CertState, Client, ClientParts, Connectivity, SentVariant, StoredReceipt, SyncReport,
+};
 pub use clock::{Clock, OsRng, Rng, SystemClock};
 pub use crypto::{
     BlobRef, CryptoError, DeviceCounter, GrantCert, IncomingError, MailCrypto, OpenedAttachment,

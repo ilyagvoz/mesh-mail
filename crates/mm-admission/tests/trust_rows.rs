@@ -183,13 +183,14 @@ fn insert(t: &mut TrustSet, o: &SignedObject) {
     assert!(t.insert(o.clone()).unwrap().is_stored(), "{o:?}");
 }
 
-/// A Revocation of op3's key by a thief of it, after op3 retired it:
-/// cseq 7, above the retirement.
+/// A Revocation of op3's key by a thief of it, after op3 retired it: cseq
+/// 6, beside the retirement on a branch from e5. (One above the retirement,
+/// on its branch, would decide nothing: design v1.4 row 40 (b).)
 fn thief_self_revocation(s: &Story, last_good: Oid) -> SignedObject {
     let key = &s.m.ops["op3"].key;
     let mut after = Chain {
-        next: 7,
-        head: Some(s.end.oid()),
+        next: 6,
+        head: Some(s.e5.oid()),
         last_hlc: hlc(T0 + DAY),
         ..Chain::new()
     };

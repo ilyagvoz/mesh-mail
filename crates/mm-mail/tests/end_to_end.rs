@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use mm_client::{Client, Draft, Folder, MemoryVault, SignatureState, StatementKind};
 use mm_core::ids::{MailboxId, MeshId};
+use mm_core::object::{ObjectType, SignedObject, signature_input};
+use mm_core::types::{EvidenceBundle, SubmissionReceipt};
 use mm_crypto::keys::MailboxKey;
 use mm_crypto::{KemSecretKey, Signer as _, SigningKey};
-use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, normalize_text};
+use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, evidence, normalize_text};
 use mm_mail::node::{Account, NodeIdentity, StaticTrust};
 use mm_mail::proto::NodeEntry;
 use mm_mail::wiring::{self, MailNode, NodeSetup};
@@ -137,7 +139,7 @@ fn device(
     name: &str,
     home_addr: SocketAddr,
     dir: &Path,
-) -> (Client, ClientDirectory) {
+) -> (Client, ClientDirectory, Arc<DeviceSecrets>) {
     device_on(
         rt,
         mesh,
@@ -162,9 +164,9 @@ fn device_on(
     dir: &Path,
     link: mm_net::link::LinkSettings,
     call_timeout: Duration,
-) -> (Client, ClientDirectory) {
+) -> (Client, ClientDirectory, Arc<DeviceSecrets>) {
     let address = format!("{}@{}", user.local, kits[user.home].name);
-    let secrets = DeviceSecrets {
+    let secrets = Arc::new(DeviceSecrets {
         address: address.clone(),
         mailbox: user.mailbox,
         home: kits[user.home].signing.kid(),
@@ -177,13 +179,13 @@ fn device_on(
             epoch: 1,
             secret: KemSecretKey::from_bytes(seed(&format!("mek {}", user.local))),
         }],
-    };
+    });
     let parts = {
         let _g = rt.enter();
         wiring::device_parts(
             rt.handle().clone(),
             mesh,
-            Arc::new(secrets),
+            secrets.clone(),
             now_ms(),
             UdpSocket::bind("127.0.0.1:0").unwrap(),
             LinkConfig {
@@ -198,13 +200,14 @@ fn device_on(
         )
         .unwrap()
     };
-    wiring::open_client(
+    let (client, directory) = wiring::open_client(
         &dir.join(format!("{name}.db")),
         &address,
         &MemoryVault::default(),
         parts,
     )
-    .unwrap()
+    .unwrap();
+    (client, directory, secrets)
 }
 
 fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
@@ -238,7 +241,7 @@ fn one_message_with_every_receipt() {
             })
             .unwrap();
     }
-    let (mut alice, _alice_dir) = device(
+    let (mut alice, alice_dir, alice_secrets) = device(
         &rt,
         mesh,
         &kits,
@@ -247,7 +250,7 @@ fn one_message_with_every_receipt() {
         n1.handle.local_addr().unwrap(),
         tmp.path(),
     );
-    let (mut bob, bob_dir) = device(
+    let (mut bob, bob_dir, _) = device(
         &rt,
         mesh,
         &kits,
@@ -334,6 +337,44 @@ fn one_message_with_every_receipt() {
     );
     assert_eq!(read.device, delivery.device);
 
+    // Alice's device rebuilds the one Envelope its node signed for, and its
+    // evidence file for Bob checks out with a third party's verifier.
+    let submission = alice
+        .sent_variant(&msg_id)
+        .unwrap()
+        .unwrap()
+        .submission
+        .expect("the sealing device keeps its Submission");
+    let limits = mm_core::params::Limits::default();
+    let rebuilt = evidence::rebuild(&mesh, &limits, &msg_id, &submission, &receipts)
+        .unwrap()
+        .expect("the SubmissionReceipt is held");
+    assert_eq!(rebuilt.bodies.len(), 1);
+    assert!(!rebuilt.changed);
+    let file = evidence::export(
+        &alice_secrets,
+        &alice_dir,
+        &msg_id,
+        &submission,
+        &receipts,
+        &users[1].mailbox,
+    )
+    .unwrap();
+    let bundle = EvidenceBundle::decode(&file, 1 << 24, &limits).unwrap();
+    let report =
+        mm_crypto::evidence::verify(&bundle, &mesh, &alice_dir.crypto_directory(), &limits)
+            .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(report.envelopes.len(), 1);
+    let r = report.recipient(&users[1].mailbox).unwrap();
+    assert!(r.origin.passed() && r.commitment.passed() && r.reseal.passed());
+    let d = &r.devices[0];
+    assert!(d.could_open && d.delivered_at.is_some());
+    assert!(matches!(
+        d.read,
+        Some(mm_crypto::evidence::ReadTime::Attested { .. })
+    ));
+
     // Both nodes settle: the origin dropped its copy once accepted, and
     // each filed the message once.
     wait_for("the origin copy to go", Duration::from_secs(20), || {
@@ -342,6 +383,71 @@ fn one_message_with_every_receipt() {
     let filed = n2.core.filings();
     assert_eq!(filed.len(), 1);
     assert_eq!(filed[0], (msg_id, "b1@n2".to_owned()));
+
+    // The Bounce the origin files when its copy expires unaccepted (design
+    // §10.5), asked for directly, since a copy lives 30 days: Alice's device
+    // reads it like any other Bounce. The Envelope is the one n1 signed for.
+    let submission_receipt = receipts
+        .iter()
+        .find(|r| r.kind == StatementKind::Submission)
+        .unwrap();
+    let eids = SignedObject::decode(&submission_receipt.statement, &limits)
+        .unwrap()
+        .parse::<SubmissionReceipt>(&limits)
+        .unwrap()
+        .body
+        .eids;
+    let body = rebuilt.bodies[0].clone();
+    let sig = kits[0]
+        .signing
+        .sign_bytes(&signature_input(ObjectType::Envelope, &body));
+    let envelope = SignedObject::from_parts(ObjectType::Envelope, body, sig);
+    assert_eq!(eids, vec![envelope.oid()]);
+    assert!(
+        n2.core
+            .ttl_bounce(&envelope.oid(), &envelope.to_bytes())
+            .is_none(),
+        "only the origin bounces"
+    );
+    // The same Envelope signed by another node is not n1's to bounce, though
+    // n1 knows its message.
+    let foreign_sig = kits[1]
+        .signing
+        .sign_bytes(&signature_input(ObjectType::Envelope, &rebuilt.bodies[0]));
+    let foreign =
+        SignedObject::from_parts(ObjectType::Envelope, rebuilt.bodies[0].clone(), foreign_sig);
+    assert!(
+        n1.core
+            .ttl_bounce(&foreign.oid(), &foreign.to_bytes())
+            .is_none(),
+        "a node bounces only the Envelopes it signed"
+    );
+    let (mailbox, bounce, _) = n1
+        .core
+        .ttl_bounce(&envelope.oid(), &envelope.to_bytes())
+        .expect("the origin bounces for its own user");
+    assert_eq!(mailbox, users[0].mailbox.0);
+    let (_, again, _) = n1
+        .core
+        .ttl_bounce(&envelope.oid(), &envelope.to_bytes())
+        .unwrap();
+    assert_eq!(again, bounce, "asked again, the same Bounce");
+    wait_for("the TTL Bounce at A1", Duration::from_secs(20), || {
+        alice.sync_now().unwrap();
+        alice
+            .receipts(&msg_id)
+            .unwrap()
+            .iter()
+            .any(|r| r.kind == StatementKind::Bounce { reason: 1 } && r.oid.0 == bounce.0)
+    });
+    alice.sync_now().unwrap();
+    let ttl_bounces = alice
+        .receipts(&msg_id)
+        .unwrap()
+        .iter()
+        .filter(|r| r.kind == StatementKind::Bounce { reason: 1 })
+        .count();
+    assert_eq!(ttl_bounces, 1, "the sender gets exactly one");
     let sent = alice.message(sent_id).unwrap();
     assert_eq!(
         sent.subject, subject,
@@ -415,7 +521,7 @@ fn acceptance_crosses_a_relay_sealed() {
     let id = |i: usize| PeerId(nodes[i].core.id().0);
     nodes[0].handle.set_route(id(2), vec![id(1)]).unwrap();
     nodes[2].handle.set_route(id(0), vec![id(1)]).unwrap();
-    let (mut alice, _ad) = device(
+    let (mut alice, _ad, _) = device(
         &rt,
         mesh,
         &kits,
@@ -424,7 +530,7 @@ fn acceptance_crosses_a_relay_sealed() {
         nodes[0].handle.local_addr().unwrap(),
         tmp.path(),
     );
-    let (mut carol, _cd) = device(
+    let (mut carol, _cd, _) = device(
         &rt,
         mesh,
         &kits,
@@ -538,7 +644,7 @@ fn cut_mid_transfer(
     })
 }
 
-/// A 100 KB file and a 20 KB body go from a client on one node to clients
+/// A 100 KB file and a 48 KB body go from a client on one node to clients
 /// on two others, over slow, lossy, high-latency links that are cut in the
 /// middle of the upload and of a download. Both readers open the body and
 /// the file, every receipt comes back, and neither transfer starts over.
@@ -618,9 +724,9 @@ fn attachment_and_long_body_over_poor_links() {
         relays.push(relay);
     }
     let mut it = clients.into_iter();
-    let (mut alice, _ad) = it.next().unwrap();
-    let (mut bob, _bd) = it.next().unwrap();
-    let (mut carol, _cd) = it.next().unwrap();
+    let (mut alice, _ad, _) = it.next().unwrap();
+    let (mut bob, _bd, _) = it.next().unwrap();
+    let (mut carol, _cd, _) = it.next().unwrap();
 
     wait_for("enrolment", Duration::from_secs(60), || {
         [&mut alice, &mut bob, &mut carol]
@@ -633,7 +739,17 @@ fn attachment_and_long_body_over_poor_links() {
             && nodes[0].core.fingerprint() == nodes[2].core.fingerprint()
     });
 
-    let body = prose(20_000);
+    // Long enough that it still goes as a file of its own after the
+    // sender compresses it (design §11.3 step 2, §11.6 item 7): about
+    // 12 KB compressed against the 8 KiB inline limit.
+    let body = prose(48_000);
+    assert!(
+        mm_crypto::body::encode_payload(body.as_bytes(), true)
+            .unwrap()
+            .len()
+            > mm_core::params::Limits::default().inline_body_max,
+        "the body compresses under the inline limit, so no long body is sent"
+    );
     let file = noise(100_000, 0x1234_5678_9abc_def1);
     let sent_id = alice
         .send(&Draft {
@@ -747,8 +863,8 @@ fn attachment_and_long_body_over_poor_links() {
     );
 
     // Resumed, not restarted: a restart would carry again all that went
-    // before the cut (90 KB up, 80 KB down). The sealed file and body come
-    // to about 115 KB; with the link's overhead and the piece lost at the
+    // before the cut (90 KB up, 80 KB down). The sealed file and the
+    // compressed body come to about 115 KB; with the link's overhead and the piece lost at the
     // cut, a resumed upload carries about 150 KB.
     eprintln!("upload {up} B; downloads B1 {bob_down} B (cut), C1 {carol_down} B");
     assert!(up < 185_000, "the upload carried {up} bytes");
