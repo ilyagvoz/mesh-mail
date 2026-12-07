@@ -194,6 +194,10 @@ pub struct MailCore {
     stats: Mutex<MailStats>,
     /// Held while a pass of [`MailCore::retry_release_sends`] runs.
     retrying: Mutex<()>,
+    /// A pass was asked for while another ran: it runs again after.
+    retry_wanted: std::sync::atomic::AtomicBool,
+    /// A checked record brought a release key not held before.
+    key_learned: std::sync::atomic::AtomicBool,
     /// Failures and interleavings that tests inject.
     #[cfg(test)]
     faults: tests::Faults,
@@ -299,6 +303,8 @@ impl MailCore {
             envelope_msgs: Mutex::new(HashMap::new()),
             stats: Mutex::new(MailStats::default()),
             retrying: Mutex::new(()),
+            retry_wanted: Default::default(),
+            key_learned: Default::default(),
             #[cfg(test)]
             faults: tests::Faults::default(),
         }))
@@ -574,12 +580,16 @@ impl MailCore {
         let nk = sig::verify::<NodeKeys>(&nk, &node_key, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
         if let Ok(pk) = KemPublicKey::from_slice(&nk.body().release_pk) {
-            keep_newest(
+            let learned = keep_newest(
                 &mut self.release_keys.write().unwrap_or_else(|e| e.into_inner()),
                 signer,
                 nk.body().epoch,
                 pk,
             );
+            if learned {
+                self.key_learned
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -1452,10 +1462,10 @@ impl MailCore {
         if stored.delivery.is_none()
             && Self::answered_delivery(&stored, &self.limits)? == delivery.oid()
         {
+            // Kept before the send, or a held send would go without it;
+            // a failure here fails the call, and the device repeats it.
             let bytes = delivery.to_bytes();
-            if let Err(e) = self.store().fill_release_delivery(key, &bytes) {
-                tracing::warn!(node = %self.me.name, "cannot keep a release's receipt: {e}");
-            }
+            self.store().fill_release_delivery(key, &bytes)?;
             stored.delivery = Some(bytes);
         }
         let items = self.release_items(key, &stored)?;
@@ -1533,45 +1543,68 @@ impl MailCore {
     }
 
     /// Sends the receipts of every release still held (§11.4): at attach,
-    /// on each device's Pull, and when new directory records may have
-    /// brought an origin's release key. One pass at a time; a pass skips
-    /// the rest of an origin whose send just failed.
+    /// on each device's Pull, and when a directory record brings a release
+    /// key not held before. One pass at a time; a pass skips the rest of
+    /// an origin whose send just failed.
     pub fn retry_release_sends(&self) {
-        let _pass = match self.retrying.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
-        let held = self.store().release_sends();
-        match held {
-            Ok(held) => {
-                let mut failed = HashSet::new();
-                for key in held {
-                    if let Err(Refuse(_, why)) = self.retry_one(&key, &mut failed) {
-                        tracing::warn!(node = %self.me.name, "cannot retry a release: {why}");
-                    }
-                }
+        use std::sync::atomic::Ordering;
+        self.retry_wanted.store(true, Ordering::Release);
+        loop {
+            // A pass already running runs again for this call.
+            let pass = match self.retrying.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if !self.retry_wanted.swap(false, Ordering::AcqRel) {
+                return;
             }
-            Err(e) => tracing::warn!(node = %self.me.name, "cannot read held releases: {e}"),
+            self.retry_pass();
+            drop(pass);
+            if !self.retry_wanted.load(Ordering::Acquire) {
+                return;
+            }
+        }
+    }
+
+    fn retry_pass(&self) {
+        let held = self.store().release_sends();
+        let held = match held {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(node = %self.me.name, "cannot read held releases: {e}");
+                return;
+            }
+        };
+        let mut failed = HashSet::new();
+        for (key, origin) in held {
+            if let Err(Refuse(_, why)) = self.retry_one(&key, origin, &mut failed) {
+                tracing::warn!(node = %self.me.name, "cannot retry a release: {why}");
+            }
         }
     }
 
     fn retry_one(
         &self,
         key: &store::ReleaseKey,
+        origin: Option<NodeId>,
         failed: &mut HashSet<NodeId>,
     ) -> Result<(), Refuse> {
-        let (m, mailbox, device, which) = key;
-        let stored = self.store().release(m, mailbox, device, *which)?;
-        let row = self.store().escrow(m, mailbox)?;
-        let (Some(stored), Some(row)) = (stored, row) else {
-            // Nothing left to send for.
+        let Some(origin) = origin else {
+            // Its escrow row is gone: nothing left to send for.
             self.store().release_sent(key)?;
             return Ok(());
         };
-        if failed.contains(&row.origin) {
+        // An origin whose send just failed is not tried again this pass.
+        if failed.contains(&origin) {
             return Ok(());
         }
+        let (m, mailbox, device, which) = key;
+        let stored = self.store().release(m, mailbox, device, *which)?;
+        let Some(stored) = stored else {
+            self.store().release_sent(key)?;
+            return Ok(());
+        };
         let items = match self.release_items(key, &stored) {
             Ok(items) => items,
             Err(e) => {
@@ -1580,8 +1613,8 @@ impl MailCore {
                 return Err(e);
             }
         };
-        if !self.send_release(key, &row.origin, items) {
-            failed.insert(row.origin);
+        if !self.send_release(key, &origin, items) {
+            failed.insert(origin);
         }
         Ok(())
     }
@@ -1809,9 +1842,11 @@ impl MailCore {
                     ));
                 }
                 let fresh = self.absorb(&records);
-                if !fresh.is_empty() {
-                    // They may carry the release key of an origin that
-                    // held receipts wait for.
+                if self
+                    .key_learned
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    // A new release key: held receipts may wait for it.
                     self.retry_release_sends();
                 }
                 self.flood(fresh);
@@ -1840,10 +1875,12 @@ fn keep_newest(
     node: NodeId,
     epoch: u64,
     pk: KemPublicKey,
-) {
-    if keys.get(&node).is_none_or(|(e, _)| *e < epoch) {
+) -> bool {
+    let newer = keys.get(&node).is_none_or(|(e, _)| *e < epoch);
+    if newer {
         keys.insert(node, (epoch, pk));
     }
+    newer
 }
 
 /// The ReceiptEnvelopes stored for a filed Envelope, as one CBOR array.

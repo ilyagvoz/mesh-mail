@@ -752,6 +752,7 @@ fn a_repeat_release_sends_the_stored_delivery_receipt() {
     assert_ne!(first, again);
     assert_eq!(Fixture::release(f.core(), &f.bob.kid(), &again), Ok(grant));
     assert_eq!(f.statements(ObjectType::ReleaseReceipt), 1);
+    assert_eq!(held(&f), 0);
     assert_eq!(
         delivery_receipts_filed(&f),
         vec![first],
@@ -783,6 +784,16 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
         .unwrap();
     }
     let mut st = MailStore::open(&path).unwrap();
+    // Its release may have failed to send, unseen: it is held, once.
+    let held_now = |st: &MailStore| -> Vec<_> {
+        st.release_sends()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    assert_eq!(held_now(&st), vec![(m, mailbox, device, 2)]);
+    st.release_sent(&(m, mailbox, device, 2)).unwrap();
     assert_eq!(
         st.release(&m, &mailbox, &device, 2).unwrap(),
         Some(StoredRelease {
@@ -795,6 +806,7 @@ fn a_store_from_before_kept_delivery_receipts_opens() {
     tx.commit().unwrap();
     drop(st);
     let st = MailStore::open(&path).unwrap();
+    assert!(held_now(&st).is_empty(), "held again on a later open");
     assert_eq!(
         st.release(&m, &mailbox, &device, 3).unwrap(),
         Some(StoredRelease {

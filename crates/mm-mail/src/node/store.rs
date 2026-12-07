@@ -123,6 +123,12 @@ impl MailStore {
         // Schema and migration in one transaction (as mm-node's store does):
         // a crash leaves the old schema or the new one.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let had_release_sends: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
+             AND name = 'release_sends')",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute_batch(SCHEMA)?;
         let has_delivery: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('releases') WHERE name = 'delivery')",
@@ -131,6 +137,15 @@ impl MailStore {
         )?;
         if !has_delivery {
             tx.execute_batch("ALTER TABLE releases ADD COLUMN delivery BLOB")?;
+        }
+        if !had_release_sends {
+            // A store from before held sends were kept: its releases' sends
+            // may have failed, unseen. Each is sent once more; the origin
+            // files each receipt once.
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO release_sends(msg_id, mailbox, device, which)
+                 SELECT msg_id, mailbox, device, which FROM releases",
+            )?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -417,17 +432,24 @@ impl MailStore {
         stamp(&self.conn, digest)
     }
 
-    /// The releases whose receipts still wait to be sent, oldest first.
-    pub fn release_sends(&self) -> Result<Vec<ReleaseKey>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT msg_id, mailbox, device, which FROM release_sends ORDER BY rowid")?;
+    /// The releases whose receipts still wait to be sent, oldest first,
+    /// each with its origin (`None` once its escrow row is gone).
+    pub fn release_sends(&self) -> Result<Vec<(ReleaseKey, Option<NodeId>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.msg_id, s.mailbox, s.device, s.which, e.origin FROM release_sends s
+             LEFT JOIN escrow e ON e.msg_id = s.msg_id AND e.mailbox = s.mailbox
+             ORDER BY s.rowid",
+        )?;
         let rows = st.query_map([], |r| {
+            let origin: Option<Vec<u8>> = r.get(4)?;
             Ok((
-                MessageId(arr(r.get(0)?)?),
-                MailboxId(arr(r.get(1)?)?),
-                Kid(arr(r.get(2)?)?),
-                r.get(3)?,
+                (
+                    MessageId(arr(r.get(0)?)?),
+                    MailboxId(arr(r.get(1)?)?),
+                    Kid(arr(r.get(2)?)?),
+                    r.get(3)?,
+                ),
+                origin.map(arr).transpose()?.map(Kid),
             ))
         })?;
         rows.collect()
