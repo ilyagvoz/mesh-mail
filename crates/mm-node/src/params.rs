@@ -78,6 +78,10 @@ pub struct NodeParams {
     /// Holds every Status answer this long. Zero but in tests, which use
     /// it to make a probe from one end slower than the other's.
     pub status_answer_delay: Duration,
+    /// Holds each session's trust sync back this long before it starts.
+    /// Zero but in tests, which use it to keep one end Syncing after the
+    /// other is Ready, as a slow link or a large trust log would.
+    pub trust_sync_delay: Duration,
     /// The ephemeral TLS certificate is replaced this often (§8.1).
     pub cert_rotation: Duration,
     /// Sessions a peer may run at once (`max_streams`, §15).
@@ -128,6 +132,7 @@ impl Default for NodeParams {
             dup_window: Duration::from_secs(10),
             probe_timeout: None,
             status_answer_delay: Duration::ZERO,
+            trust_sync_delay: Duration::ZERO,
             cert_rotation: Duration::from_secs(24 * 60 * 60),
             max_streams: 64,
             trust_check_interval: Duration::from_secs(60),
