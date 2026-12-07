@@ -815,6 +815,19 @@ impl World {
         open::open_mail(&ctx, &filed.entry, &delivered.accepted, k2, k3, &self.dir)
     }
 
+    /// Who the device shows as the sender of a message it rejected.
+    pub fn rejected_sender(
+        &self,
+        filed: &Filed,
+        u: usize,
+        d: usize,
+        delivered: &Delivered,
+        k2: &[u8; 32],
+    ) -> Option<mm_crypto::trust::SenderInfo> {
+        let ctx = self.device_ctx(u, d);
+        open::rejected_sender(&ctx, &filed.entry, &delivered.accepted, k2, None, &self.dir)
+    }
+
     /// A signed status-3 rejection embedding nothing, and the home node's
     /// Stamp of it.
     pub fn reject(

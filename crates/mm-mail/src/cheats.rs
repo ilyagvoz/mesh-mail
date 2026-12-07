@@ -33,6 +33,13 @@ pub enum EntryCheat {
     /// A junk escrowed K2 under the commitment to the honest entry: the
     /// destination refuses the Envelope with Bounce reason 13 (design v1.3).
     JunkK2Uncommitted,
+    /// K1 sealed to another of the recipient's MEKs ([`SealCheats::meks`])
+    /// while the entry names the one the sender chose (design v1.3 row 2):
+    /// the device opens with the named key and rejects with code 2, and
+    /// the verifier, re-sealing to the named KeyBundle, blames the sender.
+    /// The wrap commitment covers the entry as sealed, so the destination
+    /// files it.
+    MislabelledMek,
 }
 
 /// What a device's next seal does wrong.
@@ -40,6 +47,15 @@ pub enum EntryCheat {
 pub struct SealCheats {
     /// Per recipient address.
     pub entries: Vec<(String, EntryCheat)>,
+    /// Per recipient address: the MEK public keys it has published (each a
+    /// KeyBundle's `mek_pk`), for [`EntryCheat::MislabelledMek`] to seal to
+    /// one other than the one its entry names.
+    pub meks: Vec<(String, Vec<Vec<u8>>)>,
+    /// Put this address, another user's, in the Message's `from` (its
+    /// UserRef: mailbox, UIK and node too), while signing with the device's
+    /// own certificates (design v1.3 row 4). Recipients reject it with code
+    /// 8 and show it as unverified, from the real sender.
+    pub forge_from: Option<String>,
 }
 
 /// What a home node does wrong when it releases K2 for one message to a
@@ -179,6 +195,7 @@ pub(crate) const SWAPPED: [u8; 32] = [0x5c; 32];
 pub(crate) fn tamper_lists(
     sealed: &mut SealedMessage,
     cheats: &[(MailboxId, NodeId, EntryCheat)],
+    meks: &[(MailboxId, KemPublicKey)],
     recipients: &[Recipient<KemPublicKey>],
     dests: &[Destination<KemPublicKey>],
     mesh: &mm_core::ids::MeshId,
@@ -214,6 +231,38 @@ pub(crate) fn tamper_lists(
         match cheat {
             EntryCheat::JunkWrap => e.ct1[0] ^= 1,
             EntryCheat::JunkK2 | EntryCheat::JunkK2Uncommitted => e.k2 = JUNK,
+            EntryCheat::MislabelledMek => {
+                let r = recipients
+                    .iter()
+                    .find(|r| r.mailbox == *mailbox)
+                    .ok_or(CryptoError::Invalid("the cheat's recipient"))?;
+                let named = e.mek;
+                // K1 sealed to another of its MEKs, all else as sealed.
+                let other = meks
+                    .iter()
+                    .filter(|(m, _)| m == mailbox)
+                    .map(|(_, k)| {
+                        seal::recipient_entry(
+                            &sealed.secrets.wrap_seed,
+                            &sealed.secrets.cek,
+                            false,
+                            mesh,
+                            &msg_id,
+                            &Recipient {
+                                mek: *k,
+                                ..r.clone()
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .find(|x| x.mek != named)
+                    .ok_or(CryptoError::Invalid(
+                        "the recipient has no second MEK to seal to",
+                    ))?;
+                *e = other;
+                e.mek = named;
+            }
         }
         let replaced = match cheat {
             EntryCheat::JunkK2Uncommitted => {
