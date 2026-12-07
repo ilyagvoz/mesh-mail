@@ -909,19 +909,27 @@ impl Inner {
         let _ = self.store().requeue_handed_to(peer);
         self.go(serve_loop(self.clone(), s.clone()));
         self.go(watch_close(self.clone(), s.clone()));
-        if let Some(service) = &self.service {
-            service.node_session(&s);
-        }
         if self.trust.is_some() {
             // Syncing (design §8.6): no items move until the trust set is
-            // exchanged, so a revocation always arrives before data.
+            // exchanged, so a revocation always arrives before data. The
+            // service's mesh-state push waits for it too.
             self.go(sync_then_flow(self.clone(), s));
         } else {
-            self.go(send_loop(self.clone(), s.clone()));
-            self.go(pull_loop(self.clone(), s));
+            self.start_flow(s);
         }
         dial_wake.notify_one();
         self.queue_changed.notify_waiters();
+    }
+
+    /// Starts what moves over a node session: the send and pull loops and
+    /// the service's mesh-state push. With a trust store, only once the
+    /// session is Ready.
+    fn start_flow(self: &Arc<Self>, s: Session) {
+        self.go(send_loop(self.clone(), s.clone()));
+        if let Some(service) = &self.service {
+            service.node_session(&s);
+        }
+        self.go(pull_loop(self.clone(), s));
     }
 
     /// Design §11.6: chunk sizes are powers of two from `min_chunk_size`
@@ -2371,8 +2379,7 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
     tracing::debug!(node = %inner.name, %peer, "trust sync done: session ready");
     // Row 23: ask for missing links after each trust sync.
     inner.trust_wake.notify_one();
-    inner.go(send_loop(inner.clone(), s.clone()));
-    inner.go(pull_loop(inner.clone(), s));
+    inner.start_flow(s);
     inner.queue_changed.notify_waiters();
 }
 
@@ -2688,14 +2695,14 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                 let _ = req.respond(&Response::error(status::BUSY)).await;
             } else if req.request.op == op::CHUNK_GET {
                 me.serve_chunk_get(&session, req).await;
-            } else if trust::is_trust_op(req.request.op) && me.trust.is_some() {
-                req.set_priority(prio::AUTH);
-                let resp = me.serve_trust(peer, &req.request);
-                let _ = req.respond(&resp).await;
-            } else if !is_node_op(req.request.op)
+            } else if !me.claims(&req.request)
                 && let Some(service) = me.service.clone()
             {
                 let resp = service.handle(peer, req.request.clone()).await;
+                let _ = req.respond(&resp).await;
+            } else if trust::is_trust_op(req.request.op) {
+                req.set_priority(prio::AUTH);
+                let resp = me.serve_trust(peer, &req.request);
                 let _ = req.respond(&resp).await;
             } else {
                 if req.request.op == op::STATUS {
@@ -2711,6 +2718,25 @@ async fn serve_loop(inner: Arc<Inner>, s: Session) {
                 let _ = req.respond(&resp).await;
             }
         });
+    }
+}
+
+/// The client service's own StateDelta: a push of directory records
+/// (`{0: [records]}`, mm-mail), where the trust store's StateDelta is a
+/// pull whose key 0 is a log position. Both use op 2 until the directory
+/// joins the mesh-state store (design §9.1); this tells them apart.
+fn is_directory_push(req: &Request) -> bool {
+    req.op == trust::op::STATE_DELTA && req.body.get(0).and_then(Value::as_array).is_some()
+}
+
+impl Inner {
+    /// Whether a neighbour's request is the node's own to serve: its
+    /// store-and-forward ops and its trust store's ops 2, 4 and 5 (bar the
+    /// client service's directory push). The one rule for what reaches the
+    /// client service: only requests nothing here claims. An op that
+    /// another part of the node serves (a session hook's) joins it here.
+    fn claims(&self, req: &Request) -> bool {
+        is_node_op(req.op) || (trust::is_trust_op(req.op) && !is_directory_push(req))
     }
 }
 
