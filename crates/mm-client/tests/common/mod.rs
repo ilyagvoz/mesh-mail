@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mm_client::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
+use mm_client::testing::{FakeNode, ManualClock, SeededRng, TEST_CHUNK_SIZE, TestCrypto, unique};
 use mm_client::{Client, ClientParts, Draft, KeyVault, MemoryVault, Params};
 
 pub const T0: u64 = 1_800_000_000_000;
@@ -18,13 +18,14 @@ pub struct Device {
     pub vault: Arc<MemoryVault>,
     pub clock: ManualClock,
     pub params: Params,
+    /// The chunk size its files are cut into.
+    pub chunk_size: usize,
     seed: u64,
 }
 
 impl Device {
     pub fn new(address: &str, clock: &ManualClock) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("mm-client-it-{}-{}", std::process::id(), unique()));
+        let dir = temp_root().join(format!("mm-client-it-{}-{}", std::process::id(), unique()));
         std::fs::create_dir_all(&dir).unwrap();
         Self {
             address: address.to_owned(),
@@ -32,6 +33,7 @@ impl Device {
             vault: Arc::new(MemoryVault::default()),
             clock: clock.clone(),
             params: Params::default(),
+            chunk_size: TEST_CHUNK_SIZE,
             seed: unique() + 1,
         }
     }
@@ -39,11 +41,14 @@ impl Device {
     pub fn open(&self, node: &FakeNode) -> Client {
         let parts = ClientParts {
             node: Box::new(node.link(&self.address)),
-            crypto: Box::new(TestCrypto::new(
-                &self.address,
-                Box::new(self.clock.clone()),
-                Box::new(SeededRng::new(self.seed)),
-            )),
+            crypto: Box::new(
+                TestCrypto::new(
+                    &self.address,
+                    Box::new(self.clock.clone()),
+                    Box::new(SeededRng::new(self.seed)),
+                )
+                .with_chunk_size(self.chunk_size),
+            ),
             clock: Box::new(self.clock.clone()),
             rng: Box::new(SeededRng::new(self.seed ^ 0xabcdef)),
             params: self.params.clone(),
@@ -93,4 +98,18 @@ pub fn settle(client: &mut Client) {
 
 pub fn exists(path: &Path) -> bool {
     path.exists()
+}
+
+/// Where a test's databases go: `/dev/shm` (memory) where it exists, else
+/// the system's temporary folder. The client's database syncs its writes
+/// to disk, and on a CI disk those syncs took most of the time of the
+/// tests that write many rows; no test here checks that a write survives
+/// a power cut, so memory serves them alike.
+pub fn temp_root() -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
 }

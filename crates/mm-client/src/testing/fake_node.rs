@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::wire::{
     self, Entry, Grant, Msg, Sealed, SelfCopy, Statement, Submission, home_of, mailbox_of,
 };
-use crate::crypto::StatementKind;
+use crate::crypto::{SealedBlob, StatementKind, merkle_root};
 use crate::node::{
-    DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError, OutgoingReceipt,
-    PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
+    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
 };
 use crate::store::{from_cbor, to_cbor};
 use crate::types::MailboxId;
@@ -33,6 +33,8 @@ type Filed = ([u8; 32], [u8; 32], [u8; 16]);
 pub enum Op {
     Pull,
     PutBlob,
+    /// ManifestGet and ChunkGet.
+    GetChunks,
     Submit,
     Release,
     OpenRelease,
@@ -77,7 +79,19 @@ struct State {
     reachable: bool,
     clock_ms: u64,
     receipts: HashMap<[u8; 32], Vec<u8>>,
-    blobs: HashSet<[u8; 32]>,
+    /// Uploaded blobs by root: their chunks.
+    blobs: HashMap<[u8; 32], Vec<Vec<u8>>>,
+    /// Upload calls that stop after this many chunks (resumable uploads).
+    chunks_before_cut: Option<u32>,
+    /// Fetched pieces served before the link drops (resumable fetches).
+    pieces_before_cut: Option<u32>,
+    /// Blob chunks taken in uploads, and pieces served in fetches, in all.
+    chunks_taken: u32,
+    pieces_served: u32,
+    /// The next chunk list served has its first id altered.
+    tamper_next_manifest: bool,
+    /// Every piece served has its first byte altered.
+    corrupt_pieces: bool,
     /// (msg_id, home node, mailbox) -> times filed.
     filed: HashMap<Filed, u32>,
     /// msg_id -> sender address.
@@ -180,6 +194,36 @@ impl FakeNode {
         }
     }
 
+    /// Files in `to`'s log a statement of kind `kind` about `msg_id` that
+    /// `signer`'s device signs about its own mailbox, as if it had come
+    /// through the mesh, and returns its bytes. For tests.
+    pub fn file_device_statement(
+        &self,
+        to: &str,
+        signer: &str,
+        kind: StatementKind,
+        msg_id: &MessageId,
+    ) -> Vec<u8> {
+        let mut st = self.lock();
+        let bytes = statement(
+            &mut st,
+            kind,
+            msg_id.0,
+            Some(signer),
+            Some(wire::device_kid(signer)),
+            signer,
+        );
+        append(
+            &mut st,
+            to,
+            EntryBody::Statement {
+                statement: bytes.clone(),
+                stamp: None,
+            },
+        );
+        bytes
+    }
+
     /// Queues a fault for the next call of `op`.
     pub fn inject(&self, op: Op, fault: Fault) {
         self.lock().faults.entry(op).or_default().push(fault);
@@ -188,6 +232,41 @@ impl FakeNode {
     /// Lets `n` more pulls through, then cuts every link.
     pub fn cut_after_pulls(&self, n: u32) {
         self.lock().pulls_before_cut = Some(n);
+    }
+
+    /// The link drops once this many more blob chunks are uploaded.
+    pub fn cut_after_chunks(&self, n: u32) {
+        self.lock().chunks_before_cut = Some(n);
+    }
+
+    /// The link drops once this many more fetched pieces are served.
+    pub fn cut_after_pieces(&self, n: u32) {
+        self.lock().pieces_before_cut = Some(n);
+    }
+
+    /// Alter (or stop altering) the first byte of every piece served.
+    pub fn corrupt_pieces(&self, on: bool) {
+        self.lock().corrupt_pieces = on;
+    }
+
+    /// The next page of a blob's chunk list has its first id altered.
+    pub fn tamper_next_manifest(&self) {
+        self.lock().tamper_next_manifest = true;
+    }
+
+    /// Blob chunks taken in uploads so far, repeats included.
+    pub fn chunks_taken(&self) -> u32 {
+        self.lock().chunks_taken
+    }
+
+    /// Pieces served in fetches so far, repeats included.
+    pub fn pieces_served(&self) -> u32 {
+        self.lock().pieces_served
+    }
+
+    /// Chunks the node holds of a blob.
+    pub fn blob_chunks(&self, root: &[u8; 32]) -> usize {
+        self.lock().blobs.get(root).map_or(0, Vec::len)
     }
 
     /// Discards the log of `address` below its end and starts a new epoch,
@@ -335,6 +414,7 @@ impl FakeNode {
             uid: wire::sha(&[b"uid", subject.as_bytes(), &st.clock_ms.to_be_bytes()])[..16]
                 .try_into()
                 .expect("16 bytes"),
+            attachments: Vec::new(),
         };
         let sealed = Sealed::new(&msg, 0);
         let submission = Submission {
@@ -647,9 +727,98 @@ impl HomeNode for FakeLink {
         finish(fault, page)
     }
 
-    fn put_blob(&mut self, root: &[u8; 32], _data: &[u8]) -> Result<(), NodeError> {
+    fn put_blob(&mut self, blob: &SealedBlob) -> Result<(), NodeError> {
         let (mut st, fault) = self.enter(Op::PutBlob)?;
-        st.blobs.insert(*root);
+        if merkle_root(&blob.manifest()) != blob.root {
+            return Err(NodeError::Status {
+                code: 8,
+                detail: "manifest does not match its root".into(),
+            });
+        }
+        // Resumes: only the chunks not held yet are sent.
+        let held = st.blobs.get(&blob.root).map_or(0, Vec::len);
+        for chunk in &blob.chunks[held.min(blob.chunks.len())..] {
+            if let Some(n) = st.chunks_before_cut {
+                if n == 0 {
+                    st.chunks_before_cut = None;
+                    return Err(NodeError::Unreachable("the link dropped mid-upload".into()));
+                }
+                st.chunks_before_cut = Some(n - 1);
+            }
+            st.chunks_taken += 1;
+            st.blobs.entry(blob.root).or_default().push(chunk.clone());
+        }
+        finish(fault, ())
+    }
+
+    fn manifest_page(&mut self, root: &[u8; 32], start: u64) -> Result<ManifestPage, NodeError> {
+        let (mut st, fault) = self.enter(Op::GetChunks)?;
+        let tamper = std::mem::take(&mut st.tamper_next_manifest);
+        let Some(chunks) = st.blobs.get(root) else {
+            return Err(NodeError::Status {
+                code: 5,
+                detail: "not found".into(),
+            });
+        };
+        let mut ids: Vec<[u8; 32]> = chunks
+            .iter()
+            .skip(usize::try_from(start).unwrap_or(usize::MAX))
+            .take(64)
+            .map(|c| crate::crypto::chunk_id(c))
+            .collect();
+        if tamper && let Some(first) = ids.first_mut() {
+            first[0] ^= 1;
+        }
+        let total = chunks.len() as u64;
+        finish(fault, ManifestPage { ids, total })
+    }
+
+    fn get_chunks(
+        &mut self,
+        root: &[u8; 32],
+        want: &[(u64, u64)],
+        on_piece: &mut dyn FnMut(ChunkPiece),
+    ) -> Result<(), NodeError> {
+        let (mut st, fault) = self.enter(Op::GetChunks)?;
+        let Some(chunks) = st.blobs.get(root).cloned() else {
+            return Err(NodeError::Status {
+                code: 5,
+                detail: "not found".into(),
+            });
+        };
+        for &(index, offset) in want {
+            let Some(chunk) = usize::try_from(index).ok().and_then(|i| chunks.get(i)) else {
+                continue;
+            };
+            let mut off = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(chunk.len());
+            loop {
+                if let Some(n) = st.pieces_before_cut {
+                    if n == 0 {
+                        st.pieces_before_cut = None;
+                        return Err(NodeError::Unreachable("the link dropped mid-fetch".into()));
+                    }
+                    st.pieces_before_cut = Some(n - 1);
+                }
+                let end = (off + 4096).min(chunk.len());
+                st.pieces_served += 1;
+                let mut data = chunk[off..end].to_vec();
+                if st.corrupt_pieces {
+                    data[0] ^= 1;
+                }
+                on_piece(ChunkPiece {
+                    index,
+                    offset: off as u64,
+                    data,
+                    last: end == chunk.len(),
+                });
+                off = end;
+                if off >= chunk.len() {
+                    break;
+                }
+            }
+        }
         finish(fault, ())
     }
 
@@ -665,7 +834,14 @@ impl HomeNode for FakeLink {
                 detail: "msg_id does not recompute".into(),
             });
         }
-        if let Some(missing) = sub.blobs.iter().find(|b| !st.blobs.contains(*b)) {
+        let whole = |root: &[u8; 32]| {
+            st.blobs.get(root).is_some_and(|chunks| {
+                let ids: Vec<[u8; 32]> =
+                    chunks.iter().map(|c| crate::crypto::chunk_id(c)).collect();
+                merkle_root(&ids) == *root
+            })
+        };
+        if let Some(missing) = sub.blobs.iter().find(|b| !whole(b)) {
             return Err(NodeError::Status {
                 code: 20,
                 detail: format!("chunks missing for {:02x}{:02x}…", missing[0], missing[1]),

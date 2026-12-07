@@ -58,6 +58,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use mm_admission::ids::{Kid, NodeId, Oid};
@@ -125,6 +126,15 @@ pub const PEER_RECORD_BURST: u64 = 4;
 /// 5 min. On L and W links it is `peer_record_min_interval`.
 pub const PEER_RECORD_SLOW_INTERVAL_MS: u64 = 300_000;
 
+/// A (signer, subject) group of Revocations by a key other than a root
+/// key: what row 40 (a) paces per peer.
+pub type RevocationGroup = (Kid, Kid);
+
+/// A paced group the pace lets go (row 40 (a)): the first of its
+/// Revocations just stored, the group, and what goes in its place: the
+/// group's Revocations that decide now.
+pub type GroupToSend = (Oid, RevocationGroup, Vec<Oid>);
+
 /// Whether a cut-off until `until` holds at `tau`: one that seems to run
 /// longer than [`CUT_OFF_MS`] began at a time the clock has since gone back
 /// from, and ends.
@@ -165,6 +175,12 @@ struct Junk {
     received: HashMap<Kid, Pace>,
     /// PeerRecords this node sends: per (peer, origin).
     sent: HashMap<(Kid, Kid), Pace>,
+    /// Revocations by keys other than root keys this node sends: per
+    /// (peer, signer, subject) (row 40 (a)).
+    revocations_sent: HashMap<(Kid, Kid, Kid), Pace>,
+    /// Of those, the open ones (row 40 (d)) this node has sent each peer:
+    /// not bounded in number, each goes to a peer once, not at every turn.
+    revocations_open_sent: HashMap<(Kid, Kid, Kid), HashSet<Oid>>,
 }
 
 const SCHEMA: &str = "
@@ -180,6 +196,11 @@ CREATE TABLE IF NOT EXISTS pending (
     removes_trust INTEGER NOT NULL,
     bytes BLOB NOT NULL,
     sender BLOB
+);
+CREATE TABLE IF NOT EXISTS pending_senders (
+    oid BLOB NOT NULL,
+    sender BLOB NOT NULL,
+    PRIMARY KEY (oid, sender)
 );
 CREATE TABLE IF NOT EXISTS bookmarks (
     peer BLOB PRIMARY KEY,
@@ -198,6 +219,13 @@ fn sender_to_sql(from: Source) -> Option<Vec<u8>> {
         Source::Peer(p) => Some(p.0.to_vec()),
         Source::Asked(p) => Some([&[1u8][..], &p.0].concat()),
     }
+}
+
+/// A later sender of a waiting revocation, as the `pending_senders` table
+/// keeps it: as [`sender_to_sql`], but the node itself as a byte 0, which
+/// [`sender_from_sql`] reads back as the node itself.
+fn also_sender_to_sql(from: Source) -> Vec<u8> {
+    sender_to_sql(from).unwrap_or_else(|| vec![0])
 }
 
 fn sender_from_sql(b: Option<Vec<u8>>) -> Source {
@@ -303,6 +331,10 @@ struct Shared {
     /// same clock state as the handshake did (§13.3).
     clock: RwLock<Option<Clock>>,
     junk: Mutex<Junk>,
+    /// Where the moving half of the link fetch starts in the links past
+    /// the first half of a round (row 35 (e)); moves on by that half
+    /// each round.
+    link_window: AtomicUsize,
 }
 
 struct Db {
@@ -522,6 +554,7 @@ impl NodeTrust {
                 dir: data_dir.to_path_buf(),
                 clock: RwLock::new(None),
                 junk: Mutex::new(Junk::default()),
+                link_window: AtomicUsize::new(0),
             }),
         })
     }
@@ -721,6 +754,127 @@ impl NodeTrust {
         backlog.extend(owed);
     }
 
+    /// Whether the node may send `peer` now a Revocation that `group.0`, a
+    /// key other than a root key, signed of `group.1` (row 40 (a)): at
+    /// `peer_record_pace`, [`PEER_RECORD_BURST`] at once, then one per
+    /// `peer_record_min_interval` on L and W links (`slow` false) and one
+    /// per [`PEER_RECORD_SLOW_INTERVAL_MS`] on C and S links. Takes the
+    /// turn when it does. An honest key signs one Revocation of each
+    /// subject, so it goes at once, unless a thief of the key has spent the
+    /// group's turns toward `peer`: then it goes with the group's next turn,
+    /// within one interval and the node's next housekeeping tick.
+    pub fn pace_revocation(&self, peer: Kid, group: RevocationGroup, slow: bool) -> bool {
+        let tau = self.now().0;
+        let interval = if slow {
+            PEER_RECORD_SLOW_INTERVAL_MS
+        } else {
+            self.read().params().peer_record_min_interval
+        };
+        lock(&self.shared.junk)
+            .revocations_sent
+            .entry((peer, group.0, group.1))
+            .or_default()
+            .take(tau, interval, PEER_RECORD_BURST)
+    }
+
+    /// Splits `stored` into the Revocations by keys other than root keys,
+    /// each with its (signer, subject), which go to each peer at
+    /// [`Self::pace_revocation`], and the rest (row 40 (a)).
+    pub fn paced_revocations(&self, stored: &[Oid]) -> (Vec<(Oid, RevocationGroup)>, Vec<Oid>) {
+        let set = self.read();
+        let mut paced = Vec::new();
+        let mut rest = Vec::new();
+        for o in stored {
+            match set.paced_revocation(o) {
+                Some(g) => paced.push((*o, g)),
+                None => rest.push(*o),
+            }
+        }
+        (paced, rest)
+    }
+
+    /// What of `revs`, Revocations just stored with their (signer,
+    /// subject), to send `peer` now (row 40 (a)): the pace
+    /// ([`Self::pace_revocation`]) is asked once per group; when it allows,
+    /// the group goes as the Revocations of it that decide now (row 35
+    /// (d)), so what it owed `peer` goes too, and it is no longer owed.
+    /// Returns, for each group that goes, its first Revocation in `revs`
+    /// with what goes in its place, and the groups held back, owed.
+    pub fn revocations_to_send(
+        &self,
+        peer: Kid,
+        slow: bool,
+        revs: &[(Oid, RevocationGroup)],
+    ) -> (Vec<GroupToSend>, Vec<RevocationGroup>) {
+        let mut send = Vec::new();
+        let mut owed = Vec::new();
+        let mut asked: BTreeSet<RevocationGroup> = BTreeSet::new();
+        for (o, group) in revs {
+            if !asked.insert(*group) {
+                continue;
+            }
+            if self.pace_revocation(peer, *group, slow) {
+                let (each, open) = self.deciding_and_open(*group);
+                send.push((*o, *group, self.group_turn(peer, *group, each, open)));
+            } else {
+                owed.push(*group);
+            }
+        }
+        (send, owed)
+    }
+
+    /// Forgets the pace of every (peer, signer, subject) whose turns are
+    /// all back, as if it had sent none (row 40 (a)); and, of the open
+    /// Revocations sent each peer, those no longer held, and all sent a
+    /// peer that `ready` no longer holds, so a new session gets them again.
+    pub fn prune_revocation_paces(&self, ready: impl Fn(&Kid) -> bool) {
+        let tau = self.now().0;
+        let set = self.read();
+        let mut junk = lock(&self.shared.junk);
+        junk.revocations_sent.retain(|_, p| p.due > tau);
+        junk.revocations_open_sent.retain(|(peer, _, _), sent| {
+            sent.retain(|o| set.contains(o));
+            ready(peer) && !sent.is_empty()
+        });
+    }
+
+    /// The held Revocations of a paced group that decide (row 35 (d)): what
+    /// the node sends a peer it owes the group once the pace allows (row 40
+    /// (a)).
+    pub fn deciding_revocations(&self, group: RevocationGroup) -> Vec<Oid> {
+        self.read().deciding_revocations(&group.0, &group.1)
+    }
+
+    /// [`Self::deciding_revocations`], split into those bounded in number
+    /// and those open (row 40 (d)).
+    pub fn deciding_and_open(&self, group: RevocationGroup) -> (Vec<Oid>, Vec<Oid>) {
+        self.read().deciding_and_open(&group.0, &group.1)
+    }
+
+    /// What of `group` to send `peer` at a turn the pace gave it (row 40
+    /// (a)): `each`, those that decide and are bounded in number, at every
+    /// turn, so what the pace held back goes too; and of `open`, which are
+    /// not, those not sent to `peer` yet, now marked sent. So a turn
+    /// carries at most five Revocations of a group beside what came since
+    /// the last, and an honest one that is open goes with the next turn.
+    pub fn group_turn(
+        &self,
+        peer: Kid,
+        group: RevocationGroup,
+        each: Vec<Oid>,
+        open: Vec<Oid>,
+    ) -> Vec<Oid> {
+        let mut junk = lock(&self.shared.junk);
+        let sent = junk
+            .revocations_open_sent
+            .entry((peer, group.0, group.1))
+            .or_default();
+        let mut out = each;
+        out.extend(open.into_iter().filter(|o| sent.insert(*o)));
+        out.sort();
+        out
+    }
+
     /// The signer of a stored object.
     pub fn signer_of(&self, oid: &Oid) -> Option<Kid> {
         self.read().get(oid).map(|s| s.header.signer)
@@ -828,6 +982,15 @@ impl NodeTrust {
             }
             Inserted::Pending => {
                 let removes = removes_trust(obj.object_type());
+                // A waiting revocation's later senders (row 35 (e)), each
+                // once, so a restart takes the same turns by sender.
+                let senders = set.waiting_senders(&obj.oid());
+                if senders.len() > 1 && senders[1..].contains(&from) {
+                    db.conn.execute(
+                        "INSERT OR IGNORE INTO pending_senders (oid, sender) VALUES (?1, ?2)",
+                        params![obj.oid().0.to_vec(), also_sender_to_sql(from)],
+                    )?;
+                }
                 // The first sender is the one the set counts (a second
                 // copy of a waiting object adds nothing), so the row keeps
                 // the first too.
@@ -1144,9 +1307,26 @@ impl NodeTrust {
             // Links first, so Endorsement subjects (which any key with an
             // OperatorCert can name) never crowd them out; then subjects.
             // The links go in turns, one of each key's walk links and then
-            // one of each key's `last_good`s a turn (row 35 (e)), so no
-            // key's made-up links crowd out another key's.
+            // one of each key's `last_good`s a turn, a key's `last_good`s
+            // in turns by sender (row 35 (e)), so no key's made-up links
+            // crowd out another key's, and no sender's another sender's.
             let mut order: Vec<Oid> = MissingLink::fetch_order(&details);
+            // Past what a round asks a peer for, half the round goes in
+            // order and half to a window over the rest that moves on each
+            // round, so every link is asked for within a bounded number
+            // of rounds, also one that shares its sender's turns with a
+            // thief's thousands (row 35 (e)).
+            const ROUND: usize = MAX_GET_IDS * MAX_FETCH_ASKS;
+            if order.len() > ROUND {
+                let rest = order.split_off(ROUND / 2);
+                let at = self
+                    .shared
+                    .link_window
+                    .fetch_add(ROUND / 2, Ordering::Relaxed)
+                    % rest.len();
+                order.extend_from_slice(&rest[at..]);
+                order.extend_from_slice(&rest[..at]);
+            }
             let links: BTreeSet<Oid> = order.iter().copied().collect();
             order.extend(subjects.into_iter().filter(|o| !links.contains(o)));
             let mut want: BTreeSet<Oid> = order.iter().copied().collect();
@@ -1187,9 +1367,15 @@ impl NodeTrust {
                 }
             }
             if !got {
+                // Who sent a waiting Revocation is no evidence, and a new
+                // sender raises no new alert.
                 let unheld: Vec<MissingLink> = details
                     .into_iter()
                     .filter(|d| want.contains(&d.oid))
+                    .map(|mut d| {
+                        d.senders.clear();
+                        d
+                    })
                     .collect();
                 let mut a = lock(&self.shared.alerts);
                 if a.missing_links != unheld {
@@ -1268,6 +1454,10 @@ fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
             params![oid.0.to_vec(), t.code(), s.obj.encode()],
         )?;
         tx.execute("DELETE FROM pending WHERE oid = ?1", [oid.0.to_vec()])?;
+        tx.execute(
+            "DELETE FROM pending_senders WHERE oid = ?1",
+            [oid.0.to_vec()],
+        )?;
         written.push(*oid);
         if t == ObjectType::PeerRecord {
             let node = s.header.signer;
@@ -1313,6 +1503,7 @@ fn drop_displaced(db: &mut Db, set: &mut TrustSet) -> Result<(), TrustError> {
 /// Writes what `set` holds and the log does not, in the order the set
 /// stored it (see [`NodeTrust::sweep`]). Returns the oids written.
 fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
+    drop_stale_waiting(db, set)?;
     let new: Vec<Oid> = set
         .stored_objects()
         .into_iter()
@@ -1323,6 +1514,45 @@ fn sweep_into(db: &mut Db, set: &TrustSet) -> Result<Vec<Oid>, TrustError> {
         record(db, set, &new)?;
     }
     Ok(new)
+}
+
+/// Deletes the rows of waiting revocations and votes that the set neither
+/// holds as waiting any more nor stores (dropped behind this store's back:
+/// a waiting entry that can never verify, one whose `last_good` turned out
+/// to be another key's, one refused when its signer came), and their later
+/// senders, so a restart or the pruner does not hold them again, charged
+/// to every sender (row 35 (f)). Scans only when the rows outnumber what
+/// waits.
+fn drop_stale_waiting(db: &mut Db, set: &TrustSet) -> Result<(), TrustError> {
+    let rows: i64 = db.conn.query_row(
+        "SELECT COUNT(*) FROM pending WHERE removes_trust = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if rows as usize > set.waiting_len() {
+        let oids: Vec<Vec<u8>> = {
+            let mut q = db
+                .conn
+                .prepare_cached("SELECT oid FROM pending WHERE removes_trust = 1")?;
+            q.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let waiting = set.pending_oids();
+        let tx = db
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for o in oids {
+            if !oid_from(&o).is_some_and(|o| waiting.contains(&o) || set.contains(&o)) {
+                tx.execute("DELETE FROM pending WHERE oid = ?1", [&o])?;
+            }
+        }
+        tx.commit()?;
+    }
+    db.conn.execute(
+        "DELETE FROM pending_senders WHERE oid NOT IN (SELECT oid FROM pending)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Tries again the log rows a reload refused, after something new was
@@ -1385,8 +1615,20 @@ fn load_rows(conn: &Connection, set: &mut TrustSet) -> Result<Vec<Vec<u8>>, Trus
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    // Then the later senders of waiting revocations (row 35 (e)).
+    let also: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut q = conn.prepare(
+            "SELECT p.bytes, s.sender FROM pending_senders s JOIN pending p ON p.oid = s.oid
+             ORDER BY s.rowid",
+        )?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
     let mut unlocked = false;
-    for (b, sender) in waiting {
+    for (b, sender) in waiting
+        .into_iter()
+        .chain(also.into_iter().map(|(b, s)| (b, Some(s))))
+    {
         // What no longer verifies (it should all) is simply not held.
         unlocked |= set
             .insert_bytes(&b, sender_from_sql(sender))

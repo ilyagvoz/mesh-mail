@@ -19,8 +19,13 @@ use mm_testkit::{LinkProfile, Proto};
 /// N1, N2 and N3 up and connected through their kits' contacts; N2 also
 /// beacons on the LAN segment.
 async fn genesis(net: &Net) {
+    genesis_with(net, Opts::genesis().on_lan()).await;
+}
+
+/// As [`genesis`], with N2 started under `n2`.
+async fn genesis_with(net: &Net, n2: Opts) {
     net.add_founded("N1", Opts::genesis());
-    net.add_founded("N2", Opts::genesis().on_lan());
+    net.add_founded("N2", n2);
     net.add_founded("N3", Opts::genesis());
     for n in ["N1", "N2", "N3"] {
         net.started(n).await;
@@ -76,7 +81,11 @@ async fn a_joiner_with_stale_contacts_finds_n2_by_beacon_and_joins_in_joiner_mod
 async fn an_outsider_on_the_lan_sees_only_unlinkable_random_bytes() {
     let _turn = TURN.lock().await;
     let net = Net::new(52, LinkProfile::perfect());
-    genesis(&net).await;
+    // N2 beacons every 50 ms, not 200, so the listener hears its 12 in
+    // well under a second: what a beacon shows does not depend on the pace.
+    let mut n2 = Opts::genesis().on_lan();
+    n2.params.beacon_fast = ms(50);
+    genesis_with(&net, n2).await;
     // A passive listener on the segment.
     let r = net.mesh.add_external("R").unwrap();
     let _sock = r.bind_udp().unwrap();
@@ -133,10 +142,14 @@ async fn rogues_with_a_stolen_kit_are_refused_and_without_the_key_read_no_beacon
     let net = Net::new(53, LinkProfile::perfect());
     genesis(&net).await;
     let n2r = net.running("N2").unwrap();
+    // (c) goes first: its wait counts N2's refusals, and a late refusal of
+    // (d)'s redial would count towards it. (d)'s wait also needs its own
+    // failed dial.
     for (v, name) in [
-        (RogueVariant::StolenKitAndDiscoveryKey, "Rd"),
         (RogueVariant::StolenKit, "Rc"),
+        (RogueVariant::StolenKitAndDiscoveryKey, "Rd"),
     ] {
+        let refused_before = n2r.handle.stats().unwrap().auth_refusals;
         net.add(name, net.rogue_boot(v), Opts::joiner());
         let r = net.started(name).await;
         net.wait(secs(20), &format!("{name} to try N2"), || {
@@ -144,8 +157,29 @@ async fn rogues_with_a_stolen_kit_are_refused_and_without_the_key_read_no_beacon
             st.beacon_dials + st.stale_attempts > 0
         })
         .await;
-        // Give its dials time to be refused (200 to 800 ms each).
-        tokio::time::sleep(secs(3)).await;
+        if v.has_discovery_key() {
+            // It dials N2 at the beacon's address: wait until N2 has
+            // refused it and its dial has failed.
+            net.wait(secs(20), &format!("N2 to refuse {name}"), || {
+                n2r.handle.stats().unwrap().auth_refusals > refused_before
+                    && r.handle.stats().unwrap().dial_failures > 0
+            })
+            .await;
+        } else {
+            // It tries its three kit contacts at the beacon's address, one
+            // at a time: wait until N2 has refused all three, then give a
+            // fourth past the bound time to start (beacons come every 100
+            // ms, attempts 150 ms apart). That the bound then holds for 30
+            // minutes is the unit test
+            // `at_most_eight_attempts_one_per_contact_then_thirty_minutes_off`.
+            net.wait(
+                secs(20),
+                &format!("N2 to refuse {name} three times"),
+                || n2r.handle.stats().unwrap().auth_refusals >= refused_before + 3,
+            )
+            .await;
+            tokio::time::sleep(ms(400)).await;
+        }
         let st = r.disc.stats();
         if v.has_discovery_key() {
             assert!(st.tags_verified > 0, "(d) holds the key and recognises N2");
@@ -445,5 +479,90 @@ async fn a_joiner_with_the_mesh_epoch_but_another_key_tries_its_contacts_and_joi
         j.disc.current_key().is_some() && j.disc.current_key() == n2.disc.current_key()
     })
     .await;
+    net.shutdown().await;
+}
+
+/// A joiner whose kit was exported after a rotation that the node on its
+/// LAN has not caught up with: N2's beacons state an older epoch than the
+/// kit's key, so they are as unverifiable as any other. It still tries its
+/// contacts at N2's address (§7.6: "any beacon it cannot verify", row 42),
+/// joins, and hands N2 the newer key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_whose_kit_is_newer_than_the_lan_node_tries_its_contacts_and_joins() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(65, LinkProfile::perfect());
+    genesis(&net).await;
+    let current = net.running("N2").unwrap().disc.current_key().unwrap();
+    let newer = DiscKey {
+        epoch: current.epoch + 1,
+        key: [0x5a; 32],
+    };
+    net.add_founded(
+        "N4",
+        Opts {
+            key: Some(Some(newer.clone())),
+            ..Opts::joiner()
+        },
+    );
+    let j = net.started("N4").await;
+    net.wait(secs(20), "N4 to join through N2", || net.joined("N4", "N2"))
+        .await;
+    let first = j.disc.first_contact().unwrap();
+    assert_eq!(
+        (first.peer, first.via),
+        (net.id("N2"), ContactSource::Beacon)
+    );
+    let st = j.disc.stats();
+    assert_eq!(st.tags_verified, 0, "{st:?}");
+    assert!(st.stale_attempts > 0, "{st:?}");
+    // N4's key is not older, so it hands it on, and N2 takes the newer.
+    let n2 = net.running("N2").unwrap();
+    net.wait(secs(10), "N2 to take N4's newer key", || {
+        n2.disc.current_key().as_ref() == Some(&newer)
+    })
+    .await;
+    net.shutdown().await;
+}
+
+/// A joiner whose kit key is above its epoch cap holds it as no key
+/// (§7.3), yet the key's epoch, far above any beacon's, must not stop it
+/// trying its contacts at a beacon it cannot verify (§7.6, row 42). It
+/// joins, and N4 and N2 end on one key within the cap (N4's own rotation
+/// may beat N2's key to it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_whose_kit_key_is_over_the_cap_still_tries_its_contacts() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(66, LinkProfile::perfect());
+    genesis(&net).await;
+    let current = net.running("N2").unwrap().disc.current_key().unwrap();
+    let over = DiscKey {
+        epoch: u32::MAX,
+        key: [0x5a; 32],
+    };
+    net.add_founded(
+        "N4",
+        Opts {
+            key: Some(Some(over)),
+            ..Opts::joiner()
+        },
+    );
+    let j = net.started("N4").await;
+    net.wait(secs(20), "N4 to join through N2", || net.joined("N4", "N2"))
+        .await;
+    let first = j.disc.first_contact().unwrap();
+    assert_eq!(
+        (first.peer, first.via),
+        (net.id("N2"), ContactSource::Beacon)
+    );
+    assert!(j.disc.stats().stale_attempts > 0, "{:?}", j.disc.stats());
+    let n2 = net.running("N2").unwrap();
+    net.wait(secs(20), "N4 and N2 on one key under the cap", || {
+        let k = j.disc.current_key();
+        k.is_some() && k.as_ref().map(|k| k.epoch) != Some(u32::MAX) && k == n2.disc.current_key()
+    })
+    .await;
+    let k = n2.disc.current_key().unwrap();
+    assert!(k.epoch >= current.epoch);
+    assert!(k.epoch <= mm_discovery::keys::epoch_cap(now_ms(), &DiscoveryParams::default()));
     net.shutdown().await;
 }

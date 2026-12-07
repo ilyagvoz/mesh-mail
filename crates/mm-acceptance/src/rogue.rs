@@ -26,7 +26,7 @@ use mm_admission::sig::SigningKey;
 use mm_admission::{DialTarget, MeshId};
 use mm_net::auth::{
     AuthError, Authenticated, Authenticator, BoxFuture, EXPORTER_INITIATOR, EXPORTER_RESPONDER,
-    MAX_AUTH_FRAME,
+    MAX_AUTH_FRAME, Responded,
 };
 use mm_net::{EndpointSettings, LinkClass, PeerId, Transport, varint};
 use mm_testkit::{NodeCtx, Proto};
@@ -184,10 +184,7 @@ impl Authenticator for RogueAuth {
         })
     }
 
-    fn respond<'a>(
-        &'a self,
-        _conn: &'a Connection,
-    ) -> BoxFuture<'a, Result<Authenticated, AuthError>> {
+    fn respond<'a>(&'a self, _conn: &'a Connection) -> BoxFuture<'a, Result<Responded, AuthError>> {
         Box::pin(async { Err(AuthError::Refused("a rogue serves nobody".into())) })
     }
 }
