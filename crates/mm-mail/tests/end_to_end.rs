@@ -383,9 +383,15 @@ fn one_message_with_every_receipt() {
         "the node sends key 9 with the Sent copy"
     );
     let b_receipts = alice_b.receipts(&msg_id).unwrap();
-    let b_rebuilt = evidence::rebuild_sent_copy(&alice_b_dir, &msg_id, &copy, &b_receipts)
-        .unwrap()
-        .expect("the Sent copy's statements are held");
+    let b_rebuilt = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &copy,
+        &b_receipts,
+    )
+    .unwrap()
+    .expect("the Sent copy's statements are held");
     assert!(!b_rebuilt.changed, "an honest server changed nothing");
     assert_eq!(b_rebuilt.bodies, rebuilt.bodies);
     // It looks up Bob's records, whose certificates its file carries.
@@ -419,10 +425,36 @@ fn one_message_with_every_receipt() {
     let last = list.len() - 1;
     list[last] ^= 1;
     forged.dests = Some(list);
-    let changed = evidence::rebuild_sent_copy(&alice_b_dir, &msg_id, &forged, &b_receipts)
-        .unwrap()
-        .unwrap();
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &forged,
+        &b_receipts,
+    )
+    .unwrap()
+    .unwrap();
     assert!(changed.changed, "an altered key 9 shows as a change");
+    // A server that withholds a key 9 small enough to come inline changed
+    // the message too.
+    let mut withheld = copy.clone();
+    withheld.dests = None;
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &withheld,
+        &b_receipts,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(changed.changed, "a withheld key 9 shows as a change");
+    // Another user's device does not take Alice's Submit for its own.
+    assert_eq!(
+        evidence::rebuild_sent_copy(&alice_b_dir, &users[1].mailbox, &msg_id, &copy, &b_receipts),
+        Ok(None),
+        "a Sent copy is checked against its own user's Submit only"
+    );
     let d = &r.devices[0];
     assert!(d.could_open && d.delivered_at.is_some());
     assert!(matches!(

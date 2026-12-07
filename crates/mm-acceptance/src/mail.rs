@@ -1327,7 +1327,9 @@ impl DeviceLoop {
         let sv = self.client.sent_variant(v).ok()??;
         let rebuilt = match (sv.submission, sv.sent_copy) {
             (Some(sub), _) => evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held),
-            (None, Some(copy)) => evidence::rebuild_sent_copy(&self.dir, v, &copy, held),
+            (None, Some(copy)) => {
+                evidence::rebuild_sent_copy(&self.dir, &self.secrets.mailbox, v, &copy, held)
+            }
             (None, None) => Ok(None),
         };
         match rebuilt {

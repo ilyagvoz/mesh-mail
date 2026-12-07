@@ -1,15 +1,16 @@
 //! Design v1.4 rows 5 and 21 (§11.3, "Rebuilding the Envelopes"): the
 //! sender's other devices hold the Sent copy and its key-9 list, which the
-//! origin writes and nobody signs. Before rebuilding the Envelopes from
-//! them, a device checks both against the Submit its user's sealing device
-//! signed; any change the origin made shows as a mismatch.
+//! origin writes and nobody signs. A device checks both against the Submit
+//! its user's sealing device signed (`seal::check_sent_body`,
+//! `seal::check_sent_dests`); any change the origin made shows as a
+//! mismatch.
 
 mod common;
 
 use common::*;
 use mm_core::types::{AttachmentInfo, ReceiptRequest};
+use mm_crypto::CryptoError;
 use mm_crypto::seal::{self, OwnMailbox, SealOptions, SealedMessage};
-use mm_crypto::{CryptoError, node};
 
 const A: usize = 0;
 const B: usize = 1;
@@ -61,15 +62,18 @@ fn check(
     submit: &mm_core::types::Submit,
     dests: &[mm_core::types::SubmissionDest],
 ) -> Result<(), CryptoError> {
-    node::check_sent_copy(
+    seal::check_sent_body(
         submit,
         &s.body.body_salt,
         &s.body.key_commit,
         &s.body.sealed_body,
         atts,
-        dests,
-    )
+    )?;
+    seal::check_sent_dests(submit, dests).map(drop)
 }
+
+const KEY9: CryptoError =
+    CryptoError::Mismatch("your server changed this message (Sent copy key 9)");
 
 #[test]
 fn an_honest_sent_copy_and_key_9_agree_with_the_submit() {
@@ -101,16 +105,10 @@ fn a_swapped_list_does_not_give_the_submits_lists() {
     )
     .unwrap();
     let swapped =
-        seal::submission_dest(&mut w.rng, &mesh, &dest, &submit.msg_id, &[entry], &limits)
-            .unwrap();
+        seal::submission_dest(&mut w.rng, &mesh, &dest, &submit.msg_id, &[entry], &limits).unwrap();
     let mut dests = s.dests.clone();
     dests[1] = swapped;
-    assert_eq!(
-        check(&s, &atts, &submit, &dests),
-        Err(CryptoError::Mismatch(
-            "the Sent copy's lists do not give the Submit's lists"
-        ))
-    );
+    assert_eq!(check(&s, &atts, &submit, &dests), Err(KEY9));
 }
 
 /// Each other field the Submit commits to: a mismatch fails the check.
@@ -124,21 +122,16 @@ fn every_field_the_submit_commits_to_is_checked() {
     d[0].wraps[0] ^= 1;
     assert!(check(&s, &atts, &submit, &d).is_err());
 
-    // Unsorted (or repeated) wrap hashes.
+    // A wrap hash added to a list.
     let mut d = s.dests.clone();
     let h = d[0].wrap_hashes[0];
     d[0].wrap_hashes.push(h);
-    assert!(check(&s, &atts, &submit, &d).is_err());
+    assert_eq!(check(&s, &atts, &submit, &d), Err(KEY9));
 
     // The lists in another order: destinations no longer match key 17.
     let mut d = s.dests.clone();
     d.swap(0, 1);
-    assert_eq!(
-        check(&s, &atts, &submit, &d),
-        Err(CryptoError::Mismatch(
-            "the Sent copy's lists are not for the Submit's destinations in order"
-        ))
-    );
+    assert_eq!(check(&s, &atts, &submit, &d), Err(KEY9));
 
     // A list left out.
     assert!(check(&s, &atts, &submit, &s.dests[..1]).is_err());
@@ -149,7 +142,7 @@ fn every_field_the_submit_commits_to_is_checked() {
     assert_eq!(
         check(&s, &a, &submit, &s.dests),
         Err(CryptoError::Mismatch(
-            "the Sent copy's attachment roots are not the Submit's"
+            "your server changed this message: the Sent copy's attachments are not the Submit's"
         ))
     );
     let mut a = atts.clone();
@@ -157,21 +150,16 @@ fn every_field_the_submit_commits_to_is_checked() {
     assert_eq!(
         check(&s, &a, &submit, &s.dests),
         Err(CryptoError::Mismatch(
-            "the Sent copy's sealed body and attachments do not sum to the Submit's size"
+            "your server changed this message: the Sent copy's sizes do not sum to the Submit's"
         ))
     );
     assert!(check(&s, &[], &submit, &s.dests).is_err());
     let mut body = s.body.sealed_body.clone();
     body[0] ^= 1;
     assert_eq!(
-        node::check_sent_copy(
-            &submit,
-            &s.body.body_salt,
-            &s.body.key_commit,
-            &body,
-            &atts,
-            &s.dests,
-        ),
-        Err(CryptoError::Mismatch("msg_id"))
+        seal::check_sent_body(&submit, &s.body.body_salt, &s.body.key_commit, &body, &atts),
+        Err(CryptoError::Mismatch(
+            "your server changed this message: the Sent copy's body does not give the Submit's msg_id"
+        ))
     );
 }
