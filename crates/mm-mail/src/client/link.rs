@@ -22,7 +22,7 @@ use mm_core::ids::NodeId;
 use mm_core::types::AcceptReceipt;
 use mm_net::cbor::Value;
 use mm_net::link::LinkSettings;
-use mm_net::{PeerId, Request, Session, Transport};
+use mm_net::{PeerId, Request, Response, Session, Transport};
 
 use super::directory::ClientDirectory;
 use crate::proto::{self, NodeEntry, WireEntry, kind, op, status};
@@ -51,19 +51,33 @@ impl std::fmt::Debug for LinkConfig {
 
 /// The client's link to its home node.
 pub struct QuicHomeNode {
-    rt: tokio::runtime::Handle,
-    transport: Arc<Transport>,
+    wire: Wire,
     cfg: LinkConfig,
-    session: Option<Session>,
     dir: ClientDirectory,
     refreshed: Option<Instant>,
+}
+
+/// A node's answer to one request, handed over in the same process;
+/// `None` stands for a link that is down (or an answer that was lost).
+pub type InProcess = Box<dyn FnMut(&Request) -> Option<Response> + Send>;
+
+/// How requests reach the node.
+enum Wire {
+    Quic {
+        rt: tokio::runtime::Handle,
+        transport: Arc<Transport>,
+        session: Option<Session>,
+    },
+    /// The node's service called in the same process (tests and tools):
+    /// the same requests and answers, without QUIC.
+    Direct(InProcess),
 }
 
 impl std::fmt::Debug for QuicHomeNode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QuicHomeNode")
             .field("home", &self.cfg.home)
-            .field("connected", &self.session.is_some())
+            .field("connected", &self.connected())
             .finish_non_exhaustive()
     }
 }
@@ -87,10 +101,23 @@ impl QuicHomeNode {
         dir: ClientDirectory,
     ) -> Self {
         Self {
-            rt,
-            transport,
+            wire: Wire::Quic {
+                rt,
+                transport,
+                session: None,
+            },
             cfg,
-            session: None,
+            dir,
+            refreshed: None,
+        }
+    }
+
+    /// A link that hands each request to `node` in this process, as a
+    /// session to the home node would (tests and tools).
+    pub fn in_process(cfg: LinkConfig, dir: ClientDirectory, node: InProcess) -> Self {
+        Self {
+            wire: Wire::Direct(node),
+            cfg,
             dir,
             refreshed: None,
         }
@@ -98,60 +125,81 @@ impl QuicHomeNode {
 
     /// Whether a session is up now.
     pub fn connected(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| !s.is_closed())
+        match &self.wire {
+            Wire::Quic { session, .. } => session.as_ref().is_some_and(|s| !s.is_closed()),
+            Wire::Direct(_) => true,
+        }
     }
 
     /// Runs `fut` on the runtime and waits for it. Spawned rather than
     /// blocked on, so a runtime shutting down ends the wait as unreachable
     /// instead of panicking this thread.
     fn run<T: Send + 'static>(
-        &self,
+        rt: &tokio::runtime::Handle,
         fut: impl std::future::Future<Output = T> + Send + 'static,
     ) -> Result<T, NodeError> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        drop(self.rt.spawn(async move {
+        drop(rt.spawn(async move {
             let _ = tx.send(fut.await);
         }));
         rx.recv()
             .map_err(|_| unreachable("the runtime is shutting down"))
     }
 
-    fn session(&mut self) -> Result<Session, NodeError> {
-        if let Some(s) = &self.session
+    fn session(&mut self) -> Result<(tokio::runtime::Handle, Session), NodeError> {
+        let Wire::Quic {
+            rt,
+            transport,
+            session,
+        } = &mut self.wire
+        else {
+            return Err(unreachable("not a QUIC link"));
+        };
+        if let Some(s) = session
             && !s.is_closed()
         {
-            return Ok(s.clone());
+            return Ok((rt.clone(), s.clone()));
         }
-        self.session = None;
+        *session = None;
         let addr =
             (self.cfg.address)().ok_or_else(|| unreachable("no address for the home node"))?;
-        let transport = self.transport.clone();
+        let transport = transport.clone();
         let expected = PeerId(self.cfg.home.0);
         let link = self.cfg.link;
         let dial = async move { transport.dial(addr, expected, link).await };
         let dial_timeout = self.cfg.dial_timeout;
-        let s = self
-            .run(async move { tokio::time::timeout(dial_timeout, dial).await })?
-            .map_err(|_| unreachable("dial timed out"))?
-            .map_err(unreachable)?;
-        self.session = Some(s.clone());
+        let s = Self::run(
+            rt,
+            async move { tokio::time::timeout(dial_timeout, dial).await },
+        )?
+        .map_err(|_| unreachable("dial timed out"))?
+        .map_err(unreachable)?;
+        *session = Some(s.clone());
+        let rt = rt.clone();
         self.refreshed = None;
-        Ok(s)
+        Ok((rt, s))
     }
 
     fn call(&mut self, op: u64, body: Value) -> Result<Value, NodeError> {
-        let s = self.session()?;
         let req = Request::new(op, body);
-        let timeout = self.cfg.call_timeout;
-        let session = s.clone();
-        let resp =
-            self.run(async move { session.call(&req, mm_net::rpc::prio::MAIL, timeout).await })?;
-        let r = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                s.close(mm_net::rpc::close::NORMAL, b"");
-                self.session = None;
-                return Err(unreachable(e));
+        let r = if let Wire::Direct(node) = &mut self.wire {
+            node(&req).ok_or_else(|| unreachable("the in-process link is down"))?
+        } else {
+            let (rt, s) = self.session()?;
+            let timeout = self.cfg.call_timeout;
+            let session = s.clone();
+            let resp = Self::run(&rt, async move {
+                session.call(&req, mm_net::rpc::prio::MAIL, timeout).await
+            })?;
+            match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    s.close(mm_net::rpc::close::NORMAL, b"");
+                    if let Wire::Quic { session, .. } = &mut self.wire {
+                        *session = None;
+                    }
+                    return Err(unreachable(e));
+                }
             }
         };
         match r.status {
@@ -397,6 +445,29 @@ impl HomeNode for QuicHomeNode {
         )?;
         Ok(())
     }
+
+    fn publish_keys(&mut self, objects: &[Vec<u8>]) -> Result<Vec<u16>, NodeError> {
+        let r = self.call(
+            op::PUBLISH_KEYS,
+            Value::map([(
+                0,
+                Value::Array(objects.iter().map(|o| Value::bytes(o.clone())).collect()),
+            )]),
+        )?;
+        let results: Vec<u16> = proto::array_at(&r, 0, "results")
+            .map_err(malformed)?
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .map(|c| u16::try_from(c).unwrap_or(u16::MAX))
+                    .ok_or_else(|| malformed("a result is not a number"))
+            })
+            .collect::<Result<_, _>>()?;
+        if results.len() != objects.len() {
+            return Err(malformed("one result per object"));
+        }
+        Ok(results)
+    }
 }
 
 /// A [`HomeNode`] for a second connection to the same mailbox, such as an
@@ -451,6 +522,10 @@ impl HomeNode for CachedNode {
     }
 
     fn ack(&mut self, _: &[u8]) -> Result<(), NodeError> {
+        Err(not_here())
+    }
+
+    fn publish_keys(&mut self, _: &[Vec<u8>]) -> Result<Vec<u16>, NodeError> {
         Err(not_here())
     }
 }
