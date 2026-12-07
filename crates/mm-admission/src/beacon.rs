@@ -171,10 +171,14 @@ impl Listener {
                 .verify_truncated_left(&datagram[40..48])
                 .is_ok()
         })?;
-        let port = u16::from_be_bytes([datagram[6], datagram[7]]);
+        // The sender's address with the port its beacon states. Only the
+        // port changes: an IPv6 link-local sender keeps its interface
+        // scope, without which it cannot be dialled back.
+        let mut addr = from;
+        addr.set_port(u16::from_be_bytes([datagram[6], datagram[7]]));
         Some(Heard {
             node: *node,
-            addr: SocketAddr::new(from.ip(), port),
+            addr,
             flags: datagram[4],
         })
     }
@@ -249,6 +253,20 @@ mod tests {
         // Unknown node: tag ok, no hint match.
         let b2 = build(&k, 0, src, &Kid([3; 32]), &mut rng);
         assert!(Listener::new().read(&b2, src, &[k], &[node], now).is_none());
+    }
+
+    #[test]
+    fn a_link_local_sender_keeps_its_interface_scope() {
+        let mut rng = SeededRng::new(6);
+        let k = DiscKey::generate(1, &mut rng);
+        let node = Kid([9; 32]);
+        let stated: SocketAddr = "[fe80::2]:47700".parse().unwrap();
+        let b = build(&k, 0, stated, &node, &mut rng);
+        let from: SocketAddr = "[fe80::2%3]:5555".parse().unwrap();
+        let heard = Listener::new()
+            .read(&b, from, std::slice::from_ref(&k), &[node], Instant::now())
+            .unwrap();
+        assert_eq!(heard.addr, "[fe80::2%3]:47700".parse().unwrap());
     }
 
     #[test]

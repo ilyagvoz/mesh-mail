@@ -1,0 +1,359 @@
+//! Real nodes over QUIC in the fault harness: a joiner whose kit contacts
+//! are stale finds the mesh by beacon and joins in joiner mode; rogues on
+//! the same LAN are refused and learn nothing; the discovery key is handed
+//! on inside sessions and rolls when a node is revoked (design §6.7, §7,
+//! §8.3, §19.3 steps 5 and 6).
+
+mod common;
+
+use common::{Net, Opts, TURN, ms, now_ms, secs};
+use mm_acceptance::sut::RogueVariant;
+use mm_admission::auth::Mode;
+use mm_admission::beacon::{self, BEACON_LEN, DiscKey};
+use mm_admission::object::{Revocation, revoke};
+use mm_admission::sig::Signer;
+use mm_discovery::ContactSource;
+use mm_net::PeerId;
+use mm_testkit::{LinkProfile, Proto};
+
+/// N1, N2 and N3 up and connected through their kits' contacts; N2 also
+/// beacons on the LAN segment.
+async fn genesis(net: &Net) {
+    net.add_founded("N1", Opts::genesis());
+    net.add_founded("N2", Opts::genesis().on_lan());
+    net.add_founded("N3", Opts::genesis());
+    for n in ["N1", "N2", "N3"] {
+        net.started(n).await;
+    }
+    for (a, b) in [("N1", "N2"), ("N2", "N3"), ("N1", "N3")] {
+        net.wait(secs(20), &format!("{a} and {b} connected"), || {
+            net.connected(a, b)
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_with_stale_contacts_finds_n2_by_beacon_and_joins_in_joiner_mode() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(51, LinkProfile::perfect());
+    genesis(&net).await;
+    let n2 = net.id("N2");
+    let n4 = net.id("N4");
+    // Before it starts, nobody holds the joiner's NodeCert.
+    let n2r = net.running("N2").unwrap();
+    assert!(!n2r.disc.is_allied(&n4));
+
+    net.add_founded("N4", Opts::joiner());
+    let j = net.started("N4").await;
+    // Its kit's own trust set already finds it allied: it may dial.
+    assert_eq!(j.auth.mode_toward(&PeerId(n2.0)), Mode::Joining);
+    net.wait(secs(20), "N4 to join through N2", || net.joined("N4", "N2"))
+        .await;
+
+    let first = j.disc.first_contact().expect("a first contact");
+    assert_eq!(first.peer, n2);
+    assert_eq!(
+        first.via,
+        ContactSource::Beacon,
+        "found by beacon, not by its stale kit addresses"
+    );
+    let st = j.disc.stats();
+    assert!(st.beacons_recognised >= 1 && st.beacon_dials >= 1, "{st:?}");
+    assert_eq!(st.stale_attempts, 0, "its key is current");
+    // N2 admitted it in joiner mode and stored its bundle (§6.7 step 5):
+    // N4 is allied in N2's view now, and N4 will use mode 1 toward N2.
+    assert!(n2r.disc.is_allied(&n4));
+    assert_eq!(j.auth.mode_toward(&PeerId(n2.0)), Mode::NodeToNode);
+    // Its kit's contact addresses were stale: no session with N1 or N3
+    // came from them, and N2 heard no refusal.
+    assert!(!net.connected("N4", "N1") && !net.connected("N4", "N3"));
+    assert_eq!(n2r.handle.stats().unwrap().auth_refusals, 0);
+    net.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outsider_on_the_lan_sees_only_unlinkable_random_bytes() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(52, LinkProfile::perfect());
+    genesis(&net).await;
+    // A passive listener on the segment.
+    let r = net.mesh.add_external("R").unwrap();
+    let _sock = r.bind_udp().unwrap();
+    r.wait_peer("N2", Proto::Udp, secs(5)).await.unwrap();
+    let mut rx = net.lan.port("R").attach(&r);
+    let mut heard = Vec::new();
+    let t0 = std::time::Instant::now();
+    while heard.len() < 12 && t0.elapsed() < secs(20) {
+        if let Ok(Some(f)) = tokio::time::timeout(secs(2), rx.recv()).await {
+            heard.push(f);
+        }
+    }
+    assert!(heard.len() >= 12, "N2 beacons");
+    let ids: Vec<[u8; 32]> = ["N1", "N2", "N3", "N4"]
+        .iter()
+        .map(|n| net.id(n).0)
+        .collect();
+    let n2_key = net.boot("N2").kit.disc_key.unwrap();
+    let guess = DiscKey {
+        epoch: n2_key.epoch,
+        key: [0; 32],
+    };
+    let mut seen_r = std::collections::HashSet::new();
+    for (from, b) in &heard {
+        assert_eq!(b.len(), BEACON_LEN);
+        // No node id, nor any 6 bytes of one, appears.
+        for id in &ids {
+            for w in id.windows(6) {
+                assert!(!b.windows(6).any(|x| x == w), "a node id leaks");
+            }
+        }
+        // What §7.2 shows: magic, flags, port and epoch. Nothing else is
+        // the same from one beacon to the next.
+        assert!(
+            seen_r.insert(b[12..48].to_vec()),
+            "r, tag and hint differ every time"
+        );
+        // Without the key nothing verifies; with it, the tag binds N2's
+        // address and port as this listener sees them.
+        assert!(beacon::tag_verifies(b, from.ip(), std::slice::from_ref(&guess)).is_none());
+        assert!(beacon::tag_verifies(b, from.ip(), std::slice::from_ref(&n2_key)).is_some());
+        let elsewhere: std::net::IpAddr = "10.9.9.9".parse().unwrap();
+        assert!(beacon::tag_verifies(b, elsewhere, std::slice::from_ref(&n2_key)).is_none());
+    }
+    net.shutdown().await;
+}
+
+/// §19.3 step 6, at the discovery layer: R on the LAN with N4's kit, with
+/// (d) or without (c) the discovery key, but its own node key. It is
+/// refused with 0x10 and no session; (c) cannot verify a tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rogues_with_a_stolen_kit_are_refused_and_without_the_key_read_no_beacon() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(53, LinkProfile::perfect());
+    genesis(&net).await;
+    let n2r = net.running("N2").unwrap();
+    for (v, name) in [
+        (RogueVariant::StolenKitAndDiscoveryKey, "Rd"),
+        (RogueVariant::StolenKit, "Rc"),
+    ] {
+        net.add(name, net.rogue_boot(v), Opts::joiner());
+        let r = net.started(name).await;
+        net.wait(secs(20), &format!("{name} to try N2"), || {
+            let st = r.disc.stats();
+            st.beacon_dials + st.stale_attempts > 0
+        })
+        .await;
+        // Give its dials time to be refused (200 to 800 ms each).
+        tokio::time::sleep(secs(3)).await;
+        let st = r.disc.stats();
+        if v.has_discovery_key() {
+            assert!(st.tags_verified > 0, "(d) holds the key and recognises N2");
+        } else {
+            assert_eq!(st.tags_verified, 0, "(c) cannot verify a beacon tag");
+            assert!(st.stale_attempts > 0 && st.stale_attempts <= 3);
+        }
+        assert!(
+            r.handle.connected().unwrap().is_empty(),
+            "{name} has no session"
+        );
+        assert_eq!(r.handle.stats().unwrap().sessions_opened, 0);
+        assert!(r.disc.first_contact().is_none());
+        assert!(
+            !n2r.disc.is_allied(&r.id),
+            "N2 stored nothing that makes it allied"
+        );
+        assert!(
+            !n2r.handle.connected().unwrap().contains(&PeerId(r.id.0)),
+            "N2 holds no session with {name}"
+        );
+        net.mesh.stop(name).await;
+    }
+    assert!(
+        n2r.handle.stats().unwrap().auth_refusals > 0,
+        "N2 refused them"
+    );
+    net.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_newer_key_is_handed_on_inside_sessions() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(54, LinkProfile::perfect());
+    let newer = DiscKey {
+        epoch: 2,
+        key: [0x42; 32],
+    };
+    net.add_founded("N1", Opts::genesis());
+    net.add_founded(
+        "N2",
+        Opts {
+            key: Some(Some(newer.clone())),
+            ..Opts::genesis()
+        },
+    );
+    net.started("N1").await;
+    net.started("N2").await;
+    net.wait(secs(20), "N1 to adopt epoch 2 from N2", || {
+        net.running("N1")
+            .is_some_and(|r| r.disc.current_key().as_ref() == Some(&newer))
+    })
+    .await;
+    let n1 = net.running("N1").unwrap();
+    let n2 = net.running("N2").unwrap();
+    assert!(n2.disc.stats().keys_sent >= 1);
+    assert_eq!(n1.disc.stats().keys_adopted, 1);
+    // N3 starts later at epoch 1 and catches up from whichever it meets.
+    net.add_founded("N3", Opts::genesis());
+    net.started("N3").await;
+    net.wait(secs(20), "N3 to adopt epoch 2", || {
+        net.running("N3")
+            .is_some_and(|r| r.disc.current_key().as_ref() == Some(&newer))
+    })
+    .await;
+    // Hellos state the epoch: each peer's last Hello says 2 now.
+    let hello = n1.auth.peer_hello(&PeerId(n2.id.0));
+    assert!(hello.is_some());
+    net.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_rolls_the_key_and_the_revoked_node_is_left_behind() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(55, LinkProfile::perfect());
+    genesis(&net).await;
+    let (n1, n2, n3) = (
+        net.running("N1").unwrap(),
+        net.running("N2").unwrap(),
+        net.running("N3").unwrap(),
+    );
+    let old = n1.disc.current_key().unwrap();
+    // N3 revokes itself; trust sync would bring it to N1 and N2.
+    let boot = net.boot("N3");
+    let key = boot.identity();
+    let now = now_ms();
+    let rev = mm_admission::mint::revoke_self(
+        &key,
+        boot.kit.trust_set().unwrap().mesh_id(),
+        Revocation {
+            subject: key.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: now - 60_000,
+            last_good: None,
+            evidence: Vec::new(),
+        },
+        mm_admission::mint::hlc(now - 60_000),
+    )
+    .unwrap();
+    for r in [&n1, &n2] {
+        r.auth.trust().write().unwrap().insert(rev.clone()).unwrap();
+    }
+    net.wait(secs(20), "N1 and N2 to roll to one newer key", || {
+        let (a, b) = (
+            n1.disc.current_key().unwrap(),
+            n2.disc.current_key().unwrap(),
+        );
+        a.epoch >= 2 && a == b
+    })
+    .await;
+    // Give any stray hand-on time to land.
+    tokio::time::sleep(ms(500)).await;
+    let new = n1.disc.current_key().unwrap();
+    assert_eq!(
+        n3.disc.current_key(),
+        Some(old.clone()),
+        "nobody handed N3 the new key"
+    );
+    assert_eq!(n3.disc.stats().keys_adopted, 0);
+    // N3 cannot recognise a beacon under the new key.
+    let addr: std::net::SocketAddr = "10.0.0.2:47700".parse().unwrap();
+    let b = beacon::build(&new, 0, addr, &n2.id, &mut mm_admission::rng::OsRng);
+    assert!(beacon::tag_verifies(&b, addr.ip(), std::slice::from_ref(&old)).is_none());
+    assert!(beacon::tag_verifies(&b, addr.ip(), &[new]).is_some());
+    net.shutdown().await;
+}
+
+/// §7.6: a joiner whose kit key is stale cannot verify N2's beacons. It
+/// tries its kit contacts one at a time at the beacon's address, gets in
+/// when it names N2, and is handed the current key in that session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_with_a_stale_key_gets_in_by_trying_its_contacts_and_is_handed_the_key() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(56, LinkProfile::perfect());
+    genesis(&net).await;
+    let current = net.running("N2").unwrap().disc.current_key().unwrap();
+    let stale = DiscKey {
+        epoch: 0,
+        key: [0x5a; 32],
+    };
+    net.add_founded(
+        "N4",
+        Opts {
+            key: Some(Some(stale)),
+            ..Opts::joiner()
+        },
+    );
+    let j = net.started("N4").await;
+    net.wait(secs(20), "N4 to join through N2", || net.joined("N4", "N2"))
+        .await;
+    let first = j.disc.first_contact().unwrap();
+    assert_eq!(
+        (first.peer, first.via),
+        (net.id("N2"), ContactSource::Beacon)
+    );
+    let st = j.disc.stats();
+    assert_eq!(st.tags_verified, 0, "its key could verify nothing");
+    // Kit order is N1, N2, N3: N1 was tried at N2's address and refused.
+    assert!((2..=3).contains(&st.stale_attempts), "{st:?}");
+    net.wait(secs(10), "N4 to be handed the current key", || {
+        j.disc.current_key().as_ref() == Some(&current)
+    })
+    .await;
+    // With it, N4 now recognises beacons like any allied node.
+    net.wait(secs(10), "N4 to verify a beacon", || {
+        j.disc.stats().tags_verified > 0
+    })
+    .await;
+    net.shutdown().await;
+}
+
+/// A joiner whose kit key has the mesh's epoch but another key (exported
+/// in one half of a split mesh, say): it can verify no beacon, and none
+/// states a newer epoch, yet it tries its contacts at a beacon's address
+/// (§7.6: "beacons it cannot verify"), joins, and ends on one key with N2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joiner_with_the_mesh_epoch_but_another_key_tries_its_contacts_and_joins() {
+    let _turn = TURN.lock().await;
+    let net = Net::new(57, LinkProfile::perfect());
+    genesis(&net).await;
+    let current = net.running("N2").unwrap().disc.current_key().unwrap();
+    let other = DiscKey {
+        epoch: current.epoch,
+        key: [0x5a; 32],
+    };
+    net.add_founded(
+        "N4",
+        Opts {
+            key: Some(Some(other)),
+            ..Opts::joiner()
+        },
+    );
+    let j = net.started("N4").await;
+    net.wait(secs(20), "N4 to join through N2", || net.joined("N4", "N2"))
+        .await;
+    let first = j.disc.first_contact().unwrap();
+    assert_eq!(
+        (first.peer, first.via),
+        (net.id("N2"), ContactSource::Beacon)
+    );
+    let st = j.disc.stats();
+    assert!(st.stale_attempts > 0, "{st:?}");
+    // The two keys meet in the session: both keep the greater.
+    let n2 = net.running("N2").unwrap();
+    net.wait(secs(10), "N4 and N2 on one key", || {
+        j.disc.current_key().is_some() && j.disc.current_key() == n2.disc.current_key()
+    })
+    .await;
+    net.shutdown().await;
+}

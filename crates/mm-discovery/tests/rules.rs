@@ -1,0 +1,543 @@
+//! Discovery's rules one at a time, with no network: a recording dialer
+//! stands in for the node, and beacons are built by hand.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use common::{Net, fast_params, now_ms};
+use mm_admission::NodeId;
+use mm_admission::beacon::{self, DiscKey, FLAG_JOINERS};
+use mm_admission::ids::Kid;
+use mm_admission::net::system_clock;
+use mm_admission::object::{Revocation, revoke};
+use mm_admission::rng::SeededRng;
+use mm_admission::sig::Signer;
+use mm_discovery::lan::BoxFuture;
+use mm_discovery::{Dialer, Discovery, DiscoveryConfig, DiscoveryParams, wire};
+use mm_net::rpc::status;
+use mm_net::{PeerId, Request, Value};
+use mm_testkit::LinkProfile;
+
+#[derive(Default)]
+struct Recorder {
+    dials: Mutex<Vec<(NodeId, SocketAddr)>>,
+    probes: Mutex<Vec<(NodeId, SocketAddr)>>,
+    connected: Mutex<Vec<NodeId>>,
+}
+
+impl Dialer for Recorder {
+    fn dial(&self, node: NodeId, _: &str, addr: SocketAddr) {
+        self.dials.lock().unwrap().push((node, addr));
+    }
+
+    fn probe(&self, node: NodeId, _: &str, addr: SocketAddr) -> BoxFuture<'_, bool> {
+        self.probes.lock().unwrap().push((node, addr));
+        Box::pin(async { false })
+    }
+
+    fn connected(&self) -> Vec<NodeId> {
+        self.connected.lock().unwrap().clone()
+    }
+}
+
+impl Recorder {
+    fn beacon_dials(&self) -> Vec<(NodeId, SocketAddr)> {
+        self.dials.lock().unwrap().clone()
+    }
+}
+
+struct Setup {
+    net: Net,
+    disc: Arc<Discovery>,
+    dialer: Arc<Recorder>,
+    key: DiscKey,
+    n2: Kid,
+    trust: Arc<std::sync::RwLock<mm_admission::TrustSet>>,
+}
+
+/// N1's discovery with no contacts to dial at start (so every dial seen
+/// comes from a beacon), its kit's trust set and key.
+fn setup(joining: bool, key: Option<DiscKey>, params: DiscoveryParams) -> Setup {
+    let net = Net::new(41, LinkProfile::perfect());
+    let boot = net.boot(if joining { "N4" } else { "N1" });
+    let kit_key = boot.kit.disc_key.clone().unwrap();
+    let mut dc = DiscoveryConfig::new(boot.identity().kid());
+    dc.params = params;
+    dc.joining = joining;
+    // The kit's contacts, so a stale-key attempt would have someone to try.
+    dc.contacts = mm_discovery::joiner::kit_contacts(&boot.kit);
+    let trust = Arc::new(std::sync::RwLock::new(boot.kit.trust_set().unwrap()));
+    let disc = Discovery::new(
+        dc,
+        key.or(Some(kit_key.clone())),
+        trust.clone(),
+        system_clock(),
+    );
+    let dialer = Arc::new(Recorder::default());
+    // No contacts dialled at start: the resolver answers nothing.
+    disc.start(
+        dialer.clone(),
+        None,
+        Some(Arc::new(|_: &Kid| None)),
+        mm_node::tokio_spawner(),
+    );
+    let n2 = net.id("N2");
+    Setup {
+        net,
+        disc,
+        dialer,
+        key: kit_key,
+        n2,
+        trust,
+    }
+}
+
+fn from(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_beacon_from_an_allied_node_dials_it_once_and_nothing_else_does() {
+    let s = setup(false, None, fast_params());
+    let mut rng = SeededRng::new(1);
+    let at = from("10.0.0.2:47700");
+    let b = beacon::build(&s.key, FLAG_JOINERS, at, &s.n2, &mut rng);
+
+    s.disc.on_datagram(from("10.0.0.2:51000"), &b);
+    assert_eq!(
+        s.dialer.beacon_dials(),
+        vec![(s.n2, at)],
+        "dials the packet's source with the port field"
+    );
+
+    // A replay of the same beacon, from the same address: dropped.
+    s.disc.on_datagram(from("10.0.0.2:51000"), &b);
+    // Moved to another address: the tag binds the sender's address.
+    s.disc.on_datagram(from("10.0.0.3:51000"), &b);
+    // Under another key of the same epoch (an outsider's guess).
+    let other = DiscKey {
+        epoch: 1,
+        key: [7; 32],
+    };
+    s.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&other, 0, at, &s.n2, &mut rng),
+    );
+    // From a node that is not allied here (the hint names nobody known).
+    s.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&s.key, 0, at, &Kid([9; 32]), &mut rng),
+    );
+    // Not a beacon at all.
+    s.disc.on_datagram(from("10.0.0.2:51000"), &[0u8; 48]);
+    s.disc.on_datagram(from("10.0.0.2:51000"), &b[..40]);
+    // Its own beacon, looped back.
+    let me = s.net.id("N1");
+    s.disc.on_datagram(
+        from("10.0.0.1:51000"),
+        &beacon::build(&s.key, 0, from("10.0.0.1:47700"), &me, &mut rng),
+    );
+    assert_eq!(s.dialer.beacon_dials().len(), 1);
+    let st = s.disc.stats();
+    assert_eq!(st.beacon_dials, 1);
+    assert_eq!(st.beacons_recognised, 1);
+    assert_eq!(st.stale_attempts, 0);
+
+    // A fresh beacon at the same address soon after: no redial, so a
+    // beacon every few seconds never defeats the node's backoff.
+    s.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&s.key, 0, at, &s.n2, &mut rng),
+    );
+    assert_eq!(s.dialer.beacon_dials().len(), 1);
+    // At a new address it is news.
+    let moved = from("10.0.0.4:47700");
+    s.disc.on_datagram(
+        from("10.0.0.4:51000"),
+        &beacon::build(&s.key, 0, moved, &s.n2, &mut rng),
+    );
+    assert_eq!(s.dialer.beacon_dials().last(), Some(&(s.n2, moved)));
+    // While a session is up, a beacon dials nobody.
+    s.dialer.connected.lock().unwrap().push(s.n2);
+    let n3 = s.net.id("N3");
+    s.dialer.connected.lock().unwrap().push(n3);
+    s.disc.on_datagram(
+        from("10.0.0.5:51000"),
+        &beacon::build(&s.key, 0, from("10.0.0.5:47700"), &n3, &mut rng),
+    );
+    assert_eq!(s.dialer.beacon_dials().len(), 2);
+}
+
+#[tokio::test]
+async fn old_epoch_beacons_are_not_heard_and_the_one_before_is() {
+    let s = setup(false, None, fast_params());
+    let mut rng = SeededRng::new(2);
+    let at = from("10.0.0.2:47700");
+    // Adopt epoch 3 from an allied peer: epoch 1 is two behind.
+    let k3 = DiscKey {
+        epoch: 3,
+        key: [3; 32],
+    };
+    assert!(
+        s.disc
+            .serve(PeerId(s.n2.0), &wire::key_request(&k3))
+            .is_ok()
+    );
+    assert_eq!(s.disc.epoch(), 3);
+    s.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&s.key, 0, at, &s.n2, &mut rng),
+    );
+    assert!(
+        s.dialer.beacon_dials().is_empty(),
+        "an epoch two behind is not heard"
+    );
+    // Epoch 3, and the previous key when it is the one before.
+    let k4 = DiscKey {
+        epoch: 4,
+        key: [4; 32],
+    };
+    assert!(
+        s.disc
+            .serve(PeerId(s.n2.0), &wire::key_request(&k4))
+            .is_ok()
+    );
+    s.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&k3, 0, at, &s.n2, &mut rng),
+    );
+    assert_eq!(
+        s.dialer.beacon_dials().len(),
+        1,
+        "the epoch before is heard"
+    );
+}
+
+#[tokio::test]
+async fn a_joiner_with_a_stale_key_tries_each_contact_once_at_an_unverified_beacon() {
+    let mut p = fast_params();
+    p.stale_gap = std::time::Duration::ZERO;
+    let s = setup(true, None, p.clone());
+    let mut rng = SeededRng::new(3);
+    let newer = DiscKey {
+        epoch: 2,
+        key: [2; 32],
+    };
+    let at = from("10.0.0.2:47700");
+    for _ in 0..20 {
+        s.disc.on_datagram(
+            from("10.0.0.2:51000"),
+            &beacon::build(&newer, 0, at, &s.n2, &mut rng),
+        );
+        tokio::task::yield_now().await;
+    }
+    let probes = s.dialer.probes.lock().unwrap().clone();
+    let contacts: Vec<Kid> = ["N1", "N2", "N3"].iter().map(|n| s.net.id(n)).collect();
+    assert_eq!(
+        probes,
+        contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
+        "one attempt per kit contact, at the beacon's address, then none"
+    );
+    assert!(s.dialer.beacon_dials().is_empty());
+    // A beacon at our own epoch that fails its tag may come from the key
+    // that won an equal-epoch race (§7.3): the contacts are tried there too.
+    let s2 = setup(true, None, p.clone());
+    let same_epoch = DiscKey {
+        epoch: 1,
+        key: [8; 32],
+    };
+    for _ in 0..20 {
+        s2.disc.on_datagram(
+            from("10.0.0.2:51000"),
+            &beacon::build(&same_epoch, 0, at, &s2.n2, &mut rng),
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *s2.dialer.probes.lock().unwrap(),
+        contacts.iter().map(|c| (*c, at)).collect::<Vec<_>>(),
+        "a beacon at our epoch that we cannot verify is tried like a newer one"
+    );
+    // An older epoch is no news of a newer key: nothing.
+    let s3 = setup(true, None, p);
+    let older = DiscKey {
+        epoch: 0,
+        key: [9; 32],
+    };
+    s3.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&older, 0, at, &s3.n2, &mut rng),
+    );
+    tokio::task::yield_now().await;
+    assert!(s3.dialer.probes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_node_that_has_joined_makes_no_stale_key_attempts() {
+    let s = setup(false, None, fast_params());
+    let mut rng = SeededRng::new(4);
+    let newer = DiscKey {
+        epoch: 2,
+        key: [2; 32],
+    };
+    s.disc.on_datagram(
+        from("10.0.0.2:51000"),
+        &beacon::build(&newer, 0, from("10.0.0.2:47700"), &s.n2, &mut rng),
+    );
+    tokio::task::yield_now().await;
+    assert!(s.dialer.probes.lock().unwrap().is_empty());
+    assert_eq!(s.disc.stats().stale_attempts, 0);
+}
+
+#[tokio::test]
+async fn a_node_without_the_key_hears_nothing_and_dials_nobody() {
+    let net = Net::new(42, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let key = boot.kit.disc_key.clone().unwrap();
+    // A listener with no kit contacts and no key: an outsider on the LAN.
+    let dc = DiscoveryConfig {
+        joining: true,
+        ..DiscoveryConfig::new(Kid([0xee; 32]))
+    };
+    let trust = Arc::new(std::sync::RwLock::new(boot.kit.trust_set().unwrap()));
+    let disc = Discovery::new(dc, None, trust, system_clock());
+    let dialer = Arc::new(Recorder::default());
+    disc.start(dialer.clone(), None, None, mm_node::tokio_spawner());
+    let mut rng = SeededRng::new(5);
+    for i in 0..50u8 {
+        let at = SocketAddr::new([10, 0, 0, i].into(), 47700);
+        disc.on_datagram(
+            at,
+            &beacon::build(&key, FLAG_JOINERS, at, &net.id("N2"), &mut rng),
+        );
+    }
+    tokio::task::yield_now().await;
+    let st = disc.stats();
+    assert_eq!(st.datagrams_heard, 50);
+    assert_eq!(st.tags_verified, 0);
+    assert_eq!(st.beacons_recognised, 0);
+    assert!(dialer.beacon_dials().is_empty() && dialer.probes.lock().unwrap().is_empty());
+    assert_eq!(
+        disc.hello(),
+        mm_admission::cbor::Value::Map(Vec::new()),
+        "states no epoch"
+    );
+}
+
+#[tokio::test]
+async fn op_13_is_served_only_to_allied_peers_and_only_well_formed() {
+    let s = setup(false, None, fast_params());
+    let newer = DiscKey {
+        epoch: 5,
+        key: [5; 32],
+    };
+    // A peer this node does not find allied: refused, nothing adopted.
+    let r = s.disc.serve(PeerId([0x77; 32]), &wire::key_request(&newer));
+    assert_eq!(r.status, status::NOT_ALLIED);
+    assert_eq!(s.disc.epoch(), 1);
+    // Malformed.
+    let r = s.disc.serve(
+        PeerId(s.n2.0),
+        &Request::new(13, Value::map([(0, Value::Uint(5))])),
+    );
+    assert_eq!(r.status, status::BAD_REQUEST);
+    assert_eq!(s.disc.stats().keys_refused, 2);
+    // An older key from an allied peer changes nothing.
+    let old = DiscKey {
+        epoch: 0,
+        key: [1; 32],
+    };
+    assert!(
+        s.disc
+            .serve(PeerId(s.n2.0), &wire::key_request(&old))
+            .is_ok()
+    );
+    assert_eq!(s.disc.epoch(), 1);
+    // A newer one is adopted, and the Hello says so.
+    assert!(
+        s.disc
+            .serve(PeerId(s.n2.0), &wire::key_request(&newer))
+            .is_ok()
+    );
+    assert_eq!(s.disc.current_key(), Some(newer));
+    assert_eq!(wire::hello_epoch(&s.disc.hello()), Some(5));
+    assert_eq!(s.disc.stats().keys_adopted, 1);
+}
+
+#[tokio::test]
+async fn learning_of_a_revocation_rotates_the_key_after_a_short_wait() {
+    let s = setup(false, None, fast_params());
+    let trust_handle = {
+        // The same trust set discovery reads: insert as trust sync would.
+        let boot = s.net.boot("N3");
+        let n3 = boot.identity();
+        let mesh = boot.kit.trust_set().unwrap().mesh_id();
+        let now = now_ms();
+        mm_admission::mint::revoke_self(
+            &n3,
+            mesh,
+            Revocation {
+                subject: n3.kid(),
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: now - 60_000,
+                last_good: None,
+                evidence: Vec::new(),
+            },
+            mm_admission::mint::hlc(now - 60_000),
+        )
+        .unwrap()
+    };
+    let before = s.disc.current_key().unwrap();
+    // Nothing happens without news.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(s.disc.current_key(), Some(before.clone()));
+    s.trust.write().unwrap().insert(trust_handle).unwrap();
+    let t0 = std::time::Instant::now();
+    while s.disc.epoch() == 1 && t0.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.disc.epoch(), 2, "rotated to epoch 2");
+    assert_ne!(s.disc.current_key().unwrap().key, before.key);
+    assert_eq!(s.disc.stats().rotations, 1);
+    assert!(!s.disc.is_allied(&s.net.id("N3")));
+}
+
+/// A beacon that arrives first refreshes the allied list; the revocation
+/// it brought must still start a rotation at the next tick.
+#[tokio::test]
+async fn a_revocation_is_noticed_even_when_a_beacon_refreshes_first() {
+    let s = setup(false, None, fast_params());
+    let boot = s.net.boot("N3");
+    let n3 = boot.identity();
+    let now = now_ms();
+    let rev = mm_admission::mint::revoke_self(
+        &n3,
+        boot.kit.trust_set().unwrap().mesh_id(),
+        Revocation {
+            subject: n3.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: now - 60_000,
+            last_good: None,
+            evidence: Vec::new(),
+        },
+        mm_admission::mint::hlc(now - 60_000),
+    )
+    .unwrap();
+    // Beacon-shaped, so the listener reads that far, with a tag that fails.
+    let mut junk = [0u8; beacon::BEACON_LEN];
+    junk[..4].copy_from_slice(beacon::MAGIC);
+    s.trust.write().unwrap().insert(rev).unwrap();
+    s.disc.on_datagram(from("10.0.0.7:47701"), &junk);
+    let t0 = std::time::Instant::now();
+    while s.disc.epoch() == 1 && t0.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.disc.epoch(), 2, "rotated to epoch 2");
+}
+
+/// A kit contact whose PeerRecord lists two addresses: the node keeps the
+/// first as the neighbour's, and the second is tried once after a wait.
+#[tokio::test]
+async fn every_recorded_address_of_a_contact_is_tried() {
+    let net = Net::new(42, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = boot.kit.trust_set().unwrap();
+    let mesh = trust.mesh_id();
+    let n2 = net.boot("N2").identity();
+    let addr = |last: u8| mm_admission::object::PeerAddr {
+        ip: vec![192, 0, 2, last],
+        port: 47700,
+        kind: 2,
+    };
+    let record = mm_admission::mint::peer_record(
+        &n2,
+        mesh,
+        mm_admission::object::PeerRecord {
+            seq: 2,
+            addrs: vec![addr(10), addr(11)],
+            links: Vec::new(),
+            queue: None,
+            time: None,
+            disc_epoch: 1,
+            sw: String::new(),
+            elog: None,
+        },
+        mm_admission::mint::hlc(now_ms()),
+    )
+    .unwrap();
+    let trust = Arc::new(std::sync::RwLock::new(trust));
+    trust.write().unwrap().insert(record).unwrap();
+    let mut dc = DiscoveryConfig::new(boot.identity().kid());
+    dc.params = fast_params();
+    dc.contacts = vec![n2.kid()];
+    let disc = Discovery::new(dc, boot.kit.disc_key.clone(), trust, system_clock());
+    let dialer = Arc::new(Recorder::default());
+    disc.start(dialer.clone(), None, None, mm_node::tokio_spawner());
+    assert_eq!(
+        dialer.beacon_dials(),
+        vec![(n2.kid(), from("192.0.2.10:47700"))]
+    );
+    assert!(
+        dialer.probes.lock().unwrap().is_empty(),
+        "not before the wait"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert_eq!(
+        dialer.probes.lock().unwrap().clone(),
+        vec![(n2.kid(), from("192.0.2.11:47700"))]
+    );
+}
+
+/// The real LAN: two nodes' discovery over UDP multicast on loopback. N1
+/// hears N2's beacon and dials N2's QUIC port at the interface address.
+#[tokio::test]
+async fn beacons_over_udp_multicast_lead_to_the_senders_quic_port() {
+    use mm_discovery::{UdpLan, UdpLanConfig};
+    let port = 20_000 + (std::process::id() % 20_000) as u16;
+    let lan = |quic| -> Option<Arc<dyn mm_discovery::Lan>> {
+        match UdpLan::bind(UdpLanConfig {
+            v4: vec![std::net::Ipv4Addr::LOCALHOST],
+            v6: Vec::new(),
+            quic_port: quic,
+            beacon_port: port,
+        }) {
+            Ok(l) => Some(Arc::new(l)),
+            Err(e) => {
+                eprintln!("skipped: no multicast here: {e}");
+                None
+            }
+        }
+    };
+    let net = Net::new(43, LinkProfile::perfect());
+    let start = |name: &str, quic: u16| -> Option<(Arc<Discovery>, Arc<Recorder>)> {
+        let boot = net.boot(name);
+        let mut dc = DiscoveryConfig::new(boot.identity().kid());
+        dc.params = fast_params();
+        let trust = Arc::new(std::sync::RwLock::new(boot.kit.trust_set().unwrap()));
+        let disc = Discovery::new(dc, boot.kit.disc_key.clone(), trust, system_clock());
+        let dialer = Arc::new(Recorder::default());
+        disc.start(
+            dialer.clone(),
+            Some(lan(quic)?),
+            Some(Arc::new(|_: &Kid| None)),
+            mm_node::tokio_spawner(),
+        );
+        Some((disc, dialer))
+    };
+    let (Some((_d1, r1)), Some((d2, _r2))) = (start("N1", 47801), start("N2", 47802)) else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    while r1.beacon_dials().is_empty() && t0.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(d2.stats().beacons_sent > 0);
+    assert_eq!(
+        r1.beacon_dials().first(),
+        Some(&(net.id("N2"), from("127.0.0.1:47802")))
+    );
+}
