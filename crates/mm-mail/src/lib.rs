@@ -11,6 +11,8 @@
 //!   devices from nodes.
 //! - [`proto`]: the device operations on the wire.
 
+#[cfg(feature = "fault-hooks")]
+pub mod cheats;
 pub mod client;
 pub mod devauth;
 pub mod node;

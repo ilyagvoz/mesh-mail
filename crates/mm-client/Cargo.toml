@@ -19,5 +19,10 @@ getrandom.workspace = true
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
 
+[features]
+# The acceptance run's lying-device case (`Client::force_read_receipt`),
+# only for it.
+fault-hooks = []
+
 [lints]
 workspace = true

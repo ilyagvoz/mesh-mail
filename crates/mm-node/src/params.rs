@@ -108,6 +108,16 @@ pub struct NodeParams {
     /// While the peer stays silent, the wait between fresh attempts
     /// doubles after every attempt, up to this.
     pub redial_max_wait: Duration,
+    /// Refusals before authentication (design §8.3, `refusal_limit`): more
+    /// than this many a minute from one source address...
+    pub refusals_per_minute: usize,
+    /// ...or more than this many from one host, whatever its ports (an
+    /// IPv4 address or an IPv6 /64). Handshakes that time out or drop count
+    /// here too. A test mesh whose peers all share one loopback host raises
+    /// it, so one peer's refusals do not lock out the others.
+    pub refusals_per_minute_per_host: usize,
+    /// ...blocks that address, or that host, for this long.
+    pub refusal_block: Duration,
 }
 
 impl Default for NodeParams {
@@ -148,6 +158,9 @@ impl Default for NodeParams {
             trust_sync_max_pages: 16 * 1024,
             redial_min_wait: Duration::from_millis(500),
             redial_max_wait: Duration::from_secs(60),
+            refusals_per_minute: 5,
+            refusals_per_minute_per_host: 20,
+            refusal_block: Duration::from_secs(600),
         }
     }
 }
