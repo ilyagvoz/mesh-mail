@@ -1351,6 +1351,8 @@ struct SessionInner {
     confirmed: Confirmed,
     /// The rate the peer stated in its Hello (key 2 `bw_kbps`, §8.4).
     stated_kbps: Option<u64>,
+    /// The Hello the peer sent in this session's own handshake (§8.4).
+    peer_hello: Option<Vec<u8>>,
     timing: Timing,
 }
 
@@ -1469,6 +1471,7 @@ impl Session {
             peer,
             last,
             stated_kbps,
+            peer_hello,
         } = auth;
         // Only now are the handshake's lost packets known for lost: a
         // later packet had to be acknowledged.
@@ -1485,6 +1488,7 @@ impl Session {
                 link: Mutex::new(link),
                 confirmed: Confirmed::new(last),
                 stated_kbps,
+                peer_hello,
                 timing: Timing {
                     sink: Mutex::new(None),
                     slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1572,6 +1576,15 @@ impl Session {
     /// receives from this side (§8.4 key 2, §14.6), if it stated one.
     pub fn stated_kbps(&self) -> Option<u64> {
         self.inner.stated_kbps
+    }
+
+    /// The Hello the peer sent in this session's own handshake (§8.4), as
+    /// the CBOR it sent, if the authenticator kept one. Read this, not a
+    /// Hello kept per peer, for what is decided on this session: when two
+    /// nodes dial each other at once, each finishes two handshakes, and
+    /// either may finish last.
+    pub fn peer_hello(&self) -> Option<&[u8]> {
+        self.inner.peer_hello.as_deref()
     }
 
     /// Times the peer's answers from now on (design §14.6): each answer

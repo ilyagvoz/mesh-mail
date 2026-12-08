@@ -30,7 +30,7 @@ use crate::auth::{
     Admitted, Creds, DialTarget, EXPORTER_INITIATOR, EXPORTER_RESPONDER, HandshakeKey, Initiator,
     LinkRateFn, MAX_AUTH_FRAME, Mode, Responder, stated_rate, with_stated_rate,
 };
-use crate::cbor::Value;
+use crate::cbor::{self, Value};
 use crate::ids::{Kid, MeshId, Oid};
 use crate::kit::NodeBootstrap;
 use crate::object::{Body, ObjectType, SignedObject, Statement};
@@ -48,8 +48,18 @@ pub type Clock = Arc<dyn Fn() -> (u64, ClockState) + Send + Sync>;
 pub type HelloSource = Arc<dyn Fn() -> Value + Send + Sync>;
 
 /// Most peers whose last Hello is remembered; past it the map starts over
-/// (a Hello is only advice, read once as a session comes up).
+/// (a Hello is only advice; a session carries its own, [`session_hello`]).
 const MAX_PEER_HELLOS: usize = 4096;
+
+/// The Hello the peer sent in `session`'s own handshake (§8.4), as this
+/// crate's authenticator kept it on the session: what a decision taken as
+/// the session comes up reads, rather than
+/// [`AlliedAuthenticator::peer_hello`], which holds whichever handshake
+/// with that peer finished last. `None` for a session another
+/// authenticator made, or one whose Hello does not decode.
+pub fn session_hello(session: &mm_net::Session) -> Option<Value> {
+    cbor::decode(session.peer_hello()?, MAX_AUTH_FRAME).ok()
+}
 
 /// The system clock, taken as synchronised.
 pub fn system_clock() -> Clock {
@@ -174,8 +184,12 @@ impl AlliedAuthenticator {
             .clone()
     }
 
-    /// The Hello `peer` sent in its last handshake with this node, as
-    /// initiator (in its AuthInit) or responder (in its AuthAccept).
+    /// The Hello `peer` sent in the last handshake with this node to
+    /// finish, as initiator (in its AuthInit) or responder (in its
+    /// AuthAccept), whichever session that was. Two nodes that dial each
+    /// other at once finish two handshakes, and the one finishing last may
+    /// be the one whose session is then dropped: for what is decided on a
+    /// session, read that session's own Hello ([`session_hello`]).
     pub fn peer_hello(&self, peer: &PeerId) -> Option<Value> {
         self.peer_hellos
             .lock()
@@ -503,10 +517,12 @@ impl Authenticator for AlliedAuthenticator {
                 self.note_cert_held(expected);
             }
             let stated_kbps = stated_rate(&accepted.hello);
+            let peer_hello = Some(cbor::encode(&accepted.hello));
             self.note_hello(expected, accepted.hello);
             Ok(Authenticated {
                 peer: expected,
                 stated_kbps,
+                peer_hello,
             })
         })
     }
@@ -545,11 +561,13 @@ impl Authenticator for AlliedAuthenticator {
             let _ = send.finish();
             let peer = PeerId(admitted.peer.0);
             let stated_kbps = stated_rate(&admitted.peer_hello);
+            let peer_hello = Some(cbor::encode(&admitted.peer_hello));
             self.note_hello(peer, admitted.peer_hello);
             Ok(Responded {
                 peer,
                 last: Some(send),
                 stated_kbps,
+                peer_hello,
             })
         })
     }
