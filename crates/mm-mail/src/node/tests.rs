@@ -8,6 +8,7 @@
 
 mod certified;
 mod node_keys;
+mod open_tx;
 mod renewal;
 mod row_34;
 
