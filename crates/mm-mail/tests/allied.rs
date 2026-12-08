@@ -678,6 +678,47 @@ fn addr_of(a: SocketAddr) -> PeerAddr {
     }
 }
 
+/// Design v1.4 row 48: a mail server signs its own PeerRecord only once
+/// its mesh time settles, so a record is never dated by a clock that a
+/// decision has not looked at yet. Here no neighbour answers: it signs
+/// nothing until the settle wait has passed (shortened by the test).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_server_signs_its_peer_record_once_its_time_settles() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let boot = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    let n2 = start_full(
+        &boot,
+        None,
+        None,
+        dir.path(),
+        false,
+        NodeParams {
+            time_settle_wait: Duration::from_secs(600),
+            ..NodeParams::for_tests()
+        },
+        Advertise::These(vec![addr(7000)]),
+        Arc::new(SystemClock),
+    );
+    let before = own_record(&n2, &boot).map(|r| r.seq);
+    for _ in 0..6 {
+        tokio::time::sleep(ms(100)).await;
+        assert!(!n2.mail.time.settled());
+        assert_eq!(
+            own_record(&n2, &boot).map(|r| r.seq),
+            before,
+            "a PeerRecord signed before the node's time settled"
+        );
+    }
+    n2.mail.time.set_settle_wait(Duration::ZERO);
+    let r = record_where("N2's PeerRecord once settled", &n2, &boot, |r| {
+        Some(r.seq) != before
+    })
+    .await;
+    assert_eq!(r.addrs, vec![addr(7000)]);
+    n2.shutdown();
+}
+
 /// Every part of a mail server judges by the node's own mesh time and
 /// its state (§13.3): its trust store, which closes sessions, states
 /// what the node's time states, and its PeerRecord is dated by that time,
