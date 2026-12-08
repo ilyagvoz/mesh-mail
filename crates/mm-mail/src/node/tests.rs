@@ -80,18 +80,53 @@ std::thread_local! {
     /// The next save of new NodeKeys on this thread reports a failure
     /// after its commit went through (a sync error after the write).
     static FAIL_KEY_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The next look at what a failed save of NodeKeys left fails too.
-    static FAIL_KEY_REREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This many more looks on this thread at what a failed save of
+    /// NodeKeys left fail too.
+    static FAIL_KEY_REREAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The next save of new NodeKeys on this thread raises only the first
+    /// version (a stand-in for a store that kept the keys apart from the
+    /// other bumps).
+    static SKIP_KEY_BUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next save of new NodeKeys on this thread fails before its
+    /// commit and leaves its transaction open, as when the rollback on
+    /// drop fails too.
+    static LEAVE_KEY_TX_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Rolling back a transaction left open fails this many more times on
+    /// this thread.
+    static FAIL_ROLLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Runs once on this thread right after the next commit of new
     /// NodeKeys, with the store still held.
     static AFTER_KEY_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Called by [`super::store::MailStore::node_keys_outcome`]: true once if
-/// a test on this thread armed [`FAIL_KEY_REREAD`].
+/// Called by [`super::store::MailStore::kept_node_keys`]: true while a
+/// test on this thread has [`FAIL_KEY_REREAD`] left.
 pub(super) fn fail_key_reread() -> bool {
-    FAIL_KEY_REREAD.with(|f| f.replace(false))
+    FAIL_KEY_REREAD.with(|f| f.replace(f.get().saturating_sub(1))) > 0
+}
+
+/// Called by [`super::store::MailStore::save_node_keys`]: true once if a
+/// test on this thread armed [`SKIP_KEY_BUMP`].
+pub(super) fn skip_key_bump() -> bool {
+    SKIP_KEY_BUMP.with(|f| f.replace(false))
+}
+
+/// Called by [`super::store::MailStore::save_node_keys`] before its
+/// commit: true once if a test on this thread armed [`LEAVE_KEY_TX_OPEN`].
+pub(super) fn leave_key_tx_open() -> bool {
+    LEAVE_KEY_TX_OPEN.with(|f| f.replace(false))
+}
+
+/// Called before a transaction left open is rolled back: fails while a
+/// test on this thread has [`FAIL_ROLLBACK`] left.
+pub(super) fn fail_rollback() -> rusqlite::Result<()> {
+    if FAIL_ROLLBACK.with(|f| f.replace(f.get().saturating_sub(1))) > 0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "injected failure to roll back".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Called by [`super::store::MailStore::save_node_keys`] right after its
