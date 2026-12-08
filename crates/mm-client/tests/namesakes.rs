@@ -4,7 +4,7 @@
 //! part, so bob@south and bob@east are namesakes: one mailbox id on two
 //! nodes. A receipt from one of them never counts for the other.
 
-mod common;
+use crate::common;
 
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, ManualClock};

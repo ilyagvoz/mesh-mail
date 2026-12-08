@@ -4,7 +4,7 @@
 //! are applied before a mode-4 judgement and never evicted (row 14), the
 //! renewal, fork and operator-revocation rules (row 15), and join kit key 7.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::auth::Creds;

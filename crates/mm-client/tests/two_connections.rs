@@ -4,7 +4,7 @@
 //! `taskset -c 0`, to make the interleavings likely. `RACE_SENDS` sets the
 //! number of messages; `OUTBOX_SENDS` the size of the queued outbox.)
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

@@ -4,7 +4,7 @@
 //! on inside sessions and rolls when a node is revoked (design §6.7, §7,
 //! §8.3, §19.3 steps 5 and 6).
 
-mod common;
+use crate::common;
 
 use common::{Net, Opts, TURN, ms, now_ms, secs};
 use mm_acceptance::sut::RogueVariant;

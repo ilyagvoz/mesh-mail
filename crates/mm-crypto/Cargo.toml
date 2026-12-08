@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+# Test targets are listed below; see tests/integration.rs.
+autotests = false
 
 [features]
 default = []
@@ -62,3 +64,15 @@ stats_alloc = "0.1.10"
 
 [lints]
 workspace = true
+
+# This crate's fast integration tests, in one binary (see the file).
+[[test]]
+name = "integration"
+
+# Its own binary: it installs a counting global allocator.
+[[test]]
+name = "memory_bounds"
+
+# Its own binary: it installs a counting global allocator.
+[[test]]
+name = "secret_copies"

@@ -18,7 +18,7 @@
 //! The tests named `probe_` turn round the Architect's probes of the
 //! review of pull request #17: each showed its fault before this change.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::auth::Creds;

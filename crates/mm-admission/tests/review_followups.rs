@@ -13,7 +13,7 @@
 //! G (the per-host refusal limit) is tested in mm-net, I (the beacon cache)
 //! in `beacon.rs`, and the CBOR reservation bound in `tests/cbor_alloc.rs`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::auth::Creds;

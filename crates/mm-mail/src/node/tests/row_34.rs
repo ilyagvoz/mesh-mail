@@ -97,7 +97,9 @@ fn a_release_key_of_small_order_is_refused_by_the_node() {
             "a record with release key {point:02x?} was accepted"
         );
         assert!(
-            f.core().absorb(&[(7, m.encode())]).is_empty(),
+            f.core()
+                .absorb(&[sealed("n2", f.mesh, 7, m.encode())])
+                .is_empty(),
             "a record with release key {point:02x?} was passed on"
         );
         assert_eq!(learned(&f), None, "release key {point:02x?} was learned");
@@ -105,7 +107,12 @@ fn a_release_key_of_small_order_is_refused_by_the_node() {
     // An honest key in the same record is learned, exactly as given.
     let honest = KemSecretKey::from_bytes(seed("n2 honest release")).public_key();
     let m = carol_with_keys(&f, 1, 5, &honest.0);
-    assert_eq!(f.core().absorb(&[(7, m.encode())]).len(), 1);
+    assert_eq!(
+        f.core()
+            .absorb(&[sealed("n2", f.mesh, 7, m.encode())])
+            .len(),
+        1
+    );
     assert_eq!(learned(&f), Some((5, honest.0)));
 }
 
@@ -134,7 +141,7 @@ fn a_release_key_is_read_in_its_records_suite() {
     let m = carol_with_keys(&f, 2, 5, &honest.0);
     // Without the suite-2 build the record's other parts still count; with
     // it, the record's suite-2 key is malformed and the record is refused.
-    let _ = f.core().absorb(&[(7, m.encode())]);
+    let _ = f.core().absorb(&[sealed("n2", f.mesh, 7, m.encode())]);
     assert_eq!(learned(&f), None);
     assert!(release_key_of(&m.node_keys, &f.core().limits).is_none());
 }
@@ -221,7 +228,11 @@ fn a_suite_2_release_key_that_cannot_be_sealed_to_is_refused() {
         bad[at..].copy_from_slice(&point);
         let m = carol_with_keys(&f, 2, 5, &bad);
         assert!(f.core().check_material(&m).is_err());
-        assert!(f.core().absorb(&[(7, m.encode())]).is_empty());
+        assert!(
+            f.core()
+                .absorb(&[sealed("n2", f.mesh, 7, m.encode())])
+                .is_empty()
+        );
         assert!(dir.add(&m.encode()).is_err());
     }
     let m = carol_with_keys(&f, 2, 5, &honest);

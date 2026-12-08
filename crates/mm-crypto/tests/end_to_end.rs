@@ -1,7 +1,7 @@
 //! End-to-end tests of design v1.2 §11: seal, file, deliver, grant, open,
 //! receipts and the evidence checker, with the faulty parties of §19.3.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::types::{EvidenceBundle, ReceiptRequest, RecipientEntry, RejectCode, Which};

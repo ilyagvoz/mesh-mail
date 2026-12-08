@@ -9,9 +9,7 @@
 //! operators op1 to op3 certified, n1 to n3 endorsed by the root, and n4
 //! (op4's) endorsed by op1 and op2.
 
-#[path = "../../mm-admission/tests/common/mod.rs"]
-mod common;
-mod trust_common;
+use crate::{common, trust_common};
 
 use std::collections::BTreeSet;
 

@@ -1,7 +1,7 @@
 //! The client works with no link to its node, and catches up when the link
 //! returns, without sending anything twice.
 
-mod common;
+use crate::common;
 
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, Fault, ManualClock, Op};

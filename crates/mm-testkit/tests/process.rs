@@ -1,7 +1,7 @@
 //! Nodes as separate processes: the stdin/stdout protocol, relays to and
 //! from them, and kill-and-restart behind a stable relay address.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

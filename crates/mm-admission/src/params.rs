@@ -38,6 +38,9 @@ pub struct Params {
     pub max_object_bytes: u64,
     /// 39 `peer_record_min_interval`.
     pub peer_record_min_interval: u64,
+    /// 40 `peer_record_refresh`: a node originates a new PeerRecord at
+    /// least this often, even with nothing changed (§7.1).
+    pub peer_record_refresh: u64,
     /// 49 `node_keys_max`: live NodeKeys kept per node (design v1.4 row 35
     /// (b)).
     pub node_keys_max: u64,
@@ -69,6 +72,7 @@ impl Default for Params {
             disc_key_rotation: 30 * DAY,
             max_object_bytes: 12 * 1024,
             peer_record_min_interval: 60_000,
+            peer_record_refresh: HOUR,
             node_keys_max: 4,
             peer_record_max_bytes: 4608,
             max_chain_run: 4096,
@@ -115,6 +119,7 @@ impl Params {
                 35 => p.disc_key_rotation = n,
                 36 if n >= 1024 => p.max_object_bytes = n,
                 39 => p.peer_record_min_interval = n,
+                40 if n > 0 => p.peer_record_refresh = n,
                 49 if n > 0 => p.node_keys_max = n,
                 // A record the origination rules allow must always fit
                 // (row 35 (c): the largest is 4,455 B).
@@ -164,8 +169,14 @@ mod tests {
         assert_eq!(p.admission_quorum, 2);
         assert_eq!(p.endorse_quota, 100);
         assert_eq!(p.quota_window, 30 * DAY);
+        assert_eq!(p.peer_record_refresh, HOUR);
         let p = Params::from_charter(&[(1, Value::Uint(0)), (1000, Value::Uint(9))]);
         assert_eq!(p.admission_quorum, 3);
+        // §7.1: `peer_record_refresh` (40) is read; zero keeps the default.
+        let p = Params::from_charter(&[(40, Value::Uint(300_000))]);
+        assert_eq!(p.peer_record_refresh, 300_000);
+        let p = Params::from_charter(&[(40, Value::Uint(0))]);
+        assert_eq!(p.peer_record_refresh, HOUR);
     }
 
     #[test]

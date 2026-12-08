@@ -2,7 +2,7 @@
 //! and the fetch resume where a cut left them, and mail that cannot leave
 //! says why.
 
-mod common;
+use crate::common;
 
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, Fault, ManualClock, Op, TEST_CHUNK_SIZE};

@@ -1,7 +1,7 @@
 //! Admission end to end: genesis, a joiner that joins on its own with its
 //! kit, and every rogue variant refused before it learns anything.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::auth::Creds;

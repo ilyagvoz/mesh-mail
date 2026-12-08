@@ -10,7 +10,7 @@
 //! trust set from plain threads, and fail (rather than hang) when the
 //! threads stop making progress.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

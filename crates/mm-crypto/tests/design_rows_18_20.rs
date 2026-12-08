@@ -10,7 +10,7 @@
 //! two date filters (pull request #11 at d83673c): without the which-3
 //! filter, or without the which-2 filter, one of them fails.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::object::{Seq, SignedObject, Statement};

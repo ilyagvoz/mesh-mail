@@ -16,7 +16,7 @@
 //! the links kept, a root-revoked operator's run in a kit, and a
 //! Revocation by a NodeCert's own signer behind a gap.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::auth::Creds;

@@ -3,7 +3,7 @@
 //! changed keys mean a fresh seal. Also mail to oneself, and Bcc mail sent
 //! from another device.
 
-mod common;
+use crate::common;
 
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, Fault, ManualClock, Op};

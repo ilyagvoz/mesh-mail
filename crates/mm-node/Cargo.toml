@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+# Test targets are listed below; see tests/integration.rs.
+autotests = false
 
 [dependencies]
 mm-admission.workspace = true
@@ -59,3 +61,7 @@ required-features = ["slow-tests"]
 [dev-dependencies]
 mm-testkit.workspace = true
 tempfile = "3.27.0"
+
+# This crate's fast integration tests, in one binary (see the file).
+[[test]]
+name = "integration"

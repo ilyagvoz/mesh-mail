@@ -7,10 +7,12 @@
 //! From the review of #26 (findings 1–5).
 
 mod certified;
+mod flood_lanes;
 mod node_keys;
 mod open_tx;
 mod renewal;
 mod row_34;
+mod sealed_versions;
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -67,12 +69,118 @@ pub(super) struct Faults {
     pub(super) stop_after_release: AtomicU32,
     /// How far the core's monotonic clock runs ahead of the real one.
     pub(super) mono_ahead_ms: AtomicU64,
-    /// Every batch of records flooded to the neighbours, in order.
+    /// The records of every flood, in order, as handed to the neighbours.
     pub(super) flooded: Mutex<Vec<Batch>>,
+    /// Every STATE_DELTA sent to a neighbour, in the order sent.
+    pub(super) sent: Arc<Mutex<SentDeltas>>,
 }
 
-/// Records as one flood sends them: (version, material).
-pub(super) type Batch = Vec<(u64, Vec<u8>)>;
+/// The STATE_DELTAs a core sent, and how many were in flight at once on
+/// each session.
+#[derive(Default)]
+pub(super) struct SentDeltas {
+    pub(super) deltas: Vec<Delta>,
+    /// Per session id: in flight now, and the most ever.
+    pub(super) in_flight: std::collections::HashMap<u64, (u32, u32)>,
+    /// This many more deltas fail as if they timed out, unsent.
+    pub(super) fail: u32,
+    /// This many more deltas are answered BUSY, unsent.
+    pub(super) refuse: u32,
+    /// Each delta waits this long before it goes, in flight: a slow link.
+    pub(super) pause: std::time::Duration,
+    /// The pause after a delta failed twice, in place of the usual one.
+    pub(super) requeue_wait: Option<std::time::Duration>,
+}
+
+/// One STATE_DELTA as sent.
+#[derive(Clone, Debug)]
+pub(super) struct Delta {
+    pub(super) session: u64,
+    /// The encoded frame's length.
+    pub(super) frame: usize,
+    pub(super) versions: Vec<u64>,
+    /// Each record's address, where it decodes as one.
+    pub(super) addresses: Vec<Option<String>>,
+    /// The frame it had to fit, and the link rate the sender took.
+    pub(super) limit: usize,
+    pub(super) kbps: Option<f64>,
+    pub(super) timeout: std::time::Duration,
+}
+
+/// Marks one STATE_DELTA in flight on a session until dropped, and gives
+/// the answer it gets unsent, if any (see [`SentDeltas::fail`] and
+/// [`SentDeltas::refuse`]), and how long it waits first (see
+/// [`SentDeltas::pause`]).
+pub(super) struct Sending {
+    sent: Arc<Mutex<SentDeltas>>,
+    session: u64,
+}
+
+impl Sending {
+    pub(super) fn start(
+        sent: &Arc<Mutex<SentDeltas>>,
+        session: u64,
+        batch: &[proto::DirRecord],
+        limit: usize,
+        kbps: Option<f64>,
+        timeout: std::time::Duration,
+    ) -> (
+        Self,
+        Option<Result<mm_net::Response, mm_net::session::CallError>>,
+        std::time::Duration,
+    ) {
+        let frame = mm_net::frame::encode(&MailCore::delta_request(batch).to_value()).len();
+        let mut s = sent.lock().unwrap();
+        let faked = if s.fail > 0 {
+            s.fail -= 1;
+            Some(Err(mm_net::session::CallError::Timeout))
+        } else if s.refuse > 0 {
+            s.refuse -= 1;
+            Some(Ok(mm_net::Response::error(mm_net::rpc::status::BUSY)))
+        } else {
+            None
+        };
+        s.deltas.push(Delta {
+            session,
+            frame,
+            versions: batch.iter().map(|r| r.version).collect(),
+            addresses: batch
+                .iter()
+                .map(|r| {
+                    crate::proto::Material::decode(&r.material)
+                        .ok()
+                        .map(|m| m.address)
+                })
+                .collect(),
+            limit,
+            kbps,
+            timeout,
+        });
+        let f = s.in_flight.entry(session).or_default();
+        f.0 += 1;
+        f.1 = f.1.max(f.0);
+        (
+            Self {
+                sent: sent.clone(),
+                session,
+            },
+            faked,
+            s.pause,
+        )
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        let mut s = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = s.in_flight.get_mut(&self.session) {
+            f.0 -= 1;
+        }
+    }
+}
+
+/// Records as one flood sends them.
+pub(super) type Batch = Vec<proto::DirRecord>;
 
 std::thread_local! {
     /// The next save of new NodeKeys on this thread fails after it wrote
@@ -261,6 +369,19 @@ fn identity(name: &str, mesh: MeshId) -> NodeIdentity {
         signing: SigningKey::from_seed(&seed(&format!("node {name}"))),
         release: KemSecretKey::from_bytes(seed(&format!("release {name}"))),
         release_epoch: 1,
+    }
+}
+
+/// `material` at `version` with node `node`'s seal (design v1.4 row 49),
+/// as that node would send it.
+fn sealed(node: &str, mesh: MeshId, version: u64, material: Vec<u8>) -> proto::DirRecord {
+    let seal = identity(node, mesh)
+        .signing
+        .sign_bytes(&proto::seal_input(&mesh, version, &material));
+    proto::DirRecord {
+        version,
+        material,
+        seal,
     }
 }
 
@@ -1825,7 +1946,12 @@ fn a_repeat_on_a_row_from_before_sends_the_answered_delivery_receipt() {
 fn held_release_receipts_go_once_the_origin_key_arrives() {
     let f = Fixture::with_remote();
     let n2: NodeId = Kid(node_entry("n2").id);
-    let records = vec![(1, f.remote.as_ref().unwrap().carol.2.clone())];
+    let records = vec![sealed(
+        "n2",
+        f.mesh,
+        1,
+        f.remote.as_ref().unwrap().carol.2.clone(),
+    )];
 
     // Bob's mail, as if it had come from n2.
     let msg_id = f.send();
@@ -1845,7 +1971,7 @@ fn held_release_receipts_go_once_the_origin_key_arrives() {
 
     // n2's directory record arrives from a neighbour.
     f.core()
-        .node_request(&MailCore::delta_request(&records))
+        .node_request(PeerId([9; 32]), &MailCore::delta_request(&records))
         .unwrap();
     assert!(f.core().release_keys.read().unwrap().contains_key(&n2));
     assert_eq!(held(&f), 0, "the record's key should prompt the retry");

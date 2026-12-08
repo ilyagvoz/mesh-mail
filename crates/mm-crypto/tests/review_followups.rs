@@ -7,7 +7,7 @@
 //! secret-copy points are in `secret_copies.rs`, which needs a binary of
 //! its own.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::cbor::Map;
