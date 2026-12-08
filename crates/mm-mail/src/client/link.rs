@@ -798,7 +798,7 @@ impl HomeNode for QuicHomeNode {
         &mut self,
         root: &[u8; 32],
         want: &[(u64, u64)],
-        on_piece: &mut dyn FnMut(ChunkPiece),
+        on_piece: &mut dyn FnMut(ChunkPiece) -> bool,
     ) -> Result<(), NodeError> {
         let req = Request::new(
             op::CHUNK_GET,
@@ -863,12 +863,16 @@ impl HomeNode for QuicHomeNode {
                         continue;
                     };
                     let last = b.get(3).and_then(Value::as_bool).unwrap_or(false);
-                    on_piece(ChunkPiece {
+                    if !on_piece(ChunkPiece {
                         index,
                         offset,
                         data,
                         last,
-                    });
+                    }) {
+                        // The caller wants no more: dropping the receiver
+                        // makes the stream's next frame stop it.
+                        break;
+                    }
                 }
                 Ok(Fetched::Frame(r)) => refused = Some(r.status),
                 Ok(Fetched::Done(Ok(()))) => break,
@@ -1047,7 +1051,7 @@ impl HomeNode for CachedNode {
         &mut self,
         _: &[u8; 32],
         _: &[(u64, u64)],
-        _: &mut dyn FnMut(ChunkPiece),
+        _: &mut dyn FnMut(ChunkPiece) -> bool,
     ) -> Result<(), NodeError> {
         Err(not_here())
     }

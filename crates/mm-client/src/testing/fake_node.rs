@@ -798,7 +798,7 @@ impl HomeNode for FakeLink {
         &mut self,
         root: &[u8; 32],
         want: &[(u64, u64)],
-        on_piece: &mut dyn FnMut(ChunkPiece),
+        on_piece: &mut dyn FnMut(ChunkPiece) -> bool,
     ) -> Result<(), NodeError> {
         let (mut st, fault) = self.enter(Op::GetChunks)?;
         let Some(chunks) = st.blobs.get(root).cloned() else {
@@ -828,12 +828,14 @@ impl HomeNode for FakeLink {
                 if st.corrupt_pieces {
                     data[0] ^= 1;
                 }
-                on_piece(ChunkPiece {
+                if !on_piece(ChunkPiece {
                     index,
                     offset: off as u64,
                     data,
                     last: end == chunk.len(),
-                });
+                }) {
+                    return finish(fault, ());
+                }
                 off = end;
                 if off >= chunk.len() {
                     break;

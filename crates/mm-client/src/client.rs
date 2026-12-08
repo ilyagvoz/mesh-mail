@@ -3072,18 +3072,31 @@ impl Client {
             let before = held_bytes(&self.store.conn, &f.root)?;
             let conn = &self.store.conn;
             let mut local: Option<ClientError> = None;
+            let mut too_long = false;
             let result = self
                 .node
-                .get_chunks(&f.root, &want, &mut |piece: ChunkPiece| {
-                    if local.is_some() {
-                        return;
+                .get_chunks(&f.root, &want, &mut |piece: ChunkPiece| match store_piece(
+                    conn, f, &ids, &piece,
+                ) {
+                    Ok(Stored::GoOn) => true,
+                    Ok(Stored::TooLong) => {
+                        too_long = true;
+                        false
                     }
-                    if let Err(e) = store_piece(conn, f, &ids, &piece) {
+                    Err(e) => {
                         local = Some(e);
+                        false
                     }
                 });
             if let Some(e) = local {
                 return Err(Halt::Local(e));
+            }
+            // A chunk longer than the sender signed (§14.1's size rule
+            // trusts that figure) can never be whole here: fetching it
+            // again would only spend the link once more on every pass.
+            if too_long {
+                self.fail_file(f, "its pieces are larger than the sender said")?;
+                return Ok(());
             }
             result?;
             // Bytes kept, net of chunks thrown away for a bad id: a server
@@ -3491,18 +3504,28 @@ fn missing_chunks(
         .collect())
 }
 
+/// What [`store_piece`] made of a piece.
+enum Stored {
+    /// Kept, ignored, or dropped to be fetched again: the stream goes on.
+    GoOn,
+    /// It took its chunk past the longest the sender's signed chunk size
+    /// allows: the file can never be whole, and the stream stops.
+    TooLong,
+}
+
 /// Adds a fetched piece to its chunk. A piece that does not continue
-/// exactly where the held bytes end is ignored; a chunk that would grow
-/// past its longest possible size, or whose id does not check once
-/// whole, is dropped and fetched again.
+/// exactly where the held bytes end is ignored; a chunk whose id does
+/// not check once whole is dropped and fetched again. A chunk that would
+/// grow past its longest possible size is dropped, and reported, so the
+/// file fails rather than spending the link on it every pass.
 fn store_piece(
     conn: &rusqlite::Connection,
     f: &FetchFile,
     ids: &[[u8; 32]],
     piece: &ChunkPiece,
-) -> Result<(), ClientError> {
+) -> Result<Stored, ClientError> {
     let Some(expected) = usize::try_from(piece.index).ok().and_then(|i| ids.get(i)) else {
-        return Ok(());
+        return Ok(Stored::GoOn);
     };
     let held: Option<(Vec<u8>, bool)> = conn
         .query_row(
@@ -3512,12 +3535,12 @@ fn store_piece(
         )
         .optional()?;
     let mut data = match held {
-        Some((_, true)) => return Ok(()),
+        Some((_, true)) => return Ok(Stored::GoOn),
         Some((d, false)) => d,
         None => Vec::new(),
     };
     if piece.offset != data.len() as u64 {
-        return Ok(());
+        return Ok(Stored::GoOn);
     }
     data.extend_from_slice(&piece.data);
     let max_len = f.chunk_size.saturating_add(16);
@@ -3529,19 +3552,19 @@ fn store_piece(
     };
     if data.len() as u64 > max_len {
         drop_it(conn)?;
-        return Ok(());
+        return Ok(Stored::TooLong);
     }
     let whole = piece.last || data.len() as u64 == max_len;
     if whole && chunk_id(&data) != *expected {
         drop_it(conn)?;
-        return Ok(());
+        return Ok(Stored::GoOn);
     }
     conn.execute(
         "INSERT INTO blob_chunks (root, idx, data, complete) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (root, idx) DO UPDATE SET data = excluded.data, complete = excluded.complete",
         params![f.root.to_vec(), now_i(piece.index), data, whole],
     )?;
-    Ok(())
+    Ok(Stored::GoOn)
 }
 
 /// Bytes of `root`'s chunks held here, whole or not.
@@ -4163,6 +4186,63 @@ mod tests {
         );
         assert!(f.download_bytes >= 300_000, "{f:?}");
         assert_eq!(node.pieces_served(), 0);
+    }
+
+    /// A sender that signs a smaller chunk size than its chunks have cannot
+    /// make a slow link fetch a large file unasked, nor spend the link on it
+    /// every pass: the first piece past the signed size fails the file and
+    /// stops the stream.
+    #[test]
+    fn chunks_larger_than_signed_fail_the_file_at_once() {
+        let node = FakeNode::new();
+        let clock = ManualClock::new(1_800_000_000_000);
+        let (mut b, id) = files_waiting_at_bob(&node, &clock, "see the file", 1, 300_000);
+        let real: i64 = b
+            .store
+            .conn
+            .query_row(
+                "SELECT chunk_size FROM attachments WHERE message_id = ?1",
+                [id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(real >= 16 * 1024, "{real}");
+        // What a lying sender would sign: small enough for a constrained
+        // link to fetch at once.
+        b.store
+            .conn
+            .execute(
+                "UPDATE attachments SET size = 1, chunk_size = 4096 WHERE message_id = ?1",
+                [id.0],
+            )
+            .unwrap();
+        let f = &b.message(id).unwrap().attachments[0];
+        assert!(f.download_bytes < 256 * 1024, "{f:?}");
+        node.set_user_link_speed("bob@south", LinkSpeed::Constrained);
+        settle(&mut b);
+        let f = &b.message(id).unwrap().attachments[0];
+        assert!(
+            matches!(&f.state, AttachmentState::Failed(why) if why.contains("larger than the sender said")),
+            "{f:?}"
+        );
+        // The fake node serves 4 KiB pieces: one fits the signed size, the
+        // next goes past it and ends the stream.
+        let served = node.pieces_served();
+        assert_eq!(served, 2);
+        for _ in 0..3 {
+            b.sync_now().unwrap();
+        }
+        assert_eq!(
+            node.pieces_served(),
+            served,
+            "a failed file is not fetched again"
+        );
+        let held: i64 = b
+            .store
+            .conn
+            .query_row("SELECT count(*) FROM blob_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held, 0);
     }
 
     /// Only a message's first long body comes unasked on a slow link, and

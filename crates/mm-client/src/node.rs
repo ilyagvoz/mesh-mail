@@ -227,12 +227,14 @@ pub trait HomeNode: Send {
     fn manifest_page(&mut self, root: &[u8; 32], start: u64) -> Result<ManifestPage, NodeError>;
     /// ChunkGet (op 9): pieces of the chunks in `want` (index, byte offset
     /// to start at), each handed to `on_piece` as it arrives, so a cut
-    /// loses at most the piece in flight.
+    /// loses at most the piece in flight. When `on_piece` returns `false`
+    /// the link stops the stream and returns `Ok`: what came after it is
+    /// neither handed on nor, as far as the link can stop it, fetched.
     fn get_chunks(
         &mut self,
         root: &[u8; 32],
         want: &[(u64, u64)],
-        on_piece: &mut dyn FnMut(ChunkPiece),
+        on_piece: &mut dyn FnMut(ChunkPiece) -> bool,
     ) -> Result<(), NodeError>;
     /// Submit (op 23): returns the SubmissionReceipt. The same submission
     /// sent twice gets the same receipt and is queued once.

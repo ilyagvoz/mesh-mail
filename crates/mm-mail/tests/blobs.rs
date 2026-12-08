@@ -184,7 +184,10 @@ fn status(e: Result<impl std::fmt::Debug, NodeError>) -> u16 {
 fn fetch(node: &mut dyn HomeNode, root: &[u8; 32], count: u64) -> Result<Vec<u8>, NodeError> {
     let want: Vec<(u64, u64)> = (0..count).map(|i| (i, 0)).collect();
     let mut pieces: Vec<ChunkPiece> = Vec::new();
-    node.get_chunks(root, &want, &mut |p| pieces.push(p))?;
+    node.get_chunks(root, &want, &mut |p| {
+        pieces.push(p);
+        true
+    })?;
     pieces.sort_by_key(|p| (p.index, p.offset));
     Ok(pieces.into_iter().flat_map(|p| p.data).collect())
 }
@@ -244,21 +247,38 @@ fn a_device_uploads_reads_back_and_submits_its_files() {
     // Pieces come no larger than the device asked for (at most 15 KiB).
     let mut sizes = Vec::new();
     a.node
-        .get_chunks(&blob.root, &[(0, 0)], &mut |p| sizes.push(p.data.len()))
+        .get_chunks(&blob.root, &[(0, 0)], &mut |p| {
+            sizes.push(p.data.len());
+            true
+        })
         .unwrap();
     assert!(
         sizes.len() > 1 && sizes.iter().all(|n| *n <= 15 * 1024),
         "{sizes:?}"
     );
+    // A device that wants no more stops the stream: nothing more is
+    // handed on, and the link goes on working.
+    let mut got = 0;
+    a.node
+        .get_chunks(&blob.root, &[(0, 0), (1, 0), (2, 0)], &mut |_| {
+            got += 1;
+            false
+        })
+        .unwrap();
+    assert_eq!(got, 1);
+    assert_eq!(fetch(&mut a.node, &blob.root, 3).unwrap(), data);
 
     // A device asks for at most 64 chunks in one ChunkGet, each once.
     let twice = [(0, 0), (0, 0)];
     assert_eq!(
-        status(a.node.get_chunks(&blob.root, &twice, &mut |_| {})),
+        status(a.node.get_chunks(&blob.root, &twice, &mut |_| true)),
         1
     );
     let many: Vec<(u64, u64)> = (0..65).map(|i| (i, 0)).collect();
-    assert_eq!(status(a.node.get_chunks(&blob.root, &many, &mut |_| {})), 1);
+    assert_eq!(
+        status(a.node.get_chunks(&blob.root, &many, &mut |_| true)),
+        1
+    );
 
     // Another mailbox gets nothing of it, not even whether it exists.
     assert_eq!(status(z.node.manifest_page(&blob.root, 0)), 5);
