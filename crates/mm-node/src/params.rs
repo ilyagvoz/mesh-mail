@@ -146,6 +146,12 @@ pub struct NodeParams {
     pub time_sample_interval: Duration,
     /// A sample that failed (timeout, lost link) is tried again after this.
     pub time_sample_retry: Duration,
+    /// `time_settle_wait` (design v1.4 row 48): after a start, how long a
+    /// node with mesh time waits for its first decision before it dates
+    /// what it signs by its own clock (and its kept offset). Until then it
+    /// signs, sends and files nothing new: devices and neighbours are told
+    /// BUSY and try again. Zero: no wait, as before row 48.
+    pub time_settle_wait: Duration,
     /// `link_est_life` (§16.2, row 44): how long a peer's rate estimate,
     /// and the rate it last stated, stand without a newer one.
     pub link_est_life: Duration,
@@ -223,6 +229,7 @@ impl Default for NodeParams {
             time_sampling: true,
             time_sample_interval: Duration::from_secs(10 * 60),
             time_sample_retry: Duration::from_secs(30),
+            time_settle_wait: Duration::from_secs(120),
             link_est_life: Duration::from_secs(7 * 24 * 3600),
             probe_answer_gap: Duration::from_secs(10 * 60),
             probe_retry: Duration::from_secs(10 * 60),
@@ -263,6 +270,9 @@ impl NodeParams {
             // a test link gets its estimate within a minute.
             probe_answer_gap: Duration::from_secs(5),
             probe_retry: Duration::from_secs(5),
+            // Tests of other parts date by the node's own clock from the
+            // start, as before row 48; the tests of the hold set a wait.
+            time_settle_wait: Duration::ZERO,
             ..Self::default()
         }
     }

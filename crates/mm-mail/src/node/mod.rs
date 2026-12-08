@@ -194,8 +194,14 @@ pub struct MailCore {
     sessions: Mutex<Vec<Neighbour>>,
     /// This node's signed NodeKeys (its release key) and their window.
     /// Signed anew once [`NODE_KEYS_MARGIN_MS`] or less remain, so a node
-    /// left running never publishes keys near or past their end.
-    node_keys: RwLock<HeldKeys>,
+    /// left running never publishes keys near or past their end. `None`
+    /// from a first start until mesh time is settled (design v1.4 row 48):
+    /// the node signs nothing before, and publishes no local record.
+    node_keys: RwLock<Option<HeldKeys>>,
+    /// Every account holds its UserCert: what a start held back before
+    /// mesh time settled has been signed (row 48), and is not looked for
+    /// again.
+    certs_signed: AtomicBool,
     /// Held while NodeKeys are renewed, so two callers renew once. Its
     /// retry wait runs on the monotonic clock, not mesh time: a step back
     /// of the mesh's clock would hold the retry for the whole step.
@@ -248,7 +254,10 @@ impl fmt::Debug for MailCore {
 
 impl MailCore {
     /// Opens `data_dir/mail.db` and signs a UserCert for each account that
-    /// has none yet.
+    /// has none yet, and NodeKeys if none are kept that still serve. With a
+    /// `clock` not settled yet (design v1.4 row 48: mesh time before its
+    /// first decision), it signs none of them: they are signed once it is,
+    /// at the first record read or device sync after.
     pub fn open(
         me: NodeIdentity,
         accounts: Vec<Account>,
@@ -261,6 +270,9 @@ impl MailCore {
         let mut store = MailStore::open(&data_dir.join("mail.db")).map_err(|e| e.to_string())?;
         let limits = Limits::default();
         let now = clock.now_ms();
+        // Row 48: an HLC that took a far-off clock's time could never come
+        // back, so nothing is signed with one before the time settles.
+        let settled = clock.settled();
         let mut hlc = Hlc::open(&data_dir.join("mail.hlc")).map_err(|e| format!("clock: {e}"))?;
         // The NodeKeys every local record carries are signed once and kept,
         // like the UserCerts below. Signed again at each start, they would
@@ -272,7 +284,8 @@ impl MailCore {
             .map_err(|e| e.to_string())?
             .filter(|b| node_keys_hold(b, &me, now, &limits));
         let node_keys = match kept {
-            Some(b) => b,
+            Some(b) => Some(b),
+            None if !settled => None,
             None => {
                 let hlc_now = hlc.tick(now).map_err(|e| format!("clock: {e}"))?;
                 let b = sign_node_keys(&me, hlc_now, now).map_err(|e| e.to_string())?;
@@ -296,31 +309,20 @@ impl MailCore {
                 store
                     .save_node_keys(NODE_KEYS, &b, &bump)
                     .map_err(|e| e.to_string())?;
-                b
+                Some(b)
             }
         };
-        let node_keys = HeldKeys::new(node_keys, &limits).ok_or("kept NodeKeys unreadable")?;
-        for a in &accounts {
+        let node_keys = node_keys
+            .map(|b| HeldKeys::new(b, &limits).ok_or("kept NodeKeys unreadable"))
+            .transpose()?;
+        for a in accounts.iter().filter(|_| settled) {
             if store
                 .user_cert(&a.mailbox)
                 .map_err(|e| e.to_string())?
                 .is_none()
             {
-                let cert = sign_with(
-                    &me.signing,
-                    &me.mesh,
-                    hlc.tick(now).map_err(|e| format!("clock: {e}"))?,
-                    UserCert {
-                        local: a.local.clone(),
-                        mailbox: a.mailbox,
-                        uik_pk: a.uik_pk,
-                        prev: None,
-                        kind: UserCertKind::NewAccount,
-                        rot_sig: None,
-                        moved: None,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+                let at = hlc.tick(now).map_err(|e| format!("clock: {e}"))?;
+                let cert = new_user_cert(&me, at, a).map_err(|e| e.to_string())?;
                 store
                     .set_user_cert(&a.mailbox, &cert.to_bytes())
                     .map_err(|e| e.to_string())?;
@@ -366,6 +368,7 @@ impl MailCore {
             devices: RwLock::new(devices),
             sessions: Mutex::new(Vec::new()),
             node_keys: RwLock::new(node_keys),
+            certs_signed: AtomicBool::new(false),
             renewing: Mutex::new(Renewing::default()),
             keys_in_doubt: AtomicBool::new(false),
             release_keys: RwLock::new(release_keys),
@@ -466,19 +469,48 @@ impl MailCore {
 
     /// The milliseconds of the last HLC the service used (design §13.1):
     /// a node another's far-ahead clock dragged forward shows here, since
-    /// an HLC never moves back.
-    pub fn hlc_ms(&self) -> u64 {
-        lock(&self.hlc).last_ms()
+    /// an HLC never moves back, and so does one that dated by its own
+    /// far-off clock before its mesh time settled (row 48). `None` before
+    /// the first.
+    pub fn hlc_ms(&self) -> Option<u64> {
+        Some(lock(&self.hlc).last_ms()).filter(|&ms| ms > 0)
     }
 
     fn store(&self) -> MutexGuard<'_, MailStore> {
         lock(&self.store)
     }
 
-    /// The next HLC, persisted first when the design asks (§13.1).
+    /// The next HLC, persisted first when the design asks (§13.1). BUSY
+    /// while mesh time is not settled (row 48): the device, or the pass
+    /// that retries, tries again.
     fn tick(&self) -> Result<u64, Refuse> {
+        if !self.clock.settled() {
+            return Err(Refuse(
+                status::BUSY,
+                "mesh time is not settled yet (design v1.4 row 48)".into(),
+            ));
+        }
         lock(&self.hlc)
             .tick(self.clock.now_ms())
+            .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
+    }
+
+    /// The next HLC where waiting would lose something: a counter-only
+    /// tick while mesh time is not settled, never ahead of the last time
+    /// used (row 48). BUSY at a first start, which has no time used to
+    /// date at: a counter alone would date it at 1970.
+    fn tick_now(&self) -> Result<u64, Refuse> {
+        if self.clock.settled() {
+            return self.tick();
+        }
+        let mut hlc = lock(&self.hlc);
+        if hlc.last_ms() == 0 {
+            return Err(Refuse(
+                status::BUSY,
+                "mesh time is not settled yet (design v1.4 row 48)".into(),
+            ));
+        }
+        hlc.tick_logical()
             .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
     }
 
@@ -590,9 +622,16 @@ impl MailCore {
     /// store holds, and sends the records again if that settles it with
     /// other keys.
     fn renew_node_keys(&self) {
+        // Row 48: nothing is signed before mesh time settles; not a failed
+        // renewal, so no retry wait either.
+        if !self.clock.settled() {
+            return;
+        }
         let now = self.clock.now_ms();
-        let settled =
-            || read(&self.node_keys).serve(now) && !self.keys_in_doubt.load(Ordering::SeqCst);
+        let settled = || {
+            read(&self.node_keys).as_ref().is_some_and(|k| k.serve(now))
+                && !self.keys_in_doubt.load(Ordering::SeqCst)
+        };
         if settled() {
             return;
         }
@@ -619,7 +658,7 @@ impl MailCore {
         let settled_only = changed && !matches!(renewed, Some(Ok(())));
         match renewed {
             Some(Ok(())) => {
-                tracing::info!(node = %self.me.name, "NodeKeys renewed before their end");
+                tracing::info!(node = %self.me.name, "NodeKeys signed (renewed, or held back at start)");
             }
             Some(Err(Refuse(_, why))) => {
                 tracing::warn!(node = %self.me.name, "cannot renew NodeKeys: {why}");
@@ -630,7 +669,7 @@ impl MailCore {
             tracing::info!(node = %self.me.name, "NodeKeys in doubt settled from the store");
         }
         if changed {
-            self.flood(self.local_records());
+            self.flood_local_records();
         }
     }
 
@@ -665,7 +704,7 @@ impl MailCore {
             r.in_doubt.get_or_insert(versions);
             self.keys_in_doubt.store(true, Ordering::SeqCst);
             *changed |= self.settle_kept_keys(&store, r);
-            if read(&self.node_keys).bytes != held.bytes {
+            if read(&self.node_keys).as_ref().map(|k| &k.bytes) != Some(&held.bytes) {
                 return Err(e.into());
             }
             tracing::warn!(
@@ -674,7 +713,7 @@ impl MailCore {
             );
             return Ok(());
         }
-        *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = held;
+        *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = Some(held);
         r.in_doubt = None;
         self.keys_in_doubt.store(false, Ordering::SeqCst);
         *changed = true;
@@ -690,7 +729,11 @@ impl MailCore {
         let Some(sent) = &r.in_doubt else {
             return false;
         };
-        let old = read(&self.node_keys).bytes.clone();
+        // None held yet (a first start, row 48): any kept keys are new.
+        let old = read(&self.node_keys)
+            .as_ref()
+            .map(|k| k.bytes.clone())
+            .unwrap_or_default();
         let Some(kept) = store.kept_node_keys(NODE_KEYS, &old, sent) else {
             return false;
         };
@@ -703,7 +746,7 @@ impl MailCore {
             let Some(held) = HeldKeys::new(kept, &self.limits) else {
                 return false;
             };
-            *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = held;
+            *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = Some(held);
         }
         r.in_doubt = None;
         self.keys_in_doubt.store(false, Ordering::SeqCst);
@@ -724,8 +767,72 @@ impl MailCore {
         now
     }
 
-    fn local_material(&self, mailbox: &MailboxId) -> Result<Option<(u64, Material)>, Refuse> {
+    /// Sends every local record to the neighbours.
+    fn flood_local_records(&self) {
+        self.flood(self.local_records());
+    }
+
+    /// Signs what a start held back while mesh time was not settled
+    /// (design v1.4 row 48), once it is: UserCerts first, then NodeKeys
+    /// (or new ones near their end, as before), and sends the records
+    /// that now carry them. A no-op once done.
+    fn sign_held_back(&self) {
+        if self.certs_signed.load(Ordering::SeqCst) {
+            self.renew_node_keys();
+            return;
+        }
+        if !self.clock.settled() {
+            return;
+        }
+        let certs = self.sign_missing_user_certs();
+        let had_keys = read(&self.node_keys).is_some();
+        // Floods the records itself when it signs.
         self.renew_node_keys();
+        if certs && had_keys {
+            self.flood_local_records();
+        }
+    }
+
+    /// Signs the UserCert of each account that has none (held back at a
+    /// start, row 48). Whether any was stored.
+    fn sign_missing_user_certs(&self) -> bool {
+        let missing: Vec<&Account> = {
+            let store = self.store();
+            self.accounts
+                .values()
+                // A read that fails is looked at again below.
+                .filter(|a| !matches!(store.user_cert(&a.mailbox), Ok(Some(_))))
+                .collect()
+        };
+        let mut stored = false;
+        let mut failed = false;
+        for a in missing {
+            let signed = self.tick().and_then(|hlc| {
+                let cert = new_user_cert(&self.me, hlc, a).map_err(invalid)?;
+                let store = self.store();
+                // Another caller may have signed it meanwhile.
+                if store.user_cert(&a.mailbox)?.is_some() {
+                    return Ok(false);
+                }
+                store.set_user_cert(&a.mailbox, &cert.to_bytes())?;
+                Ok(true)
+            });
+            match signed {
+                Ok(s) => stored |= s,
+                Err(Refuse(_, why)) => {
+                    failed = true;
+                    tracing::warn!(node = %self.me.name, "cannot sign a UserCert: {why}");
+                }
+            }
+        }
+        if !failed {
+            self.certs_signed.store(true, Ordering::SeqCst);
+        }
+        stored
+    }
+
+    fn local_material(&self, mailbox: &MailboxId) -> Result<Option<(u64, Material)>, Refuse> {
+        self.sign_held_back();
         // Under the store's lock, which a renewal holds from its save until
         // it settled the doubt: a reader that waited on it sees the doubt.
         let store = self.store();
@@ -749,7 +856,9 @@ impl MailCore {
         // Read under the store's lock, which a renewal holds while it saves
         // new keys with their versions: a record never pairs a new version
         // with the old keys.
-        let node_keys = read(&self.node_keys).bytes.clone();
+        let Some(node_keys) = read(&self.node_keys).as_ref().map(|k| k.bytes.clone()) else {
+            return Ok(None);
+        };
         let Some(address) = self.address(mailbox) else {
             return Ok(None);
         };
@@ -1269,6 +1378,12 @@ impl MailCore {
         // included, is whole here and matches its manifest. Missing chunks
         // are status 20: the device uploads the rest and submits again.
         self.check_attachments_held(&submission.attachments, &dev.mailbox)?;
+        // The device rebuilds these bodies from its sent copy (§11.3
+        // "Rebuilding the Envelopes"): every Envelope at one hlc, the
+        // SubmissionReceipt's envelope_hlc. Taken before the claim below,
+        // so a node whose time has not settled (row 48) refuses with BUSY
+        // while the uploads are still the device's to collect.
+        let hlc = self.tick()?;
         // The message names its uploads now: they leave the mailbox's
         // upload quota and are never collected. In one step with a last
         // look that each is still held, so a collection since the check
@@ -1282,10 +1397,6 @@ impl MailCore {
         let swapped = self.swap_list_cheat(&s.msg_id, dests)?;
         #[cfg(feature = "fault-hooks")]
         let dests: &[SubmissionDest] = swapped.as_deref().unwrap_or(dests);
-        // The device rebuilds these bodies from its sent copy (§11.3
-        // "Rebuilding the Envelopes"): every Envelope at one hlc, the
-        // SubmissionReceipt's envelope_hlc.
-        let hlc = self.tick()?;
         let envelopes = cnode::envelopes(
             s,
             &submission.body_salt,
@@ -2361,9 +2472,11 @@ impl MailCore {
         let data = match kept {
             Some(data) => data,
             None => {
+                // The expiry sweep drops the item after this, so it cannot
+                // wait for mesh time to settle (row 48).
                 let b = self
                     .sign(
-                        self.tick().ok()?,
+                        self.tick_now().ok()?,
                         Bounce {
                             msg_id: env.msg_id,
                             eid: *eid,
@@ -2377,23 +2490,35 @@ impl MailCore {
             }
         };
         let b = SignedObject::decode(&data, &self.limits).ok()?;
-        self.file_receipt_items(&[ReceiptItem {
-            msg_id: env.msg_id,
-            kind: ReceiptItemKind::Bounce,
-            data: data.clone(),
-            stamp: None,
-            mailbox: None,
-        }])
+        self.file_receipt_items_by(
+            &[ReceiptItem {
+                msg_id: env.msg_id,
+                kind: ReceiptItemKind::Bounce,
+                data: data.clone(),
+                stamp: None,
+                mailbox: None,
+            }],
+            Self::tick_now,
+        )
         .ok()?;
         Some((sender.0, b.oid(), data))
     }
 
     fn file_receipt_items(&self, items: &[ReceiptItem]) -> Result<(), Refuse> {
+        self.file_receipt_items_by(items, Self::tick)
+    }
+
+    /// As [`Self::file_receipt_items`], with the log's hlc from `tick`.
+    fn file_receipt_items_by(
+        &self,
+        items: &[ReceiptItem],
+        tick: fn(&Self) -> Result<u64, Refuse>,
+    ) -> Result<(), Refuse> {
         let mut st = self.store();
         let tx = st.tx()?;
         let new = self.receipt_entries(&tx, items)?;
         if !new.is_empty() {
-            let hlc = self.tick()?;
+            let hlc = tick(self)?;
             store::append(&tx, &new, hlc)?;
             tx.commit()?;
             lock(&self.stats).receipts_filed += new.len() as u64;
@@ -3434,8 +3559,9 @@ impl MailCore {
         // Local mail not yet filed is filed before any log is read.
         self.settle_pending_local();
         // Keys near their end are renewed at each device's sync too, so
-        // neighbours get the new records though nobody asks for them.
-        self.renew_node_keys();
+        // neighbours get the new records though nobody asks for them; and
+        // what a start held back is signed once mesh time settles.
+        self.sign_held_back();
         // Each device's sync also retries the receipts of releases whose
         // send failed: a queue failure has no other prompt.
         self.retry_release_sends();
@@ -4172,6 +4298,28 @@ fn sign_node_keys(
     .to_bytes())
 }
 
+/// A UserCert for a new account, signed by this node at `hlc`.
+fn new_user_cert(
+    me: &NodeIdentity,
+    hlc: u64,
+    a: &Account,
+) -> Result<SignedObject, mm_crypto::CryptoError> {
+    sign_with(
+        &me.signing,
+        &me.mesh,
+        hlc,
+        UserCert {
+            local: a.local.clone(),
+            mailbox: a.mailbox,
+            uik_pk: a.uik_pk,
+            prev: None,
+            kind: UserCertKind::NewAccount,
+            rot_sig: None,
+            moved: None,
+        },
+    )
+}
+
 /// Whether kept NodeKeys still serve: this node signed them for its current
 /// keys and release epoch, and they stay valid for more than 30 days.
 fn node_keys_hold(bytes: &[u8], me: &NodeIdentity, now: u64, limits: &Limits) -> bool {
@@ -4230,6 +4378,10 @@ impl MailCore {
 }
 
 impl Service for MailCore {
+    fn time_settled(&self) {
+        self.sign_held_back();
+    }
+
     fn is_device(&self, peer: &PeerId) -> bool {
         self.devices
             .read()

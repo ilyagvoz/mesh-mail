@@ -1216,7 +1216,7 @@ impl NodeImpl for MailNodes {
                     TimeState::Loose { .. } => TimeStatus::Loose,
                     TimeState::Unsynced => TimeStatus::Unsynced,
                 },
-                hlc_ms: Some(core.hlc_ms()),
+                hlc_ms: core.hlc_ms(),
                 mesh_offset_ms: r.node.mail.time.offset_ms(),
             })
         })
@@ -2128,6 +2128,8 @@ impl DeviceLoop {
                     verified: true,
                     linked,
                     stamped: r.stamp.is_some(),
+                    signed_ms: signed_ms(&r.statement, &limits),
+                    stamp_ms: r.stamp.as_deref().and_then(|s| signed_ms(s, &limits)),
                     status,
                     code,
                 }
@@ -2155,6 +2157,18 @@ impl DeviceLoop {
             obj.parse::<ReadReceipt>(limits).ok().map(|s| s.body)
         })
     }
+}
+
+/// The milliseconds of a signed statement's HLC, read without checking
+/// its signature (the client checked it when it took the receipt). `None`
+/// for bytes that are no signed statement, such as a sealed capsule.
+fn signed_ms(bytes: &[u8], limits: &Limits) -> Option<u64> {
+    let hlc = SignedObject::decode(bytes, limits)
+        .ok()?
+        .header(limits)
+        .ok()?
+        .hlc;
+    Some(hlc >> 16)
 }
 
 /// A statement's body, read without checking its signature (the client
