@@ -1270,6 +1270,8 @@ impl Run {
                         started.elapsed().as_secs()
                     ));
                 }
+                // A look that fails at once (not filed yet, say) waits too.
+                sleep(POLL).await;
             }
             if m.label == CERTIFIED_ACROSS {
                 let made = passes(client.backlog(spec).await).saturating_sub(passes_before);
