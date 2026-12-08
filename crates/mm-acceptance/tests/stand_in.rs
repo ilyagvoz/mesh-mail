@@ -172,7 +172,31 @@ struct Flaws {
     /// backlog: the run sees a quiet mesh and stops waiting too soon. Proves
     /// the slow-copy test can fail.
     hide_backlog: bool,
+    // ---- the run's start ------------------------------------------------------
+    /// Honest but slow: the nodes' mesh time settles [`SETTLE_LATE`] after
+    /// the first node starts, and the devices hold their contacts' keys
+    /// only [`KEYS_AFTER_SETTLE`] after that, as a node signs its users'
+    /// records only once its time has settled (design v1.4 row 48). The
+    /// run must wait for the settle before it judges the clients.
+    settle_late: bool,
+    /// The devices hold no keys of their contacts until [`KEYS_LATE`]
+    /// after the first of them started, longer than the run's start wait:
+    /// the mail phase fails at its start. Only its own checks may fail
+    /// with it.
+    keys_late: bool,
 }
+
+/// [`Flaws::settle_late`]: when the nodes' time settles, after the first
+/// node's start.
+const SETTLE_LATE: Duration = Duration::from_secs(12);
+/// [`Flaws::settle_late`]: how long after the settle the devices get their
+/// contacts' keys. They come 26 s after the first node's start: past the
+/// run's start wait in smoke mode (20 s) counted from genesis, inside it
+/// counted from the settle.
+const KEYS_AFTER_SETTLE: Duration = Duration::from_secs(14);
+/// [`Flaws::keys_late`]: how long the devices hold no keys after the first
+/// of them starts, longer than the run's start wait in smoke mode (20 s).
+const KEYS_LATE: Duration = Duration::from_secs(25);
 
 #[derive(Default)]
 struct NodeState {
@@ -271,9 +295,27 @@ struct World {
     bundles: Vec<Facts>,
     /// Origin copies held back until a time ([`Flaws::slow_copy`]).
     held: BTreeMap<MsgId, Instant>,
+    /// When the first node started.
+    born: Option<Instant>,
+    /// When the first device started.
+    first_device: Option<Instant>,
 }
 
 impl World {
+    /// Whether the nodes' mesh time has settled ([`Flaws::settle_late`]).
+    fn settled(&self) -> bool {
+        !self.flaws.settle_late || self.born.is_some_and(|b| b.elapsed() >= SETTLE_LATE)
+    }
+
+    /// Whether the devices hold their contacts' keys yet
+    /// ([`Flaws::settle_late`], [`Flaws::keys_late`]).
+    fn keys_held(&self) -> bool {
+        let after =
+            |since: Option<Instant>, wait: Duration| since.is_some_and(|t| t.elapsed() >= wait);
+        (!self.flaws.settle_late || after(self.born, SETTLE_LATE + KEYS_AFTER_SETTLE))
+            && (!self.flaws.keys_late || after(self.first_device, KEYS_LATE))
+    }
+
     fn alive(&self, node: &str) -> bool {
         self.nodes
             .get(node)
@@ -1260,6 +1302,7 @@ impl NodeImpl for StandIn {
             {
                 let mut w = me.w();
                 let dup = w.flaws.crash_duplicates;
+                w.born.get_or_insert_with(Instant::now);
                 let n = w.nodes.entry(spec.name.clone()).or_default();
                 n.ctx = Some(ctx.clone());
                 n.spec = Some(spec.clone());
@@ -1336,6 +1379,7 @@ impl NodeImpl for StandIn {
                 origin_copies: n.origin.len() + kept,
                 filed: n.filed.clone(),
                 time,
+                time_settled: w.settled(),
                 hlc_ms: Some(hlc as u64),
                 mesh_offset_ms: mesh_offset,
                 refusals: n.refusals.clone(),
@@ -1348,6 +1392,18 @@ impl NodeImpl for StandIn {
                 acceptances_resent: n.acceptances_resent.clone(),
             })
         })
+    }
+
+    fn disarm_crash(&self, spec: &NodeSpec) -> Result<bool, Error> {
+        let mut w = self.w();
+        let n = w.nodes.get_mut(&spec.name).ok_or("no node")?;
+        // A crash already reached stays: the node stays frozen until the
+        // run restarts it.
+        if n.crash_point_reached {
+            return Ok(false);
+        }
+        let s = n.spec.as_mut().ok_or("not started")?;
+        Ok(s.crash_at.take().is_some())
     }
 
     fn set_disk_full(&self, spec: &NodeSpec, full: bool) -> Result<(), Error> {
@@ -1402,6 +1458,7 @@ impl ClientImpl for StandIn {
                 let c = w.clients.entry(spec.name.clone()).or_default();
                 c.ctx = Some(ctx);
                 c.spec = Some(spec.clone());
+                w.first_device.get_or_insert_with(Instant::now);
             }
             loop {
                 me.client_step(&spec.name);
@@ -1550,6 +1607,9 @@ impl ClientImpl for StandIn {
         Box::pin(async move {
             let w = self.w();
             let c = w.clients.get(&device).ok_or("not started")?;
+            if !w.keys_held() {
+                return Err("no keys yet for its contacts".into());
+            }
             // Its own outbox records, and the Sent copies its user's other
             // devices' mail left in the mailbox log.
             let mut sent = Vec::new();
@@ -1957,6 +2017,56 @@ async fn a_copy_still_in_flight_is_waited_for() {
     let board = score("slow-copy-hidden", hidden, &Part::ALL).await;
     assert!(
         matches!(board.get(CheckId::ReadReceipts), Outcome::Fail(w) if w.contains("a1 to b1")),
+        "{}",
+        board.report()
+    );
+}
+
+/// A node signs nothing before its mesh time settles (design v1.4 row 48),
+/// so the devices get their contacts' keys only some time after the settle,
+/// which may come well after the mesh is founded. The run waits for every
+/// node's settle before its start wait for the clients begins, and an
+/// honest mesh that is slow to settle passes every check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mesh_slow_to_settle_is_waited_for() {
+    let slow = Flaws {
+        settle_late: true,
+        ..Flaws::default()
+    };
+    let board = score("settle-late", slow, &Part::ALL).await;
+    assert_eq!(board.passed(), CheckId::ALL.len(), "{}", board.report());
+}
+
+/// A mail phase that fails at its start fails its own checks and no
+/// others. N2 runs armed with the crash point from its start, and only the
+/// mail phase restarts it after the crash: the run disarms it when that
+/// phase ends without it, so no later phase's mail stops N2 for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_mail_start_fails_only_the_mail_checks() {
+    use CheckId::*;
+    let late = Flaws {
+        keys_late: true,
+        ..Flaws::default()
+    };
+    let board = score("keys-late", late, &Part::ALL).await;
+    let mail = BTreeSet::from([
+        MailDelivered,
+        EndToEndEncrypted,
+        SenderSignatures,
+        SendReceipts,
+        DeliveryReceipts,
+        ReadReceipts,
+        EvidenceVerifies,
+        EvidenceAfterRenewal,
+        Converged,
+        CrashSafe,
+        ClockSkew,
+        DiskFull,
+        JunkWrapRefused,
+    ]);
+    assert_eq!(failing(&board), mail, "{}", board.report());
+    assert!(
+        matches!(board.get(MailDelivered), Outcome::Fail(w) if w.contains("never started")),
         "{}",
         board.report()
     );

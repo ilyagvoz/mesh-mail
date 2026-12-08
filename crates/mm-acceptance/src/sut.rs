@@ -449,6 +449,12 @@ pub struct NodeView {
     /// twice.
     pub filed: Vec<Filing>,
     pub time: TimeStatus,
+    /// Whether the node's mesh time has settled (design v1.4 row 48): a
+    /// decision let it keep or move its offset, or its settle wait ran
+    /// out. Until then it signs nothing, its users' UserCerts and its
+    /// NodeKeys included, so no device can hold its users' keys yet. A
+    /// node that keeps no mesh time is always settled.
+    pub time_settled: bool,
     /// The physical part of the node's hybrid logical clock (design §13.1):
     /// milliseconds since the Unix epoch. `None` if it keeps no HLC yet.
     ///
@@ -531,6 +537,19 @@ pub trait NodeImpl: Send + Sync {
     fn backlog(&self, spec: &NodeSpec) -> BoxFut<'_, Result<Option<Backlog>, Error>> {
         let _ = spec;
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Take back [`NodeSpec::crash_at`] while the node runs, so that no
+    /// later item makes it crash ([`Part::CrashPoint`]). `Ok(true)` if it
+    /// was taken back before the node met it; `Ok(false)` if the node had
+    /// met it already, and has crashed or is crashing. A crash already
+    /// reached stays reached. The crash point is a fault of the mail phase
+    /// alone: the run disarms it when that phase ends without it, as the
+    /// node would otherwise stop at a later phase's mail, with nothing
+    /// there to restart it.
+    fn disarm_crash(&self, spec: &NodeSpec) -> Result<bool, Error> {
+        let _ = spec;
+        Err("crash-point disarm not built".into())
     }
 
     /// Make the node's disk full, or free it again ([`Part::DiskFull`]).
