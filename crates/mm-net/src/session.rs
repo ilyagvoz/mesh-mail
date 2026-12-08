@@ -1121,9 +1121,10 @@ async fn diallers_ids_in(conn: &Connection) {
 
 /// The longest wait between two looks at whether the peer has confirmed
 /// the handshake of a dial (see [`nudge_once_confirmed`]), and the
-/// shortest.
+/// shortest: a peer that never confirms costs the dial at most one look
+/// each 5 ms until its sign-in limit, even on a LAN.
 const CONFIRM_LOOK_MAX: Duration = Duration::from_millis(20);
-const CONFIRM_LOOK_MIN: Duration = Duration::from_millis(1);
+const CONFIRM_LOOK_MIN: Duration = Duration::from_millis(5);
 
 /// For a dialler signing in on `conn`, whose receive window is `window`:
 /// once the peer has confirmed the handshake, sends it one small frame
