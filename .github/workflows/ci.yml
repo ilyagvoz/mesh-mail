@@ -57,6 +57,17 @@ jobs:
         timeout-minutes: 1
         run: cargo clippy --config .github/cargo-ci.toml --workspace --exclude mm-desktop --all-targets --locked -- -D warnings
 
+      # Compiles everything the Test step runs, with the same command,
+      # flags and settings plus --no-run, so the Test step's limit counts
+      # running the tests, not building them. Doc tests still compile in
+      # the Test step: rustdoc builds them as it runs them. Warm, this step
+      # takes about 30 s; its 2 minutes leave room for a run whose cache
+      # missed, which builds every dependency here (about a minute). The
+      # job's 4-minute limit still caps the whole run.
+      - name: Build tests
+        timeout-minutes: 2
+        run: cargo test --config .github/cargo-ci.toml --workspace --exclude mm-desktop --locked --no-run
+
       # Fast suites only; the slow ones need --features slow-tests (CLAUDE.md).
       - name: Test
         timeout-minutes: 2
