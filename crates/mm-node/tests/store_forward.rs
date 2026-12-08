@@ -727,3 +727,77 @@ async fn undeliverable_mail_bounces_to_its_sender_at_ttl() {
     );
     assert_eq!(s1.stats().unwrap().bounced, 1);
 }
+
+/// A direct link that dies without a word: the session stays open until
+/// its idle timeout (two minutes here, as a constrained link's five), but
+/// once the peer has gone unheard for a few keep-alives, mail for it and
+/// its acceptances go through the other neighbour instead of waiting on
+/// the dead session. When the link comes back, the same session is used
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_goes_around_a_peer_gone_silent() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(37, LinkProfile::perfect().with_latency(ms(40)));
+    let mut p = params();
+    // Far longer than every wait below: only silence can end the wait.
+    p.link.idle_timeout = Some(secs(120));
+    p.server_idle_timeout = secs(120);
+    p.link.keep_alive = Some(ms(500));
+    m.add_node("s1", p.clone(), &[("s3", &["s2"])]);
+    m.add_node("s2", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+    for (a, b) in [("s1", "s3"), ("s1", "s2"), ("s2", "s3")] {
+        m.wait_connected(a, b, secs(30)).await;
+        m.wait_connected(b, a, secs(30)).await;
+    }
+    // Ready both ways: a first message crosses the direct link.
+    let first = m.node("s1").submit(&mail("s1", "s3", 3, 0, 300)).unwrap();
+    wait_filed(&m, "s3", &[first], secs(30)).await;
+    wait_empty(&m, "s1", secs(30)).await;
+    assert_eq!(m.node("s2").stats().unwrap().items_received, 0);
+
+    m.mesh.net().cut("s1", "s3");
+    let to_s3: Vec<_> = (1..4)
+        .map(|n| m.node("s1").submit(&mail("s1", "s3", 3, n, 300)).unwrap())
+        .collect();
+    let to_s1: Vec<_> = (0..2)
+        .map(|n| m.node("s3").submit(&mail("s3", "s1", 1, n, 300)).unwrap())
+        .collect();
+    // Well inside the idle timeout, and inside one request timeout (15 s),
+    // so what was offered down the dead session came back for s2 without
+    // waiting for the offer to time out: both ways went through s2,
+    // acceptances too.
+    wait_filed(&m, "s3", &to_s3, secs(10)).await;
+    wait_filed(&m, "s1", &to_s1, secs(10)).await;
+    wait_empty(&m, "s1", secs(10)).await;
+    wait_empty(&m, "s3", secs(10)).await;
+    for n in ["s1", "s3"] {
+        let st = m.node(n).stats().unwrap();
+        assert!(st.sessions_silent >= 1, "{n}: {st:?}");
+    }
+    assert!(m.node("s2").stats().unwrap().items_received >= 3 + 2);
+    // The dead session was not closed for its silence: it is still open.
+    assert!(m.node("s1").connected().unwrap().contains(&id("s3")));
+
+    // The link comes back: s1 hears s3 again on the same session, and
+    // sends to it directly.
+    m.mesh.net().restore("s1", "s3");
+    let opened = m.node("s1").stats().unwrap().sessions_opened;
+    let heard = |m: &TestMesh| m.mesh.net().stats("s3", "s1").packets_out;
+    let before = heard(&m);
+    m.wait(secs(60), "s1 to hear s3 again", || heard(&m) > before + 2)
+        .await;
+    // What was still crossing s2 (copies of what went back to the queue
+    // at the silence, and their acceptances) settles first.
+    tokio::time::sleep(secs(2)).await;
+    wait_empty(&m, "s2", secs(30)).await;
+    let relayed = m.node("s2").stats().unwrap().items_received;
+    let last = m.node("s1").submit(&mail("s1", "s3", 3, 9, 300)).unwrap();
+    wait_filed(&m, "s3", &[last], secs(30)).await;
+    wait_empty(&m, "s1", secs(30)).await;
+    assert_eq!(m.node("s2").stats().unwrap().items_received, relayed);
+    assert_eq!(m.node("s1").stats().unwrap().sessions_opened, opened);
+}

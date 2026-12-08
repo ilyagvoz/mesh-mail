@@ -67,3 +67,8 @@ name = "keep_plan_scale"
 # under slow-tests.
 [[test]]
 name = "revocation_intake_scale"
+
+# Its own binary: it times the allied rule over one key's many suspension
+# votes, so no other test shares its CPU.
+[[test]]
+name = "suspension_scale"
