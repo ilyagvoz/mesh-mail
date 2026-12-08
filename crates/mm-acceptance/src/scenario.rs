@@ -156,6 +156,28 @@ pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
     run.board
 }
 
+/// The rogue checks against N4 alone, before it has met the mesh: the run
+/// founds the mesh, starts N4 and nothing else, and has each of `variants`
+/// dial it, judged exactly as the scoreboard's rogue checks judge (design
+/// v1.4 §19.3 step 6). No genesis node runs, so N4 never syncs: whatever it
+/// refuses with, it knows from its join kit alone. For rogue (e) that is
+/// the point: in the scoreboard it dials N4 after N4 has joined and synced,
+/// so there the refusal could rest on what the mesh told N4; here only
+/// the kit's own Revocation (kit key 7) can make N4 answer 0x11. N4 must
+/// also still report no first contact afterwards.
+pub async fn lone_joiner_rogues(
+    system: &System,
+    cfg: &RunConfig,
+    variants: &[RogueVariant],
+) -> Result<Vec<(RogueVariant, Result<(), String>)>, String> {
+    let _ = std::fs::remove_dir_all(&cfg.data_root);
+    let board = Scoreboard::new(cfg.seed.0, cfg.mode.key());
+    let mut run = Run::new(system.clone(), cfg.clone(), board);
+    let r = run.lone_joiner(variants).await;
+    run.mesh.shutdown().await;
+    r
+}
+
 /// A message the run sends, and what it expects of it.
 #[derive(Clone, Debug)]
 struct ExpMsg {
@@ -724,7 +746,9 @@ impl Run {
         self.board.set(CheckId::Genesis, outcome(r));
     }
 
-    async fn genesis_inner(&mut self) -> Result<(), String> {
+    /// Founds the mesh: every kit, the joiner's and the rogues' included.
+    /// Starts nothing.
+    fn found(&mut self) -> Result<(), String> {
         let admin = self.sys.admin.clone().ok_or("no admin")?;
         self.founding = admin
             .found(&self.plan())
@@ -738,6 +762,11 @@ impl Run {
                 self.homes.insert(addr.clone(), home.to_string());
             }
         }
+        Ok(())
+    }
+
+    async fn genesis_inner(&mut self) -> Result<(), String> {
+        self.found()?;
         for (a, b, profile) in topology::backbone() {
             self.mesh.net().set_profile_both(a, b, profile);
         }
@@ -2496,6 +2525,48 @@ impl Run {
         }
     }
 
+    // ---- rogues against a lone joiner (see `lone_joiner_rogues`) ------------
+
+    async fn lone_joiner(
+        &mut self,
+        variants: &[RogueVariant],
+    ) -> Result<Vec<(RogueVariant, Result<(), String>)>, String> {
+        self.found()?;
+        self.start_node(JOINER)?;
+        let deadline = Instant::now() + self.bound(Duration::from_secs(30));
+        loop {
+            match self.inspect_node(JOINER).await {
+                Ok(_) => break,
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(format!("{JOINER} did not start: {e}"));
+                }
+                Err(_) => sleep(POLL).await,
+            }
+        }
+        let mut out = Vec::new();
+        for &variant in variants {
+            let mut r = self.rogue(variant).await;
+            // Nothing but the kit: N4 met no node, before or during the dial.
+            let met = match self.inspect_node(JOINER).await {
+                Ok(v) => v.first_contact.map(|c| {
+                    format!(
+                        "{JOINER} met {} ({:?}), so its refusal may not rest on its kit alone",
+                        c.peer, c.via
+                    )
+                }),
+                Err(e) => Some(e),
+            };
+            if let Some(m) = met {
+                r = Err(match r {
+                    Ok(()) => m,
+                    Err(e) => format!("{e}; {m}"),
+                });
+            }
+            out.push((variant, r));
+        }
+        Ok(out)
+    }
+
     // ---- phase 6: rogues ----------------------------------------------------
 
     async fn rogues(&mut self) {
@@ -2588,6 +2659,12 @@ impl Run {
         let report = rogue.report(&spec);
         let after = self.inspect_nodes(&target_refs).await?;
 
+        // What some node held before the dial may reach the others by honest
+        // sync while the rogue dials (N4's bundle, which rogues (c) and (d)
+        // present, if N4 has not spread yet): only what no node held counts,
+        // such as the rogue's canary.
+        let held_before: BTreeSet<&Vec<u8>> =
+            before.values().flat_map(|v| v.trust_held.iter()).collect();
         let mut p = Problems::default();
         if !report.finished {
             p.push(format!(
@@ -2610,6 +2687,18 @@ impl Run {
                 if s.auth_accepted {
                     p.push(format!("{t} sent the rogue an AuthAccept"));
                 }
+                if s.close_reason_bytes > 0 {
+                    p.push(format!(
+                        "{t} closed the rogue with a {}-byte reason",
+                        s.close_reason_bytes
+                    ));
+                }
+                if s.stream_frames > 0 {
+                    p.push(format!(
+                        "{t} sent the rogue {} stream frame(s) before it closed",
+                        s.stream_frames
+                    ));
+                }
             }
             let (b, a) = (&before[t], &after[t]);
             if b.state_fingerprint.is_empty() || a.state_fingerprint.is_empty() {
@@ -2619,6 +2708,29 @@ impl Run {
             }
             if a.state_fingerprint != b.state_fingerprint {
                 p.push(format!("{t}'s mesh state changed while the rogue dialled"));
+            }
+            // Who is allied and the directory are not all a refusal could
+            // store: an object of the rogue's bundle kept, stored or left
+            // waiting for its signer, shows only in the trust store. The
+            // honest mesh keeps syncing meanwhile, so only what the rogue
+            // presented, and the rogue itself as a peer, count.
+            if b.trust_held.is_empty() || a.trust_held.is_empty() {
+                p.push(format!(
+                    "{t} reports no trust store, so nothing shows it kept nothing"
+                ));
+            }
+            let kept = a
+                .trust_held
+                .difference(&b.trust_held)
+                .filter(|o| report.presented.contains(*o) && !held_before.contains(*o))
+                .count();
+            if kept > 0 {
+                p.push(format!(
+                    "{t}'s trust store took {kept} object(s) of the rogue's bundle"
+                ));
+            }
+            if !report.identity.is_empty() && a.trust_peers.contains(&report.identity) {
+                p.push(format!("{t}'s trust store keeps the rogue as a peer"));
             }
             if a.filed.len() != b.filed.len() {
                 p.push(format!("{t} filed mail while the rogue dialled"));

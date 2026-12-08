@@ -487,6 +487,62 @@ struct Running {
     run: u64,
 }
 
+/// A set of ids or key ids.
+type Ids = BTreeSet<Vec<u8>>;
+
+/// What `trust` holds ([`NodeView::trust_held`], [`NodeView::trust_peers`]):
+/// the ids of the trust set's stored and waiting objects, as the node
+/// judges by them, and of every object row in `trust.db` itself (its log,
+/// its waiting objects, the Revocations it keeps aside); and the peers that
+/// `trust.db` keeps a sync bookmark for or names as a waiting object's
+/// sender.
+fn trust_held(trust: &mm_node::NodeTrust) -> Result<(Ids, Ids), Error> {
+    let mut held: Ids = {
+        let set = trust.read();
+        set.stored_objects()
+            .iter()
+            .map(|o| o.oid().0.to_vec())
+            .chain(set.pending_oids().into_iter().map(|o| o.0.to_vec()))
+            .collect()
+    };
+    let path = trust.data_dir().join("trust.db");
+    let db = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("opening {}: {e}", path.display()))?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let column = |sql: &str| -> Result<Vec<Vec<u8>>, Error> {
+        let mut stmt = db.prepare(sql).map_err(|e| format!("{sql}: {e}"))?;
+        let out = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| format!("{sql}: {e}"))?;
+        Ok(out)
+    };
+    for sql in [
+        "SELECT oid FROM log",
+        "SELECT oid FROM pending",
+        "SELECT oid FROM own_revocations",
+    ] {
+        held.extend(column(sql)?);
+    }
+    let mut peers = BTreeSet::new();
+    for sql in [
+        "SELECT peer FROM bookmarks",
+        "SELECT sender FROM pending WHERE sender IS NOT NULL",
+        "SELECT sender FROM pending_senders",
+    ] {
+        // A peer asked for an object is kept as a byte 1 and its id.
+        peers.extend(column(sql)?.into_iter().map(|p| match p.len() {
+            33 => p[1..].to_vec(),
+            _ => p,
+        }));
+    }
+    Ok((held, peers))
+}
+
 /// How a rogue reaches a node: its id and the keys its AuthInit is sealed
 /// and checked with. All of it is public mesh state.
 #[derive(Clone, Debug)]
@@ -1020,6 +1076,12 @@ impl NodeImpl for MailNodes {
                 .collect();
             let handle = &r.node.mail.handle;
             let core = &r.node.mail.core;
+            // A store that can't be read leaves both empty, which fails the
+            // rogue checks alone, not every check that inspects the node.
+            let (trust_held, trust_peers) = trust_held(&r.node.trust).unwrap_or_else(|e| {
+                tracing::warn!(node = %name, "reading the trust store: {e}");
+                Default::default()
+            });
             let stats = handle.stats().map_err(|e| e.to_string())?;
             let first_contact = r.node.discovery.first_contact().map(|f| Contact {
                 peer: name_of(&f.peer.0, &f.peer.to_string()),
@@ -1033,6 +1095,8 @@ impl NodeImpl for MailNodes {
             Ok(NodeView {
                 allied,
                 state_fingerprint: core.fingerprint(),
+                trust_held,
+                trust_peers,
                 origin_copies: handle
                     .origin_copies()
                     .map_err(|e| e.to_string())?

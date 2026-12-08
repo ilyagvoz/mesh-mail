@@ -62,11 +62,11 @@ fails does, with the board in the panic message.
 | `list_swap_blamed_on_sender_server` | [v1.4] The origin swaps a sealed list and files a matching key 9: A1b shows "your server changed this message"; from A1b's file (no key 9, every Envelope) the origin check fails and the code-5 rejection points to the sender's server | + evidence, swap_list |
 | `joiner_joins` | N4, with stale kit addresses, finds N2 by LAN beacon while the N1–N3 link is down, and becomes allied in N1, N2 and N3's views in time | admin, node, beacons |
 | `joiner_mail` | A user on N4 and a user on N1 exchange mail with every receipt; no plaintext on N1 or N4 | + client |
-| `rogue_a_no_cert` | Rogue with no NodeCert: every session closed with 0x10, zero application bytes, no beacon read, nothing stored (the node reports a fingerprint, unchanged), refusals logged with 0x10, and no node blocked the shared loopback host [v1.4] | admin, node, beacons, rogue |
+| `rogue_a_no_cert` | Rogue with no NodeCert: every session closed with 0x10, zero application bytes and no stream or datagram frame from the node, no beacon read, nothing stored (the node's mesh-state fingerprint unchanged, and its trust store, in memory and on disk, holding no object of the rogue's bundle it did not hold before and no note of the rogue), refusals logged with 0x10, and no node blocked the shared loopback host [v1.4] | admin, node, beacons, rogue |
 | `rogue_b_uncertified_operator` | The same, for a NodeCert from an uncertified operator with random endorsements | as above |
 | `rogue_c_stolen_kit` | The same, holding N4's join kit with its own key | as above |
 | `rogue_d_stolen_kit_and_disc_key` | Refused the same way, holding N4's kit and the discovery key (it must be able to read beacons, and is refused anyway) | as above |
-| `rogue_e_revoked_via_joiner` | [v1.4 row 14] A node with a complete bundle, revoked by its own operator before N4's kit was exported, dials N4 first, then every node: each closes with 0x11 before AuthAccept (a refusal it logs carries 0x11); no AuthAccept, no data, nothing stored | as above |
+| `rogue_e_revoked_via_joiner` | [v1.4 row 14] A node with a complete bundle, revoked by its own operator before N4's kit was exported, dials N4 first, then every node: each closes with 0x11 before AuthAccept (a refusal it logs carries 0x11); no AuthAccept, no data, nothing stored. `tests/lone_joiner.rs` runs the same check against N4 alone, before it has met the mesh, so the 0x11 must come from its kit | as above |
 
 The keys are stable: never rename one. A check whose prerequisite failed
 (`genesis` for nearly all; `joiner_joins` for `joiner_mail` and rogue (e))
@@ -86,6 +86,41 @@ share one host. Each node gets `NodeSpec::refusal_host_limit` (10 000) in
 place of design §8.3's 20 a minute, and every rogue check fails if a node
 reports a block in `NodeView::hosts_blocked` (design v1.4 §19.3 step 6).
 The joiner joins before the rogues dial.
+
+What a rogue learned is measured twice: the bytes it read on its auth
+stream, and every stream or datagram frame the node sent it, as its QUIC
+connection counted them on arrival. The second catches what the first
+can't: bytes on another stream, and bytes that came in just before a close
+(a close drops stream data not yet read). A node that writes and then
+closes in the same step never sends the bytes at all; the frame count shows
+that too, as zero.
+
+What a refusal stored is measured twice too: the mesh-state fingerprint
+(who is allied, and the directory) and the trust store
+(`NodeView::trust_held`, `trust_peers`): no object the rogue presented that
+no node held before the dial may be held afterwards, stored or waiting, in
+memory or in `trust.db`, and `trust.db` may name the rogue in no bookmark and as no waiting
+object's sender. Every rogue adds a canary to its bundle, an Endorsement
+signed by its own key that no node holds before: rogue (a) presents nothing
+else, and everything else rogues (c), (d) and (e) present every node already
+holds, so without it a node that kept the whole bundle would show nothing
+new. The honest nodes keep syncing during the dial, so the store as a whole
+may change; only what the rogue brought counts. Notes a node keeps only in
+memory (a peer's Hello, a junk count) are not read.
+
+A refusal's close carries the code and nothing else: a close reason of any
+length fails the check too.
+
+Rogue (e) dials N4 after N4 has joined and synced, so its refusal there may
+rest on what the mesh told N4. `tests/lone_joiner.rs` (in CI, a few
+seconds) starts N4 alone from its kit, with no other node running, and has
+rogues (a) and (e) dial it (all five with `slow-tests`), judged by the same
+code: (e) must get 0x11 and (a) 0x10, so a joiner that answers 0x11 to
+everyone does not pass. N4 must report no first contact afterwards. N4's
+kit carries R5's NodeCert and endorsements beside the Revocation (kit key 7
+as exported today), so this does not test the thinner kit of §19.3's text,
+where the joiner must apply what R5's bundle resolves before it judges;
+that is tested against `Responder` alone in `src/admission.rs`.
 
 ## The run
 
@@ -128,10 +163,10 @@ The run drives Mesh Mail only through the seams in `src/sut.rs`:
 | Part | Seam | Built by |
 | --- | --- | --- |
 | `admin` | `Admin::found(&Plan) -> Founding`: steward ceremony, Charter, operator certs, node certs, the joiner's endorsed kit, accounts and devices, rogue credentials, as opaque bytes | mm-crypto, node admin CLI |
-| `node` | `NodeImpl::run(ctx, NodeSpec)` and `inspect -> NodeView` (allied view, fingerprint, origin copies, filings, time state, refusals, host blocks, busy count, first contact; it honours `NodeSpec::refusal_host_limit`) | mm-node, mm-net, mm-sync |
+| `node` | `NodeImpl::run(ctx, NodeSpec)` and `inspect -> NodeView` (allied view, mesh-state fingerprint, what the trust store holds, origin copies, filings, time state, refusals, host blocks, busy count, first contact; it honours `NodeSpec::refusal_host_limit`) | mm-node, mm-net, mm-sync |
 | `client` | `ClientImpl::run`, `send(Draft)`, `display`, `inspect -> ClientView` (inbox and sent mail with receipts, each with its status-3 reason code in `Receipt::code`), `export_evidence` | mm-client |
 | `evidence` | `EvidenceVerifier::verify(bundle) -> Verdict`: valid, delivered, could open (re-seal, grant and content checks), displayed, read time attested, rejected, refuted, and whom a standing rejection points to (`Party`: sender, home node, dispute) | mm-client |
-| `rogue` | `RogueImpl::run(ctx, RogueSpec)` and `report` (sessions with close codes and application bytes, beacons seen and verified) | built on mm-net |
+| `rogue` | `RogueImpl::run(ctx, RogueSpec)` and `report` (sessions with close codes and close-reason lengths, application bytes and the stream and datagram frames the node sent, counted on arrival; beacons seen and verified; its key id and the ids of the objects it presented, its canary included) | built on mm-net |
 | `beacons` | feature: nodes beacon and listen on `NodeSpec::lan`, and join in joiner mode | mm-discovery |
 | `clock_skew` | feature: nodes honour `NodeSpec::clock_offset_ms` and report `NodeView::time`, `hlc_ms` (the HLC's milliseconds) and `mesh_offset_ms` (§13.2's estimate) | node |
 | `disk_full` | feature: `NodeImpl::set_disk_full` and `NodeView::busy_answers` | node |

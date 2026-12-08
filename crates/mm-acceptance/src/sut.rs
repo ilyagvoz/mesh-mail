@@ -432,6 +432,16 @@ pub struct NodeView {
     pub allied: BTreeSet<String>,
     /// The fingerprint of its mesh state (design §9).
     pub state_fingerprint: Vec<u8>,
+    /// The id of every object its trust store holds: each it stored and
+    /// each it keeps waiting (for its signer, say), in memory and on disk.
+    /// The mesh-state fingerprint covers only who is allied and the
+    /// directory, so an object a refusal stored, or a rogue's certificate
+    /// kept waiting for its signer, shows here alone. Empty if the node
+    /// keeps no trust store.
+    pub trust_held: BTreeSet<Vec<u8>>,
+    /// The key ids of the peers its trust store keeps a note of: a sync
+    /// bookmark, or a waiting object's sender.
+    pub trust_peers: BTreeSet<Vec<u8>>,
     /// Items it still holds as origin, awaiting their AcceptReceipt.
     pub origin_copies: usize,
     /// Every filing, in order. A message filed twice in one mailbox appears
@@ -993,8 +1003,18 @@ pub struct RogueSession {
     pub target: String,
     /// The application close code it got, if the peer closed.
     pub close_code: Option<u64>,
+    /// The length of the reason the peer gave with its close. A refusal
+    /// gives none: the close code is all a refused peer learns.
+    pub close_reason_bytes: u64,
     /// Bytes it received on any application stream.
     pub app_bytes: u64,
+    /// Stream and datagram frames the peer sent it (QUIC STREAM,
+    /// RESET_STREAM, STOP_SENDING and DATAGRAM frames, as the connection
+    /// counted them). A refusal sends none: it keeps both halves of the
+    /// auth stream open until it closes. Counted below the stream API, so
+    /// bytes that came in just before a close, which the close keeps from
+    /// ever being read, still show.
+    pub stream_frames: u64,
     /// The peer sent it an AuthAccept (design §8.3).
     pub auth_accepted: bool,
 }
@@ -1008,6 +1028,12 @@ pub struct RogueReport {
     pub beacons_verified: u64,
     /// The rogue tried every target and is done.
     pub finished: bool,
+    /// Its own key id.
+    pub identity: Vec<u8>,
+    /// The id of every object it presented in its AuthInit: its bundle
+    /// and a canary, an object of its own that no node holds before. A node
+    /// that refused it must hold none of them that it did not hold before.
+    pub presented: BTreeSet<Vec<u8>>,
 }
 
 /// An instrumented attacker: listens for beacons and dials every target

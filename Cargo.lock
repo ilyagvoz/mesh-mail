@@ -2294,6 +2294,7 @@ dependencies = [
  "mm-node",
  "mm-testkit",
  "quinn",
+ "rusqlite",
  "ruzstd",
  "sha2 0.11.3",
  "tokio",
