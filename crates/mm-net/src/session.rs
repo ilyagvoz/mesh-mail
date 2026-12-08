@@ -602,6 +602,16 @@ impl Transport {
     /// and the dial goes on with any attempt still in flight, or else
     /// fails.
     ///
+    /// The peer's own limit on the authentication (`auth_timeout`, design
+    /// §8.3) starts only when its side of the handshake finishes, a trip
+    /// over the link after ours, and its last frame takes another trip to
+    /// get here. So this end waits `auth_timeout` and, on top, the round
+    /// trip its handshake measured (at most `auth_timeout` more): with the
+    /// bare `auth_timeout` it gave up on a slow link while the peer's
+    /// answer, sent within the peer's limit, was still on its way, and
+    /// the peer's session closed as given up. On a fast link the round
+    /// trip adds nothing that matters.
+    ///
     /// On a link whose bandwidth is the bottleneck every spare attempt
     /// delays the others, and the round trips a handshake measures do
     /// not show it. So no fresh attempt joins an authentication that has
@@ -627,8 +637,9 @@ impl Transport {
     /// minute, together.
     ///
     /// The dial gives up once the peer has not answered for
-    /// [`Redial::give_up`], longer than an authentication may take: it
-    /// closes what it has in flight. After three times that in all it
+    /// [`Redial::give_up`], meant to be longer than an authentication
+    /// takes, and an authentication under way has run to its own limit:
+    /// it closes what it has in flight. After three times that in all it
     /// starts no more attempts but lets those in flight finish, as the
     /// peer may already have registered one still authenticating here.
     pub async fn dial_with(
@@ -667,14 +678,19 @@ impl Transport {
         let authenticate = |conn: Connection, took: Duration| {
             let auth = self.auth.clone();
             let c = conn.clone();
+            // The peer's limit starts a trip later, and its answer takes
+            // a trip back (see above).
+            let until = Instant::now() + auth_limit + conn.rtt().min(auth_limit);
             Authing {
                 conn,
                 took,
                 began: Instant::now()
                     .checked_sub(took)
                     .unwrap_or_else(Instant::now),
+                until,
                 fut: Box::pin(async move {
-                    let signing_in = tokio::time::timeout(auth_limit, auth.initiate(&c, expected));
+                    let signing_in =
+                        tokio::time::timeout_at(until.into(), auth.initiate(&c, expected));
                     let nudge = nudge_once_confirmed(&c, window);
                     tokio::pin!(signing_in, nudge);
                     let mut nudging = true;
@@ -704,7 +720,13 @@ impl Transport {
                     (Some(h), _) => r.interval(h, silent),
                 };
                 t.restart.as_mut().reset((last + wait).into());
-                let at = (progress.unwrap_or(started) + r.give_up).min(started + r.give_up * 3);
+                let mut at = (progress.unwrap_or(started) + r.give_up).min(started + r.give_up * 3);
+                // An authentication runs to its own limit, past the
+                // peer's: giving up sooner could drop an answer the peer
+                // sent within its limit (see above).
+                if let Some(a) = &dial.authing {
+                    at = at.max(a.until);
+                }
                 t.give_up.as_mut().reset(at.into());
             }
             let event =
@@ -940,7 +962,12 @@ impl Transport {
     /// by changing the source port. A close for a proven key's status
     /// (0x11 to 0x13) counts too, without the delay. A peer that closes
     /// with 0x18 before authenticating is not refused, but counted against
-    /// bounds of its own (see [`EndpointSettings::given_up_per_minute`]).
+    /// bounds of its own (see [`EndpointSettings::given_up_per_minute`]):
+    /// also one that sent nothing of its sign-in and whose 0x18 comes
+    /// within the refusal's delay and a round trip after the
+    /// authentication timed out here, as a dialler waits that much longer
+    /// (see [`Transport::dial_with`]). The streams a timed-out
+    /// authentication accepted stay open until the refusal's close.
     pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Session, AdmitError> {
         let addr = incoming.remote_address();
         if self.is_blocked(addr) {
@@ -956,19 +983,25 @@ impl Transport {
         diallers_ids_in(&conn).await;
         let link = self.settings.server_link;
         let limit = auth_timeout(self.settings.auth_timeout_min, link.initial_rtt);
-        let result = tokio::time::timeout(limit, self.auth.respond(&conn))
+        // Kept until the connection is closed: dropping it on a timeout
+        // would end the streams it accepted before the refusal's close.
+        let mut responding = self.auth.respond(&conn);
+        let result = tokio::time::timeout(limit, &mut responding)
             .await
             .unwrap_or(Err(AuthError::Timeout));
         drop(admitting);
         match result {
-            Ok(responded) => Ok(Session::new(
-                self.next_id.fetch_add(1, Ordering::Relaxed),
-                conn,
-                responded,
-                false,
-                link,
-                took,
-            )),
+            Ok(responded) => {
+                drop(responding);
+                Ok(Session::new(
+                    self.next_id.fetch_add(1, Ordering::Relaxed),
+                    conn,
+                    responded,
+                    false,
+                    link,
+                    took,
+                ))
+            }
             // Not a refusal: the peer's dial gave this attempt up (an
             // honest node on a flapping link does that often). Still
             // counted, against looser bounds, as anyone can close so.
@@ -982,11 +1015,36 @@ impl Transport {
                 Err(AdmitError::Auth(AuthError::Status(code)))
             }
             Err(e) => {
-                self.record(Strike::Refusal, addr);
                 let (lo, hi) = self.settings.refusal_delay;
                 let delay = lock(&self.rng).duration_between(lo, hi);
-                tokio::time::sleep(delay).await;
+                let silent = || conn.stats().frame_rx.stream == 0;
+                if matches!(e, AuthError::Timeout) && silent() {
+                    // Nothing of a sign-in came. A dialler waits a round
+                    // trip past this limit (see [`Transport::dial_with`]),
+                    // and one whose sign-in is stuck then closes with
+                    // 0x18: that close is still on its way when this
+                    // limit runs out. Wait for it as well as the
+                    // refusal's delay, so that it counts as given up, as
+                    // it would have before the limit. The round trip is
+                    // taken at its longest, the handshake's included, as
+                    // the dialler measured its own before this end's
+                    // settled.
+                    let trip = conn.rtt().max(took).min(limit);
+                    let _ = tokio::time::timeout(delay + trip, conn.closed()).await;
+                    // Still nothing of a sign-in? One begun during this
+                    // wait timed out part sent, a refusal as before: its
+                    // 0x18 does not make it given up.
+                    if given_up_by_peer(&conn) && silent() {
+                        self.record(Strike::GivenUp, addr);
+                        return Err(AdmitError::GivenUp);
+                    }
+                    self.record(Strike::Refusal, addr);
+                } else {
+                    self.record(Strike::Refusal, addr);
+                    tokio::time::sleep(delay).await;
+                }
                 conn.close(VarInt::from_u32(close::REFUSED), b"");
+                drop(responding);
                 Err(AdmitError::Auth(e))
             }
         }
@@ -1008,7 +1066,8 @@ pub struct Redial {
     /// a peer that is gone for long gets few packets.
     pub max_wait: Duration,
     /// The dial gives up once the peer has not answered for this long, or
-    /// has taken three times this in all.
+    /// has taken three times this in all; an authentication under way
+    /// runs to its own limit first.
     pub give_up: Duration,
     /// While this says so, the dial starts no fresh attempt and lets those
     /// in flight go on: for instance while its owner already holds a
@@ -1236,6 +1295,8 @@ struct Authing {
     /// When its attempt started: its handshake began `took` before the
     /// authentication.
     began: Instant,
+    /// When the authentication times out.
+    until: Instant,
     fut: Pin<Box<dyn Future<Output = Result<Authenticated, AuthError>> + Send>>,
 }
 
@@ -2568,6 +2629,198 @@ mod tests {
         let admitted = lock(&admitted);
         assert_eq!(admitted.len(), 1, "one attempt authenticated");
         assert!(!s.is_closed() && !admitted[0].is_closed());
+    }
+
+    /// A dialler that never finishes signing in: it sends nothing, or,
+    /// with `.1`, the first bytes of its frame that long after its
+    /// handshake, and then waits.
+    #[derive(Debug)]
+    struct Stalled(crate::SharedSecretTrust, Option<Duration>);
+
+    impl Authenticator for Stalled {
+        fn local_id(&self) -> PeerId {
+            self.0.local_id()
+        }
+
+        fn initiate<'a>(
+            &'a self,
+            conn: &'a Connection,
+            _expected: PeerId,
+        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+            Box::pin(async move {
+                if let Some(after) = self.1 {
+                    tokio::time::sleep(after).await;
+                    let (mut send, _recv) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|e| AuthError::Connection(e.to_string()))?;
+                    let _ = send.write_all(&[0, 0, 0x40]).await;
+                    std::future::pending::<()>().await;
+                }
+                std::future::pending().await
+            })
+        }
+
+        fn respond<'a>(
+            &'a self,
+            conn: &'a Connection,
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
+            self.0.respond(conn)
+        }
+    }
+
+    const SLOW_SIGN_IN_LIMIT: Duration = Duration::from_millis(1800);
+
+    /// A dialler signing in with `dialler` (by default as itself), and a
+    /// peer whose sign-in answers `answer_after` late, both with a sign-in
+    /// limit of 1.8 s, the peer reached through a relay that holds each
+    /// way `hold`. The relay lets Initial-only datagrams through at once,
+    /// so the dialler's handshake measures a round trip of about `hold`
+    /// and finishes `hold` after its first packet, the peer's `hold`
+    /// later. Returns the dialler, the relay's address and the peer's
+    /// `admit`.
+    async fn slow_sign_in(
+        hold: Duration,
+        dialler: Option<Stalled>,
+        answer_after: Duration,
+    ) -> (
+        Transport,
+        SocketAddr,
+        tokio::task::JoinHandle<Result<Session, AdmitError>>,
+    ) {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let mut settings = EndpointSettings::new(b"mm1".to_vec());
+        settings.auth_timeout_min = SLOW_SIGN_IN_LIMIT;
+        // The peer's limit is the bare minimum too.
+        settings.server_link.initial_rtt = ms(100);
+        settings.refusal_delay = (ms(200), ms(200));
+        let auth: Arc<dyn Authenticator> = match dialler {
+            Some(stalled) => Arc::new(stalled),
+            None => Arc::new(SharedSecretTrust::new(a, mesh, secret)),
+        };
+        let dialler = Transport::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            settings.clone(),
+            auth,
+            1,
+        )
+        .unwrap();
+        let slow = SlowTrust(SharedSecretTrust::new(b, mesh, secret), answer_after);
+        let peer = Arc::new(
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                settings,
+                Arc::new(slow),
+                2,
+            )
+            .unwrap(),
+        );
+        let via = relay(peer.local_addr().unwrap(), hold, hold).await;
+        let admitted =
+            tokio::spawn(async move { peer.admit(peer.incoming().await.unwrap()).await });
+        (dialler, via, admitted)
+    }
+
+    /// The peer's limit on a sign-in starts when its side of the handshake
+    /// finishes, a trip after the dialler's, and its answer takes a trip
+    /// back: a dialler that waited only the same limit gave up on a slow
+    /// link while an answer the peer sent within its limit was on its way
+    /// (seen on 9.6 kbit/s with 1 s each way). Through [`slow_sign_in`]'s
+    /// relay holding 1 s each way, a peer that answers 300 ms into its
+    /// 1.8 s limit is heard 2.3 s after the dialler's handshake: 500 ms
+    /// past the bare limit, and 500 ms within the 2.8 s that the measured
+    /// round trip makes it. So too for a dial whose [`Redial::give_up`]
+    /// is no longer than the bare limit: an authentication under way runs
+    /// to its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dialler_waits_a_round_trip_past_the_peers_sign_in_limit() {
+        let b = PeerId::for_test_name("b");
+        let link = LinkClass::Lan.settings();
+        assert_eq!(
+            auth_timeout(SLOW_SIGN_IN_LIMIT, link.initial_rtt),
+            SLOW_SIGN_IN_LIMIT
+        );
+        let redial = Redial {
+            handshake: None,
+            min_wait: ms(500),
+            max_wait: Duration::from_secs(10),
+            give_up: SLOW_SIGN_IN_LIMIT,
+            hold: None,
+            stuck_after: None,
+        };
+        let hold = Duration::from_secs(1);
+        let one = async {
+            let (dialler, via, admitted) = slow_sign_in(hold, None, ms(300)).await;
+            let dialled = tokio::time::timeout(Duration::from_secs(10), dialler.dial(via, b, link))
+                .await
+                .expect("dial returns");
+            (dialled, admitted.await.unwrap())
+        };
+        let redialled = async {
+            let (dialler, via, admitted) = slow_sign_in(hold, None, ms(300)).await;
+            let dial = dialler.dial_with(via, b, link, Some(redial));
+            let dialled = tokio::time::timeout(Duration::from_secs(10), dial)
+                .await
+                .expect("dial returns");
+            (dialled, admitted.await.unwrap())
+        };
+        let (one, redialled) = tokio::join!(one, redialled);
+        for (dialled, admitted) in [one, redialled] {
+            let dialled = dialled.expect("the dialler waits for the peer's answer");
+            assert_eq!(dialled.peer(), b);
+            let admitted = admitted.expect("admitted");
+            tokio::time::sleep(ms(100)).await;
+            assert!(!dialled.is_closed() && !admitted.is_closed());
+        }
+    }
+
+    /// A sign-in that never ends: the peer's limit runs out first, and the
+    /// dialler's 0x18 comes a round trip later, as the dialler waits that
+    /// much longer. Where nothing of the sign-in came, the peer still
+    /// counts it as given up, as before its limit: through
+    /// [`slow_sign_in`]'s relay holding 600 ms each way, its limit runs
+    /// out 3.0 s in, the 0x18 arrives at 3.6 s, and it waits for one
+    /// until 4.4 s (the refusal's delay and its round trip of about
+    /// 1.2 s). Where part of a sign-in came, it is a refusal, as before:
+    /// also where it came only after the limit, within that wait, and
+    /// before the 0x18 (sent 2.1 s after the dialler's handshake at about
+    /// 0.6 s, it arrives at about 3.3 s).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_sign_in_given_up_past_the_peers_limit_is_no_refusal() {
+        let b = PeerId::for_test_name("b");
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let stalled = |part_after| {
+            Some(Stalled(
+                crate::SharedSecretTrust::new(PeerId::for_test_name("a"), mesh, secret),
+                part_after,
+            ))
+        };
+        let run = |part_after: Option<Duration>| async move {
+            let (dialler, via, admitted) =
+                slow_sign_in(ms(600), stalled(part_after), Duration::from_secs(30)).await;
+            let dialled = tokio::time::timeout(
+                Duration::from_secs(10),
+                dialler.dial(via, b, LinkClass::Lan.settings()),
+            )
+            .await
+            .expect("dial returns");
+            assert!(dialled.is_err());
+            tokio::time::timeout(Duration::from_secs(10), admitted)
+                .await
+                .expect("admit returns")
+                .unwrap()
+        };
+        let (silent, partly, late) =
+            tokio::join!(run(None), run(Some(Duration::ZERO)), run(Some(ms(2100))));
+        assert!(matches!(silent, Err(AdmitError::GivenUp)), "{silent:?}");
+        for refused in [partly, late] {
+            assert!(
+                matches!(refused, Err(AdmitError::Auth(AuthError::Timeout))),
+                "{refused:?}"
+            );
+        }
     }
 
     /// Both ends measure the handshake: the peer that was dialled, from

@@ -1,8 +1,9 @@
 //! One session per pair of nodes (design §7.4): simultaneous dials on a
 //! slow link settle on one session at both ends, a steady 9.6 kbit/s link
-//! keeps the session it first made with no rate given, and a restarted node,
-//! whichever end it is and whoever dialled the session it left behind,
-//! replaces that dead session as fast as the tie-break allows.
+//! keeps the session it first made with no rate given, start-ups on such a
+//! link at about the same time link up with the test timers too, and a
+//! restarted node, whichever end it is and whoever dialled the session it
+//! left behind, replaces that dead session as fast as the tie-break allows.
 
 mod common;
 
@@ -233,6 +234,89 @@ async fn a_steady_slow_link_keeps_its_first_session_without_a_rate() {
         let held = |s: &mm_node::NodeStats| s.sessions_opened - s.sessions_closed;
         let line = format!(
             "{name}: both ends up {up_after:?}, dropped {dropped:?}, sessions held a {} b {}",
+            held(&sa),
+            held(&sb)
+        );
+        eprintln!("{line}");
+        if up_after.is_none() || dropped.is_some() || held(&sa) != 1 || held(&sb) != 1 {
+            bad.push(line);
+        }
+        mesh.shutdown().await;
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The tester's start-up probe on 9.6 kbit/s with 1 s each way and no
+/// rate given: with the test timers, two nodes that dialled each other
+/// within 3 s never both had a session in 45 s. Each dial's handshake
+/// gave up after the 5 s idle timeout, just before the peer's first
+/// answer (each end's own Initial and resends went out ahead of its
+/// answer to the other); with a first dial waiting as the server side
+/// would, the dialler then gave its sign-in up while the peer's answer,
+/// sent within the peer's limit, was on its way. Now each run must have
+/// one session at both ends within 30 s and keep it for 20 s more: both
+/// orders at once, a second dial 1.5 s and 3 s later, and once with the
+/// shipped timers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_link_start_ups_at_once_settle_on_one_session_with_test_timers() {
+    let _t = TIMING.lock().await;
+    let k9 = LinkProfile::perfect()
+        .with_latency(ms(1000))
+        .with_jitter(ms(20))
+        .with_bandwidth(1200);
+    let mut bad = Vec::new();
+    for (timers, first, e) in [
+        ("test", "a", 0u64),
+        ("test", "b", 0),
+        ("test", "a", 1500),
+        ("test", "b", 3000),
+        ("shipped", "a", 0),
+    ] {
+        let params = if timers == "test" {
+            NodeParams::for_tests()
+        } else {
+            NodeParams::default()
+        };
+        let second = if first == "a" { "b" } else { "a" };
+        let mesh = Mesh::builder()
+            .seed(Seed::from_env_or(7 + e))
+            .default_profile(k9)
+            .build();
+        let dir = tempfile::tempdir().unwrap();
+        let reg: Reg = Arc::default();
+        for n in ["a", "b"] {
+            add(
+                &mesh,
+                dir.path().to_path_buf(),
+                reg.clone(),
+                n,
+                params.clone(),
+            );
+        }
+        while reg.lock().unwrap().len() < 2 {
+            tokio::time::sleep(ms(20)).await;
+        }
+        get(&reg, first).1.store(true, Ordering::SeqCst);
+        tokio::time::sleep(ms(e)).await;
+        get(&reg, second).1.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        let up_after = wait_both_up(&reg, secs(30)).await;
+        let mut dropped = None;
+        if let Some(u) = up_after {
+            while start.elapsed() < u + secs(20) {
+                if !(up(&reg, "a", "b") && up(&reg, "b", "a")) {
+                    dropped = Some(start.elapsed());
+                    break;
+                }
+                tokio::time::sleep(ms(100)).await;
+            }
+        }
+        let sa = get(&reg, "a").0.stats().unwrap();
+        let sb = get(&reg, "b").0.stats().unwrap();
+        let held = |s: &mm_node::NodeStats| s.sessions_opened - s.sessions_closed;
+        let line = format!(
+            "{timers} timers, {first} first, e={e}ms: both ends up {up_after:?}, \
+             dropped {dropped:?}, sessions held a {} b {}",
             held(&sa),
             held(&sb)
         );

@@ -611,6 +611,27 @@ impl LinkRate {
     }
 }
 
+/// The idle timeout a dial that knows nothing of its link gets at least,
+/// whatever the node sets: the least QUIC lets the server side wait for a
+/// dialler's first packets, as it knows no more of the link and starts
+/// from `server_initial_rtt`. QUIC gives a handshake at least three probe
+/// timeouts of silence, and its first probe timeout is three initial RTTs
+/// (RFC 9002 §6.2: the RTT variation starts at half the RTT).
+///
+/// Only an idle timeout set shorter, as in tests, is raised: first
+/// contact's class (Wan) sets 120 s, longer while `server_initial_rtt` is
+/// under 13 s. Before any answer a dead link and a slow one look alike,
+/// and on a 9.6 kbit/s link with 1 s each way the first answer took 5 s
+/// where both ends dialled at once (each end's own Initial and its resends
+/// ahead of its answer to the other): a 5 s idle timeout gave up on every
+/// dial just before it. The raised value is what this end offers for the
+/// whole connection: once the peer's own comes with its handshake, the
+/// smaller of the two applies, which QUIC stretches to three probe
+/// timeouts of the round trip it has measured.
+fn first_contact_wait(server_initial_rtt: Duration) -> Duration {
+    server_initial_rtt * 9
+}
+
 /// The settings for a link with smoothed RTT `srtt`, loss `loss` and rate
 /// `rate` (§14.1, §8.7 (c)). A configured rate sets the whole class. An
 /// estimated R below "fast" sets only what sizes traffic (windows, frames,
@@ -1326,7 +1347,7 @@ impl NodeHandle {
             tokio::time::sleep(w).await;
         }
         let link = inner.dial_plan(peer.id).0;
-        let limit = inner.dial_limit(&link);
+        let limit = inner.one_dial_limit(&link);
         match tokio::time::timeout(limit, inner.transport.dial(peer.addr, peer.id, link)).await {
             Ok(Ok(s)) => {
                 inner.register_session(s);
@@ -1541,6 +1562,10 @@ impl Inner {
     /// on a slow link a spare attempt delays that until both time out.
     /// Only a session the peer has confirmed counts (see [`Peer::held`]):
     /// one whose sign-in the peer may still give up holds nothing back.
+    ///
+    /// A dial that knows nothing of its link (no remembered RTT, no
+    /// configured rate) gets an idle timeout of at least
+    /// [`first_contact_wait`], however short one is set: see there.
     fn dial_plan(self: &Arc<Self>, peer: NodeId) -> (LinkSettings, Redial) {
         let row = self.store().peer(peer).unwrap_or_default();
         let (handshake, learned) = lock(&self.peers)
@@ -1556,7 +1581,12 @@ impl Inner {
             _ => rate.kbps(),
         };
         let srtt = row.srtt_ms.map(Duration::from_millis);
-        let link = link_settings(srtt, None, rate).adjusted(&self.params.link, srtt);
+        let mut link = link_settings(srtt, None, rate).adjusted(&self.params.link, srtt);
+        if srtt.is_none() && !matches!(rate, LinkRate::Configured(_)) {
+            link.idle_timeout = link
+                .idle_timeout
+                .max(first_contact_wait(self.params.server_initial_rtt));
+        }
         let expected = handshake.map(|h| h.max(link.initial_rtt));
         // §8.7 (b): the handshake expected is the last one measured with
         // the peer, else three remembered round trips.
@@ -1586,10 +1616,19 @@ impl Inner {
         (link, redial)
     }
 
-    /// How long one dial may take before it counts as failed: the idle
-    /// timeout plus the authentication timeout.
+    /// How long a dial may go without an answer from the peer before it
+    /// counts as failed: the idle timeout plus the authentication timeout.
     fn dial_limit(&self, link: &LinkSettings) -> Duration {
         link.idle_timeout
+            + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
+    }
+
+    /// How long a dial without fresh attempts may take in all: its
+    /// handshake within [`Self::dial_limit`]'s idle timeout, then a sign-in
+    /// that waits the authentication timeout and a round trip on top, at
+    /// most as long again (see [`mm_net::Transport::dial_with`]).
+    fn one_dial_limit(&self, link: &LinkSettings) -> Duration {
+        self.dial_limit(link)
             + mm_net::auth::auth_timeout(self.params.auth_timeout_min, link.initial_rtt)
     }
 
@@ -5586,6 +5625,53 @@ mod rate_tests {
         lock(&inner.rates).get_mut(&a).unwrap().est_at = 0;
         let (_, r) = inner.dial_plan(a);
         assert_eq!((r.min_wait, r.stuck_after), (params.redial_min_wait, None));
+        node.shutdown();
+    }
+
+    /// A dial that knows nothing of its link waits for the peer's first
+    /// answer at least as long as QUIC lets the server side wait (nine of
+    /// its initial RTTs), however short an idle timeout the node sets; one
+    /// with a remembered round trip or a configured rate keeps the node's
+    /// own. No estimate is read for it, and the shipped timeout is longer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_dial_waits_nine_server_initial_rtts_for_the_first_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b(dir.path(), Arc::new(trust("b")));
+        let a = PeerId::for_test_name("a");
+        let params = inner.params.clone();
+        let short = params.link.idle_timeout.unwrap();
+        let first = first_contact_wait(params.server_initial_rtt);
+        assert_eq!(first, Duration::from_secs(9));
+        assert!(short < first);
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &params));
+
+        let (link, r) = inner.dial_plan(a);
+        assert_eq!(link.idle_timeout, first);
+        assert_eq!(r.give_up, inner.dial_limit(&link));
+        // Not by an estimate: the same with one.
+        estimate(&inner, a, 9.6);
+        assert_eq!(inner.dial_plan(a).0.idle_timeout, first);
+        // A configured rate sets the class: the node's own timeout.
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = Some(100_000);
+        assert_eq!(inner.dial_plan(a).0.idle_timeout, short);
+        lock(&inner.peers).get_mut(&a).unwrap().link_rate_kbps = None;
+        // A remembered round trip: the node's own.
+        let row = store::PeerRow {
+            srtt_ms: Some(40),
+            backoff: 0,
+        };
+        inner.store().save_peer(a, row).unwrap();
+        assert_eq!(inner.dial_plan(a).0.idle_timeout, short);
+        node.shutdown();
+
+        // The shipped timers are longer than the wait: unchanged.
+        let dir = tempfile::tempdir().unwrap();
+        let (node, inner) = node_b_with(dir.path(), Arc::new(trust("b")), NodeParams::default());
+        lock(&inner.peers).insert(a, Peer::new("a".into(), &inner.params));
+        assert_eq!(
+            inner.dial_plan(a).0.idle_timeout,
+            LinkClass::Wan.settings().idle_timeout
+        );
         node.shutdown();
     }
 
