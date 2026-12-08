@@ -354,10 +354,19 @@ impl fmt::Display for NotCounted {
 /// 38). A device's receipt is settled by the one it names: a
 /// DeliveryReceipt (and a rejection before delivery) by its AcceptReceipt,
 /// whose signer is the recipient's home node; a ReadReceipt by its
-/// signer's DeliveryReceipt.
+/// signer's DeliveryReceipt. A Bounce is settled by the sender's own
+/// Submit and its server's SubmissionReceipt, which say which Envelope
+/// went to which node (design §11.3 step 7, §11.7).
 pub trait CountedStatements {
     /// The bytes of a statement this device counts, as it was signed.
     fn statement(&self, oid: &Oid) -> Option<Vec<u8>>;
+
+    /// The SubmissionReceipts this device counts for `msg_id`, as signed.
+    /// It may hand back other statements too: the caller picks.
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        let _ = msg_id;
+        Vec::new()
+    }
 }
 
 /// No statement counted yet.
@@ -373,6 +382,11 @@ impl CountedStatements for NoStatements {
 impl CountedStatements for std::collections::BTreeMap<Oid, Vec<u8>> {
     fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
         self.get(oid).cloned()
+    }
+
+    /// Every statement held: the caller picks the receipts.
+    fn submission_receipts(&self, _msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.values().cloned().collect()
     }
 }
 

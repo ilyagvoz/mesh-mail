@@ -171,3 +171,52 @@ fn namesakes_each_open_certified_mail_for_themselves() {
     assert_eq!(state(&a, id, "bob@south"), DeliveryState::Read);
     assert_eq!(state(&a, id, "bob@east"), DeliveryState::Read);
 }
+
+/// A bounce that names no mailbox is one destination node's answer for
+/// its whole list of the message's recipients (§11.4 step 2, §10.5): it
+/// fails that node's recipients alone, never those whose mail went to
+/// another node, even while their acceptance is still on its way.
+#[test]
+fn a_bounce_of_one_nodes_list_fails_only_that_nodes_recipients() {
+    let node = FakeNode::new();
+    for user in ["alice@north", "bob@south", "carol@east", "dave@east"] {
+        node.add_user(user);
+        node.hold_acceptances(user);
+    }
+    let clock = ManualClock::new(T0);
+    let alice = Device::new("alice@north", &clock);
+    let mut a = alice.open(&node);
+    let id = a
+        .send(&draft(
+            "bob@south, carol@east, dave@east",
+            "Three",
+            "Two nodes.",
+        ))
+        .unwrap();
+    settle(&mut a);
+    let m = a.message(id).unwrap().msg_id.unwrap();
+    for who in ["bob@south", "carol@east", "dave@east"] {
+        assert_eq!(state(&a, id, who), DeliveryState::Sent, "{who}");
+    }
+    node.file_list_bounce("alice@north", "east", 13, &m);
+    settle(&mut a);
+    for who in ["carol@east", "dave@east"] {
+        assert!(
+            matches!(state(&a, id, who), DeliveryState::Failed(_)),
+            "{who}: {:?}",
+            state(&a, id, who)
+        );
+    }
+    assert_eq!(state(&a, id, "bob@south"), DeliveryState::Sent);
+    // A second device, which learns the message from its sent copy, reads
+    // the bounce the same way.
+    let desktop = Device::new("alice@north", &clock);
+    let mut d = desktop.open(&node);
+    settle(&mut d);
+    let sent = d.list(Folder::Sent).unwrap();
+    assert!(matches!(
+        state(&d, sent[0].id, "dave@east"),
+        DeliveryState::Failed(_)
+    ));
+    assert_eq!(state(&d, sent[0].id, "bob@south"), DeliveryState::Sent);
+}

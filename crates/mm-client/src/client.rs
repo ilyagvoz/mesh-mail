@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 use crate::address::{normalize_address, parse_address_list};
@@ -1344,10 +1344,9 @@ impl Client {
         home: Option<[u8; 32]>,
         submitted: bool,
     ) -> Result<DeliveryState, ClientError> {
-        let mut stmt = self
-            .store
-            .conn
-            .prepare("SELECT kind, code, mailbox, device, home FROM receipts WHERE msg_id = ?1")?;
+        let mut stmt = self.store.conn.prepare(
+            "SELECT kind, code, mailbox, device, home, oid FROM receipts WHERE msg_id = ?1",
+        )?;
         let rows = stmt
             .query_map([msg_id], |r| {
                 Ok((
@@ -1358,6 +1357,7 @@ impl Client {
                         r.get::<_, Option<Vec<u8>>>(4)?,
                     ),
                     r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Vec<u8>>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1376,12 +1376,16 @@ impl Client {
         let mut bounced_all: Option<String> = None;
         let mut refused: Option<String> = None;
         let reason = |code: &Option<i64>| u8::try_from(code.unwrap_or(0)).unwrap_or(0);
-        for (kind, code, mb, device) in &rows {
+        for (kind, code, mb, device, oid) in &rows {
             match kind.as_str() {
                 "submission" => sent = true,
                 "bounce" if mine(mb) => bounced = Some(bounce_text(reason(code))),
-                // A bounce naming no mailbox is about the whole variant.
-                "bounce" if mb.0.is_none() => bounced_all = Some(bounce_text(reason(code))),
+                // A bounce naming no mailbox is about every recipient of
+                // the one destination node's list it names, never the
+                // variant's other lists.
+                "bounce" if mb.0.is_none() && self.list_bounce_names(oid, &mb.1, home)? => {
+                    bounced_all = Some(bounce_text(reason(code)));
+                }
                 "rejected" if mine(mb) => {
                     refused = Some(format!(
                         "their device refused it (reason code {})",
@@ -1419,6 +1423,38 @@ impl Client {
         } else {
             DeliveryState::Waiting
         })
+    }
+
+    /// Whether a counted bounce that names no mailbox, `oid`, stored with
+    /// the destination node of the list it names (`stored`), is about a
+    /// recipient whose home is `home`. A variant kept before homes were
+    /// has none to tell its lists apart, so the bounce is about all of it,
+    /// as before. A bounce counted before its list was kept is checked
+    /// again, as statements are now, to learn it (design §11.7): one that
+    /// no longer counts is about no one.
+    fn list_bounce_names(
+        &self,
+        oid: &[u8],
+        stored: &Option<Vec<u8>>,
+        home: Option<[u8; 32]>,
+    ) -> Result<bool, ClientError> {
+        let Some(home) = home else {
+            return Ok(true);
+        };
+        if let Some(list) = stored {
+            return Ok(list.as_slice() == home.as_slice());
+        }
+        let (statement, stamp): (Vec<u8>, Option<Vec<u8>>) = self.store.conn.query_row(
+            "SELECT statement, stamp FROM receipts WHERE oid = ?1",
+            [oid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let checked = self.crypto.verify_statement(
+            &statement,
+            stamp.as_deref(),
+            &ConnStatements(&self.store.conn),
+        );
+        Ok(checked.is_ok_and(|info| info.home == Some(home)))
     }
 
     /// Shows a message: marks it seen and, if the sender asked and this
@@ -3599,6 +3635,19 @@ struct TxStatements<'a, 'c>(&'a Transaction<'c>);
 
 impl CountedStatements for TxStatements<'_, '_> {
     fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
+        ConnStatements(self.0).statement(oid)
+    }
+
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        ConnStatements(self.0).submission_receipts(msg_id)
+    }
+}
+
+/// The statements this device counts, as one connection sees them.
+struct ConnStatements<'a>(&'a Connection);
+
+impl CountedStatements for ConnStatements<'_> {
+    fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
         self.0
             .query_row(
                 "SELECT statement FROM receipts WHERE oid = ?1",
@@ -3608,6 +3657,17 @@ impl CountedStatements for TxStatements<'_, '_> {
             .optional()
             .ok()
             .flatten()
+    }
+
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        let rows = self
+            .0
+            .prepare("SELECT statement FROM receipts WHERE msg_id = ?1 AND kind = 'submission'")
+            .and_then(|mut stmt| {
+                stmt.query_map([id_blob(msg_id)], |r| r.get(0))?
+                    .collect::<Result<Vec<Vec<u8>>, _>>()
+            });
+        rows.unwrap_or_default()
     }
 }
 
