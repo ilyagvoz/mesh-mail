@@ -3,9 +3,23 @@
 //! Each file below still reads as its own test suite, but linking one
 //! binary instead of one per file saves CI build time, and the files'
 //! real-time waits overlap instead of running one binary after another.
-//! The crate sets `autotests = false`, so a new file in `tests/` must be
-//! added here (or as its own `[[test]]` in Cargo.toml):
-//! `every_test_file_is_built` fails until it is.
+//!
+//! The crate sets `autotests = false`, so Cargo builds no file in `tests/`
+//! on its own. To add a test file `tests/new_file.rs`:
+//!
+//! - A fast one goes in the list below, as two lines:
+//!   `#[path = "new_file.rs"]` and `mod new_file;`. If it uses a shared
+//!   helper module, it writes `use crate::common;` (or that helper's name)
+//!   where a standalone file would write `mod common;`: the helpers are
+//!   declared once, here.
+//! - A slow one gets its own `[[test]]` entry in Cargo.toml, with
+//!   `required-features = ["slow-tests"]`, like the others there.
+//! - One that needs a process of its own (it counts allocations, reads
+//!   its resident memory, or tests what happens first in a fresh process)
+//!   gets its own `[[test]]` entry in Cargo.toml too.
+//!
+//! `every_test_file_is_built` fails, naming the file and the lines to add,
+//! until each file in `tests/` is one of these.
 
 #[path = "allied.rs"]
 mod allied;
@@ -34,8 +48,21 @@ fn every_test_file_is_built() {
             missing.push(name);
         }
     }
-    assert!(
-        missing.is_empty(),
-        "tests/ files that no test target builds: {missing:?}"
-    );
+    let how: Vec<String> = missing
+        .iter()
+        .map(|name| {
+            let module = name.trim_end_matches(".rs");
+            format!(
+                "tests/{name} is built by no test target. If it is fast, list it in \
+                 tests/integration.rs by adding these two lines:\n\
+                 \x20   #[path = \"{name}\"]\n\
+                 \x20   mod {module};\n\
+                 and in it write `use crate::common;` where it has `mod common;`. If it \
+                 is slow or needs a process of its own, give it its own [[test]] entry \
+                 with `name = \"{module}\"` in Cargo.toml instead (see the top of \
+                 tests/integration.rs)."
+            )
+        })
+        .collect();
+    assert!(missing.is_empty(), "\n{}", how.join("\n\n"));
 }

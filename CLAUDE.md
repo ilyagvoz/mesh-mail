@@ -14,10 +14,6 @@ The owner's standing rule, to protect GitHub Actions minutes:
   crate's `slow-tests` feature (a `[[test]]` entry with
   `required-features = ["slow-tests"]` in its `Cargo.toml`). Never delete a
   test to save time.
-- Each crate's fast integration tests build as one binary,
-  `tests/integration.rs`, which names every file as a module (crates set
-  `autotests = false`). A new fast test file goes in that list; its
-  `every_test_file_is_built` test fails until it does.
 - Never re-run a CI run from before this rule: a re-run reuses the old
   three-OS matrix. To get a run on the current workflow, push a new commit
   or rebase onto `main`.
