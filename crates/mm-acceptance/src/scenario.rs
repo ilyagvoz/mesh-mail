@@ -874,10 +874,10 @@ impl Run {
         // and until N1 has answered busy (the task polls N1's count of busy
         // answers). Under the link outages, N1's neighbours may get no offer
         // through to it for the rest of the window, so the disk stays full
-        // past the heal, until N1 has answered busy or the arrivals wait
-        // ends: the check then rests on N1's answer to an offer, not on
-        // whether a short up spell happened to carry one while the disk was
-        // full.
+        // past the heal, until N1 has answered busy or the post-heal hold
+        // below ends: the check then rests on N1's answer to an offer, not
+        // on whether a short up spell happened to carry one while the disk
+        // was full.
         let disk_task = if self.sys.has(Part::DiskFull) {
             let node = self.sys.node.clone().ok_or("no node")?;
             let spec = self.nodes["N1"].clone();
@@ -954,7 +954,7 @@ impl Run {
 
         // Heal, on every path: every link up, everyone online, no fault task
         // left running into later phases. N1's disk stays full until it has
-        // answered busy or the arrivals wait below ends.
+        // answered busy or the post-heal hold below ends.
         for t in &offline_tasks {
             t.abort();
         }
@@ -965,7 +965,7 @@ impl Run {
             self.mesh.set_offline(name, false);
         }
         if let Some(e) = send_error {
-            self.free_disk(disk_task);
+            self.free_disk(disk_task, &faults);
             monitor.abort();
             return Err(e);
         }
@@ -976,33 +976,50 @@ impl Run {
             bound.as_secs()
         ));
 
+        // Hold N1's disk full past the heal until N1 has answered busy, for
+        // at most the window plus the heal bound of an empty queue (its
+        // round-trip term alone: an offer carries no queued mail). A
+        // session that outlived a blackout probes its link again at most
+        // about the blackout's length after it ends, as loss probes back
+        // off by doubling, and no blackout outlasts the window; a session
+        // that died is redialled within the round-trip term. So an honest
+        // N1 gets an offer inside the hold, and a node that holds mail back
+        // without answering busy fails within minutes of the heal, not
+        // after the whole arrivals bound.
+        let mut deadline = healed + bound;
+        let mut arrivals = "arrivals";
+        if let Some(mut task) = disk_task {
+            let hold = self.bound(window + heal_bound(&[]));
+            let answered = timeout(hold, &mut task).await.is_ok();
+            self.free_disk(Some(task), &faults);
+            if answered {
+                self.wait_ended(format!(
+                    "N1's full-disk hold: ended {}s after the heal",
+                    healed.elapsed().as_secs()
+                ));
+            } else {
+                // N1 held mail back without answering busy: the full-disk
+                // check fails on that alone.
+                self.wait_ended(format!(
+                    "N1's full-disk hold: N1 never answered busy within {}s of \
+                     the heal; its disk is freed",
+                    hold.as_secs()
+                ));
+                arrivals = "arrivals after freeing N1's disk";
+            }
+            // Mail N1 held back gets the whole arrivals bound once its disk
+            // is free, so the checks after this one judge delivery, not the
+            // disk.
+            deadline = deadline.max(Instant::now() + bound);
+        }
+
         // Wait for every copy to show, display each once per recipient, then
         // wait for every receipt.
-        let mut deadline = healed + bound;
         let _ = self
-            .wait_settled(deadline, "arrivals", |_, clients| {
+            .wait_settled(deadline, arrivals, |_, clients| {
                 check_arrived(&msgs, clients)
             })
             .await;
-        let never_busy = disk_task.as_ref().is_some_and(|t| !t.is_finished());
-        self.free_disk(disk_task);
-        if never_busy {
-            // N1 held mail back without answering busy: the full-disk check
-            // fails on that alone. Mail it held gets the same time again to
-            // arrive, so the checks after this one judge delivery, not the
-            // disk.
-            self.mesh
-                .net()
-                .note("N1 never answered busy by the end of the arrivals wait");
-            deadline = Instant::now() + bound;
-            let _ = self
-                .wait_settled(
-                    deadline,
-                    "arrivals after freeing N1's disk",
-                    |_, clients| check_arrived(&msgs, clients),
-                )
-                .await;
-        }
         let mut display_errors = Problems::default();
         for m in &msgs {
             for r in m.normal_rcpts() {
@@ -1428,15 +1445,19 @@ impl Run {
     }
 
     /// Ends the full-disk fault: stops `task`, if any, and frees N1's
-    /// disk. Freeing a disk that is already free does nothing.
-    fn free_disk(&self, task: Option<JoinHandle<()>>) {
+    /// disk. Freeing a disk that is already free does nothing. A failure to
+    /// free it is recorded, unless an earlier disk error was, so the
+    /// full-disk check names it.
+    fn free_disk(&self, task: Option<JoinHandle<()>>, faults: &FaultRecord) {
         let Some(t) = task else {
             return;
         };
         t.abort();
         if let Some(node) = self.sys.node.clone() {
             let s = lock(&self.nodes["N1"]).clone();
-            let _ = node.set_disk_full(&s, false);
+            if let Err(e) = node.set_disk_full(&s, false) {
+                lock(&faults.disk_error).get_or_insert_with(|| format!("freeing N1's disk: {e}"));
+            }
         }
     }
 
