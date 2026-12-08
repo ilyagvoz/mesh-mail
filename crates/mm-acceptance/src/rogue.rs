@@ -47,8 +47,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const FIRST_BEACON: Duration = Duration::from_secs(15);
 /// After the first beacon, how much longer it listens for more.
 const MORE_BEACONS: Duration = Duration::from_secs(2);
-/// How long a dial may take, refusal delay and slow links included.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a rogue waits, once its side of the handshake is done, for a
+/// node to answer its authentication. A node answers within its own limit
+/// (10 s or more, design §8.3) counted from its own side of the handshake,
+/// which ends later when the rogue's last handshake packet is lost: QUIC
+/// sends that packet again only after its probe timeout, seconds on a P2
+/// link and twice that if the copy is lost too. A rogue that gave up within
+/// the 10 s an honest dialler allows would, after such a loss, close before
+/// the node refused it, and the node rightly counts that as a peer giving
+/// up, not as a refusal. (Seed 11: rogue (b) lost that packet to N1 and had
+/// N1's refusal 14 s after its own side of the handshake.)
+const AUTH_WAIT: Duration = Duration::from_secs(30);
+/// How long a dial may take: a handshake that lost a packet or two (QUIC's
+/// probe timeout from a 2 s initial RTT, 6 s, then 12 s more), then
+/// [`AUTH_WAIT`].
+const DIAL_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// Runs rogues against the nodes of a [`MailNodes`].
 pub struct MailRogues {
@@ -323,7 +336,10 @@ async fn run_rogue(
     let socket = ctx.bind_udp_std().map_err(|e| format!("bind: {e}"))?;
     let transport = Transport::new(
         socket,
-        EndpointSettings::new(mm_net::ALPN),
+        EndpointSettings {
+            auth_timeout_min: AUTH_WAIT,
+            ..EndpointSettings::new(mm_net::ALPN)
+        },
         auth.clone(),
         ctx.seed(),
     )
