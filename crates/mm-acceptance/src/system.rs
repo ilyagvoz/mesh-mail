@@ -45,6 +45,7 @@ pub fn current() -> System {
             Part::ClockSkew,
             Part::LoseAcceptance,
             Part::SwapList,
+            Part::DeviceRenewal,
         ]
         .into(),
     }
