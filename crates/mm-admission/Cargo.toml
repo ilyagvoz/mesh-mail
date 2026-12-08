@@ -14,6 +14,10 @@ workspace = true
 # Slow suites run on request only, never in CI:
 #   cargo test -p mm-admission --locked --features slow-tests
 slow-tests = []
+# Checks every keep plan against the reference it replaced, the square of a
+# chain's length in cost (trust/plan_reference.rs): run a suite with
+# `--features mm-admission/plan-check` to compare them there.
+plan-check = []
 
 # The raw-quinn refusal test (about 5 s of refusal waits). tests/net.rs
 # covers the same refusals through mm-net's Transport in CI.

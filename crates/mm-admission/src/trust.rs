@@ -3224,28 +3224,46 @@ impl TrustSet {
                 }
             }
             if !f.is_empty() {
+                // By fork point, so each fork is taken once, when the
+                // first statement at or above it is kept (`forks_taken`).
+                f.sort_by_key(|x| x.0);
                 forks.insert(*key, f);
             }
         }
+        let mut forks_taken: HashMap<Kid, usize> = HashMap::new();
         // Row 33 (e), settled: the keep rule honours the most any Charter's
         // `quota_window` may be, a fixed 90 days that reads no Charter. A
         // node that keeps by the windows of the Charters it holds would
         // prune links that a Charter reaching it later, dated before the
         // endorsements it judges, still needs.
         let quota_window = MAX_QUOTA_WINDOW;
-        // Row 33 (e): each operator key's endorsements, by `cseq`, with
-        // their `hlc`.
-        let mut endorsements_by: HashMap<Kid, Vec<(u64, u64, Oid)>> = HashMap::new();
+        // Row 33 (e): each operator key's endorsements, by `cseq`, each
+        // with the end of the quota window that its `hlc` opens; and row
+        // 27 (f): each key's votes the same way. A live one keeps those of
+        // its signer below it whose window it falls in, and each is taken
+        // out once kept ([`QuotaRun`]), so a key's chain costs its length
+        // times a logarithm, not its square: a thief of an operator key
+        // can grow it without end.
+        let mut endorsements_by: HashMap<Kid, QuotaRun> = HashMap::new();
+        let mut votes_by: HashMap<Kid, QuotaRun> = HashMap::new();
         for s in self.index.stmts.values() {
-            if let (Body::Endorsement(_), Some(pos)) = (&s.body, s.header.chain)
-                && !is_root(&s.header.signer)
-            {
-                endorsements_by.entry(s.header.signer).or_default().push((
+            let Some(pos) = s.header.chain else { continue };
+            let h = s.header.hlc_ms();
+            match &s.body {
+                Body::Endorsement(_) if !is_root(&s.header.signer) => endorsements_by
+                    .entry(s.header.signer)
+                    .or_default()
+                    .push(pos.cseq, h.saturating_add(quota_window), s.oid()),
+                Body::SuspensionVote(_) => votes_by.entry(s.header.signer).or_default().push(
                     pos.cseq,
-                    s.header.hlc_ms(),
+                    h.saturating_add(SUSPEND_QUOTA_WINDOW),
                     s.oid(),
-                ));
+                ),
+                _ => {}
             }
+        }
+        for q in endorsements_by.values_mut().chain(votes_by.values_mut()) {
+            q.seal();
         }
         let window = p.node_cert_max_life.saturating_add(365 * D);
         // Row 35 (a): a PendingAdmission lives in its own right only when
@@ -3311,10 +3329,12 @@ impl TrustSet {
         }
         // Row 33 (f): each node Revocation by an operator key, by key and
         // `cseq`; not one every root walk proves off, which is no link (g).
-        let operator_node_revs: Vec<(Kid, u64, Kid)> = view
-            .all_revocations()
-            .into_iter()
-            .filter_map(|r| match (&r.body, r.header.chain) {
+        // Highest first: the run rule only ever lowers a key's `from`, so
+        // each comes into the run once, and is taken then
+        // (`node_revs_taken`).
+        let mut operator_node_revs: BTreeMap<Kid, Vec<(u64, Kid)>> = BTreeMap::new();
+        for r in view.all_revocations() {
+            match (&r.body, r.header.chain) {
                 (Body::Revocation(rv), Some(pos))
                     if rv.subject_kind == revoke::NODE
                         && r.header.signer != rv.subject
@@ -3322,11 +3342,20 @@ impl TrustSet {
                         && !free.contains(&r.oid())
                         && !j.off_every_root_walk(r) =>
                 {
-                    Some((r.header.signer, pos.cseq, rv.subject))
+                    operator_node_revs
+                        .entry(r.header.signer)
+                        .or_default()
+                        .push((pos.cseq, rv.subject));
                 }
-                _ => None,
-            })
-            .collect();
+                _ => {}
+            }
+        }
+        for v in operator_node_revs.values_mut() {
+            v.sort_by(|a, b| b.cmp(a));
+        }
+        let mut node_revs_taken: HashMap<Kid, usize> = HashMap::new();
+        // One resolver for each key and node, worked out once.
+        let mut resolvers: HashMap<(Kid, Kid), Option<Oid>> = HashMap::new();
         let mut from: HashMap<Kid, u64> = HashMap::new();
         loop {
             while let Some(oid) = queue.pop_front() {
@@ -3360,14 +3389,11 @@ impl TrustSet {
                         // that its quota counts stay, as links, so pruning
                         // never changes the endorsement quota.
                         if let Some(pos) = s.header.chain
-                            && let Some(earlier) = endorsements_by.get(&s.header.signer)
+                            && let Some(earlier) = endorsements_by.get_mut(&s.header.signer)
                         {
-                            let h = s.header.hlc_ms();
-                            for (c, eh, o) in earlier {
-                                if *c < pos.cseq && eh.saturating_add(quota_window) > h {
-                                    add(*o, &mut live, &mut queue);
-                                }
-                            }
+                            earlier.take_below(pos.cseq, s.header.hlc_ms(), |o| {
+                                add(o, &mut live, &mut queue)
+                            });
                         }
                     }
                     // Row 35 (d): a live Revocation of an operator key keeps
@@ -3384,17 +3410,12 @@ impl TrustSet {
                     // Row 27 (f): earlier votes of its signer that its quota
                     // counts.
                     Body::SuspensionVote(_) => {
-                        if let Some(pos) = s.header.chain {
-                            let h = s.header.hlc_ms();
-                            for v in view.chain(&s.header.signer) {
-                                if matches!(v.body, Body::SuspensionVote(_))
-                                    && v.header.signer == s.header.signer
-                                    && v.header.chain.is_some_and(|c| c.cseq < pos.cseq)
-                                    && v.header.hlc_ms().saturating_add(SUSPEND_QUOTA_WINDOW) > h
-                                {
-                                    add(v.oid(), &mut live, &mut queue);
-                                }
-                            }
+                        if let Some(pos) = s.header.chain
+                            && let Some(earlier) = votes_by.get_mut(&s.header.signer)
+                        {
+                            earlier.take_below(pos.cseq, s.header.hlc_ms(), |o| {
+                                add(o, &mut live, &mut queue)
+                            });
                         }
                     }
                     _ => {}
@@ -3407,11 +3428,14 @@ impl TrustSet {
                 // Row 27 (f): a fork's evidence while the key keeps a statement
                 // at or above the fork point.
                 if let Some(f) = forks.get(&key) {
-                    for (at, members) in f {
-                        if pos.cseq >= *at {
-                            for m in members.iter().filter(|m| !free.contains(*m)) {
-                                add(*m, &mut live, &mut queue);
-                            }
+                    let taken = forks_taken.entry(key).or_default();
+                    for (at, members) in &f[*taken..] {
+                        if pos.cseq < *at {
+                            break;
+                        }
+                        *taken += 1;
+                        for m in members.iter().filter(|m| !free.contains(*m)) {
+                            add(*m, &mut live, &mut queue);
                         }
                     }
                 }
@@ -3453,32 +3477,51 @@ impl TrustSet {
             // its signer's chain does not exclude, lowest in that chain,
             // so a thief of a retired key cannot make nodes keep every
             // NodeCert it signs naming such a node.
-            for (key, cseq, node) in &operator_node_revs {
-                let in_run = from.get(key).is_some_and(|f| f < cseq)
-                    && *cseq <= cap.get(key).copied().unwrap_or(u64::MAX);
-                if !in_run {
-                    continue;
-                }
-                let resolver = view
-                    .node_certs(node)
-                    .into_iter()
-                    .filter(|c| c.header.signer == *key)
-                    .min_by_key(|c| {
-                        (
-                            j.op_chain(c) == ChainVerdict::Excluded,
-                            c.header.chain.map_or(u64::MAX, |p| p.cseq),
-                            c.oid(),
-                        )
+            for (key, revs) in &operator_node_revs {
+                let Some(&f) = from.get(key) else { continue };
+                let top = cap.get(key).copied().unwrap_or(u64::MAX);
+                let taken = node_revs_taken.entry(*key).or_default();
+                for (cseq, node) in &revs[*taken..] {
+                    // Above the cap it never comes into the run; at or
+                    // below `from` not yet.
+                    if *cseq <= f {
+                        break;
+                    }
+                    *taken += 1;
+                    if *cseq > top {
+                        continue;
+                    }
+                    let resolver = *resolvers.entry((*key, *node)).or_insert_with(|| {
+                        view.node_certs(node)
+                            .into_iter()
+                            .filter(|c| c.header.signer == *key)
+                            .min_by_key(|c| {
+                                (
+                                    j.op_chain(c) == ChainVerdict::Excluded,
+                                    c.header.chain.map_or(u64::MAX, |p| p.cseq),
+                                    c.oid(),
+                                )
+                            })
+                            .map(Statement::oid)
                     });
-                if let Some(c) = resolver {
-                    add(c.oid(), &mut live, &mut queue);
+                    if let Some(c) = resolver {
+                        add(c, &mut live, &mut queue);
+                    }
                 }
             }
             if queue.is_empty() {
                 break;
             }
         }
-        KeepPlan { live, from, cap }
+        let plan = KeepPlan { live, from, cap };
+        // Every keep plan checked against the one worked out the old way,
+        // in every suite: `--features mm-admission/plan-check`.
+        #[cfg(feature = "plan-check")]
+        assert!(
+            plan == self.plan_reference(j, tau_ms),
+            "the keep plan differs from its reference at {tau_ms}"
+        );
+        plan
     }
 
     /// The renewal set for a join kit (§6.7 key 8): for each NodeCert named
@@ -5328,8 +5371,81 @@ pub const HELD_BACK: &str = "held back: a revocation of it rests on undecided st
 /// not count against the node (design v1.4 row 25 (e)): refused with 0x10.
 pub const STRUCK_BY_ITS_OPERATOR: &str = "NodeCert revoked by its own operator";
 
+/// One key's Endorsements, or its SuspensionVotes, for the keep plan's
+/// quota rule (design v1.4 rows 27 (f) and 33 (e)): a live one keeps each
+/// of the key's earlier ones (lower `cseq`) whose quota window it falls in
+/// (the window's end, `hlc` plus the window, above its `hlc`).
+///
+/// Asked once for every live one, a scan of all the earlier ones costs
+/// the square of the key's chain. Here each is found once: a max tree
+/// over the window ends, in `cseq` order, hands over every one below a
+/// `cseq` whose end lies above an `hlc`, and takes it out, since a second
+/// keep changes nothing. A key's statements cost their number times its
+/// logarithm, whatever order the plan asks in.
+#[derive(Default)]
+struct QuotaRun {
+    /// `(cseq, window end, oid)`, sorted once [`Self::seal`]ed.
+    items: Vec<(u64, u64, Oid)>,
+    /// A max tree over the window ends: leaf `size + i` is item `i`'s, 0
+    /// once taken out (an end of 0 lies above no `hlc`).
+    tree: Vec<u64>,
+    size: usize,
+}
+
+impl QuotaRun {
+    fn push(&mut self, cseq: u64, end: u64, oid: Oid) {
+        self.items.push((cseq, end, oid));
+    }
+
+    fn seal(&mut self) {
+        self.items.sort();
+        self.size = self.items.len().next_power_of_two();
+        self.tree = vec![0; 2 * self.size];
+        for (i, (_, end, _)) in self.items.iter().enumerate() {
+            self.tree[self.size + i] = *end;
+        }
+        for i in (1..self.size).rev() {
+            self.tree[i] = self.tree[2 * i].max(self.tree[2 * i + 1]);
+        }
+    }
+
+    /// Hands `keep` each item not yet handed over with a `cseq` below
+    /// `cseq` and a window end above `hlc`, lowest `cseq` first.
+    fn take_below(&mut self, cseq: u64, hlc: u64, mut keep: impl FnMut(Oid)) {
+        let end = self.items.partition_point(|x| x.0 < cseq);
+        if end == 0 {
+            return;
+        }
+        let mut taken = Vec::new();
+        // Nodes as (index, first leaf, past the last leaf).
+        let mut stack = vec![(1, 0, self.size)];
+        while let Some((n, lo, hi)) = stack.pop() {
+            if lo >= end || self.tree[n] <= hlc {
+                continue;
+            }
+            if n >= self.size {
+                keep(self.items[lo].2);
+                self.tree[n] = 0;
+                taken.push(n);
+                continue;
+            }
+            let mid = lo + (hi - lo) / 2;
+            stack.push((2 * n + 1, mid, hi));
+            stack.push((2 * n, lo, mid));
+        }
+        for leaf in taken {
+            let mut n = leaf / 2;
+            while n >= 1 {
+                self.tree[n] = self.tree[2 * n].max(self.tree[2 * n + 1]);
+                n /= 2;
+            }
+        }
+    }
+}
+
 /// What the §9.1 pruner keeps at one τ (design v1.4 rows 22, 23, 25 (a)
 /// and 27).
+#[cfg_attr(any(test, feature = "plan-check"), derive(Debug, PartialEq, Eq))]
 struct KeepPlan {
     /// Every held statement some rule keeps live.
     live: HashSet<Oid>,
@@ -6773,6 +6889,9 @@ impl<'a> Judge<'a> {
         }
     }
 }
+
+#[cfg(any(test, feature = "plan-check"))]
+mod plan_reference;
 
 #[cfg(test)]
 mod tests {
