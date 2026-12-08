@@ -831,6 +831,11 @@ pub trait ClientImpl: Send + Sync {
 
     /// Compose, sign, seal and queue a message. Must work offline: the
     /// outbox sends it when the home node is reachable.
+    ///
+    /// The run sends a draft again when this fails or times out, and every
+    /// draft it sends carries a random marker, so the same draft from the
+    /// same device is a retry: it must name the message an earlier try
+    /// queued, if one did, and never queue a second copy.
     fn send(&self, spec: &ClientSpec, draft: Draft) -> BoxFut<'_, Result<MsgId, Error>>;
 
     /// Show a received message on screen (the trigger for its ReadReceipt).
