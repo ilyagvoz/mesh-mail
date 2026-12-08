@@ -19,9 +19,17 @@
 //!   discovery key handed only to allied peers inside authenticated
 //!   sessions (op 13, through the node's [`NodeHook`]);
 //! - when the operator gives addresses, the node's own signed PeerRecord
-//!   (§7.1), stored in the trust store and so gossiped with mesh state.
+//!   (§7.1), stored in the trust store and so gossiped with mesh state,
+//!   and originated again as §7.1's rules say: when its addresses or its
+//!   discovery epoch change, and every `peer_record_refresh`, at most once
+//!   per `peer_record_min_interval`.
+//!
+//! Every part judges by one clock, the node's mesh time (§13.3): the
+//! authenticator, the trust store, [`TrustSetMesh`], discovery and the node
+//! itself, so a session the handshake admits is never closed, and a peer
+//! the node routes for never refused, for a difference between two clocks.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use mm_admission::kit::NodeBootstrap;
 use mm_admission::mint;
@@ -32,7 +40,7 @@ use mm_admission::{Kid, Oid, TrustSet};
 use mm_crypto::Signer as _;
 use mm_crypto::sig::PublicKey;
 use mm_discovery::{Discovery, DiscoveryConfig, DiscoveryParams, Lan, NodeHook, Resolver};
-use mm_node::{Clock, MeshTime, NodeParams, NodeTrust, Spawner};
+use mm_node::{Clock, MeshTime, NodeHandle, NodeParams, NodeTrust, Spawner};
 
 use crate::node::{Account, MeshTrust, NodeIdentity};
 use crate::proto::NodeEntry;
@@ -102,8 +110,6 @@ pub struct AlliedSetup {
     /// `params.request_timeout` (see [`op13_timeout`]).
     pub discovery: DiscoveryParams,
     pub seed: u64,
-    /// The time admission judges at, with the clock's state (§13.3).
-    pub clock: AdmissionClock,
     /// Where beacons go and come from: an [`mm_discovery::UdpLan`] on a
     /// real server, a simulated segment in tests; `None` sends none.
     pub lan: Option<Arc<dyn Lan>>,
@@ -115,9 +121,10 @@ pub struct AlliedSetup {
     /// stale discovery key may try its kit contacts at an unverified
     /// beacon's address (§7.6).
     pub joining: bool,
-    /// Addresses the node signs into its own PeerRecord (§7.1). Empty: it
-    /// originates none (in the acceptance harness every peer sits behind a
-    /// per-viewer relay, so no address is worth signing).
+    /// Addresses the node signs into its own PeerRecord (§7.1), at most
+    /// [`MAX_RECORD_ADDRS`]. Empty: it originates none (in the acceptance
+    /// harness every peer sits behind a per-viewer relay, so no address is
+    /// worth signing). [`AlliedNode::set_advertise`] changes them.
     pub advertise: Vec<PeerAddr>,
 }
 
@@ -144,10 +151,22 @@ pub struct AlliedNode {
     pub discovery: Arc<Discovery>,
     pub trust: NodeTrust,
     pub mesh: Arc<TrustSetMesh>,
+    advertise: Arc<RwLock<Vec<PeerAddr>>>,
     stop: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl AlliedNode {
+    /// Changes the addresses the node signs into its PeerRecord. A new
+    /// record follows within `peer_record_min_interval` of the last one
+    /// (§7.1); with none, the node originates no more records.
+    pub fn set_advertise(&self, mut addrs: Vec<PeerAddr>) {
+        addrs.truncate(MAX_RECORD_ADDRS);
+        *self
+            .advertise
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = addrs;
+    }
+
     /// Stops the node and its discovery: no more beacons, dials or key
     /// hand-ons.
     pub fn shutdown(&self) {
@@ -185,9 +204,13 @@ pub fn start_allied_node(
 }
 
 /// As [`start_allied_node`], with mesh time built by the caller, who may
-/// already read it: give its [`MeshTime::admission_clock`] as
-/// `setup.clock`, so admission, the trust store and discovery judge by mesh
-/// time and its state (design §13.3).
+/// already read it. Admission, the trust store, discovery and the node all
+/// judge by this time and its state (design §13.3): there is no other
+/// clock to give.
+///
+/// An error leaves nothing running: every step that can fail comes before
+/// the node starts, and the node's own PeerRecord is originated by a task
+/// of its own, which logs a failure and tries again.
 pub fn start_allied_node_with_time(
     boot: &NodeBootstrap,
     me: NodeIdentity,
@@ -203,22 +226,30 @@ pub fn start_allied_node_with_time(
         return Err("the node identity is not the bootstrap's".into());
     }
     let mut initial = boot.kit.trust_set().map_err(|e| format!("kit: {e}"))?;
+    // The mesh the node seals and signs for is the one its kit founds:
+    // a node told otherwise would sign PeerRecords no peer can check.
+    if initial.mesh_id().0 != me.mesh.0 {
+        return Err("the node identity's mesh is not the bootstrap's Charter".into());
+    }
     initial
         .insert(boot.node_keys.clone())
         .map_err(|e| format!("own NodeKeys: {e}"))?;
     let store = NodeTrust::open(data_dir, initial).map_err(|e| format!("trust store: {e}"))?;
-    store.set_clock(setup.clock.clone());
+    // One clock (§13.3): what the node itself reads (enforce_trust, the
+    // pre-Ready check, the mail service), and what every judge below reads.
+    let clock: AdmissionClock = time.admission_clock();
+    store.set_clock(clock.clone());
     let set = store.set();
     let auth = Arc::new(AlliedAuthenticator::new(
         boot.identity(),
         vec![boot.handshake()],
         boot.kit.bundle(),
         set.clone(),
-        setup.clock.clone(),
+        clock.clone(),
     ));
     let mesh = Arc::new(TrustSetMesh::new(
         set.clone(),
-        setup.clock.clone(),
+        clock.clone(),
         NodeEntry {
             id: my_id.0,
             key: identity.public_key().to_bytes(),
@@ -236,14 +267,8 @@ pub fn start_allied_node_with_time(
     // is used only on a first start, or when it is newer and within the
     // epoch cap (§7.3). A state that cannot be read or stored stops the
     // start.
-    let disc = Discovery::open(
-        dc,
-        boot.kit.disc_key.clone(),
-        set,
-        setup.clock.clone(),
-        data_dir,
-    )
-    .map_err(|e| format!("discovery store: {e}"))?;
+    let disc = Discovery::open(dc, boot.kit.disc_key.clone(), set, clock, data_dir)
+        .map_err(|e| format!("discovery store: {e}"))?;
     auth.set_hello(mm_discovery::hello_source(&disc));
 
     let mesh_id = me.mesh;
@@ -271,34 +296,6 @@ pub fn start_allied_node_with_time(
         rates.rate_to_state(&mm_net::PeerId(peer.0))
     }));
 
-    if !setup.advertise.is_empty() {
-        let now = (setup.clock)().0;
-        // Wall-clock milliseconds, so a restart needs nothing stored; above
-        // the record the store holds, should the clock have gone back.
-        let held = store.read().peer_record(&my_id).map_or(0, |r| r.seq);
-        let mut addrs = setup.advertise;
-        addrs.truncate(MAX_RECORD_ADDRS);
-        let record = mint::peer_record(
-            &identity,
-            Oid(mesh_id.0),
-            PeerRecord {
-                seq: now.max(held + 1),
-                addrs,
-                links: Vec::new(),
-                queue: None,
-                time: None,
-                disc_epoch: u64::from(disc.epoch()),
-                sw: SOFTWARE.into(),
-                elog: None,
-            },
-            mint::hlc(now),
-        )
-        .map_err(|e| format!("PeerRecord: {e}"))?;
-        node.handle
-            .insert_trust(record)
-            .map_err(|e| format!("storing own PeerRecord: {e}"))?;
-    }
-
     // Discovery's loops have no stop of their own: they run under a
     // spawner that `AlliedNode::shutdown` ends.
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -311,6 +308,21 @@ pub fn start_allied_node_with_time(
             }
         }));
     });
+    // Nothing below can fail: the node is live from here on.
+    let mut addrs = setup.advertise;
+    addrs.truncate(MAX_RECORD_ADDRS);
+    let advertise = Arc::new(RwLock::new(addrs));
+    let record = OwnRecord::new(
+        identity,
+        mesh_id,
+        store.clone(),
+        node.handle.clone(),
+        disc.clone(),
+        node.time.clone(),
+        advertise.clone(),
+    );
+    let tick = disc.params().tick;
+    disc_spawn(Box::pin(record.run(tick)));
     disc.start(
         Arc::new(node.handle.clone()),
         setup.lan,
@@ -323,8 +335,209 @@ pub fn start_allied_node_with_time(
         discovery: disc,
         trust: store,
         mesh,
+        advertise,
         stop: Arc::new(stop),
     })
+}
+
+/// What the node last signed into its own PeerRecord, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Minted {
+    /// The node's mesh time when it signed the record, in ms. For the
+    /// record the trust store holds at start, its `seq`, which is that
+    /// time unless the clock was ahead then; a time read below it moves it
+    /// down to that time.
+    at: u64,
+    addrs: Vec<PeerAddr>,
+    disc_epoch: u64,
+    sw: String,
+}
+
+/// The node's own PeerRecord (§7.1), originated by the rules there: a new
+/// one when its addresses or its discovery epoch change, or
+/// `peer_record_refresh` has passed, and never more than one per
+/// `peer_record_min_interval`; both are the Charter's. A clock that goes
+/// back restarts both waits from the time it reads, so it neither makes a
+/// record at once nor one a tick until it catches up. (The record carries
+/// no links yet, so the link rules have nothing to act on.) Across a
+/// restart it starts from the record the trust store holds, so restarting
+/// with nothing changed signs nothing new.
+struct OwnRecord {
+    identity: mm_admission::sig::SigningKey,
+    mesh: mm_core::ids::MeshId,
+    me: Kid,
+    store: NodeTrust,
+    handle: NodeHandle,
+    disc: Arc<Discovery>,
+    time: Arc<MeshTime>,
+    advertise: Arc<RwLock<Vec<PeerAddr>>>,
+    last: Mutex<Option<Minted>>,
+    /// When a mint or a store last failed: tried again a
+    /// `peer_record_min_interval` later.
+    failed_at: Mutex<Option<u64>>,
+}
+
+impl std::fmt::Debug for OwnRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnRecord")
+            .field("me", &self.me)
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether at least `interval` ms have passed from `since` to `now`.
+fn passed(since: u64, now: u64, interval: u64) -> bool {
+    now.saturating_sub(since) >= interval
+}
+
+/// A time read `now` that lies below `at` means the clock went back: the
+/// wait from `at` starts again at `now`, rather than counting as passed
+/// (which would make a record each tick until the clock caught up) or
+/// lasting until the clock is back at `at`.
+fn clamp(at: &mut u64, now: u64) {
+    *at = (*at).min(now);
+}
+
+impl OwnRecord {
+    fn new(
+        identity: mm_admission::sig::SigningKey,
+        mesh: mm_core::ids::MeshId,
+        store: NodeTrust,
+        handle: NodeHandle,
+        disc: Arc<Discovery>,
+        time: Arc<MeshTime>,
+        advertise: Arc<RwLock<Vec<PeerAddr>>>,
+    ) -> Self {
+        let me = identity.kid();
+        let last = store.read().peer_record(&me).map(|r| Minted {
+            at: r.seq,
+            addrs: r.addrs.clone(),
+            disc_epoch: r.disc_epoch,
+            sw: r.sw.clone(),
+        });
+        Self {
+            identity,
+            mesh,
+            me,
+            store,
+            handle,
+            disc,
+            time,
+            advertise,
+            last: Mutex::new(last),
+            failed_at: Mutex::new(None),
+        }
+    }
+
+    /// Checks every `tick` whether a new record is due, until the node's
+    /// discovery spawner stops it.
+    async fn run(self, tick: std::time::Duration) {
+        loop {
+            self.step();
+            tokio::time::sleep(tick).await;
+        }
+    }
+
+    /// Originates a record if one is due; returns whether it stored one.
+    fn step(&self) -> bool {
+        let addrs = self
+            .advertise
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if addrs.is_empty() {
+            return false;
+        }
+        let now = self.time.now_ms();
+        let params = self.store.read().params();
+        let (min_interval, refresh) = (params.peer_record_min_interval, params.peer_record_refresh);
+        if let Some(at) = self
+            .failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            clamp(at, now);
+            if !passed(*at, now, min_interval) {
+                return false;
+            }
+        }
+        let want = Minted {
+            at: now,
+            addrs,
+            disc_epoch: u64::from(self.disc.epoch()),
+            sw: SOFTWARE.into(),
+        };
+        let due = match &mut *self.last.lock().unwrap_or_else(PoisonError::into_inner) {
+            None => true,
+            Some(last) => {
+                clamp(&mut last.at, now);
+                let changed = (&last.addrs, last.disc_epoch, &last.sw)
+                    != (&want.addrs, want.disc_epoch, &want.sw);
+                passed(last.at, now, min_interval) && (changed || passed(last.at, now, refresh))
+            }
+        };
+        if !due {
+            return false;
+        }
+        match self.originate(want) {
+            Ok(minted) => {
+                *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(minted);
+                *self
+                    .failed_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(node = %self.me, "own PeerRecord not stored: {e}");
+                *self
+                    .failed_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(now);
+                false
+            }
+        }
+    }
+
+    /// Signs and stores a record of `want`, which the trust store then
+    /// gossips with mesh state.
+    fn originate(&self, want: Minted) -> Result<Minted, String> {
+        // `seq` is milliseconds of mesh time, so a restart needs nothing
+        // stored; above the record the store holds, should the clock have
+        // gone back.
+        let held = self.store.read().peer_record(&self.me).map_or(0, |r| r.seq);
+        let record = mint::peer_record(
+            &self.identity,
+            Oid(self.mesh.0),
+            PeerRecord {
+                seq: want.at.max(held.saturating_add(1)),
+                addrs: want.addrs.clone(),
+                links: Vec::new(),
+                queue: None,
+                time: None,
+                disc_epoch: want.disc_epoch,
+                sw: want.sw.clone(),
+                elog: None,
+            },
+            mint::hlc(want.at),
+        )
+        .map_err(|e| format!("PeerRecord: {e}"))?;
+        let stored = self
+            .handle
+            .insert_trust(record)
+            .map_err(|e| format!("storing own PeerRecord: {e}"))?;
+        // Nothing stored: the store holds a record of this node's key at
+        // or above the seq (one only the holder of the key could sign).
+        // A failure, logged and tried again, never taken for a record out.
+        if stored.is_empty() {
+            return Err(format!(
+                "storing own PeerRecord: the store holds one at seq {held} or above"
+            ));
+        }
+        Ok(want)
+    }
 }
 
 #[cfg(test)]
