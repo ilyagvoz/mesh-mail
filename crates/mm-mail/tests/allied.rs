@@ -859,16 +859,25 @@ async fn a_mail_server_refreshes_its_peer_record_hourly() {
         Arc::new(clock.clone()),
     );
     let third = record_where("the first record", &n2, &boot, |_| true).await;
+    assert_eq!(third.disc_epoch, 1);
+    // An epoch adopted from an allied node signs nothing of its own; the
+    // hourly record carries it.
+    let n1_id = NodeBootstrap::decode(&founding.nodes["N1"])
+        .unwrap()
+        .identity()
+        .kid();
+    let offered = DiscKey::generate(5, &mut mm_admission::rng::OsRng);
+    let r = n2
+        .discovery
+        .serve(PeerId(n1_id.0), &mm_discovery::wire::key_request(&offered));
+    assert_eq!(r.status, status::OK, "{r:?}");
 
-    // Nothing changes for an hour.
+    // Nothing else changes for an hour.
     clock.ahead(Duration::from_secs(59 * 60));
     no_new_record("before the hour", &n2, &boot, third.seq).await;
     clock.ahead(Duration::from_secs(2 * 60));
     let fourth = record_where("the hourly record", &n2, &boot, |r| r.seq > third.seq).await;
-    assert_eq!(
-        (&fourth.addrs, fourth.disc_epoch),
-        (&third.addrs, third.disc_epoch)
-    );
+    assert_eq!((&fourth.addrs, fourth.disc_epoch), (&third.addrs, 5));
     assert_eq!(fourth.sw, SOFTWARE);
 
     // The clock goes back two hours: no record for that, nor one a tick
