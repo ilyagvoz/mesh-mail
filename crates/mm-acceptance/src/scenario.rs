@@ -965,7 +965,7 @@ impl Run {
             self.mesh.set_offline(name, false);
         }
         if let Some(e) = send_error {
-            self.free_disk(disk_task);
+            self.free_disk(disk_task, &faults);
             monitor.abort();
             return Err(e);
         }
@@ -977,34 +977,40 @@ impl Run {
         ));
 
         // Hold N1's disk full past the heal until N1 has answered busy, for
-        // at most the heal bound of an empty queue: its round-trip term
-        // alone, since an offer carries no queued mail. On a healed mesh a
-        // neighbour's offer reaches N1 well inside it (seconds in the runs
-        // so far), so a node that holds mail back without answering busy
-        // fails within minutes, not after the whole arrivals bound.
+        // at most the window plus the heal bound of an empty queue (its
+        // round-trip term alone: an offer carries no queued mail). A
+        // session that outlived a blackout probes its link again at most
+        // about the blackout's length after it ends, as loss probes back
+        // off by doubling, and no blackout outlasts the window; a session
+        // that died is redialled within the round-trip term. So an honest
+        // N1 gets an offer inside the hold, and a node that holds mail back
+        // without answering busy fails within minutes of the heal, not
+        // after the whole arrivals bound.
         let mut deadline = healed + bound;
         let mut arrivals = "arrivals";
         if let Some(mut task) = disk_task {
-            let hold = self.bound(heal_bound(&[]));
+            let hold = self.bound(window + heal_bound(&[]));
             let answered = timeout(hold, &mut task).await.is_ok();
-            self.free_disk(Some(task));
+            self.free_disk(Some(task), &faults);
             if answered {
-                self.mesh.net().note(format!(
-                    "N1's full-disk hold ended {}s after the heal",
+                self.wait_ended(format!(
+                    "N1's full-disk hold: ended {}s after the heal",
                     healed.elapsed().as_secs()
                 ));
             } else {
                 // N1 held mail back without answering busy: the full-disk
-                // check fails on that alone. Mail it held gets the whole
-                // arrivals bound from here, so the checks after this one
-                // judge delivery, not the disk.
-                self.mesh.net().note(format!(
-                    "N1 never answered busy within {}s of the heal; its disk is freed",
+                // check fails on that alone.
+                self.wait_ended(format!(
+                    "N1's full-disk hold: N1 never answered busy within {}s of \
+                     the heal; its disk is freed",
                     hold.as_secs()
                 ));
-                deadline = Instant::now() + bound;
                 arrivals = "arrivals after freeing N1's disk";
             }
+            // Mail N1 held back gets the whole arrivals bound once its disk
+            // is free, so the checks after this one judge delivery, not the
+            // disk.
+            deadline = deadline.max(Instant::now() + bound);
         }
 
         // Wait for every copy to show, display each once per recipient, then
@@ -1439,15 +1445,19 @@ impl Run {
     }
 
     /// Ends the full-disk fault: stops `task`, if any, and frees N1's
-    /// disk. Freeing a disk that is already free does nothing.
-    fn free_disk(&self, task: Option<JoinHandle<()>>) {
+    /// disk. Freeing a disk that is already free does nothing. A failure to
+    /// free it is recorded, unless an earlier disk error was, so the
+    /// full-disk check names it.
+    fn free_disk(&self, task: Option<JoinHandle<()>>, faults: &FaultRecord) {
         let Some(t) = task else {
             return;
         };
         t.abort();
         if let Some(node) = self.sys.node.clone() {
             let s = lock(&self.nodes["N1"]).clone();
-            let _ = node.set_disk_full(&s, false);
+            if let Err(e) = node.set_disk_full(&s, false) {
+                lock(&faults.disk_error).get_or_insert_with(|| format!("freeing N1's disk: {e}"));
+            }
         }
     }
 
