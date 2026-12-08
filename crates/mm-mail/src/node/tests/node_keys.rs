@@ -4,13 +4,14 @@
 //! transaction with the record versions they raise, and renewed while the
 //! node runs before they near their end.
 //!
-//! From the review of #51 (findings 1 and 3).
+//! From the review of #51 (findings 1 and 3), and of #83 (findings 1, 3,
+//! 4 and 5).
 
 use mm_core::types::NodeKeys;
 
 use super::*;
 use crate::node::store::MailStore;
-use crate::node::{DAY_MS, NODE_KEYS};
+use crate::node::{DAY_MS, NODE_KEYS, RENEW_RETRY_MS};
 use crate::proto::Material;
 
 /// This node's own records (alice's and bob's), in address order.
@@ -38,6 +39,14 @@ fn node_keys(bytes: &[u8]) -> NodeKeys {
         .parse::<NodeKeys>(&limits)
         .unwrap()
         .body
+}
+
+/// Moves the core's monotonic clock ahead by `ms`.
+fn mono_advance(f: &Fixture, ms: u64) {
+    f.core()
+        .faults
+        .mono_ahead_ms
+        .fetch_add(ms, Ordering::SeqCst);
 }
 
 fn one_up(before: &[u64], after: &[u64]) {
@@ -149,7 +158,7 @@ fn a_failed_renewal_leaves_neither_and_waits_before_it_tries_again() {
         "neither is left"
     );
     assert_eq!(own(f.core()), before, "not tried again at once");
-    f.clock.advance(super::super::RENEW_RETRY_MS as i64);
+    mono_advance(&f, RENEW_RETRY_MS);
     let renewed = own(f.core());
     let (new_keys, new_versions) = kept(&f);
     assert_ne!(new_keys, keys);
@@ -172,5 +181,90 @@ fn a_running_node_renews_keys_whose_window_has_not_begun() {
     assert!(node_keys(&new_keys).not_before <= f.clock.now());
     for (old, new) in before.iter().zip(&renewed) {
         assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
+    }
+}
+
+/// The wait after a failed renewal runs on the monotonic clock: a step
+/// back of the mesh's clock neither holds the retry for the step's length
+/// nor lets it go early.
+#[test]
+fn the_retry_wait_ignores_a_step_back_of_the_mesh_clock() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_SAVE.with(|x| x.set(true));
+    assert_eq!(own(f.core()), before, "failed: the old records");
+    // The mesh's clock steps back an hour, and moves on past the wait.
+    f.clock.advance(-3_600_000);
+    f.clock.advance(2 * RENEW_RETRY_MS as i64);
+    assert_eq!(own(f.core()), before, "the wait is not over");
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "renewed once the wait is over");
+    one_up(&versions, &new_versions);
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// A renewal whose commit went through but reported a failure serves the
+/// keys the store holds with the versions it raised, and is not repeated:
+/// the old keys never go out at the new versions.
+#[test]
+fn a_commit_reported_failed_that_went_through_serves_the_saved_keys() {
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "the commit went through");
+    one_up(&versions, &new_versions);
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(
+            Material::decode(m).unwrap().node_keys,
+            new_keys,
+            "version {v} with the saved keys"
+        );
+    }
+    mono_advance(&f, RENEW_RETRY_MS);
+    assert_eq!(own(f.core()), renewed, "not renewed again");
+    assert_eq!(kept(&f), (new_keys, new_versions));
+}
+
+/// A device's sync renews keys near their end, though no record is read.
+#[test]
+fn a_device_sync_renews_keys_near_their_end() {
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    pull(&f, &f.alice.kid());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "renewed at the sync");
+    one_up(&versions, &new_versions);
+}
+
+/// A renewal sends every local record, at its new version with the new
+/// keys, to the neighbours in one batch.
+#[test]
+fn a_renewal_floods_the_new_records_in_one_batch() {
+    let f = Fixture::new();
+    f.clock.advance(336 * DAY_MS as i64);
+    super::super::lock(&f.core().faults.flooded).clear();
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    let flooded = std::mem::take(&mut *super::super::lock(&f.core().faults.flooded));
+    assert_eq!(flooded.len(), 1, "one batch");
+    let mut sent = flooded[0].clone();
+    sent.sort_by_key(|(_, m)| Material::decode(m).unwrap().address);
+    assert_eq!(sent.len(), 2, "alice's and bob's records");
+    for ((v, m), (_, rv, rm)) in sent.iter().zip(&renewed) {
+        assert!(new_versions.contains(v));
+        assert_eq!((v, m), (rv, rm), "the records served");
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
     }
 }

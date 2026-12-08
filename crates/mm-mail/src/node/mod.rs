@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
@@ -194,8 +195,10 @@ pub struct MailCore {
     /// left running never publishes keys near or past their end.
     node_keys: RwLock<HeldKeys>,
     /// Held while NodeKeys are renewed, so two callers renew once: the
-    /// time before which a renewal that failed is not tried again.
-    renewing: Mutex<u64>,
+    /// moment, on the monotonic clock, before which a renewal that failed
+    /// is not tried again. Not mesh time: a step back of the mesh's clock
+    /// would hold the retry for the whole step.
+    renewing: Mutex<Option<Instant>>,
     /// Each node's newest release key seen in a checked record (and this
     /// node's own), for sealing ReceiptEnvelopes to it (§11.7).
     release_keys: RwLock<HashMap<NodeId, (u64, KemPublicKey)>>,
@@ -356,7 +359,7 @@ impl MailCore {
             devices: RwLock::new(devices),
             sessions: Mutex::new(Vec::new()),
             node_keys: RwLock::new(node_keys),
-            renewing: Mutex::new(0),
+            renewing: Mutex::new(None),
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
             pending_local: Mutex::new(HashMap::new()),
@@ -565,10 +568,10 @@ impl MailCore {
     /// Signs new NodeKeys once the held ones would not be reused at a
     /// start either ([`NODE_KEYS_MARGIN_MS`] or less left, or not begun);
     /// saves them with every local record's version raised, in one
-    /// transaction, and sends the records to the neighbours. Runs before
-    /// any local record is read, so a node left running never publishes
-    /// keys near or past their end. After a failure it waits
-    /// [`RENEW_RETRY_MS`] before it tries again.
+    /// transaction, and sends the records to the neighbours, in one batch.
+    /// Runs before any local record is read, so a node left running never
+    /// publishes keys near or past their end. After a failure it waits
+    /// [`RENEW_RETRY_MS`], on the monotonic clock, before it tries again.
     fn renew_node_keys(&self) {
         let now = self.clock.now_ms();
         if read(&self.node_keys).serve(now) {
@@ -576,7 +579,8 @@ impl MailCore {
         }
         let renewed = {
             let mut retry_at = lock(&self.renewing);
-            if read(&self.node_keys).serve(now) || now < *retry_at {
+            let mono = self.mono_now();
+            if read(&self.node_keys).serve(now) || retry_at.is_some_and(|t| mono < t) {
                 return;
             }
             let renewed = self
@@ -587,28 +591,61 @@ impl MailCore {
                         .ok_or_else(|| invalid("new NodeKeys unreadable"))?;
                     let bump: Vec<MailboxId> = self.accounts.keys().copied().collect();
                     let mut store = self.store();
-                    store.save_node_keys(NODE_KEYS, &held.bytes, &bump)?;
+                    if let Err(e) = store.save_node_keys(NODE_KEYS, &held.bytes, &bump) {
+                        // A commit can report a failure though it landed (a
+                        // sync error after the log frame was written). The
+                        // store then holds the new keys at the raised
+                        // versions: kept apart from them, the old keys
+                        // would go out at the new versions. So what the
+                        // store holds decides.
+                        let saved = store.meta(NODE_KEYS).ok().flatten();
+                        if saved.as_deref() != Some(&held.bytes[..]) {
+                            return Err(e.into());
+                        }
+                        tracing::warn!(
+                            node = %self.me.name,
+                            "NodeKeys saved though the commit reported: {e}"
+                        );
+                    }
                     *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = held;
                     Ok(())
                 });
             // A failure (a full disk, say) is not tried again at every
             // read of a record, which a device's Lookups could repeat.
-            if renewed.is_err() {
-                *retry_at = now + RENEW_RETRY_MS;
-            }
+            *retry_at = renewed
+                .is_err()
+                .then(|| mono + Duration::from_millis(RENEW_RETRY_MS));
             renewed
         };
         match renewed {
             Ok(()) => {
                 tracing::info!(node = %self.me.name, "NodeKeys renewed before their end");
-                for mailbox in self.accounts.keys() {
-                    self.publish_local(mailbox);
-                }
+                let records: Vec<(u64, Vec<u8>)> = self
+                    .accounts
+                    .keys()
+                    .filter_map(|mb| self.local_material(mb).ok().flatten())
+                    .map(|(v, m)| (v, m.encode()))
+                    .collect();
+                self.flood(records);
             }
             Err(Refuse(_, why)) => {
                 tracing::warn!(node = %self.me.name, "cannot renew NodeKeys: {why}");
             }
         }
+    }
+
+    /// The monotonic clock, for waits that a step of the mesh's clock must
+    /// not stretch or cut (tests move it ahead).
+    fn mono_now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now
+            + Duration::from_millis(
+                self.faults
+                    .mono_ahead_ms
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            );
+        now
     }
 
     fn local_material(&self, mailbox: &MailboxId) -> Result<Option<(u64, Material)>, Refuse> {
@@ -791,6 +828,8 @@ impl MailCore {
         if records.is_empty() {
             return;
         }
+        #[cfg(test)]
+        lock(&self.faults.flooded).push(records.clone());
         let sessions: Vec<Session> = {
             let mut s = lock(&self.sessions);
             s.retain(|x| !x.is_closed());

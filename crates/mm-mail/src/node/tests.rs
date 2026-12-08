@@ -12,7 +12,7 @@ mod renewal;
 mod row_34;
 
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto, NoStatements};
@@ -61,12 +61,31 @@ pub(super) struct Faults {
     /// A Release stops right after it stores its grant, before it sends
     /// the receipts (a stand-in for a crash there) this many more times.
     pub(super) stop_after_release: AtomicU32,
+    /// How far the core's monotonic clock runs ahead of the real one.
+    pub(super) mono_ahead_ms: AtomicU64,
+    /// Every batch of records flooded to the neighbours, in order.
+    pub(super) flooded: Mutex<Vec<Vec<(u64, Vec<u8>)>>>,
 }
 
 std::thread_local! {
     /// The next save of new NodeKeys on this thread fails after it wrote
     /// the keys and before it raised the versions.
     static FAIL_KEY_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next save of new NodeKeys on this thread reports a failure
+    /// after its commit went through (a sync error after the write).
+    static FAIL_KEY_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called by [`super::store::MailStore::save_node_keys`] right after its
+/// commit: reports a failure once if a test on this thread armed
+/// [`FAIL_KEY_COMMIT`].
+pub(super) fn after_key_commit() -> rusqlite::Result<()> {
+    if FAIL_KEY_COMMIT.with(|f| f.replace(false)) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "injected failure reported after the commit of new NodeKeys".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Called by [`super::store::MailStore::save_node_keys`] between its two

@@ -197,7 +197,10 @@ impl MailStore {
         for mailbox in bump {
             bump_version(&tx, mailbox)?;
         }
-        tx.commit()
+        tx.commit()?;
+        #[cfg(test)]
+        super::tests::after_key_commit()?;
+        Ok(())
     }
 
     // ----- directory -----
