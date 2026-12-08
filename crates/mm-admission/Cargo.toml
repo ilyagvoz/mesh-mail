@@ -62,7 +62,8 @@ name = "trust_row_35_memory"
 [[test]]
 name = "keep_plan_scale"
 
-# Its own binary: it times a peer's node Revocations, so no other test
-# shares its CPU. More of them under slow-tests.
+# Its own binary: it times a peer's node Revocations and a key's own
+# Revocations of itself, so no other test shares its CPU. More of them
+# under slow-tests.
 [[test]]
 name = "revocation_intake_scale"

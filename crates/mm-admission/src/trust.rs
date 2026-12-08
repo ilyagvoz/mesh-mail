@@ -3900,14 +3900,25 @@ fn deciding_of_group(view: &View<'_>, group: &[&Statement]) -> HashSet<Oid> {
 /// a node sends each of them a peer once, the rest at each turn (row 40
 /// (a)).
 fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, HashSet<Oid>) {
+    let (keep, open, _) = deciding_open_walks(view, group);
+    (keep, open)
+}
+
+/// [`deciding_and_open`], with the walks it read: for an operator key's
+/// Revocations of itself, one from each `last_good` that places one,
+/// whatever it decided; none for any other group.
+fn deciding_open_walks(
+    view: &View<'_>,
+    group: &[&Statement],
+) -> (HashSet<Oid>, HashSet<Oid>, HashMap<Oid, Walk>) {
     const D: u64 = 86_400_000;
     let mut keep = HashSet::new();
     let mut open = HashSet::new();
     let Some(first) = group.first() else {
-        return (keep, open);
+        return (keep, open, HashMap::new());
     };
     let Body::Revocation(r0) = &first.body else {
-        return (keep, open);
+        return (keep, open, HashMap::new());
     };
     let signer = first.header.signer;
     if r0.subject_kind == revoke::OPERATOR && r0.subject == signer {
@@ -3986,7 +3997,7 @@ fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, Ha
             keep.insert(f);
         }
         let Some(low) = placed.iter().min().copied() else {
-            return (keep, open);
+            return (keep, open, HashMap::new());
         };
         keep.insert(low.3);
         let lgs: BTreeSet<Oid> = placed.iter().map(|x| x.1).collect();
@@ -4037,6 +4048,7 @@ fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, Ha
         for h in ranked.iter().take(MAX_OWN_REVOCATION_HEADS) {
             keep.insert(h.3);
         }
+        return (keep, open, walks);
     } else {
         if let Some((_, low)) = group
             .iter()
@@ -4065,7 +4077,7 @@ fn deciding_and_open(view: &View<'_>, group: &[&Statement]) -> (HashSet<Oid>, Ha
             keep.insert(early);
         }
     }
-    (keep, open)
+    (keep, open, HashMap::new())
 }
 
 /// Row 35 (d): every held Revocation by a key other than a root key that

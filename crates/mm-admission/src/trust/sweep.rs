@@ -65,6 +65,9 @@ pub(super) struct Dirt {
     subjects: HashSet<Kid>,
     /// Statements whose keeping is to be judged again.
     oids: HashSet<Oid>,
+    /// Statements that went, with their signers: a walk that passed one
+    /// is walked again, with every walk of its key.
+    gone: HashMap<Oid, Kid>,
 }
 
 impl Dirt {
@@ -74,6 +77,7 @@ impl Dirt {
             + self.touched.len()
             + self.subjects.len()
             + self.oids.len()
+            + self.gone.len()
     }
 
     /// Past this many entries (a quarter of what the index holds, at least
@@ -141,6 +145,9 @@ impl Index {
         // A walk may pass `oid` or end at it; one starts from it if it is a
         // `last_good`.
         self.dirt.touched.insert(oid);
+        if !added {
+            self.dirt.gone.insert(oid, s.header.signer);
+        }
         if let Some(refs) = self.lg_refs.get(&oid) {
             for r in refs {
                 if let Some(Body::Revocation(rv)) = self.stmts.get(r).map(|x| &x.body)
@@ -174,6 +181,25 @@ impl Index {
     }
 }
 
+/// One walk down a key's chain that row 40 (c) keeps ([`walk_down`]): the
+/// key, the `last_good` it starts from, and how far it goes (none for a
+/// root key's).
+type RunKey = (Kid, Oid, Option<u64>);
+
+/// Where one such walk stands, as last walked: so many statements, of so
+/// many bytes, the last at `cseq` `last`, stopped at link `end`. Only its
+/// length is kept, not what it passes: walks from many `last_good`s down
+/// one chain pass mostly the same statements, and what they pass is found
+/// again from the `last_good` down the `cprev` links, which no statement
+/// that comes moves.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    len: u64,
+    bytes: u64,
+    last: Option<u64>,
+    end: Option<Oid>,
+}
+
 /// What the sweep keeps between runs: what each group decides, and what
 /// each key's walks keep, as of the last sweep.
 #[derive(Clone, Debug, Default)]
@@ -186,49 +212,114 @@ pub(super) struct Cache {
     deciding: HashSet<Oid>,
     /// Per revoked operator key, the statements of it on the walks down
     /// from the `last_good`s of its Revocations by a root key or deciding
-    /// ([`walk_down`]).
-    walks: HashMap<Kid, HashSet<Oid>>,
-    /// Where the walks the sweep read for each key, for its own
-    /// Revocations of itself (`deciding_and_open`'s) and for what they
-    /// keep ([`walk_down`]'s), could change: the Revocations on them, the
-    /// only statements that leave an index but replaced PeerRecords, and
-    /// the link each stopped at. A key is worked out again only when one of
-    /// these comes or goes, not on every statement its chain grows by.
+    /// ([`walk_down`]), each with how many of those walks pass it.
+    walks: HashMap<Kid, HashMap<Oid, u32>>,
+    /// Each of those walks.
+    runs: HashMap<RunKey, Run>,
+    /// Per key, its walks in [`Self::runs`].
+    key_runs: HashMap<Kid, HashSet<RunKey>>,
+    /// The walks in [`Self::runs`] that stopped at each link: one that
+    /// comes carries them on.
+    ends: HashMap<Oid, Vec<RunKey>>,
+    /// Where the walks that `deciding_and_open` read for a key's own
+    /// Revocations of itself could change: a statement on one, or the link
+    /// it stopped at. Only the statements that come or go are noted
+    /// ([`Dirt::touched`]), and one that comes is on no walk read before
+    /// it but as the link that walk stopped at; so the key's group is
+    /// judged again only when one of its walks changes, not on every
+    /// statement its chain grows by.
     watch: HashMap<Oid, Vec<Kid>>,
-    /// The same, per key: for its group, and for its walks.
-    watched: HashMap<(Kid, bool), Vec<Oid>>,
+    /// The same, per key.
+    watched: HashMap<Kid, Vec<Oid>>,
 }
 
-/// What a walk the sweep read rests on: the Revocations on `run` and the
-/// link `end` it stopped at.
-fn rests_on(view: &View<'_>, run: impl IntoIterator<Item = Oid>, end: Option<Oid>) -> Vec<Oid> {
-    run.into_iter()
-        .filter(|o| matches!(view.get(o).map(|s| &s.body), Some(Body::Revocation(_))))
-        .chain(end)
-        .collect()
+/// [`walk_down`] from `next`, or carried on from where `run` stopped: the
+/// statements it passes now, and where it then stands.
+fn walk_on(
+    view: &View<'_>,
+    key: &Kid,
+    next: Option<Oid>,
+    mut run: Run,
+    limit: Option<u64>,
+) -> (Vec<Oid>, Run) {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut next = next;
+    while let Some(o) = next {
+        let Some(cur) = view.get(&o) else { break };
+        if cur.header.signer != *key || !seen.insert(o) {
+            break;
+        }
+        let Some(pos) = cur.header.chain else { break };
+        // A jump in `cseq` ends it, as it ends [`walk`].
+        if run.last.is_some_and(|c| c.saturating_sub(1) != pos.cseq) {
+            break;
+        }
+        if let Some(n) = limit
+            && (run.len >= n || run.bytes >= MAX_CHAIN_RUN_BYTES)
+        {
+            break;
+        }
+        out.push(o);
+        run.len += 1;
+        run.bytes = run.bytes.saturating_add(cur.obj.body().len() as u64);
+        run.last = Some(pos.cseq);
+        next = pos.cprev;
+    }
+    // Where it stopped: the `cprev` of its last statement, or where it
+    // started.
+    run.end = next;
+    (out, run)
+}
+
+/// What walk `run` from `lg` passes: `len` statements down the `cprev`
+/// links, all still held.
+fn replay(view: &View<'_>, lg: Oid, run: &Run) -> Vec<Oid> {
+    let mut out = Vec::new();
+    let mut next = Some(lg);
+    while (out.len() as u64) < run.len {
+        let Some(o) = next else { break };
+        out.push(o);
+        next = view
+            .get(&o)
+            .and_then(|s| s.header.chain)
+            .and_then(|c| c.cprev);
+    }
+    out
+}
+
+/// Adds `item` under each of `oids` in `map`.
+fn watch_add<T: Copy>(map: &mut HashMap<Oid, Vec<T>>, oids: &[Oid], item: T) {
+    for o in oids {
+        map.entry(*o).or_default().push(item);
+    }
+}
+
+/// Takes `item` from under each of `oids` in `map`.
+fn watch_drop<T: Copy + PartialEq>(map: &mut HashMap<Oid, Vec<T>>, oids: &[Oid], item: T) {
+    for o in oids {
+        if let Some(v) = map.get_mut(o) {
+            if let Some(i) = v.iter().position(|k| *k == item) {
+                v.swap_remove(i);
+            }
+            if v.is_empty() {
+                map.remove(o);
+            }
+        }
+    }
 }
 
 impl Cache {
-    /// Records what key `key`'s group (`walks` false) or walks (true) were
-    /// worked out from ([`Self::watch`]).
-    fn set_watch(&mut self, key: Kid, walks: bool, mut oids: Vec<Oid>) {
+    /// Records what key `key`'s own group was worked out from
+    /// ([`Self::watch`]).
+    fn set_watch(&mut self, key: Kid, mut oids: Vec<Oid>) {
         oids.sort();
         oids.dedup();
-        for o in self.watched.remove(&(key, walks)).unwrap_or_default() {
-            if let Some(v) = self.watch.get_mut(&o) {
-                if let Some(i) = v.iter().position(|k| *k == key) {
-                    v.swap_remove(i);
-                }
-                if v.is_empty() {
-                    self.watch.remove(&o);
-                }
-            }
-        }
-        for o in &oids {
-            self.watch.entry(*o).or_default().push(key);
-        }
+        let old = self.watched.remove(&key).unwrap_or_default();
+        watch_drop(&mut self.watch, &old, key);
+        watch_add(&mut self.watch, &oids, key);
         if !oids.is_empty() {
-            self.watched.insert((key, walks), oids);
+            self.watched.insert(key, oids);
         }
     }
 
@@ -237,6 +328,8 @@ impl Cache {
     fn update(&mut self, view: &View<'_>, dirt: Dirt, max_run: u64) -> HashSet<Oid> {
         let mut judge = dirt.oids;
         let mut walks = HashSet::new();
+        let mut stale = HashSet::new();
+        let mut rebuild = HashSet::new();
         let mut groups = dirt.groups;
         if dirt.all || !self.ready {
             *self = Cache {
@@ -260,6 +353,18 @@ impl Cache {
             let mut keys = dirt.keys;
             for o in &dirt.touched {
                 keys.extend(self.watch.get(o).into_iter().flatten());
+                for rk in self.ends.get(o).into_iter().flatten() {
+                    stale.insert(*rk);
+                    walks.insert(rk.0);
+                }
+            }
+            // A statement gone from a walk: every walk of its key is
+            // walked again whole.
+            for (o, key) in &dirt.gone {
+                if self.walks.get(key).is_some_and(|w| w.contains_key(o)) {
+                    rebuild.insert(*key);
+                    walks.insert(*key);
+                }
             }
             for k in &keys {
                 groups.insert((*k, *k, revoke::OPERATOR));
@@ -270,7 +375,8 @@ impl Cache {
             self.regroup(view, g, &mut judge, &mut walks);
         }
         for k in walks {
-            self.rewalk(view, k, max_run, &mut judge);
+            let whole = rebuild.contains(&k);
+            self.rewalk(view, k, max_run, &stale, whole, &mut judge);
         }
         // The `last_good` of a key's Revocation of itself is kept while
         // that one is: judged again with it, and so on down.
@@ -311,30 +417,25 @@ impl Cache {
                 })
                 .collect();
             members.sort_by_key(|s| s.oid());
+            let (keep, _, read) = deciding_open_walks(view, &members);
             if signer == subject && kind == revoke::OPERATOR {
-                // The walks `deciding_and_open` reads: from each held
-                // `last_good` of the key's.
+                // The walks `deciding_and_open` read: from each `last_good`
+                // that places one of the key's Revocations of itself.
                 let mut on = Vec::new();
-                for lg in members.iter().filter_map(|s| own_last_good(s)) {
-                    if view.get(&lg).is_some_and(|g| g.header.signer == signer) {
-                        let w = walk(view, &signer, &lg);
-                        let end = match w.end {
-                            WalkEnd::Complete => None,
-                            WalkEnd::Missing(_, o)
-                            | WalkEnd::Foreign(_, o)
-                            | WalkEnd::NoHead(o)
-                            | WalkEnd::ForeignHead(o) => Some(o),
-                        };
-                        on.extend(rests_on(view, w.run, end));
+                for (lg, w) in read {
+                    on.push(lg);
+                    on.extend(w.run);
+                    match w.end {
+                        WalkEnd::Complete => {}
+                        WalkEnd::Missing(_, o)
+                        | WalkEnd::Foreign(_, o)
+                        | WalkEnd::NoHead(o)
+                        | WalkEnd::ForeignHead(o) => on.push(o),
                     }
                 }
-                self.set_watch(signer, false, on);
+                self.set_watch(signer, on);
             }
-            if members.is_empty() {
-                HashSet::new()
-            } else {
-                deciding_of_group(view, &members)
-            }
+            keep
         };
         let old = self.groups.remove(&g).unwrap_or_default();
         let mut moved = |o: &Oid| {
@@ -361,12 +462,20 @@ impl Cache {
         }
     }
 
-    /// Walks again the walks down `key`'s chain that row 40 (c) keeps;
-    /// marks every statement that came onto them or left them.
-    fn rewalk(&mut self, view: &View<'_>, key: Kid, max_run: u64, judge: &mut HashSet<Oid>) {
-        let mut new = HashSet::new();
-        let mut on = Vec::new();
-        let mut walked = HashSet::new();
+    /// Works out again which walks down `key`'s chain row 40 (c) keeps;
+    /// starts those new, carries on those `stale` (the link they stopped
+    /// at came), or, if `whole`, walks them all again; marks every
+    /// statement that came onto them or left them.
+    fn rewalk(
+        &mut self,
+        view: &View<'_>,
+        key: Kid,
+        max_run: u64,
+        stale: &HashSet<RunKey>,
+        whole: bool,
+        judge: &mut HashSet<Oid>,
+    ) {
+        let mut need: HashSet<RunKey> = HashSet::new();
         for r in view.revocations(&key) {
             let Body::Revocation(rv) = &r.body else {
                 continue;
@@ -379,28 +488,70 @@ impl Cache {
             if !by_root && !self.deciding.contains(&r.oid()) {
                 continue;
             }
-            let limit = (!by_root).then_some(max_run);
-            if !walked.insert((lg, limit)) {
+            need.insert((key, lg, (!by_root).then_some(max_run)));
+        }
+        let old = self.key_runs.remove(&key).unwrap_or_default();
+        let mut counts = self.walks.remove(&key).unwrap_or_default();
+        // Each statement on a walk taken off, put on or carried on, with
+        // whether it was on any of the key's walks before.
+        let mut was: HashMap<Oid, bool> = HashMap::new();
+        if whole {
+            // A statement on them went: what they passed is not found again
+            // down the links, so all of them start again.
+            was.extend(counts.drain().map(|(o, _)| (o, true)));
+        }
+        for rk in old.iter().filter(|rk| whole || !need.contains(*rk)) {
+            let Some(run) = self.runs.remove(rk) else {
+                continue;
+            };
+            watch_drop(&mut self.ends, run.end.as_slice(), *rk);
+            if whole {
                 continue;
             }
-            let run = walk_down(view, &key, &lg, limit);
-            // Where it stopped: the `cprev` of its last statement, or the
-            // `last_good` itself.
-            let end = match run.last() {
-                Some(o) => view
-                    .get(o)
-                    .and_then(|s| s.header.chain)
-                    .and_then(|c| c.cprev),
-                None => Some(lg),
-            };
-            on.extend(rests_on(view, run.iter().copied(), end));
-            new.extend(run);
+            for o in replay(view, rk.1, &run) {
+                was.entry(o).or_insert(true);
+                if let Some(c) = counts.get_mut(&o) {
+                    *c -= 1;
+                    if *c == 0 {
+                        counts.remove(&o);
+                    }
+                }
+            }
         }
-        self.set_watch(key, true, on);
-        let old = self.walks.remove(&key).unwrap_or_default();
-        judge.extend(old.symmetric_difference(&new));
-        if !new.is_empty() {
-            self.walks.insert(key, new);
+        for rk in &need {
+            let (_, lg, limit) = *rk;
+            let (from, at) = match self.runs.get(rk) {
+                Some(_) if !stale.contains(rk) => continue,
+                Some(r) => (r.end, *r),
+                None => (
+                    Some(lg),
+                    Run {
+                        len: 0,
+                        bytes: 0,
+                        last: None,
+                        end: None,
+                    },
+                ),
+            };
+            let (passed, run) = walk_on(view, &key, from, at, limit);
+            for o in passed {
+                was.entry(o).or_insert_with(|| counts.contains_key(&o));
+                *counts.entry(o).or_default() += 1;
+            }
+            watch_drop(&mut self.ends, at.end.as_slice(), *rk);
+            watch_add(&mut self.ends, run.end.as_slice(), *rk);
+            self.runs.insert(*rk, run);
+        }
+        judge.extend(
+            was.into_iter()
+                .filter(|(o, before)| *before != counts.contains_key(o))
+                .map(|(o, _)| o),
+        );
+        if !counts.is_empty() {
+            self.walks.insert(key, counts);
+        }
+        if !need.is_empty() {
+            self.key_runs.insert(key, need);
         }
     }
 }
@@ -443,7 +594,7 @@ impl<'a> Keeping<'a, '_> {
                 self.cache
                     .walks
                     .get(&s.header.signer)
-                    .is_some_and(|w| w.contains(o))
+                    .is_some_and(|w| w.contains_key(o))
             })
             || refs.into_iter().flatten().any(|r| {
                 self.cache.deciding.contains(r)
@@ -835,6 +986,53 @@ mod tests {
         c.stored(&at_t, peer);
         assert!(!c.t.contains(&at_s.oid()), "below the one at t");
         assert!(!c.t.contains(&c.r1.oid()), "on no kept walk");
+    }
+
+    /// A statement gone from a kept walk has every walk of its key walked
+    /// again. No path deletes one today (the walk keeps it), so this
+    /// deletes it by hand: a root key's walk from `top` keeps `r1` and
+    /// `r2` once `r0` displaces both; with `r2`, between them, gone, the
+    /// walk stops above it, and `r1` goes.
+    #[test]
+    fn a_walk_that_loses_a_link_is_walked_again() {
+        let mut c = chain2(12_510, 4096);
+        let peer = c.peer();
+        for o in [c.cert.clone(), c.e.clone()] {
+            c.stored(&o, Source::Local);
+        }
+        for o in std::iter::once(c.r1.clone()).chain(c.stmts.clone()) {
+            c.stored(&o, peer);
+        }
+        let x = c.x.kid();
+        let o = c.m.ops.get_mut("op2").unwrap();
+        let r2 = mint::revoke_chained(
+            &o.key,
+            &mut o.chain,
+            c.m.mesh,
+            revocation(x, revoke::NODE, T0 - DAY, None),
+            hlc(T0) + 20,
+        )
+        .unwrap();
+        c.stored(&r2, Source::Local);
+        let top = c.m.endorse("op2", &c.cert.clone(), hlc(T0) + 21);
+        c.stored(&top, peer);
+        let signer = c.m.root.signer(&[1, 2, 3]).unwrap();
+        c.m.root_chain.last_hlc = 0;
+        let op2 = c.m.ops["op2"].key.kid();
+        let by_root = mint::revoke_chained(
+            &signer,
+            &mut c.m.root_chain,
+            c.m.mesh,
+            revocation(op2, revoke::OPERATOR, T0, Some(top.oid())),
+            hlc(T0) + 41,
+        )
+        .unwrap();
+        c.stored(&by_root, Source::Local);
+        c.stored(&c.r0(), peer);
+        assert!(c.t.contains(&c.r1.oid()) && c.t.contains(&r2.oid()));
+        c.t.index.remove_revocation(&r2.oid());
+        c.t.sweep();
+        assert!(!c.t.contains(&c.r1.oid()), "below a link the walk lost");
     }
 
     /// A Revocation kept only as the `last_good` of a key's Revocation of
