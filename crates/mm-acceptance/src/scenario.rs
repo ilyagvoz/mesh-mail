@@ -2615,6 +2615,13 @@ impl Run {
         let d1 = JOINER_USER.2[0];
         self.ensure_client(d1)?;
         self.ensure_client("A2")?;
+        // As for the genesis nodes before the mail phase: N4 signs d1's
+        // records only once its mesh time settles (design v1.4 row 48), and
+        // it may be allied well before, so the joining above says nothing
+        // of it. Each send's minute below starts once N4 has settled; the
+        // wait's bound counts from here, after N4 started, so it holds
+        // N4's own settle wait.
+        self.wait_time_settled(&[JOINER]).await?;
         let pair = [("d1 to a2", d1, "a2"), ("a2 to d1", "A2", "d1")];
         let mut msgs = Vec::new();
         for (label, device, to) in pair {
