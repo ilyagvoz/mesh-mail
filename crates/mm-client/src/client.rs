@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 use crate::address::{normalize_address, parse_address_list};
@@ -1344,10 +1344,9 @@ impl Client {
         home: Option<[u8; 32]>,
         submitted: bool,
     ) -> Result<DeliveryState, ClientError> {
-        let mut stmt = self
-            .store
-            .conn
-            .prepare("SELECT kind, code, mailbox, device, home FROM receipts WHERE msg_id = ?1")?;
+        let mut stmt = self.store.conn.prepare(
+            "SELECT kind, code, mailbox, device, home, oid FROM receipts WHERE msg_id = ?1",
+        )?;
         let rows = stmt
             .query_map([msg_id], |r| {
                 Ok((
@@ -1358,6 +1357,7 @@ impl Client {
                         r.get::<_, Option<Vec<u8>>>(4)?,
                     ),
                     r.get::<_, Option<Vec<u8>>>(3)?,
+                    r.get::<_, Vec<u8>>(5)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1376,12 +1376,16 @@ impl Client {
         let mut bounced_all: Option<String> = None;
         let mut refused: Option<String> = None;
         let reason = |code: &Option<i64>| u8::try_from(code.unwrap_or(0)).unwrap_or(0);
-        for (kind, code, mb, device) in &rows {
+        for (kind, code, mb, device, oid) in &rows {
             match kind.as_str() {
                 "submission" => sent = true,
                 "bounce" if mine(mb) => bounced = Some(bounce_text(reason(code))),
-                // A bounce naming no mailbox is about the whole variant.
-                "bounce" if mb.0.is_none() => bounced_all = Some(bounce_text(reason(code))),
+                // A bounce naming no mailbox is about every recipient of
+                // the destination node its Envelope went to, never those
+                // of the variant's other nodes.
+                "bounce" if mb.0.is_none() && self.list_bounce_names(oid, &mb.1, home)? => {
+                    bounced_all = Some(bounce_text(reason(code)));
+                }
                 "rejected" if mine(mb) => {
                     refused = Some(format!(
                         "their device refused it (reason code {})",
@@ -1419,6 +1423,54 @@ impl Client {
         } else {
             DeliveryState::Waiting
         })
+    }
+
+    /// Whether a counted bounce that names no mailbox, `oid`, stored with
+    /// the destination node of the list it names (`stored`), is about a
+    /// recipient whose home is `home`. A variant kept before homes were
+    /// has none to tell its lists apart, so the bounce is about all of it,
+    /// as before. A bounce counted before its list was kept is checked
+    /// again, as statements are now, to learn it (design §11.7), and kept
+    /// with it: one refused now is about no one; one that cannot be
+    /// checked yet stays about the whole variant, as it was counted.
+    fn list_bounce_names(
+        &self,
+        oid: &[u8],
+        stored: &Option<Vec<u8>>,
+        home: Option<[u8; 32]>,
+    ) -> Result<bool, ClientError> {
+        let Some(home) = home else {
+            return Ok(true);
+        };
+        if let Some(list) = stored {
+            return Ok(list.as_slice() == home.as_slice());
+        }
+        let (statement, stamp): (Vec<u8>, Option<Vec<u8>>) = self.store.conn.query_row(
+            "SELECT statement, stamp FROM receipts WHERE oid = ?1",
+            [oid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        match self.crypto.verify_statement(
+            &statement,
+            stamp.as_deref(),
+            &ConnStatements(&self.store.conn),
+        ) {
+            Ok(info) => {
+                // Kept with its node from now on, so it is checked once.
+                if let Some(list) = info.home {
+                    self.store.conn.execute(
+                        "UPDATE receipts SET home = ?2 WHERE oid = ?1 AND home IS NULL",
+                        params![oid, list.to_vec()],
+                    )?;
+                }
+                Ok(info.home == Some(home))
+            }
+            // What it needs is not here yet (the trust feed after a start
+            // offline, say): it stays about the whole variant, as it was
+            // counted, rather than vanish.
+            Err(not) if not.waits => Ok(true),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Shows a message: marks it seen and, if the sender asked and this
@@ -3599,6 +3651,23 @@ struct TxStatements<'a, 'c>(&'a Transaction<'c>);
 
 impl CountedStatements for TxStatements<'_, '_> {
     fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
+        ConnStatements(self.0).statement(oid)
+    }
+
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        ConnStatements(self.0).submission_receipts(msg_id)
+    }
+
+    fn held_submits(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        ConnStatements(self.0).held_submits(msg_id)
+    }
+}
+
+/// The statements this device counts, as one connection sees them.
+struct ConnStatements<'a>(&'a Connection);
+
+impl CountedStatements for ConnStatements<'_> {
+    fn statement(&self, oid: &Oid) -> Option<Vec<u8>> {
         self.0
             .query_row(
                 "SELECT statement FROM receipts WHERE oid = ?1",
@@ -3608,6 +3677,32 @@ impl CountedStatements for TxStatements<'_, '_> {
             .optional()
             .ok()
             .flatten()
+    }
+
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.rows(
+            "SELECT statement FROM receipts WHERE msg_id = ?1 AND kind = 'submission'",
+            msg_id,
+        )
+    }
+
+    /// Statements kept that do not count, as they were signed: the crypto
+    /// layer picks the Submits among them.
+    fn held_submits(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.rows(
+            "SELECT body FROM raw_entries WHERE msg_id = ?1 AND kind = 2",
+            msg_id,
+        )
+    }
+}
+
+impl ConnStatements<'_> {
+    fn rows(&self, sql: &str, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        let rows = self.0.prepare(sql).and_then(|mut stmt| {
+            stmt.query_map([id_blob(msg_id)], |r| r.get(0))?
+                .collect::<Result<Vec<Vec<u8>>, _>>()
+        });
+        rows.unwrap_or_default()
     }
 }
 
@@ -3988,6 +4083,84 @@ mod tests {
             a.store.conn.execute_batch(forget).unwrap();
             assert_eq!(state(&a), DeliveryState::Delivered(1), "after {forget}");
         }
+    }
+
+    /// A bounce of one node's whole list counted by a build that kept no
+    /// node with it is checked again when the status is read, so it fails
+    /// that node's recipients alone. Only a variant kept with no homes,
+    /// which cannot tell its lists apart, takes it for all of them.
+    #[test]
+    fn a_list_bounce_kept_without_its_node_is_checked_again() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south", "carol@east"] {
+            node.add_user(user);
+            node.hold_acceptances(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let va = MemoryVault::default();
+        let (mut a, seen) = open_with_directory(&node, &clock, "alice@north", &va);
+        let id = a
+            .send(&Draft {
+                to: "bob@south, carol@east".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        let m = a.message(id).unwrap().msg_id.unwrap();
+        let bounce = node.file_list_bounce("alice@north", "east", 1, &m);
+        settle(&mut a);
+        let failed = |a: &Client| {
+            a.message(id)
+                .unwrap()
+                .recipients
+                .into_iter()
+                .map(|r| (r.address, matches!(r.state, DeliveryState::Failed(_))))
+                .collect::<Vec<_>>()
+        };
+        let east_only = vec![
+            ("bob@south".to_owned(), false),
+            ("carol@east".to_owned(), true),
+        ];
+        assert_eq!(failed(&a), east_only);
+        let forget = "UPDATE receipts SET home = NULL WHERE kind = 'bounce'";
+        let kept = |a: &Client| -> Option<Vec<u8>> {
+            a.store
+                .conn
+                .query_row("SELECT home FROM receipts WHERE kind = 'bounce'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        // While it cannot be checked again (what it needs has not come
+        // yet), it stays about the whole variant, as it was counted.
+        a.store.conn.execute_batch(forget).unwrap();
+        seen.names(&bounce, b"not here yet");
+        let all = vec![
+            ("bob@south".to_owned(), true),
+            ("carol@east".to_owned(), true),
+        ];
+        assert_eq!(failed(&a), all, "kept without its node, not checkable yet");
+        assert_eq!(kept(&a), None);
+        // Checked again, it is about its own node's recipients, and kept
+        // with that node.
+        // (Now it names one that counts here: itself.)
+        seen.names(&bounce, &bounce);
+        assert_eq!(failed(&a), east_only, "kept without its node");
+        assert!(kept(&a).is_some(), "kept with its node once checked");
+        a.store
+            .conn
+            .execute_batch("UPDATE submissions SET homes = NULL")
+            .unwrap();
+        assert_eq!(
+            failed(&a),
+            vec![
+                ("bob@south".to_owned(), true),
+                ("carol@east".to_owned(), true)
+            ],
+            "a variant kept with no homes"
+        );
     }
 
     /// Design v1.4 row 38: a receipt whose signer this device does not

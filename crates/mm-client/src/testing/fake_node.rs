@@ -116,6 +116,9 @@ struct State {
     tamper_next_k3: bool,
     /// Messages that asked for certified read.
     certified: HashSet<[u8; 32]>,
+    /// Recipients whose node's acceptances have not reached their senders
+    /// yet: their mail is filed, but no AcceptReceipt goes back.
+    accepts_held: HashSet<String>,
 }
 
 /// The fake node. Clones share state.
@@ -222,6 +225,45 @@ impl FakeNode {
             },
         );
         bytes
+    }
+
+    /// Files in `to`'s log a Bounce of `msg_id` that names no mailbox: the
+    /// node `node` (as in `user@node`) bounces its whole list of the
+    /// message's recipients (§11.4 step 2), and returns its bytes.
+    pub fn file_list_bounce(
+        &self,
+        to: &str,
+        node: &str,
+        reason: u8,
+        msg_id: &MessageId,
+    ) -> Vec<u8> {
+        let mut st = self.lock();
+        st.clock_ms += 1;
+        let bytes = Statement::sign(
+            NODE,
+            StatementKind::Bounce { reason },
+            msg_id.0,
+            None,
+            Some(home_of(&format!("@{node}"))),
+            None,
+            st.clock_ms,
+            0,
+        );
+        append(
+            &mut st,
+            to,
+            EntryBody::Statement {
+                statement: bytes.clone(),
+                stamp: None,
+            },
+        );
+        bytes
+    }
+
+    /// From now on `address`'s mail is filed, but its node's acceptance
+    /// does not reach the sender (it is still on its way).
+    pub fn hold_acceptances(&self, address: &str) {
+        self.lock().accepts_held.insert(address.to_owned());
     }
 
     /// Queues a fault for the next call of `op`.
@@ -560,14 +602,16 @@ fn accept_submission(st: &mut State, sender: &str, sub: &Submission) -> Vec<u8> 
                 entry: to_cbor(&entry),
             }),
         );
-        append(
-            st,
-            sender,
-            EntryBody::Statement {
-                statement: accept,
-                stamp: None,
-            },
-        );
+        if !st.accepts_held.contains(address) {
+            append(
+                st,
+                sender,
+                EntryBody::Statement {
+                    statement: accept,
+                    stamp: None,
+                },
+            );
+        }
         let simulated = st
             .mailboxes
             .get(address)

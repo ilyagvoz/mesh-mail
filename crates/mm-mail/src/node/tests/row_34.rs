@@ -11,7 +11,7 @@
 //! judges per recipient is keyed by (home node, mailbox), never by the
 //! mailbox alone.
 
-use mm_core::types::NodeKeys;
+use mm_core::types::{NodeKeys, SubmissionReceipt, Submit};
 use mm_crypto::KemSecretKey;
 
 use super::super::{release_key_of, sign_with};
@@ -393,26 +393,7 @@ fn statements_about_namesakes_count_for_their_own_home() {
     };
     assert_eq!(home(&release("n2", alice)), (Some(n2.0), Some(alice.0)));
     assert!(info(&release("n2", f.bob.mailbox())).is_err());
-    // A bounce naming a mailbox is its signer's, the destination's: n2's
-    // bounce of Bob's mailbox id is about a mailbox on n2, never Bob's.
-    let bounce = |node: &str, mailbox: MailboxId| {
-        node_says(
-            &f,
-            node,
-            mm_core::types::Bounce {
-                msg_id: MessageId([7; 32]),
-                eid: Oid([1; 32]),
-                mailbox: Some(mailbox),
-                reason: 2,
-                detail: Default::default(),
-            },
-        )
-    };
-    assert_eq!(home(&bounce("n2", alice)), (Some(n2.0), Some(alice.0)));
-    assert_eq!(
-        home(&bounce("n2", f.bob.mailbox())),
-        (Some(n2.0), Some(f.bob.mailbox().0))
-    );
+    // Bounces: a_bounce_counts_only_for_its_own_list_and_from_its_own_nodes.
 
     // A device's receipt is about the (home node, mailbox) whose acceptance
     // it names, and counts there as its own user's device.
@@ -709,4 +690,236 @@ fn the_node_refuses_small_order_keys_in_certificates() {
             .admit_device(&cert, Some(&bundle(&alice_uik, &honest.0)))
             .is_ok()
     );
+}
+
+/// A Bounce is about the one Envelope it names: that Envelope's
+/// destination node and the recipients the sender listed for it, never the
+/// message's other Envelopes (§10.5, §11.4). Bob writes to Alice on n1 and
+/// Carol on n2, so his Submission has one list for each node. A
+/// bounce that names no mailbox counts for its list's node, signed by that
+/// node or by the origin, n1, alone; one that names a mailbox, by its
+/// destination alone; and one that names an Envelope Bob's server did not
+/// list counts for no one. Until Bob's device counts his server's receipt,
+/// which says what went where, a bounce waits.
+#[test]
+fn a_bounce_counts_only_for_its_own_list_and_from_its_own_nodes() {
+    let f = Fixture::with_remote();
+    let (n1, n2) = (f.core().id(), n2_id(&f));
+    let (carol, carol_mailbox, carol_material) = f.remote.as_ref().unwrap().carol.clone();
+    let dir = device_directory(&f);
+    for m in f.core().lookup(&[]) {
+        dir.add(&m).unwrap();
+    }
+    let bob = CoreCrypto::new(
+        f.bob.secrets.clone(),
+        f.bob.secrets.enrolment(&f.mesh, now_ms()).0,
+        dir,
+        Box::new(mm_client::SystemClock),
+    );
+    let alice = &f.alice.secrets;
+    let keys = [
+        DirectoryRecord {
+            address: alice.address.clone(),
+            mailbox: mm_client::MailboxId(alice.mailbox.0),
+            material: f
+                .core()
+                .lookup(std::slice::from_ref(&alice.address))
+                .pop()
+                .unwrap(),
+        },
+        DirectoryRecord {
+            address: carol.clone(),
+            mailbox: mm_client::MailboxId(carol_mailbox.0),
+            material: carol_material,
+        },
+    ];
+    let composed = Composed {
+        from: f.bob.secrets.address.clone(),
+        to: vec![alice.address.clone(), carol.clone()],
+        cc: vec![],
+        bcc: vec![],
+        subject: "two nodes".into(),
+        body: "one list for each".into(),
+        in_reply_to: None,
+        read_receipt: false,
+        certified_read: false,
+        created_ms: now_ms(),
+        attachments: Vec::new(),
+    };
+    let variant = bob
+        .seal(&composed, &keys, &mut *f.bob.counter.lock().unwrap())
+        .unwrap()
+        .remove(0);
+    let msg_id = MessageId(variant.msg_id.0);
+    let bounce = |node: &str, eid: Oid, mailbox: Option<MailboxId>, reason: u64| {
+        node_says(
+            &f,
+            node,
+            mm_core::types::Bounce {
+                msg_id,
+                eid,
+                mailbox,
+                reason,
+                detail: Default::default(),
+            },
+        )
+    };
+    // Before his server's receipt has counted here, a bounce waits for it.
+    let early = bob
+        .verify_statement(&bounce("n2", Oid([1; 32]), None, 13), None, &NoStatements)
+        .unwrap_err();
+    assert!(early.waits, "{early:?}");
+
+    Fixture::submit(f.core(), &f.bob.kid(), &variant.submission);
+    let counted = filed_statements(&f, &f.bob.mailbox());
+    // Both of his own statements count on his device, as the app needs.
+    for st in counted.values() {
+        bob.verify_statement(st, None, &counted).unwrap();
+    }
+    let receipt = counted
+        .values()
+        .find_map(|st| {
+            SignedObject::decode(st, &f.core().limits)
+                .unwrap()
+                .parse::<SubmissionReceipt>(&f.core().limits)
+                .ok()
+        })
+        .expect("the SubmissionReceipt is in Bob's log")
+        .body;
+    let submit = counted
+        .values()
+        .find_map(|st| {
+            SignedObject::decode(st, &f.core().limits)
+                .unwrap()
+                .parse::<Submit>(&f.core().limits)
+                .ok()
+        })
+        .unwrap()
+        .body;
+    let eid_for =
+        |node: NodeId| receipt.eids[submit.dests.iter().position(|d| *d == node).unwrap()];
+    let (to_n1, to_n2) = (eid_for(n1), eid_for(n2));
+    let about = |bytes: &[u8]| {
+        bob.verify_statement(bytes, None, &counted)
+            .map(|i| (i.home, i.mailbox.map(|m| m.0)))
+    };
+    // n2 bounces its own list, or the origin gives up on it: n2's alone.
+    assert_eq!(
+        about(&bounce("n2", to_n2, None, 13)),
+        Ok((Some(n2.0), None))
+    );
+    assert_eq!(about(&bounce("n1", to_n2, None, 1)), Ok((Some(n2.0), None)));
+    assert_eq!(
+        about(&bounce("n1", to_n1, None, 13)),
+        Ok((Some(n1.0), None))
+    );
+    // n2 cannot bounce the list that went to n1, as a whole or one
+    // recipient of it.
+    for b in [
+        bounce("n2", to_n1, None, 13),
+        bounce("n2", to_n1, Some(alice.mailbox), 2),
+    ] {
+        let not = about(&b).unwrap_err();
+        assert!(!not.waits && not.why.contains("signed by"), "{not:?}");
+    }
+    // A recipient's bounce is its destination's, not the origin's.
+    let not = about(&bounce("n1", to_n2, Some(carol_mailbox), 2)).unwrap_err();
+    assert!(!not.waits, "{not:?}");
+    assert_eq!(
+        about(&bounce("n2", to_n2, Some(carol_mailbox), 2)),
+        Ok((Some(n2.0), Some(carol_mailbox.0)))
+    );
+    // One naming a mailbox is about that mailbox on its destination: n2's
+    // bounce of Bob's mailbox id is about a mailbox on n2, never Bob's.
+    assert_eq!(
+        about(&bounce("n2", to_n2, Some(f.bob.mailbox()), 2)),
+        Ok((Some(n2.0), Some(f.bob.mailbox().0)))
+    );
+    // An Envelope Bob's server did not list is no part of his message.
+    let not = about(&bounce("n2", Oid([1; 32]), None, 13)).unwrap_err();
+    assert!(!not.waits && not.why.contains("did not send"), "{not:?}");
+
+    let oid_of =
+        |st: &[u8]| mm_client::Oid(SignedObject::decode(st, &f.core().limits).unwrap().oid().0);
+    let submit_bytes = counted
+        .values()
+        .find(|st| SignedObject::decode(st, &f.core().limits).unwrap().t() == ObjectType::Submit)
+        .unwrap()
+        .clone();
+    // His Submit need not count here, only be held: its device may have
+    // left his record since. The receipt's signature covers it by its oid.
+    let mut no_submit = counted.clone();
+    no_submit.remove(&oid_of(&submit_bytes));
+    let held = Held(no_submit.clone(), vec![submit_bytes.clone()]);
+    assert_eq!(
+        bob.verify_statement(&bounce("n2", to_n2, None, 13), None, &held)
+            .map(|i| i.home),
+        Ok(Some(n2.0))
+    );
+    let not = bob
+        .verify_statement(&bounce("n2", to_n2, None, 13), None, &no_submit)
+        .unwrap_err();
+    assert!(not.waits, "{not:?}");
+    // A receipt that n2 signs, listing the Envelopes the other way round,
+    // is not Bob's server's: n2 still cannot bounce n1's list by it, even
+    // where a store hands it over in place of the real one.
+    let mut forged = counted.clone();
+    forged.retain(|_, st| {
+        SignedObject::decode(st, &f.core().limits).unwrap().t() != ObjectType::SubmissionReceipt
+    });
+    let swapped = node_says(
+        &f,
+        "n2",
+        SubmissionReceipt {
+            eids: receipt.eids.iter().rev().copied().collect(),
+            ..receipt.clone()
+        },
+    );
+    forged.insert(oid_of(&swapped), swapped);
+    let not = bob
+        .verify_statement(&bounce("n2", to_n1, None, 13), None, &forged)
+        .unwrap_err();
+    assert!(not.waits, "only Bob's server's receipt settles it: {not:?}");
+    // One of Bob's server's receipts that lists more Envelopes than his
+    // Submit has destinations says nothing of where one went.
+    let mut longer = no_submit;
+    longer.retain(|_, st| {
+        SignedObject::decode(st, &f.core().limits).unwrap().t() != ObjectType::SubmissionReceipt
+    });
+    let mut eids = receipt.eids.clone();
+    eids.push(Oid([1; 32]));
+    let extra = node_says(
+        &f,
+        "n1",
+        SubmissionReceipt {
+            eids,
+            ..receipt.clone()
+        },
+    );
+    longer.insert(oid_of(&extra), extra);
+    longer.insert(oid_of(&submit_bytes), submit_bytes);
+    let not = bob
+        .verify_statement(&bounce("n2", to_n2, None, 13), None, &longer)
+        .unwrap_err();
+    assert!(!not.waits && not.why.contains("disagree"), "{not:?}");
+}
+
+/// Counted statements, and statements held that do not count.
+struct Held(
+    std::collections::BTreeMap<mm_client::Oid, Vec<u8>>,
+    Vec<Vec<u8>>,
+);
+
+impl mm_client::CountedStatements for Held {
+    fn statement(&self, oid: &mm_client::Oid) -> Option<Vec<u8>> {
+        self.0.statement(oid)
+    }
+
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.0.submission_receipts(msg_id)
+    }
+
+    fn held_submits(&self, _msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.1.clone()
+    }
 }

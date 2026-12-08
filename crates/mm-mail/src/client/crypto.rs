@@ -482,6 +482,74 @@ impl CoreCrypto {
         }
     }
 
+    /// The Envelope `eid` of message `msg_id`, as this device counts it:
+    /// the origin that signed for it (the SubmissionReceipt that lists it)
+    /// and its destination node. A SubmissionReceipt lists its `eids` in
+    /// the order of the Submission's destinations, which the Submit it
+    /// names states as key 17 (§11.3 step 7), so the Envelope's place in
+    /// one is its node's place in the other.
+    fn envelope_of(
+        &self,
+        counted: &dyn CountedStatements,
+        msg_id: &MessageId,
+        eid: &Oid,
+    ) -> Result<(NodeId, NodeId), NotCounted> {
+        let l = self.limits();
+        let mut receipts = 0;
+        for bytes in counted.submission_receipts(msg_id) {
+            let Some((origin, r)) = SignedObject::decode(&bytes, l).ok().and_then(|o| {
+                Some((
+                    o.header(l).ok()?.signer,
+                    o.parse::<SubmissionReceipt>(l).ok()?.body,
+                ))
+            }) else {
+                continue;
+            };
+            // Only this user's home signs one (as the SubmissionReceipt
+            // arm checks): a store handing over another's is not trusted.
+            if r.msg_id != *msg_id || origin != self.s.home {
+                continue;
+            }
+            receipts += 1;
+            let Some(j) = r.eids.iter().position(|e| e == eid) else {
+                continue;
+            };
+            // The Submit the receipt names, by its oid, which the home
+            // node's signature covers: it need not count here itself (its
+            // device may have left the user's record since).
+            let dests = counted
+                .statement(&mm_client::Oid(r.submit.0))
+                .into_iter()
+                .chain(counted.held_submits(msg_id))
+                .find_map(|bytes| {
+                    SignedObject::decode(&bytes, l)
+                        .ok()
+                        .filter(|o| o.oid() == r.submit)
+                        .and_then(|o| o.parse::<Submit>(l).ok())
+                })
+                .ok_or_else(|| {
+                    NotCounted::waiting(
+                        "this message's own signed submission has not reached this computer yet",
+                    )
+                })?
+                .body
+                .dests;
+            return match dests.get(j) {
+                Some(dest) if dests.len() == r.eids.len() => Ok((origin, *dest)),
+                _ => Err(NotCounted::refused(
+                    "your server's receipt and the message's submission disagree on where it went",
+                )),
+            };
+        }
+        Err(if receipts == 0 {
+            NotCounted::waiting(
+                "your server's receipt for this message has not reached this computer yet",
+            )
+        } else {
+            NotCounted::refused("it names a part of the message that your server did not send")
+        })
+    }
+
     /// The recipient a DeliveryReceipt this device counts is about, through
     /// its AcceptReceipt, the device that signed it, and that AcceptReceipt.
     fn counted_delivery(
@@ -923,6 +991,9 @@ impl CoreCrypto {
         // is about the recipient it names through the statement it names,
         // and counts only if that recipient's own record lists its key
         // (row 38).
+        // A Bounce naming no mailbox is about every recipient of one
+        // destination node's list: that node.
+        let mut list_home: Option<NodeId> = None;
         let (msg_id, kind, mailbox, device): (_, _, Option<(NodeId, MailboxId)>, _) = match obj.t()
         {
             ObjectType::Submit => {
@@ -1007,16 +1078,34 @@ impl CoreCrypto {
                 (v.body().msg_id, kind, Some((home, mb)), Some(signer.0))
             }
             ObjectType::Bounce => {
+                // A Bounce is about the Envelope it names, so about that
+                // Envelope's destination node and the recipients the
+                // sender listed for it, never the message's other
+                // Envelopes. Only that destination, which files or
+                // refuses it, or the origin, which gives up on it, may
+                // sign one; and one that names a mailbox is the
+                // destination's alone (§10.5, §11.4).
+                let claim = obj.parse::<Bounce>(&l).map_err(err)?.body;
+                let (origin, dest) = self.envelope_of(counted, &claim.msg_id, &claim.eid)?;
+                let ok = signer == dest || (claim.mailbox.is_none() && signer == origin);
+                if !ok {
+                    return Err(NotCounted::refused(if claim.mailbox.is_some() {
+                        "a bounce of one recipient not signed by the server the message went to"
+                    } else {
+                        "a bounce signed by neither your server nor the server that part of \
+                         the message went to"
+                    }));
+                }
                 let v = sig::verify::<Bounce>(&obj, &self.allied_key(&signer)?, &mesh, &l)
                     .map_err(err)?;
                 let b = v.body();
+                list_home = Some(dest);
                 (
                     b.msg_id,
                     StatementKind::Bounce {
                         reason: u8::try_from(b.reason).unwrap_or(u8::MAX),
                     },
-                    // A bounce naming a mailbox is its destination's.
-                    b.mailbox.map(|m| (signer, m)),
+                    b.mailbox.map(|m| (dest, m)),
                     None,
                 )
             }
@@ -1036,7 +1125,7 @@ impl CoreCrypto {
             kind,
             oid: mm_client::Oid(obj.oid().0),
             mailbox: mailbox.map(|(_, m)| mm_client::MailboxId(m.0)),
-            home: mailbox.map(|(h, _)| h.0),
+            home: mailbox.map(|(h, _)| h).or(list_home).map(|h| h.0),
             device,
             at_ms,
         })
