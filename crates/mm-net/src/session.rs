@@ -3689,11 +3689,12 @@ mod tests {
     }
 
     /// What [`relay_losing_finished`] saw: when the peer's confirmation
-    /// of the handshake reached the dialler, and how many of the
-    /// dialler's datagrams it lost.
+    /// of the handshake reached the dialler, how many of the dialler's
+    /// datagrams it lost, and how many of those carried 1-RTT packets.
     #[derive(Debug, Default)]
     struct LostFinished {
         lost: usize,
+        lost_1rtt: usize,
         confirmed: Option<Instant>,
     }
 
@@ -3735,6 +3736,11 @@ mod tests {
                 let mut losing: Option<Instant> = None;
                 // When the resent Finished reaches the peer.
                 let mut resent: Option<Instant> = None;
+                let lose = |data: &[u8]| {
+                    let mut seen = lock(&seen);
+                    seen.lost += 1;
+                    seen.lost_1rtt += usize::from(!split_short(data).1.is_empty());
+                };
                 let mut buf = vec![0u8; 65_536];
                 while let Ok((n, from)) = socket.recv_from(&mut buf).await {
                     let now = Instant::now();
@@ -3754,11 +3760,11 @@ mod tests {
                     match losing {
                         None if ends_handshake => {
                             losing = Some(now + ms(50));
-                            lock(&seen).lost += 1;
+                            lose(&data);
                             continue;
                         }
                         Some(until) if now < until => {
-                            lock(&seen).lost += 1;
+                            lose(&data);
                             continue;
                         }
                         Some(_) if resent.is_none() && carries_handshake(&data) => {
@@ -3809,7 +3815,11 @@ mod tests {
             .expect("dial returns");
         let signed_in = Instant::now();
         let seen = std::mem::take(&mut *lock(&seen));
-        assert!(seen.lost > 0, "the relay lost nothing");
+        // The AuthInit went with what was lost, not after it.
+        assert!(
+            seen.lost_1rtt > 0,
+            "the relay lost no 1-RTT packet: {seen:?}"
+        );
         let confirmed = seen.confirmed.expect("the handshake was confirmed");
         let after = signed_in.saturating_duration_since(confirmed);
         let dialled = dialled.unwrap_or_else(|e| {
