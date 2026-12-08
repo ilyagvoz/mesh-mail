@@ -4050,6 +4050,64 @@ mod tests {
         }
     }
 
+    /// A bounce of one node's whole list counted by a build that kept no
+    /// node with it is checked again when the status is read, so it fails
+    /// that node's recipients alone. Only a variant kept with no homes,
+    /// which cannot tell its lists apart, takes it for all of them.
+    #[test]
+    fn a_list_bounce_kept_without_its_node_is_checked_again() {
+        let node = FakeNode::new();
+        for user in ["alice@north", "bob@south", "carol@east"] {
+            node.add_user(user);
+            node.hold_acceptances(user);
+        }
+        let clock = ManualClock::new(1_800_000_000_000);
+        let va = MemoryVault::default();
+        let mut a = open(&node, &clock, "alice@north", &va);
+        let id = a
+            .send(&Draft {
+                to: "bob@south, carol@east".into(),
+                subject: "s".into(),
+                body: "b".into(),
+                ..Draft::default()
+            })
+            .unwrap();
+        settle(&mut a);
+        let m = a.message(id).unwrap().msg_id.unwrap();
+        node.file_list_bounce("alice@north", "east", 1, &m);
+        settle(&mut a);
+        let failed = |a: &Client| {
+            a.message(id)
+                .unwrap()
+                .recipients
+                .into_iter()
+                .map(|r| (r.address, matches!(r.state, DeliveryState::Failed(_))))
+                .collect::<Vec<_>>()
+        };
+        let east_only = vec![
+            ("bob@south".to_owned(), false),
+            ("carol@east".to_owned(), true),
+        ];
+        assert_eq!(failed(&a), east_only);
+        a.store
+            .conn
+            .execute_batch("UPDATE receipts SET home = NULL WHERE kind = 'bounce'")
+            .unwrap();
+        assert_eq!(failed(&a), east_only, "kept without its node");
+        a.store
+            .conn
+            .execute_batch("UPDATE submissions SET homes = NULL")
+            .unwrap();
+        assert_eq!(
+            failed(&a),
+            vec![
+                ("bob@south".to_owned(), true),
+                ("carol@east".to_owned(), true)
+            ],
+            "a variant kept with no homes"
+        );
+    }
+
     /// Design v1.4 row 38: a receipt whose signer this device does not
     /// know yet is kept, says why on its recipient's line, is not checked
     /// again while nothing changed, and counts once the directory changes.
