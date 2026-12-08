@@ -84,7 +84,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mm_admission::DialTarget;
 use mm_admission::kit::NodeBootstrap;
-use mm_admission::net::Clock as AdmissionClock;
 use mm_client::{Client, DirectoryRecord, FileVault, Folder, SignatureState, StatementKind};
 use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
@@ -605,7 +604,6 @@ async fn run_node(
     // may set off (N3, a day ahead); certificates are judged by mesh time
     // and its state (design §13.3).
     let time = Arc::new(MeshTime::new(Arc::new(OffsetClock(spec.clock_offset_ms))));
-    let clock: AdmissionClock = time.admission_clock();
     let mesh = MeshId(
         boot.kit
             .charter_chain
@@ -701,7 +699,6 @@ async fn run_node(
             params,
             discovery: discovery_params(),
             seed: ctx.seed(),
-            clock,
             lan,
             resolver: Some(resolver),
             joining: kit.joining,
