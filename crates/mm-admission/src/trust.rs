@@ -6826,6 +6826,25 @@ mod tests {
         assert!(!MissingLink::same_lists(&x, &y[..2]));
         // Three links of one chain keep it once.
         assert_eq!(MissingLink::held_size(&x), 3 + 3);
+        // Links that differ in one field alone, even one that an alert
+        // leaves out (senders, vouchers), compare as `==` does: unequal.
+        type Change = fn(&mut MissingLink);
+        let differ_in: [(&str, Change); 6] = [
+            ("oid", |m| m.oid = Oid([8; 32])),
+            ("key", |m| m.key = Kid([8; 32])),
+            ("last_good", |m| m.last_good = Oid([8; 32])),
+            ("kind", |m| m.kind = LinkKind::Walk),
+            ("senders", |m| m.senders = vec![Sender::Own]),
+            ("vouchers", |m| m.vouchers = vec![NO_VOUCHER]),
+        ];
+        for (field, change) in differ_in {
+            let mut w = y.clone();
+            // The middle link, so a later equal link can't hide it.
+            change(&mut w[1]);
+            assert_eq!(x == w, MissingLink::same_lists(&x, &w), "{field}");
+            assert!(!MissingLink::same_lists(&x, &w), "{field}");
+            assert!(!MissingLink::same_lists(&w, &x), "{field}");
+        }
     }
     /// Finding M3 of the review of pull request #13: a waiting vote waits
     /// for its signer's OperatorCert only, so a NodeCert that the same key
