@@ -131,7 +131,10 @@ fn an_old_record_at_a_raised_version_changes_nothing() {
                 rec.version
             );
             f.core()
-                .node_request(&MailCore::delta_request(std::slice::from_ref(rec)))
+                .node_request(
+                    mm_net::PeerId([9; 32]),
+                    &MailCore::delta_request(std::slice::from_ref(rec)),
+                )
                 .unwrap();
         }
     };
@@ -166,7 +169,10 @@ fn a_real_newer_version_replaces_the_old_and_goes_on_once() {
     let old = carol_now(&f);
     flooded(&f);
     f.core()
-        .node_request(&MailCore::delta_request(std::slice::from_ref(&old)))
+        .node_request(
+            mm_net::PeerId([9; 32]),
+            &MailCore::delta_request(std::slice::from_ref(&old)),
+        )
         .unwrap();
     assert_eq!(stored(&f), Some((old.version, old.material.clone())));
     assert_eq!(flooded(&f), vec![old.clone()]);
@@ -174,7 +180,10 @@ fn a_real_newer_version_replaces_the_old_and_goes_on_once() {
     carol_adds_a_device(&f);
     let new = carol_now(&f);
     f.core()
-        .node_request(&MailCore::delta_request(std::slice::from_ref(&new)))
+        .node_request(
+            mm_net::PeerId([9; 32]),
+            &MailCore::delta_request(std::slice::from_ref(&new)),
+        )
         .unwrap();
     assert_eq!(stored(&f), Some((new.version, new.material.clone())));
     assert_eq!(
@@ -185,7 +194,10 @@ fn a_real_newer_version_replaces_the_old_and_goes_on_once() {
 
     // Sent again, by the same neighbour or another: nothing new.
     f.core()
-        .node_request(&MailCore::delta_request(&[new.clone(), old]))
+        .node_request(
+            mm_net::PeerId([9; 32]),
+            &MailCore::delta_request(&[new.clone(), old]),
+        )
         .unwrap();
     assert!(flooded(&f).is_empty());
     // And it goes to a new neighbour with its seal.
@@ -209,11 +221,16 @@ fn a_record_without_a_seal_is_refused_alone() {
         Value::map(v)
     };
     for seal in [None, Some(Value::bytes([0u8; 63])), Some(Value::Uint(1))] {
-        f.core().node_request(&delta(vec![bare(seal)])).unwrap();
+        f.core()
+            .node_request(mm_net::PeerId([9; 32]), &delta(vec![bare(seal)]))
+            .unwrap();
         assert_eq!(stored(&f), None);
     }
     f.core()
-        .node_request(&delta(vec![bare(None), carol.to_value()]))
+        .node_request(
+            mm_net::PeerId([9; 32]),
+            &delta(vec![bare(None), carol.to_value()]),
+        )
         .unwrap();
     assert_eq!(stored(&f), Some((carol.version, carol.material.clone())));
     assert_eq!(flooded(&f), vec![carol]);
@@ -458,7 +475,7 @@ fn start_over(
 }
 
 /// As [`start_over`], hosting Carol with one device enrolled.
-fn carol_host(
+pub(super) fn carol_host(
     rt: &tokio::runtime::Runtime,
     mesh: MeshId,
     (key, name): (&str, &str),
