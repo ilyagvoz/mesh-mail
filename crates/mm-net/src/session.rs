@@ -2823,6 +2823,109 @@ mod tests {
         }
     }
 
+    /// A dialler that sends the first bytes of its sign-in and then
+    /// watches the stream: whether the peer's end of it ends (a FIN or a
+    /// STOP_SENDING) before the connection closes. Notes whether it ended
+    /// before the close, and what ended it, in `.1`.
+    #[derive(Debug)]
+    struct Watching(PeerId, Arc<Mutex<Option<(bool, String)>>>);
+
+    impl Authenticator for Watching {
+        fn local_id(&self) -> PeerId {
+            self.0
+        }
+
+        fn initiate<'a>(
+            &'a self,
+            conn: &'a Connection,
+            _expected: PeerId,
+        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+            Box::pin(async move {
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| AuthError::Connection(e.to_string()))?;
+                // A frame of 64 bytes, one of them sent.
+                let _ = send.write_all(&[0x40, 0x40, 0xa1]).await;
+                let what = tokio::select! {
+                    r = recv.read_chunk(usize::MAX, true) => format!("read: {r:?}"),
+                    s = send.stopped() => format!("stopped: {s:?}"),
+                };
+                let before_close = conn.close_reason().is_none();
+                *lock(&self.1) = Some((before_close, what));
+                conn.closed().await;
+                Err(AuthError::Refused("watched".into()))
+            })
+        }
+
+        fn respond<'a>(
+            &'a self,
+            _conn: &'a Connection,
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
+            Box::pin(async { Err(AuthError::Refused("dials only".into())) })
+        }
+    }
+
+    /// A refused peer learns nothing before the close, not even from its
+    /// sign-in stream ending. An authentication that times out has
+    /// accepted that stream: dropping it then would send a FIN and a
+    /// STOP_SENDING at once, a refusal's delay ahead of the 0x10 close.
+    /// A dialler that sends part of its AuthInit and then stalls past the
+    /// peer's 300 ms limit sees the stream end only with the close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_sign_in_keeps_its_stream_open_until_the_close() {
+        use crate::SharedSecretTrust;
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let mut settings = EndpointSettings::new(b"mm1".to_vec());
+        settings.auth_timeout_min = ms(300);
+        settings.server_link.initial_rtt = ms(50);
+        settings.refusal_delay = (ms(300), ms(300));
+        let peer = Arc::new(
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                settings,
+                Arc::new(SharedSecretTrust::new(b, [1; 32], [2; 32])),
+                2,
+            )
+            .unwrap(),
+        );
+        let admitted = tokio::spawn({
+            let peer = peer.clone();
+            async move { peer.admit(peer.incoming().await.unwrap()).await }
+        });
+        // The dialler's own limit is far longer: only the peer gives up.
+        let mut dialler_settings = EndpointSettings::new(b"mm1".to_vec());
+        dialler_settings.auth_timeout_min = Duration::from_secs(10);
+        let seen = Arc::new(Mutex::new(None));
+        let dialler = Transport::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            dialler_settings,
+            Arc::new(Watching(a, seen.clone())),
+            1,
+        )
+        .unwrap();
+        let dialled = tokio::time::timeout(
+            Duration::from_secs(5),
+            dialler.dial(peer.local_addr().unwrap(), b, LinkClass::Lan.settings()),
+        )
+        .await
+        .expect("dial returns");
+        assert!(dialled.is_err());
+        let admitted = tokio::time::timeout(Duration::from_secs(5), admitted)
+            .await
+            .expect("admit returns")
+            .unwrap();
+        assert!(
+            matches!(admitted, Err(AdmitError::Auth(AuthError::Timeout))),
+            "{admitted:?}"
+        );
+        let (before_close, what) = lock(&seen).clone().expect("the dialler signed in");
+        assert!(
+            !before_close,
+            "the sign-in stream ended before the close: {what}"
+        );
+    }
+
     /// Both ends measure the handshake: the peer that was dialled, from
     /// the dialler's first packet to its last handshake packet. Through a
     /// relay that holds the dialled peer's packets back 300 ms, and the
