@@ -505,31 +505,38 @@ impl CoreCrypto {
             }) else {
                 continue;
             };
-            if r.msg_id != *msg_id {
+            // Only this user's home signs one (as the SubmissionReceipt
+            // arm checks): a store handing over another's is not trusted.
+            if r.msg_id != *msg_id || origin != self.s.home {
                 continue;
             }
             receipts += 1;
             let Some(j) = r.eids.iter().position(|e| e == eid) else {
                 continue;
             };
-            let submit = counted
+            // The Submit the receipt names, by its oid, which the home
+            // node's signature covers: it need not count here itself (its
+            // device may have left the user's record since).
+            let dests = counted
                 .statement(&mm_client::Oid(r.submit.0))
+                .into_iter()
+                .chain(counted.held_submits(msg_id))
+                .find_map(|bytes| {
+                    SignedObject::decode(&bytes, l)
+                        .ok()
+                        .filter(|o| o.oid() == r.submit)
+                        .and_then(|o| o.parse::<Submit>(l).ok())
+                })
                 .ok_or_else(|| {
                     NotCounted::waiting(
-                        "this message's own signed submission has not counted on this \
-                         computer yet",
+                        "this message's own signed submission has not reached this computer yet",
                     )
-                })?;
-            let dests = SignedObject::decode(&submit, l)
-                .ok()
-                .filter(|o| o.oid() == r.submit)
-                .and_then(|o| o.parse::<Submit>(l).ok())
-                .filter(|s| s.body.msg_id == *msg_id)
-                .map(|s| s.body.dests)
-                .unwrap_or_default();
+                })?
+                .body
+                .dests;
             return match dests.get(j) {
-                Some(dest) => Ok((origin, *dest)),
-                None => Err(NotCounted::refused(
+                Some(dest) if dests.len() == r.eids.len() => Ok((origin, *dest)),
+                _ => Err(NotCounted::refused(
                     "your server's receipt and the message's submission disagree on where it went",
                 )),
             };

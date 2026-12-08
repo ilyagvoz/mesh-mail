@@ -838,4 +838,88 @@ fn a_bounce_counts_only_for_its_own_list_and_from_its_own_nodes() {
     // An Envelope Bob's server did not list is no part of his message.
     let not = about(&bounce("n2", Oid([1; 32]), None, 13)).unwrap_err();
     assert!(!not.waits && not.why.contains("did not send"), "{not:?}");
+
+    let oid_of =
+        |st: &[u8]| mm_client::Oid(SignedObject::decode(st, &f.core().limits).unwrap().oid().0);
+    let submit_bytes = counted
+        .values()
+        .find(|st| SignedObject::decode(st, &f.core().limits).unwrap().t() == ObjectType::Submit)
+        .unwrap()
+        .clone();
+    // His Submit need not count here, only be held: its device may have
+    // left his record since. The receipt's signature covers it by its oid.
+    let mut no_submit = counted.clone();
+    no_submit.remove(&oid_of(&submit_bytes));
+    let held = Held(no_submit.clone(), vec![submit_bytes.clone()]);
+    assert_eq!(
+        bob.verify_statement(&bounce("n2", to_n2, None, 13), None, &held)
+            .map(|i| i.home),
+        Ok(Some(n2.0))
+    );
+    let not = bob
+        .verify_statement(&bounce("n2", to_n2, None, 13), None, &no_submit)
+        .unwrap_err();
+    assert!(not.waits, "{not:?}");
+    // A receipt that n2 signs, listing the Envelopes the other way round,
+    // is not Bob's server's: n2 still cannot bounce n1's list by it, even
+    // where a store hands it over in place of the real one.
+    let mut forged = counted.clone();
+    forged.retain(|_, st| {
+        SignedObject::decode(st, &f.core().limits).unwrap().t() != ObjectType::SubmissionReceipt
+    });
+    let swapped = node_says(
+        &f,
+        "n2",
+        SubmissionReceipt {
+            eids: receipt.eids.iter().rev().copied().collect(),
+            ..receipt.clone()
+        },
+    );
+    forged.insert(oid_of(&swapped), swapped);
+    let not = bob
+        .verify_statement(&bounce("n2", to_n1, None, 13), None, &forged)
+        .unwrap_err();
+    assert!(not.waits, "only Bob's server's receipt settles it: {not:?}");
+    // One of Bob's server's receipts that lists more Envelopes than his
+    // Submit has destinations says nothing of where one went.
+    let mut longer = no_submit;
+    longer.retain(|_, st| {
+        SignedObject::decode(st, &f.core().limits).unwrap().t() != ObjectType::SubmissionReceipt
+    });
+    let mut eids = receipt.eids.clone();
+    eids.push(Oid([1; 32]));
+    let extra = node_says(
+        &f,
+        "n1",
+        SubmissionReceipt {
+            eids,
+            ..receipt.clone()
+        },
+    );
+    longer.insert(oid_of(&extra), extra);
+    longer.insert(oid_of(&submit_bytes), submit_bytes);
+    let not = bob
+        .verify_statement(&bounce("n2", to_n2, None, 13), None, &longer)
+        .unwrap_err();
+    assert!(!not.waits && not.why.contains("disagree"), "{not:?}");
+}
+
+/// Counted statements, and statements held that do not count.
+struct Held(
+    std::collections::BTreeMap<mm_client::Oid, Vec<u8>>,
+    Vec<Vec<u8>>,
+);
+
+impl mm_client::CountedStatements for Held {
+    fn statement(&self, oid: &mm_client::Oid) -> Option<Vec<u8>> {
+        self.0.statement(oid)
+    }
+
+    fn submission_receipts(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.0.submission_receipts(msg_id)
+    }
+
+    fn held_submits(&self, _msg_id: &MessageId) -> Vec<Vec<u8>> {
+        self.1.clone()
+    }
 }

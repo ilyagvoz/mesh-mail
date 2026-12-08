@@ -367,6 +367,14 @@ pub trait CountedStatements {
         let _ = msg_id;
         Vec::new()
     }
+
+    /// The Submits of `msg_id` this device holds but does not count (its
+    /// signing device is not, or no longer, in the user's record). The
+    /// SubmissionReceipt that names one's `oid` vouches for its contents.
+    fn held_submits(&self, msg_id: &MessageId) -> Vec<Vec<u8>> {
+        let _ = msg_id;
+        Vec::new()
+    }
 }
 
 /// No statement counted yet.
