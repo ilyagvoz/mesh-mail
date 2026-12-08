@@ -313,6 +313,11 @@ pub struct NodeStats {
     /// Times a session's peer went silent and mail was routed around it
     /// (see [`SILENT_KEEP_ALIVES`]).
     pub sessions_silent: u64,
+    /// Times a session's peer stopped acknowledging what this node sends
+    /// and mail was routed around it (see [`SILENT_KEEP_ALIVES`]). A link
+    /// dead one way, toward the peer, counts here only; one dead both ways
+    /// usually counts here and in `sessions_silent`.
+    pub sessions_deaf: u64,
 }
 
 #[derive(Default)]
@@ -341,6 +346,7 @@ struct Stats {
     trust_pushes: AtomicU64,
     acceptances_resent: AtomicU64,
     sessions_silent: AtomicU64,
+    sessions_deaf: AtomicU64,
 }
 
 fn add(c: &AtomicU64, n: u64) {
@@ -376,6 +382,7 @@ impl Stats {
             hosts_blocked: 0,
             acceptances_resent: g(&self.acceptances_resent),
             sessions_silent: g(&self.sessions_silent),
+            sessions_deaf: g(&self.sessions_deaf),
         }
     }
 }
@@ -549,9 +556,9 @@ struct Inner {
     /// acceptance back toward their origin, newest last, at most
     /// [`RESENT_LOG`].
     acceptances_resent: Mutex<VecDeque<ItemId>>,
-    /// Sessions whose peer has gone silent (see [`silence_watch`]): open,
-    /// but not Ready for routing until the peer is heard again.
-    silent: Mutex<HashSet<u64>>,
+    /// Sessions mail is routed around (see [`silence_watch`]): open, but
+    /// not Ready for routing while their peer is silent or deaf.
+    routed_around: Mutex<HashSet<u64>>,
     /// Revocations by keys other than root keys held back by their pace
     /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
     /// deciding Revocations it is still owed.
@@ -835,7 +842,7 @@ impl Node {
             refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
             acceptances_resent: Mutex::new(VecDeque::new()),
-            silent: Mutex::new(HashSet::new()),
+            routed_around: Mutex::new(HashSet::new()),
             revocation_backlog: Mutex::new(HashMap::new()),
             trust_backlog: Mutex::new(HashMap::new()),
             time: config.mesh_time.clone(),
@@ -1239,6 +1246,12 @@ impl NodeHandle {
         Ok(stats)
     }
 
+    /// Neighbours mail is routed through now (design §10.3): those with a
+    /// live session whose peer has gone neither silent nor deaf.
+    pub fn routable(&self) -> Result<Vec<NodeId>, NodeError> {
+        Ok(self.get()?.ready_set().into_iter().collect())
+    }
+
     /// Neighbours with a live session.
     pub fn connected(&self) -> Result<Vec<NodeId>, NodeError> {
         let inner = self.get()?;
@@ -1446,12 +1459,12 @@ impl Inner {
     }
 
     /// The peers to route through now (design §10.3): those with an open
-    /// session whose peer has not gone silent.
+    /// session whose peer has gone neither silent nor deaf.
     fn ready_set(&self) -> HashSet<NodeId> {
-        let silent = lock(&self.silent);
+        let around = lock(&self.routed_around);
         lock(&self.peers)
             .iter()
-            .filter(|(_, p)| p.live().is_some_and(|s| !silent.contains(&s.id())))
+            .filter(|(_, p)| p.live().is_some_and(|s| !around.contains(&s.id())))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -4422,7 +4435,7 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
     lock(&inner.catch_ups).remove(&s.id());
     lock(&inner.probe_answers).remove(&s.id());
-    lock(&inner.silent).remove(&s.id());
+    lock(&inner.routed_around).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -4587,11 +4600,12 @@ async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
     }
 }
 
-/// How many keep-alive intervals a session's peer may go unheard before
-/// mail is routed around it (see [`silence_watch`]).
+/// How many keep-alive intervals a session's peer may go unheard, or leave
+/// what this node sends unacknowledged, before mail is routed around it
+/// (see [`silence_watch`]).
 pub const SILENT_KEEP_ALIVES: u32 = 3;
 
-/// Routes around a session whose peer has gone silent.
+/// Routes around a session whose peer has gone silent or deaf.
 ///
 /// A link that dies without a word, as a cut cable or a dropped radio
 /// link does, leaves its session open until QUIC's idle timeout: 5 or 10
@@ -4605,50 +4619,202 @@ pub const SILENT_KEEP_ALIVES: u32 = 3;
 /// keep-alive interval, and a live peer acknowledges it (or anything else
 /// sent) within a round trip and its ACK delay. So once nothing at all has
 /// been heard from the peer for [`SILENT_KEEP_ALIVES`] keep-alive intervals
-/// and two round trips, the session no longer counts as Ready for routing,
-/// and what was handed to the peer without its custody goes back to the
-/// queue for the next hop (§10.9: no progress). The session itself stays
-/// open, as §14.1 wants: the moment the peer is heard again it is Ready
-/// again; if it never is, the idle timeout closes it as before.
+/// and two round trips, the peer is *silent*.
+///
+/// A link can also die one way only. Then the peer still sends, and its
+/// keep-alives still arrive here, but nothing this side sends reaches it:
+/// the peer is *deaf*. Only acknowledgements of what this side sends can
+/// tell, so while it sends requests it also sends probes of its own and
+/// watches for them to be acknowledged (see [`Hearing`]); a probe left
+/// unacknowledged for as long, with nothing else new acknowledged
+/// meanwhile, makes the peer deaf.
+///
+/// While the peer is silent or deaf, the session does not count as Ready
+/// for routing, and what was handed to the peer without its custody goes
+/// back to the queue for the next hop (§10.9: no progress). The session
+/// itself stays open, as §14.1 wants: the moment the peer is heard again
+/// and acknowledges a probe, it is Ready again; if that never happens, the
+/// idle timeout closes it as before (the peer's, for a deaf peer: it hears
+/// nothing from this side).
 async fn silence_watch(inner: Arc<Inner>, s: Session) {
     let peer = s.peer();
     let look = (s.keep_alive() / 4).max(inner.params.tick);
     let mut heard = s.heard();
     let mut since = Instant::now();
-    let mut silent = false;
+    let mut hearing = Hearing::new(&s);
+    let (mut silent, mut deaf) = (false, false);
     loop {
         tokio::select! {
             _ = tokio::time::sleep(look) => {}
             _ = s.closed() => return,
         }
+        let limit = s.keep_alive() * SILENT_KEEP_ALIVES + s.rtt() * 2;
         let now = s.heard();
         if now != heard {
             heard = now;
             since = Instant::now();
-            if silent {
-                silent = false;
-                lock(&inner.silent).remove(&s.id());
-                tracing::debug!(node = %inner.name, %peer, "peer heard again: Ready for routing");
+        }
+        let was_around = silent || deaf;
+        match (silent, since.elapsed() >= limit) {
+            (false, true) => {
+                add(&inner.stats.sessions_silent, 1);
+                tracing::debug!(node = %inner.name, %peer, unheard = ?since.elapsed(), "peer silent");
+            }
+            (true, false) => {
+                tracing::debug!(node = %inner.name, %peer, "peer heard again");
+            }
+            _ => {}
+        }
+        silent = since.elapsed() >= limit;
+        let now_deaf = hearing.look(&inner, &s, limit);
+        match (deaf, now_deaf) {
+            (false, true) => {
+                add(&inner.stats.sessions_deaf, 1);
+                tracing::debug!(node = %inner.name, %peer, "peer deaf: nothing this node sends is acknowledged");
+            }
+            (true, false) => {
+                tracing::debug!(node = %inner.name, %peer, "peer hears this node again");
+            }
+            _ => {}
+        }
+        deaf = now_deaf;
+        match (was_around, silent || deaf) {
+            (false, true) => {
+                lock(&inner.routed_around).insert(s.id());
+                let requeued = inner.store().requeue_handed_to(peer).unwrap_or(0);
+                tracing::debug!(node = %inner.name, %peer, silent, deaf, requeued, "routing around the peer");
                 inner.queue_changed.notify_waiters();
             }
-            continue;
+            (true, false) => {
+                lock(&inner.routed_around).remove(&s.id());
+                tracing::debug!(node = %inner.name, %peer, "Ready for routing again");
+                inner.queue_changed.notify_waiters();
+            }
+            _ => {}
         }
-        let limit = s.keep_alive() * SILENT_KEEP_ALIVES + s.rtt() * 2;
-        if silent || since.elapsed() < limit {
-            continue;
+    }
+}
+
+/// Probes a session keeps unacknowledged at most (see [`Hearing`]).
+const MAX_PROBES: usize = 4;
+
+/// Whether a session's peer hears this node (see [`silence_watch`]).
+///
+/// What arrives cannot tell: a peer that no longer hears this side still
+/// sends its keep-alives, and QUIC repeats old acknowledgements in them
+/// (see [`Session::confirm`]). So while this side sends requests on the
+/// session, it also sends a probe, at most one a keep-alive interval: a
+/// Status request for no items (op 11, which every node serves at once,
+/// at the highest priority), and watches for the peer's QUIC to
+/// acknowledge it. A session that sends no requests sends no probes.
+///
+/// A probe acknowledged shows that the peer heard this side when it was
+/// sent, and so covers every older probe and every request sent before
+/// it. While one is unacknowledged, another follows each interval, up to
+/// [`MAX_PROBES`], so one lost packet, or one lost acknowledgement, does
+/// not decide. Any other new acknowledgement ([`Session::acked`]) shows
+/// the peer hears this side too: on a slow link busy with a large
+/// transfer, a probe waits behind it in the link's queue, and a lost one
+/// waits there twice, while the transfer's own acknowledgements keep
+/// coming. So the peer is deaf once the oldest probe has gone
+/// unacknowledged, and nothing new has been acknowledged, for the limit.
+struct Hearing {
+    /// Probes not acknowledged yet, oldest first.
+    probes: VecDeque<Probe>,
+    /// [`Session::requests`] when the newest acknowledged probe was sent.
+    covered: u64,
+    /// When the newest probe was sent.
+    last: Option<Instant>,
+    /// [`Session::acked`] at the last look, and when it last changed.
+    acked: (mm_net::session::Acked, Instant),
+}
+
+struct Probe {
+    sent: Instant,
+    /// [`Session::requests`] when it was sent.
+    requests: u64,
+    /// Whether the peer acknowledged it, once known.
+    acked: tokio::sync::oneshot::Receiver<bool>,
+}
+
+impl Hearing {
+    fn new(s: &Session) -> Self {
+        Self {
+            probes: VecDeque::new(),
+            covered: s.requests(),
+            last: None,
+            acked: (s.acked(), Instant::now()),
         }
-        silent = true;
-        lock(&inner.silent).insert(s.id());
-        add(&inner.stats.sessions_silent, 1);
-        let requeued = inner.store().requeue_handed_to(peer).unwrap_or(0);
-        tracing::debug!(
-            node = %inner.name,
-            %peer,
-            unheard = ?since.elapsed(),
-            requeued,
-            "peer silent: routing around it"
-        );
-        inner.queue_changed.notify_waiters();
+    }
+
+    /// One look: takes in what became of the probes, sends another if one
+    /// is due, and says whether the peer is deaf.
+    fn look(&mut self, inner: &Arc<Inner>, s: &Session, limit: Duration) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let mut i = self.probes.len();
+        while i > 0 {
+            i -= 1;
+            match self.probes[i].acked.try_recv() {
+                Ok(true) => {
+                    self.covered = self.covered.max(self.probes[i].requests);
+                    self.probes.drain(..=i);
+                    break;
+                }
+                Ok(false) | Err(TryRecvError::Closed) => {
+                    self.probes.remove(i);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let acked = s.acked();
+        if acked != self.acked.0 {
+            self.acked = (acked, Instant::now());
+        }
+        let deaf = self
+            .probes
+            .front()
+            .is_some_and(|p| p.sent.max(self.acked.1).elapsed() >= limit);
+        let due = !self.probes.is_empty() || s.requests() != self.covered;
+        if due
+            && self.probes.len() < MAX_PROBES
+            && self.last.is_none_or(|t| t.elapsed() >= s.keep_alive())
+        {
+            self.probe(inner, s);
+        }
+        deaf
+    }
+
+    fn probe(&mut self, inner: &Arc<Inner>, s: &Session) {
+        let (tx, acked) = tokio::sync::oneshot::channel();
+        let now = Instant::now();
+        self.probes.push_back(Probe {
+            sent: now,
+            requests: s.requests(),
+            acked,
+        });
+        self.last = Some(now);
+        let s = s.clone();
+        let wait = inner.params.request_timeout;
+        inner.go(async move {
+            let req = Request::new(op::STATUS, Value::map([(0, Value::Array(Vec::new()))]));
+            let mut tx = tx;
+            // Given up once its outcome no longer counts (a later probe
+            // was acknowledged, or the watch ended), so a peer that leaves
+            // some probes unacknowledged holds no task for them.
+            let acked = tokio::select! {
+                r = s.confirm(&req, prio::AUTH) => r,
+                () = tx.closed() => return,
+            };
+            match acked {
+                Ok(answer) => {
+                    let _ = tx.send(true);
+                    answer.discard(wait).await;
+                }
+                Err(_) => {
+                    let _ = tx.send(false);
+                }
+            }
+        });
     }
 }
 
