@@ -189,8 +189,9 @@ pub struct MailCore {
     hlc: Mutex<Hlc>,
     node: OnceLock<NodeHandle>,
     devices: RwLock<HashSet<[u8; 32]>>,
-    /// Live sessions to neighbour nodes, for flooding directory records.
-    sessions: Mutex<Vec<Session>>,
+    /// Live sessions to neighbour nodes, for flooding directory records,
+    /// each with its outbox (see [`Neighbour`]).
+    sessions: Mutex<Vec<Neighbour>>,
     /// This node's signed NodeKeys (its release key) and their window.
     /// Signed anew once [`NODE_KEYS_MARGIN_MS`] or less remain, so a node
     /// left running never publishes keys near or past their end.
@@ -854,34 +855,130 @@ impl MailCore {
         )
     }
 
-    /// Sends records to every live neighbour: one STATE_DELTA per batch of
-    /// [`flood_batches`], so no request outgrows a frame.
+    /// Sends records to every live neighbour, each through its own outbox:
+    /// see [`MailCore::send_records`]. A slow neighbour holds back only
+    /// its own.
     fn flood(&self, records: Vec<(u64, Vec<u8>)>) {
+        self.flood_from(records, None);
+    }
+
+    /// As [`MailCore::flood`], to every neighbour but `source`, the one the
+    /// records came from: it holds them at these versions already.
+    fn flood_from(&self, records: Vec<(u64, Vec<u8>)>, source: Option<PeerId>) {
         if records.is_empty() {
             return;
         }
-        let sessions: Vec<Session> = {
+        #[cfg(test)]
+        lock(&self.faults.flooded).push(records.clone());
+        let neighbours: Vec<Neighbour> = {
             let mut s = lock(&self.sessions);
-            s.retain(|x| !x.is_closed());
+            s.retain(|x| !x.session.is_closed());
             s.clone()
         };
-        for batch in flood_batches(records, FLOOD_BATCH_BYTES) {
-            #[cfg(test)]
-            lock(&self.faults.flooded).push(batch.clone());
-            let req = Self::delta_request(&batch);
-            for s in &sessions {
-                let (s, req) = (s.clone(), req.clone());
-                (self.spawn)(Box::pin(async move {
-                    let _ = s
-                        .call(
-                            &req,
-                            mm_net::rpc::prio::STATE,
-                            std::time::Duration::from_secs(60),
-                        )
-                        .await;
-                }));
+        let records = keyed(records);
+        for n in neighbours {
+            if Some(n.session.peer()) != source {
+                self.send_records(&n, &records);
             }
         }
+    }
+
+    /// Puts records in one neighbour's outbox, and starts its sender if
+    /// none runs. The outbox holds one record per address, its newest
+    /// version, so what waits for a slow link is bounded by the directory
+    /// however many floods come meanwhile, and a record superseded while it
+    /// waited never goes.
+    fn send_records(&self, n: &Neighbour, records: &[(RecordKey, u64, Vec<u8>)]) {
+        {
+            let mut o = lock(&n.outbox);
+            for (k, v, m) in records {
+                o.put(k, *v, m);
+            }
+        }
+        self.drain(n);
+    }
+
+    /// Starts the neighbour's sender, unless one runs or nothing waits.
+    ///
+    /// The sender takes records from the outbox, oldest first, in
+    /// STATE_DELTAs that fit the session's link frame
+    /// ([`Outbox::take`]), and sends one at a time: each waits for the
+    /// answer to the one before, so a slow link carries one batch at a
+    /// time and no batch spends its time limit queued behind another. The
+    /// frame is read again before each batch, so a link reclassified
+    /// mid-way sizes what is left to its new class. Each batch's limit
+    /// comes from the link's rate ([`delta_timeout`]), and bounds the whole
+    /// call. A batch that fails while the session stays up is sent once
+    /// more (a receiver keeps the highest version, so a repeat changes
+    /// nothing); once the session is gone the outbox is dropped, as the
+    /// next session's start sends every record.
+    fn drain(&self, n: &Neighbour) {
+        {
+            let mut o = lock(&n.outbox);
+            if o.draining || o.order.is_empty() {
+                return;
+            }
+            o.draining = true;
+        }
+        let n = n.clone();
+        let node = self.node.get().cloned();
+        #[cfg(test)]
+        let sent = self.faults.sent.clone();
+        (self.spawn)(Box::pin(async move {
+            let s = &n.session;
+            loop {
+                let frame = s.link().max_frame.min(FLOOD_MAX_FRAME);
+                let batch = {
+                    let mut o = lock(&n.outbox);
+                    let batch = if s.is_closed() {
+                        Vec::new()
+                    } else {
+                        o.take(frame)
+                    };
+                    if batch.is_empty() {
+                        o.clear();
+                        return;
+                    }
+                    batch
+                };
+                let req = Self::delta_request(&batch);
+                let kbps = node
+                    .as_ref()
+                    .and_then(|h| h.link_rate(&s.peer()).ok().flatten());
+                let timeout = delta_timeout(delta_frame_len(&batch), kbps);
+                for _ in 0..2 {
+                    #[cfg(test)]
+                    let (_sending, failed, pause) =
+                        tests::Sending::start(&sent, s.id(), &batch, timeout);
+                    #[cfg(test)]
+                    if !pause.is_zero() {
+                        tokio::time::sleep(pause).await;
+                    }
+                    #[cfg(not(test))]
+                    let failed = false;
+                    let answer = if failed {
+                        Err(mm_net::session::CallError::Timeout)
+                    } else {
+                        tokio::time::timeout(
+                            timeout,
+                            s.call(&req, mm_net::rpc::prio::STATE, timeout),
+                        )
+                        .await
+                        .unwrap_or(Err(mm_net::session::CallError::Timeout))
+                    };
+                    match answer {
+                        Ok(_) => break,
+                        Err(e) if e.is_connection_lost() || s.is_closed() => {
+                            lock(&n.outbox).clear();
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::debug!(peer = %s.peer(), "state delta: {e}");
+                        }
+                    }
+                }
+            }
+        }));
     }
 
     fn publish_local(&self, mailbox: &MailboxId) {
@@ -3322,7 +3419,7 @@ impl MailCore {
         }
     }
 
-    fn node_request(&self, req: &Request) -> Result<Value, Refuse> {
+    fn node_request(&self, peer: PeerId, req: &Request) -> Result<Value, Refuse> {
         match req.op {
             op::STATE_DELTA => {
                 let mut records = Vec::new();
@@ -3340,7 +3437,7 @@ impl MailCore {
                     // A new release key: held receipts may wait for it.
                     self.retry_release_sends();
                 }
-                self.flood(fresh);
+                self.flood_from(fresh, Some(peer));
                 Ok(Value::Null)
             }
             _ => Err(Refuse(status::UNKNOWN_OP, "unknown operation".into())),
@@ -3534,30 +3631,161 @@ const NODE_KEYS_MARGIN_MS: u64 = 30 * DAY_MS;
 /// before it tries again.
 const RENEW_RETRY_MS: u64 = 60_000;
 
-/// The most record material one flooded STATE_DELTA carries (a record
-/// larger than this goes alone): well under the 1 MiB frame a receiver
-/// reads, with room for the encoding.
-const FLOOD_BATCH_BYTES: usize = 256 * 1024;
+/// A live session to a neighbour node, and its outbox: the records to
+/// send on it, from the session's start and every flood alike, which one
+/// sender at a time drains ([`MailCore::drain`]). The outbox is the
+/// session's own: one slow neighbour holds back no other.
+#[derive(Clone)]
+struct Neighbour {
+    session: Session,
+    outbox: Arc<Mutex<Outbox>>,
+}
 
-/// Splits records, in order, into batches whose material adds up to at
-/// most `limit` bytes; a record over `limit` is a batch of its own.
-fn flood_batches(records: Vec<(u64, Vec<u8>)>, limit: usize) -> Vec<Vec<(u64, Vec<u8>)>> {
-    let mut out: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
-    let mut size = 0;
-    for r in records {
-        match out.last_mut() {
-            Some(batch) if size + r.1.len() <= limit => {
-                size += r.1.len();
-                batch.push(r);
-            }
-            _ => {
-                size = r.1.len();
-                out.push(vec![r]);
+/// What a directory record is the newest of: its address, or, for bytes
+/// that do not decode as a record, the bytes themselves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RecordKey {
+    Address(String),
+    Raw(Vec<u8>),
+}
+
+/// Records with their keys, decoded once for every outbox they go to.
+fn keyed(records: Vec<(u64, Vec<u8>)>) -> Vec<(RecordKey, u64, Vec<u8>)> {
+    records
+        .into_iter()
+        .map(|(v, m)| {
+            let key = Material::decode(&m).map_or_else(
+                |_| RecordKey::Raw(m.clone()),
+                |x| RecordKey::Address(x.address),
+            );
+            (key, v, m)
+        })
+        .collect()
+}
+
+/// Records waiting to go to one neighbour: one per key, its newest
+/// version, in the order first queued.
+#[derive(Debug, Default)]
+struct Outbox {
+    order: std::collections::VecDeque<RecordKey>,
+    records: HashMap<RecordKey, (u64, Vec<u8>)>,
+    /// A sender drains this outbox now.
+    draining: bool,
+}
+
+impl Outbox {
+    /// Queues a record, unless one as new or newer for its key waits: a
+    /// newer one takes the older one's place in the queue.
+    fn put(&mut self, key: &RecordKey, version: u64, material: &[u8]) {
+        match self.records.get_mut(key) {
+            Some(held) if held.0 >= version => {}
+            Some(held) => *held = (version, material.to_vec()),
+            None => {
+                self.order.push_back(key.clone());
+                self.records
+                    .insert(key.clone(), (version, material.to_vec()));
             }
         }
     }
-    out
+
+    /// Takes the next STATE_DELTA's records, oldest first, so its frame
+    /// stays within `frame` bytes ([`delta_frame_len`]): at least one, as a
+    /// record too large for the frame goes alone (a receiver reads frames
+    /// up to 1 MiB whatever the link). Empty when nothing waits.
+    fn take(&mut self, frame: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut size = DELTA_FRAME_OVERHEAD;
+        while let Some(key) = self.order.front() {
+            let add = self.records[key].1.len() + DELTA_RECORD_OVERHEAD;
+            if !out.is_empty() && size + add > frame {
+                break;
+            }
+            size += add;
+            let key = self.order.pop_front().expect("a key is queued");
+            out.push(self.records.remove(&key).expect("each key queued is held"));
+        }
+        out
+    }
+
+    /// Drops what waits, and marks the sender stopped.
+    fn clear(&mut self) {
+        self.order.clear();
+        self.records.clear();
+        self.draining = false;
+    }
 }
+
+/// The largest STATE_DELTA frame sent on any link, whatever its class
+/// allows: a quarter of the 1 MiB frame a receiver reads (LAN and WAN
+/// links). Slower links send their own, smaller `max_frame`
+/// (`mm_net::LinkSettings`): 64 KiB on Constrained links, 16 KiB on Severe.
+const FLOOD_MAX_FRAME: usize = 256 * 1024;
+
+/// Bytes a STATE_DELTA frame holds besides its records, at most: the
+/// frame's length prefix (8), the request's map (1), op key and value
+/// (1 + 9), body key (1), the body's map (1), its key (1) and the array's
+/// head (9).
+const DELTA_FRAME_OVERHEAD: usize = 32;
+
+/// Bytes each record adds to a STATE_DELTA besides its material, at most:
+/// its map (1), two keys (2), the version (9) and the material's head (9).
+const DELTA_RECORD_OVERHEAD: usize = 24;
+
+/// The frame bytes a STATE_DELTA of `batch` takes, at most.
+fn delta_frame_len(batch: &[(u64, Vec<u8>)]) -> usize {
+    DELTA_FRAME_OVERHEAD
+        + batch
+            .iter()
+            .map(|r| r.1.len() + DELTA_RECORD_OVERHEAD)
+            .sum::<usize>()
+}
+
+/// Splits records, in order, into the STATE_DELTA batches an outbox gives
+/// for a link frame of `frame` bytes (each record under its own key).
+#[cfg(test)]
+fn flood_batches(records: Vec<(u64, Vec<u8>)>, frame: usize) -> Vec<Vec<(u64, Vec<u8>)>> {
+    let mut o = Outbox::default();
+    for (i, (v, m)) in records.into_iter().enumerate() {
+        o.put(&RecordKey::Raw(i.to_be_bytes().to_vec()), v, &m);
+    }
+    std::iter::from_fn(|| Some(o.take(frame)).filter(|b| !b.is_empty())).collect()
+}
+
+/// What a STATE_DELTA is allowed besides its transfer: the time a request
+/// on any link gets (the node's `request_timeout` by default), for the
+/// receiver to check the records and answer.
+const DELTA_BASE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The link rate a STATE_DELTA's limit assumes when the node has none for
+/// the peer (kbit/s): the slowest link the mesh is built for, 9.6 kbit/s,
+/// as the node's own `assumed_rate_bytes_per_sec` (1200) does. An
+/// unmeasured link may be that slow, and a limit too long costs only a
+/// later notice of a stuck request (a dead link closes the session first,
+/// by its idle timeout).
+const DELTA_ASSUMED_KBPS: f64 = 9.6;
+
+/// The time limit of a STATE_DELTA of `frame` bytes on a link of about
+/// `kbps` (the node's figure for the peer: its operator's
+/// `link_rate_kbps`, else its own estimate): [`DELTA_BASE_TIMEOUT`] plus
+/// twice the transfer at that rate, as other traffic shares the link and
+/// an estimate is a sample, at most [`DELTA_MAX_TIMEOUT`]. With no rate,
+/// [`DELTA_ASSUMED_KBPS`].
+fn delta_timeout(frame: usize, kbps: Option<f64>) -> Duration {
+    let kbps = kbps
+        .filter(|k| k.is_finite() && *k > 0.0)
+        .unwrap_or(DELTA_ASSUMED_KBPS)
+        .max(1.0);
+    let transfer_ms = frame as f64 * 8.0 / kbps;
+    (DELTA_BASE_TIMEOUT + Duration::from_millis((2.0 * transfer_ms).ceil() as u64))
+        .min(DELTA_MAX_TIMEOUT)
+}
+
+/// The longest a STATE_DELTA may take, whatever the rate says: a peer's
+/// answers set the estimate of its link, so a peer that answers slowly
+/// could otherwise stretch the limit, and so the time its outbox waits,
+/// without end. Ten minutes carry a 256 KiB frame at 9.6 kbit/s twice
+/// over (437 s), and a 16 KiB one at 1 kbit/s (322 s).
+const DELTA_MAX_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Whether NodeKeys valid from `not_before` to `not_after` serve at `now`:
 /// they have begun, and more than the margin is left.
@@ -3660,7 +3888,7 @@ impl MailCore {
         let r = if self.is_device(&peer) {
             self.device_request(Kid(peer.0), request)
         } else {
-            self.node_request(request)
+            self.node_request(peer, request)
         };
         respond(r)
     }
@@ -3694,34 +3922,19 @@ impl Service for MailCore {
     }
 
     fn node_session(&self, session: &Session) {
+        let n = Neighbour {
+            session: session.clone(),
+            outbox: Arc::default(),
+        };
         {
             let mut s = lock(&self.sessions);
-            s.retain(|x| !x.is_closed());
-            s.push(session.clone());
+            s.retain(|x| !x.session.is_closed());
+            s.push(n.clone());
         }
         let records: Vec<(u64, Vec<u8>)> =
             self.records().into_iter().map(|(_, v, m)| (v, m)).collect();
-        // In bounded batches, as a flood: every record held can outgrow
-        // one frame.
-        let reqs: Vec<Request> = flood_batches(records, FLOOD_BATCH_BYTES)
-            .iter()
-            .map(|b| Self::delta_request(b))
-            .collect();
-        if reqs.is_empty() {
-            return;
-        }
-        let s = session.clone();
-        (self.spawn)(Box::pin(async move {
-            for req in reqs {
-                let _ = s
-                    .call(
-                        &req,
-                        mm_net::rpc::prio::STATE,
-                        std::time::Duration::from_secs(60),
-                    )
-                    .await;
-            }
-        }));
+        // Every record held can outgrow one frame: in batches, as a flood.
+        self.send_records(&n, &keyed(records));
     }
 }
 
