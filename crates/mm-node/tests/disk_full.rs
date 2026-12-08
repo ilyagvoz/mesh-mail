@@ -58,3 +58,67 @@ async fn a_full_disk_refuses_mail_loses_none_and_recovers() {
     })
     .await;
 }
+
+/// A server restarted while its disk is still full comes up: opening its
+/// store writes nothing, so the full disk cannot stop the start. Mail sent
+/// to it meanwhile waits at the sender, and is filed once space returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restarted_on_a_full_disk_starts_and_recovers() {
+    let m = TestMesh::new(44, LinkProfile::default());
+    m.add_node("s1", NodeParams::for_tests(), &[]);
+    m.add_node("s2", NodeParams::for_tests(), &[]);
+    m.wait_started("s1").await;
+    m.wait_started("s2").await;
+    m.wait_connected("s1", "s2", secs(10)).await;
+    let before = m.node("s1").submit(&mail("s1", "s2", 1, 1, 300)).unwrap();
+    m.wait(secs(10), "the first mail filed at s2", || {
+        m.node("s2").filed_count(&before).unwrap_or(0) == 1
+    })
+    .await;
+    // Its acceptance back at s1 too, so the restart owes s1 nothing (an
+    // acceptance left unsent goes again only at a later resend).
+    m.wait(secs(10), "the first acceptance back at s1", || {
+        m.node("s1").queue_size().is_ok_and(|(n, _)| n == 0)
+    })
+    .await;
+
+    m.node("s2").set_disk_full(true).unwrap();
+    let s2 = m.restart("s2").await;
+    assert!(s2.is_running(), "s2 did not start on a full disk");
+    // The full disk is still in force for the new run.
+    let refused = s2.refused_writes().unwrap();
+    match s2.submit(&mail("s2", "s1", 1, 99, 300)) {
+        Err(mm_node::NodeError::Store(e)) => assert!(e.disk_full(), "{e}"),
+        r => panic!("a write on a full disk: {r:?}"),
+    }
+    assert!(
+        s2.refused_writes().unwrap() > refused,
+        "no write really failed"
+    );
+    // What it held before is still there to read.
+    assert_eq!(s2.filed_count(&before).unwrap(), 1);
+    let ids: Vec<_> = (2..5)
+        .map(|n| m.node("s1").submit(&mail("s1", "s2", 1, n, 1500)).unwrap())
+        .collect();
+    m.wait_connected("s1", "s2", secs(10)).await;
+    m.wait(secs(10), "s2 to answer busy", || {
+        s2.busy_answers().is_ok_and(|n| n > 0)
+    })
+    .await;
+    for e in &ids {
+        assert_eq!(s2.filed_count(e).unwrap(), 0);
+    }
+    s2.check_store().unwrap();
+
+    s2.set_disk_full(false).unwrap();
+    m.wait(secs(20), "every item filed once at s2", || {
+        ids.iter().all(|e| s2.filed_count(e).unwrap_or(0) == 1)
+    })
+    .await;
+    m.wait(secs(20), "acceptances back at s1", || {
+        m.node("s1").queue_size().is_ok_and(|(n, _)| n == 0)
+    })
+    .await;
+    assert_eq!(s2.mailbox(&mailbox("s2", 1)).unwrap().len(), 4);
+    s2.check_store().unwrap();
+}
