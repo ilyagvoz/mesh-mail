@@ -55,6 +55,9 @@ pub(super) struct Faults {
     pub(super) receipt_entries: AtomicU32,
     /// Queuing a non-empty list of items fails this many more times.
     pub(super) queue: AtomicU32,
+    /// Reading a Sent copy's key-9 list from the node's store fails this
+    /// many more times.
+    pub(super) dests_read: AtomicU32,
     /// Sending receipts to an origin fails this many more times, as it
     /// does when the origin's release key is not known here (status 5).
     pub(super) send_receipts: AtomicU32,
@@ -2010,6 +2013,40 @@ fn pull_on(f: &Fixture, device: &Kid, extra: Vec<(u64, Value)>) -> Vec<(u8, Vec<
             (w.kind, w.body)
         })
         .collect()
+}
+
+/// The Sent copy's entries from a whole Pull, with their key-9 lists.
+fn sent_copies(f: &Fixture, device: &Kid) -> Vec<proto::WireEntry> {
+    let r = ask(
+        f,
+        device,
+        proto::op::PULL,
+        Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]),
+    )
+    .unwrap();
+    proto::array_at(&r, 0, "entries")
+        .unwrap()
+        .iter()
+        .map(|e| proto::WireEntry::from_value(e).unwrap())
+        .filter(|w| w.kind == kind::SENT_COPY)
+        .collect()
+}
+
+/// A node that cannot read a Sent copy's key-9 list from its own store
+/// still sends the copy, without the list (the device then shows it as
+/// unchecked, not as changed: `client::evidence::Unchecked::NotSent`), and
+/// sends the list again once it reads.
+#[test]
+fn a_sent_copy_goes_out_without_a_list_the_node_cannot_read() {
+    let f = Fixture::new();
+    f.send();
+    let alice = f.alice.kid();
+    f.core().faults.dests_read.store(1, Ordering::SeqCst);
+    let copies = sent_copies(&f, &alice);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].dests, None, "no list the node could not read");
+    let copies = sent_copies(&f, &alice);
+    assert!(copies[0].dests.is_some(), "the list, once read");
 }
 
 /// Design §12.1 (row 45): the device that submitted a message, pulling on

@@ -17,6 +17,16 @@
 //! mismatch shows as "your server changed this message", and their evidence then carries every rebuilt
 //! Envelope and no key 9, from which the verifier names the server
 //! (design v1.4 §11.3, §11.7, rows 5 and 21).
+//!
+//! A copy that comes without its list cannot be fully checked, and is never
+//! shown as checked. What it says of its body and attachments is still
+//! checked against the Submit ([`seal::check_sent_body`]); if that holds the
+//! device shows [`Unchecked`], which names no culprit, since a node that
+//! could not read the list from its own disk sends the copy the same way.
+//! Only a list size that no list agreeing with the Submit can have
+//! ([`SubmissionDest::max_list_bytes`]) is the server's change: an honest
+//! node writes the list's true size, and that size alone decides whether
+//! the list should have come inline.
 
 use std::collections::HashSet;
 
@@ -48,6 +58,28 @@ pub struct Rebuild {
     /// The device shows "your server changed this message": a rebuilt
     /// Envelope is not the one the node signed for.
     pub changed: bool,
+    /// The device could not check the Sent copy, and shows so: neither "all
+    /// fine" nor "your server changed this message". `bodies` is empty and
+    /// `changed` false. Only on the sender's other devices.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// Why one of the sender's other devices could not check a Sent copy: its
+/// node sent it without the key-9 list. Nobody signs the reason, so it
+/// blames nobody; fetching the list's chunks (not built yet) settles it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unchecked {
+    /// The copy names a list too large for a Pull to carry inline
+    /// ([`proto::MAX_INLINE_DESTS`]), and no larger than a list that agrees
+    /// with the Submit can be: the device must fetch it by its chunks.
+    TooLarge {
+        /// The list's size in bytes, as the copy's key 9 gives it.
+        total: u64,
+    },
+    /// The list is small enough to come inline and did not: the node may
+    /// have failed to read it from its own store, or withheld it. "Your
+    /// server did not send this message's recipient lists".
+    NotSent,
 }
 
 /// A sent variant as the sealing device holds it, parsed.
@@ -124,10 +156,12 @@ impl Held {
                 Ok(bodies) => Rebuild {
                     bodies,
                     changed: false,
+                    unchecked: None,
                 },
                 Err(_) => Rebuild {
                     bodies: Vec::new(),
                     changed: true,
+                    unchecked: None,
                 },
             },
         ))
@@ -154,18 +188,45 @@ struct HeldCopy {
     submit_obj: SignedObject,
     submit: Submit,
     receipt: (SignedObject, SubmissionReceipt),
-    /// Key 9 as the node sent it, parsed. `None` when the node withheld a
-    /// list it should have sent, or sent one that does not parse: both the
-    /// server's doing.
-    dests: Option<Vec<SubmissionDest>>,
+    /// Key 9 as the node sent it.
+    dests: CopyList,
+}
+
+/// A Sent copy's key-9 list, as the device received it.
+enum CopyList {
+    /// Sent with the copy, and parsed.
+    Sent(Vec<SubmissionDest>),
+    /// The server's doing: a list that does not parse, or a copy whose key 9
+    /// names a list larger than any that agrees with the Submit.
+    Bad,
+    /// Not sent: the device cannot check the copy yet.
+    Missing(Unchecked),
+}
+
+/// What a Sent copy without its key-9 list is, from the size its key 9
+/// claims (`total`, which nobody signs) and the number of lists the Submit
+/// signs.
+fn missing_list(total: u64, lists: usize, limits: &Limits) -> CopyList {
+    if total > SubmissionDest::max_list_bytes(lists, limits) {
+        // No list that agrees with the Submit is this large, so an honest
+        // node never wrote this size: claiming a size nobody signs is not a
+        // way to keep the change from showing.
+        CopyList::Bad
+    } else if total > proto::MAX_INLINE_DESTS {
+        CopyList::Missing(Unchecked::TooLarge { total })
+    } else {
+        // The origin stores the list before it files the Sent copy, so this
+        // list should have come inline. A node that cannot read its own
+        // store sends the copy without it too: unchecked, not changed.
+        CopyList::Missing(Unchecked::NotSent)
+    }
 }
 
 /// Reads a Sent copy and its key-9 list on another of the sender's devices,
 /// once it holds the SubmissionReceipt the copy names and the Submit that
 /// receipt names, signed by the sealing device: one of the devices of the
 /// user (`home`, `own`), this device's own home node and mailbox, as `dir`
-/// holds it. `None` until then, or while the list is too large to come
-/// inline and must be fetched.
+/// holds it. `None` until then.
 fn held_copy(
     dir: &ClientDirectory,
     home: &NodeId,
@@ -227,12 +288,9 @@ fn held_copy(
     let dests = match &copy.dests {
         Some(list) => mm_core::cbor::decode(list, MAX_SUBMISSION)
             .ok()
-            .and_then(|v| SubmissionDest::list_from(&v, 9, &limits).ok()),
-        // The origin stores the list before it files the Sent copy, so a
-        // list small enough to come inline that did not was withheld.
-        None if sc.dests.total <= proto::MAX_INLINE_DESTS => None,
-        // A larger one is fetched by its chunks, which is not built here.
-        None => return Ok(None),
+            .and_then(|v| SubmissionDest::list_from(&v, 9, &limits).ok())
+            .map_or(CopyList::Bad, CopyList::Sent),
+        None => missing_list(sc.dests.total, submit.dests.len(), &limits),
     };
     Ok(Some(HeldCopy {
         copy: sc,
@@ -261,10 +319,40 @@ impl HeldCopy {
             rebuild: Rebuild {
                 bodies: Vec::new(),
                 changed: true,
+                unchecked: None,
             },
             list_hashes: None,
         };
-        let (Some(dests), Ok(h)) = (&self.dests, self.receipt.0.header(limits)) else {
+        let dests = match &self.dests {
+            CopyList::Sent(dests) => dests,
+            CopyList::Bad => return failed,
+            // What the copy says of its body and attachments is checked
+            // against the Submit without the list: a change there shows
+            // whether or not the list came.
+            CopyList::Missing(_)
+                if seal::check_sent_body(
+                    &self.submit,
+                    &self.copy.body_salt,
+                    &self.copy.key_commit,
+                    &self.copy.sealed_body,
+                    &self.copy.attachments,
+                )
+                .is_err() =>
+            {
+                return failed;
+            }
+            CopyList::Missing(why) => {
+                return CopyRebuild {
+                    rebuild: Rebuild {
+                        bodies: Vec::new(),
+                        changed: false,
+                        unchecked: Some(*why),
+                    },
+                    list_hashes: None,
+                };
+            }
+        };
+        let Ok(h) = self.receipt.0.header(limits) else {
             return failed;
         };
         let c = &self.copy;
@@ -289,6 +377,7 @@ impl HeldCopy {
             rebuild: Rebuild {
                 bodies: r.bodies,
                 changed: list_hashes.is_none(),
+                unchecked: None,
             },
             list_hashes,
         }
@@ -299,9 +388,12 @@ impl HeldCopy {
 /// devices, whose own home node and mailbox are `home` and `own`: checks the Sent copy of variant
 /// `msg_id` and its key-9 list against the Submit, and rebuilds the
 /// Envelopes from them. `changed` is "your server changed this message":
-/// the copy or the list does not agree with the Submit, the node withheld
-/// the list, or the Envelopes they give are not those the server signed
-/// for. `None` until the device holds the SubmissionReceipt and the Submit.
+/// the copy or the list does not agree with the Submit, the copy claims a
+/// list size no such list has, or the Envelopes they give are not those the
+/// server signed for. `unchecked` is set, and nothing else, when the node
+/// sent the copy without its list: the device shows that it could not
+/// check, blaming nobody. `None` until the device holds the
+/// SubmissionReceipt and the Submit.
 pub fn rebuild_sent_copy(
     dir: &ClientDirectory,
     home: &NodeId,
@@ -321,7 +413,9 @@ pub fn rebuild_sent_copy(
 /// agree with the Submit it carries no key 9: only every Envelope rebuilt,
 /// from which the verifier's origin check names the server. The committed
 /// wrap hashes (key 10) come from the list the rebuilt Envelopes carry, so
-/// they go in whenever the Envelopes rebuild.
+/// they go in whenever the Envelopes rebuild. A copy its node sent without
+/// the list makes no file: the error says the device cannot check it yet
+/// ([`Unchecked`]).
 pub fn export_sent_copy(
     secrets: &DeviceSecrets,
     dir: &ClientDirectory,
@@ -334,15 +428,24 @@ pub fn export_sent_copy(
     let h = held_copy(dir, &secrets.home, &secrets.mailbox, msg_id, copy, receipts)?
         .ok_or("this device does not hold the Sent copy's statements and lists yet")?;
     let rebuilt = h.rebuild(&dir.mesh(), &limits);
-    let Some(dests) = h
-        .dests
-        .as_deref()
-        .filter(|_| !rebuilt.rebuild.bodies.is_empty())
-    else {
-        return Err(
-            "your server changed this message: its Envelopes cannot be rebuilt from the Sent copy"
-                .into(),
-        );
+    let dests = match &h.dests {
+        CopyList::Missing(why) => {
+            return Err(format!(
+                "this device cannot check the Sent copy yet: {}",
+                match why {
+                    Unchecked::TooLarge { .. } =>
+                        "your server says its recipient lists are too large to come with it",
+                    Unchecked::NotSent => "your server did not send its recipient lists",
+                }
+            ));
+        }
+        CopyList::Sent(dests) if !rebuilt.rebuild.bodies.is_empty() => dests,
+        _ => {
+            return Err(
+                "your server changed this message: its Envelopes cannot be rebuilt from the Sent copy"
+                    .into(),
+            );
+        }
     };
     bundle(
         secrets,
@@ -537,4 +640,50 @@ fn bundle(
         committed,
     };
     Ok(bundle.to_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(total: u64, lists: usize) -> Result<Option<Unchecked>, ()> {
+        match missing_list(total, lists, &Limits::default()) {
+            CopyList::Missing(why) => Ok(Some(why)),
+            CopyList::Bad => Err(()),
+            CopyList::Sent(_) => Ok(None),
+        }
+    }
+
+    /// A Sent copy without its key-9 list: unchecked when its claimed size
+    /// may be true, the server's change when no list that agrees with the
+    /// Submit is that large.
+    #[test]
+    fn a_missing_list_is_unchecked_unless_its_size_is_impossible() {
+        let limits = Limits::default();
+        assert_eq!(class(300, 1), Ok(Some(Unchecked::NotSent)));
+        let one = SubmissionDest::max_list_bytes(1, &limits);
+        assert_eq!(class(one, 1), Ok(Some(Unchecked::NotSent)));
+        assert_eq!(class(one + 1, 1), Err(()));
+        assert_eq!(
+            class(proto::MAX_INLINE_DESTS, 1),
+            Err(()),
+            "one list never reaches the inline limit"
+        );
+        // Over the inline limit, with lists enough for it to be true.
+        let lists = 16;
+        let max = SubmissionDest::max_list_bytes(lists, &limits);
+        assert!(max > proto::MAX_INLINE_DESTS);
+        assert_eq!(
+            class(proto::MAX_INLINE_DESTS, lists),
+            Ok(Some(Unchecked::NotSent))
+        );
+        let total = proto::MAX_INLINE_DESTS + 1;
+        assert_eq!(class(total, lists), Ok(Some(Unchecked::TooLarge { total })));
+        assert_eq!(
+            class(max, lists),
+            Ok(Some(Unchecked::TooLarge { total: max }))
+        );
+        assert_eq!(class(max + 1, lists), Err(()));
+        assert_eq!(class(u64::MAX, limits.max_submit_refs), Err(()));
+    }
 }

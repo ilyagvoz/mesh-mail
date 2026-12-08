@@ -747,6 +747,10 @@ pub struct Sent {
     /// Envelope's oid is not in the receipt's `eids`, or a Sent-copy key 9
     /// fails its check against the Submit (design v1.4 §11.3).
     pub server_changed: bool,
+    /// The device shows that it could not check the Sent copy: its node
+    /// sent it without the key-9 list, so it is neither "all fine" nor
+    /// "your server changed this message", and blames nobody.
+    pub unchecked: bool,
 }
 
 /// What a client device holds now.

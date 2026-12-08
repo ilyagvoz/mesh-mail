@@ -1716,13 +1716,14 @@ impl DeviceLoop {
                 continue;
             };
             let mut receipts = Vec::new();
-            let (mut rebuilt, mut changed) = (0, false);
+            let (mut rebuilt, mut changed, mut unchecked) = (0, false, false);
             for v in self.client.variants(s.id).map_err(|e| e.to_string())? {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 receipts.extend(self.receipts(&v, &held));
                 if let Some(r) = self.rebuild(&v, &held) {
                     rebuilt += r.bodies.len() as u32;
                     changed |= r.changed;
+                    unchecked |= r.unchecked.is_some();
                 }
             }
             // A Sent copy per variant on another device: one message.
@@ -1731,12 +1732,14 @@ impl DeviceLoop {
                     x.receipts.extend(receipts);
                     x.rebuilt_envelopes += rebuilt;
                     x.server_changed |= changed;
+                    x.unchecked |= unchecked;
                 }
                 None => view.sent.push(Sent {
                     msg,
                     receipts,
                     rebuilt_envelopes: rebuilt,
                     server_changed: changed,
+                    unchecked,
                 }),
             }
         }
@@ -1769,6 +1772,10 @@ impl DeviceLoop {
             (None, None) => Ok(None),
         };
         match rebuilt {
+            // A copy its node sent without the list stays unchecked and is
+            // not kept: once the device can fetch the list's chunks (not
+            // built), a later look may settle it.
+            Ok(Some(r)) if r.unchecked.is_some() => Some(r),
             Ok(Some(r)) => {
                 self.rebuilt.insert(v.0, r.clone());
                 Some(r)
