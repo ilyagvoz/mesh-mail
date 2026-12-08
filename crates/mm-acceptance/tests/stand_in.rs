@@ -214,6 +214,8 @@ struct NodeState {
     filed: Vec<Filing>,
     refusals: Vec<Refusal>,
     busy: u64,
+    /// Writes its full disk refused.
+    refused: u64,
     disk_full: bool,
     first_contact: Option<Contact>,
     crash_point_reached: bool,
@@ -935,8 +937,10 @@ impl StandIn {
                     }
                 };
                 if w.nodes[&home].disk_full {
+                    let n = w.nodes.get_mut(&home).unwrap();
+                    n.refused += 1;
                     if !flaws.no_busy_answer {
-                        w.nodes.get_mut(&home).unwrap().busy += 1;
+                        n.busy += 1;
                     }
                     continue;
                 }
@@ -1130,8 +1134,11 @@ impl StandIn {
         let outbox = std::mem::take(&mut w.clients.get_mut(device).unwrap().outbox);
         for msg in outbox {
             if w.nodes[&home].disk_full {
-                if !w.flaws.no_busy_answer {
-                    w.nodes.get_mut(&home).unwrap().busy += 1;
+                let no_busy = w.flaws.no_busy_answer;
+                let n = w.nodes.get_mut(&home).unwrap();
+                n.refused += 1;
+                if !no_busy {
+                    n.busy += 1;
                 }
                 w.clients.get_mut(device).unwrap().outbox.push(msg);
                 continue;
@@ -1408,6 +1415,7 @@ impl NodeImpl for StandIn {
                 mesh_offset_ms: mesh_offset,
                 refusals: n.refusals.clone(),
                 busy_answers: n.busy,
+                refused_writes: n.refused,
                 hosts_blocked: n.hosts_blocked,
                 first_contact: n.first_contact.clone(),
                 crash_point_reached: n.crash_point_reached,
@@ -1436,6 +1444,11 @@ impl NodeImpl for StandIn {
             .get_mut(&spec.name)
             .ok_or("no node")?
             .disk_full = full;
+        Ok(())
+    }
+
+    fn check_stores(&self, spec: &NodeSpec) -> Result<(), Error> {
+        self.w().nodes.get(&spec.name).ok_or("no node")?;
         Ok(())
     }
 

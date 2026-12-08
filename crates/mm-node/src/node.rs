@@ -318,6 +318,10 @@ pub struct NodeStats {
     /// dead one way, toward the peer, counts here only; one dead both ways
     /// usually counts here and in `sessions_silent`.
     pub sessions_deaf: u64,
+    /// Times this node answered a neighbour "busy" because a write to its
+    /// store found the disk full (it kept nothing of the item; the sender
+    /// offers it again).
+    pub busy_disk_full: u64,
 }
 
 #[derive(Default)]
@@ -347,6 +351,7 @@ struct Stats {
     acceptances_resent: AtomicU64,
     sessions_silent: AtomicU64,
     sessions_deaf: AtomicU64,
+    busy_disk_full: AtomicU64,
 }
 
 fn add(c: &AtomicU64, n: u64) {
@@ -383,6 +388,7 @@ impl Stats {
             acceptances_resent: g(&self.acceptances_resent),
             sessions_silent: g(&self.sessions_silent),
             sessions_deaf: g(&self.sessions_deaf),
+            busy_disk_full: g(&self.busy_disk_full),
         }
     }
 }
@@ -656,7 +662,8 @@ const RESENT_LOG: usize = 1024;
 pub type LoseFilter = Arc<dyn Fn(&ItemMeta) -> bool + Send + Sync>;
 
 /// The acceptance run's fault hooks (feature `fault-hooks`): a crash
-/// between commit and receipt, and a full disk.
+/// between commit and receipt, and a full disk (`mm-faultdisk`, which
+/// fails the stores' real writes).
 #[cfg(feature = "fault-hooks")]
 #[derive(Default)]
 struct Faults {
@@ -664,10 +671,9 @@ struct Faults {
     /// before its acceptance or custody goes out.
     crash_armed: AtomicBool,
     crash_reached: AtomicBool,
-    /// Answer busy to every Offer and Transfer, as a node whose disk is
-    /// full: it cannot take anything in, and loses nothing.
-    disk_full: AtomicBool,
-    busy_answers: AtomicU64,
+    /// The node's data directory: [`NodeHandle::set_disk_full`] makes
+    /// every SQLite write under it fail with SQLITE_FULL (`mm-faultdisk`).
+    data_dir: std::path::PathBuf,
     /// Lose the first acceptance addressed here that this picks, after
     /// signing custody for it, as a node whose disk was restored from an
     /// older copy would.
@@ -783,6 +789,10 @@ impl Node {
             return Err(NodeError::IdMismatch);
         }
         std::fs::create_dir_all(&config.data_dir).map_err(NodeError::Io)?;
+        // The full-disk fault wraps SQLite's file layer: it must be in
+        // place before the store opens its files.
+        #[cfg(feature = "fault-hooks")]
+        mm_faultdisk::install().map_err(|e| NodeError::Io(std::io::Error::other(e)))?;
         let store = Store::open(&config.data_dir.join("node.db"))?;
         let p = &config.params;
         let mut endpoint = EndpointSettings::new(mm_net::ALPN);
@@ -849,7 +859,10 @@ impl Node {
             catch_ups: Mutex::new(HashMap::new()),
             catch_up_ended: Notify::new(),
             #[cfg(feature = "fault-hooks")]
-            faults: Faults::default(),
+            faults: Faults {
+                data_dir: config.data_dir.clone(),
+                ..Faults::default()
+            },
             rates: Mutex::new(HashMap::new()),
             probe_answers: Mutex::new(HashMap::new()),
         });
@@ -1205,18 +1218,34 @@ impl NodeHandle {
         Ok(self.get()?.faults.crash_reached.load(Ordering::SeqCst))
     }
 
-    /// Fault hook: a full disk, or a freed one. While full the node
-    /// answers busy to every Offer and Transfer (feature `fault-hooks`).
+    /// Fault hook: a full disk, or a freed one. While full, every SQLite
+    /// write under the node's data directory fails with SQLITE_FULL, as
+    /// on a real full disk: the node's store, and any other store kept
+    /// there, such as the mail service's (feature `fault-hooks`).
     #[cfg(feature = "fault-hooks")]
     pub fn set_disk_full(&self, full: bool) -> Result<(), NodeError> {
-        self.get()?.faults.disk_full.store(full, Ordering::SeqCst);
-        Ok(())
+        mm_faultdisk::set_full(&self.get()?.faults.data_dir, full)
+            .map_err(|e| NodeError::Io(std::io::Error::other(e)))
     }
 
-    /// Times the node answered busy because its disk was full.
+    /// Times the node answered busy because its store was full
+    /// ([`NodeStats::busy_disk_full`]).
     #[cfg(feature = "fault-hooks")]
     pub fn busy_answers(&self) -> Result<u64, NodeError> {
-        Ok(self.get()?.faults.busy_answers.load(Ordering::SeqCst))
+        Ok(self.get()?.stats.busy_disk_full.load(Ordering::Relaxed))
+    }
+
+    /// Writes the full-disk fault refused under the node's data directory
+    /// (feature `fault-hooks`).
+    #[cfg(feature = "fault-hooks")]
+    pub fn refused_writes(&self) -> Result<u64, NodeError> {
+        Ok(mm_faultdisk::refused_writes(&self.get()?.faults.data_dir))
+    }
+
+    /// Runs SQLite's integrity check on the node's store: `Ok` if the
+    /// database is sound.
+    pub fn check_store(&self) -> Result<(), NodeError> {
+        Ok(lock(&self.get()?.store).integrity_check()?)
     }
 
     /// Fault hook: the first acceptance (a ReceiptEnvelope addressed to
@@ -2559,13 +2588,6 @@ impl Inner {
     // ----- serving a neighbour's requests -----
 
     fn dispatch(&self, peer: NodeId, s: &Session, req: &Request) -> Response {
-        #[cfg(feature = "fault-hooks")]
-        if matches!(req.op, op::OFFER | op::TRANSFER)
-            && self.faults.disk_full.load(Ordering::SeqCst)
-        {
-            add(&self.faults.busy_answers, 1);
-            return Response::busy(1_000);
-        }
         // Design v1.4 row 48: an item taken now would be filed, or its
         // acceptance signed, before the node's time is settled; the
         // sender keeps it and offers it again.
@@ -2585,6 +2607,13 @@ impl Inner {
         };
         result.unwrap_or_else(|e| match e {
             ServeError::Bad => Response::error(status::BAD_REQUEST),
+            // Nothing of the failed write was kept: the sender keeps its
+            // copy and offers it again once the disk has room.
+            ServeError::Full(why) => {
+                add(&self.stats.busy_disk_full, 1);
+                tracing::warn!(node = %self.name, "store full, answering busy: {why}");
+                Response::busy(1_000)
+            }
             ServeError::Internal(why) => {
                 tracing::warn!(node = %self.name, "request failed: {why}");
                 Response::error(status::INTERNAL)
@@ -3029,6 +3058,10 @@ impl Inner {
         };
         let resp = result.unwrap_or_else(|e| match e {
             ServeError::Bad => Response::error(status::BAD_REQUEST),
+            ServeError::Full(why) => {
+                tracing::warn!(node = %self.name, "device read: store full: {why}");
+                Response::busy(1_000)
+            }
             ServeError::Internal(why) => {
                 tracing::warn!(node = %self.name, "device read failed: {why}");
                 Response::error(status::INTERNAL)
@@ -3146,12 +3179,18 @@ fn refusal_list(refused: &[(ItemId, u64)]) -> Value {
 #[derive(Debug)]
 enum ServeError {
     Bad,
+    /// A store write found the disk full.
+    Full(String),
     Internal(String),
 }
 
 impl From<StoreError> for ServeError {
     fn from(e: StoreError) -> Self {
-        Self::Internal(e.to_string())
+        if e.disk_full() {
+            Self::Full(e.to_string())
+        } else {
+            Self::Internal(e.to_string())
+        }
     }
 }
 

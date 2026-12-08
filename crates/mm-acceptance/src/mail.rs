@@ -1086,6 +1086,25 @@ impl NodeImpl for MailNodes {
         Ok(())
     }
 
+    fn check_stores(&self, spec: &NodeSpec) -> Result<(), Error> {
+        let r = lock(&self.state)
+            .running
+            .get(&spec.name)
+            .cloned()
+            .ok_or("the node is not running")?;
+        r.node
+            .mail
+            .handle
+            .check_store()
+            .map_err(|e| format!("node store: {e}"))?;
+        r.node
+            .mail
+            .core
+            .check_store()
+            .map_err(|e| format!("mail store: {e}"))?;
+        Ok(())
+    }
+
     fn arm_wrong_release(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
         let (node, m, mb) = self.scope(spec, msg, mailbox)?;
         cheats::arm_release(&node, &m, &mb, cheats::ReleaseCheat::WrongK2);
@@ -1223,6 +1242,7 @@ impl NodeImpl for MailNodes {
                     handle.acceptances_resent().map_err(|e| e.to_string())?,
                 ),
                 busy_answers: handle.busy_answers().map_err(|e| e.to_string())?,
+                refused_writes: handle.refused_writes().map_err(|e| e.to_string())?,
                 crash_point_reached: handle.crash_point_reached().map_err(|e| e.to_string())?,
                 time: match r.node.mail.time.time_state() {
                     TimeState::Synced { .. } => TimeStatus::Synced,

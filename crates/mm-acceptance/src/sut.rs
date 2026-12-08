@@ -51,8 +51,10 @@ pub enum Part {
     /// time state, its HLC and its mesh-time offset in [`NodeView::time`],
     /// [`NodeView::hlc_ms`] and [`NodeView::mesh_offset_ms`] (design §13).
     ClockSkew,
-    /// Feature: a node implements [`NodeImpl::set_disk_full`] and counts busy
-    /// answers in [`NodeView::busy_answers`].
+    /// Feature: a node implements [`NodeImpl::set_disk_full`], which fails
+    /// its stores' real writes, counts them in [`NodeView::refused_writes`]
+    /// and its busy answers in [`NodeView::busy_answers`], and checks its
+    /// stores with [`NodeImpl::check_stores`].
     DiskFull,
     /// Feature: a node honours [`NodeSpec::crash_at`] and reports
     /// [`NodeView::crash_point_reached`].
@@ -478,6 +480,10 @@ pub struct NodeView {
     pub refusals: Vec<Refusal>,
     /// Times it answered "busy" because its disk was full.
     pub busy_answers: u64,
+    /// Writes to its stores that failed because its disk was full: the
+    /// fault fails real writes, so a node under it that refused none was
+    /// never really full.
+    pub refused_writes: u64,
     /// Times its per-host refusal bound (design §8.3) blocked a host. In
     /// the run every peer shares one host, so any block locks out honest
     /// nodes too (design v1.4 §19.3 step 6).
@@ -552,10 +558,19 @@ pub trait NodeImpl: Send + Sync {
         Err("crash-point disarm not built".into())
     }
 
-    /// Make the node's disk full, or free it again ([`Part::DiskFull`]).
+    /// Make the node's disk full, or free it again ([`Part::DiskFull`]):
+    /// while full, every write to the node's stores fails as on a real
+    /// full disk.
     fn set_disk_full(&self, spec: &NodeSpec, full: bool) -> Result<(), Error> {
         let _ = (spec, full);
         Err("disk-full control not built".into())
+    }
+
+    /// Checks the running node's stores for corruption (SQLite's integrity
+    /// check, for a real node): `Ok` if every one is sound.
+    fn check_stores(&self, spec: &NodeSpec) -> Result<(), Error> {
+        let _ = spec;
+        Err("store check not built".into())
     }
 
     /// Test hook ([`Part::WrongRelease`]): when this node releases K2 for

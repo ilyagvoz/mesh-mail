@@ -451,6 +451,7 @@ struct FaultRecord {
     saw_unsynced: AtomicBool,
     disk_error: Mutex<Option<String>>,
     busy_before: AtomicU64,
+    refused_before: AtomicU64,
 }
 
 /// The device that renews its DeviceCert once the mail phase is scored
@@ -1036,12 +1037,13 @@ impl Run {
             let node = self.sys.node.clone().ok_or("no node")?;
             let spec = self.nodes["N1"].clone();
             let faults = faults.clone();
-            let before = self
+            let (before, refused) = self
                 .inspect_node("N1")
                 .await
-                .map(|v| v.busy_answers)
-                .unwrap_or(0);
+                .map(|v| (v.busy_answers, v.refused_writes))
+                .unwrap_or((0, 0));
             faults.busy_before.store(before, Ordering::Relaxed);
+            faults.refused_before.store(refused, Ordering::Relaxed);
             Some(tokio::spawn(async move {
                 sleep(window / 3).await;
                 let s = lock(&spec).clone();
@@ -1276,12 +1278,22 @@ impl Run {
         }
         if self.board_open(CheckId::DiskFull) {
             let busy = nodes["N1"].busy_answers;
+            let refused = nodes["N1"].refused_writes;
             let r = if let Some(e) = lock(&faults.disk_error).clone() {
                 Err(e)
+            } else if refused <= faults.refused_before.load(Ordering::Relaxed) {
+                Err("no write to N1's stores failed while its disk was full".into())
             } else if busy <= faults.busy_before.load(Ordering::Relaxed) {
                 Err("N1 never answered busy while its disk was full".into())
             } else {
-                delivered.clone()
+                // Nothing lost (every message delivered, as checked) and
+                // nothing corrupted: N1's stores pass SQLite's own check.
+                let s = lock(&self.nodes["N1"]).clone();
+                match self.sys.node.as_ref().map(|n| n.check_stores(&s)) {
+                    Some(Ok(())) => delivered.clone(),
+                    Some(Err(e)) => Err(format!("N1's stores after the full disk: {e}")),
+                    None => Err("no node".into()),
+                }
             };
             self.score(CheckId::DiskFull, r);
         }

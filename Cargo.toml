@@ -12,6 +12,7 @@ members = [
     "crates/mm-desktop",
     "crates/mm-testkit",
     "crates/mm-acceptance",
+    "crates/mm-faultdisk",
 ]
 
 [workspace.package]
@@ -31,6 +32,7 @@ mm-node = { path = "crates/mm-node" }
 mm-mail = { path = "crates/mm-mail" }
 mm-client = { path = "crates/mm-client" }
 mm-testkit = { path = "crates/mm-testkit" }
+mm-faultdisk = { path = "crates/mm-faultdisk" }
 
 # Client storage: SQLite with SQLCipher page encryption (design §0.1, §18.2).
 # SQLCipher is compiled in. Its crypto comes from the system's OpenSSL on

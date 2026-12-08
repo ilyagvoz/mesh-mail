@@ -1,0 +1,31 @@
+[package]
+name = "mm-faultdisk"
+description = "A full disk for the acceptance run: a SQLite VFS shim that fails a directory's writes with SQLITE_FULL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+# No doc examples in this crate: skip its doc-test run, which builds
+# the crate's docs only to find none (CI time). Turn it back on with the
+# first example.
+doctest = false
+
+# The workspace forbids unsafe code. A VFS shim is foreign-function code by
+# nature, so this crate, and only this one, keeps the workspace's other
+# lints and allows `unsafe` in its one module. It is a test fault: nodes
+# link it only with their `fault-hooks` feature, never in a release build.
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
