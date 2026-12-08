@@ -96,6 +96,12 @@ fn round(t: &TrustSet) -> (Duration, usize) {
 /// takes, half of what growth with the square takes), and the keep plan
 /// still keeps the chain up to the `last_good`.
 #[test]
+// With `plan-check` every plan also builds the reference, whose cost is the
+// square of the chain, so the timing would measure that instead.
+#[cfg_attr(
+    feature = "plan-check",
+    ignore = "plan-check builds the quadratic reference with every plan"
+)]
 fn a_rounds_keep_plan_grows_in_step_with_the_chain() {
     let pairs = if cfg!(feature = "slow-tests") {
         1024
