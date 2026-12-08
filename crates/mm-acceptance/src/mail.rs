@@ -45,10 +45,16 @@
 //! [`MsgAliases`], so the run sees each message under the one id that `send`
 //! returned.
 //!
-//! Not built yet, so declared nowhere: mesh-time sampling (clock skew),
-//! another device fetching the server's list hashes (list swap) and a
-//! relay's report of the AcceptReceipts it resent (lost acceptance). The
-//! rogues are in [`crate::rogue`].
+//! Each node keeps mesh time over its own clock, set off by
+//! [`NodeSpec::clock_offset_ms`] (design §13.2): admission, its trust
+//! store and discovery judge by that time and its state, and its view
+//! reports the state, the mail service's HLC and the offset Marzullo's
+//! algorithm gave.
+//!
+//! Not built yet, so declared nowhere: another device fetching the
+//! server's list hashes (list swap) and a relay's report of the
+//! AcceptReceipts it resent (lost acceptance). The rogues are in
+//! [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
@@ -64,9 +70,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mm_admission::DialTarget;
 use mm_admission::kit::NodeBootstrap;
 use mm_admission::net::Clock as AdmissionClock;
-use mm_admission::{ClockState, DialTarget};
 use mm_client::{Client, DirectoryRecord, FileVault, Folder, SignatureState, StatementKind};
 use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
@@ -82,7 +88,7 @@ use mm_crypto::evidence::{
 use mm_crypto::keys::MailboxKey;
 use mm_crypto::{KemSecretKey, Signer as _, SigningKey, StaticDirectory, receipt};
 use mm_discovery::{DiscoveryParams, Lan, Resolver};
-use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node};
+use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node_with_time};
 use mm_mail::cheats;
 use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, evidence};
 use mm_mail::node::{Account, MeshTrust, NodeIdentity};
@@ -90,7 +96,7 @@ use mm_mail::wiring;
 use mm_net::PeerId;
 use mm_net::cbor::Value;
 use mm_net::link::LinkClass;
-use mm_node::{NodeHandle, NodeParams, Spawner};
+use mm_node::{MeshTime, NodeHandle, NodeParams, Spawner, TimeState};
 use mm_testkit::{NodeCtx, Proto};
 use sha2::{Digest, Sha256};
 
@@ -100,7 +106,7 @@ use crate::sut::{
     Admin, Backlog, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, Contact,
     ContactSource, CrashPoint, Draft, Error, EvidenceVerifier, Filing, Founding, GrantCert, MsgId,
     NodeImpl, NodeSpec, NodeView, Party, Plan, Receipt, ReceiptKind, Received, Refusal, Sent,
-    StoredReceipt, Verdict,
+    StoredReceipt, TimeStatus, Verdict,
 };
 
 fn now_ms() -> u64 {
@@ -583,9 +589,11 @@ async fn run_node(
 ) -> Result<(), Error> {
     let kit = NodeKit::decode(&spec.kit)?;
     let boot = NodeBootstrap::decode(&kit.boot).map_err(|e| format!("bootstrap: {e}"))?;
-    let offset = spec.clock_offset_ms;
-    let clock: AdmissionClock =
-        Arc::new(move || (now_ms().saturating_add_signed(offset), ClockState::Synced));
+    // The node keeps mesh time over its own system clock, which the run
+    // may set off (N3, a day ahead); certificates are judged by mesh time
+    // and its state (design §13.3).
+    let time = Arc::new(MeshTime::new(Arc::new(OffsetClock(spec.clock_offset_ms))));
+    let clock: AdmissionClock = time.admission_clock();
     let mesh = MeshId(
         boot.kit
             .charter_chain
@@ -668,7 +676,7 @@ async fn run_node(
         let l: Arc<dyn Lan> = PortLan::attach(port, &ctx);
         l
     });
-    let node = start_allied_node(
+    let node = start_allied_node_with_time(
         &boot,
         me,
         AlliedSetup {
@@ -684,7 +692,7 @@ async fn run_node(
         },
         &spec.data_dir,
         socket,
-        Arc::new(OffsetClock(offset)),
+        time,
         spawn,
     )?;
     if spec.crash_at == Some(CrashPoint::AfterCommitBeforeReceipt) {
@@ -989,6 +997,13 @@ impl NodeImpl for MailNodes {
                     .collect(),
                 busy_answers: handle.busy_answers().map_err(|e| e.to_string())?,
                 crash_point_reached: handle.crash_point_reached().map_err(|e| e.to_string())?,
+                time: match r.node.mail.time.time_state() {
+                    TimeState::Synced { .. } => TimeStatus::Synced,
+                    TimeState::Loose { .. } => TimeStatus::Loose,
+                    TimeState::Unsynced => TimeStatus::Unsynced,
+                },
+                hlc_ms: Some(core.hlc_ms()),
+                mesh_offset_ms: r.node.mail.time.offset_ms(),
                 ..NodeView::default()
             })
         })

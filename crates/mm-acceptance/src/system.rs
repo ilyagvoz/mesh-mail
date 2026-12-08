@@ -42,6 +42,7 @@ pub fn current() -> System {
             Part::ForgedFrom,
             Part::CrashPoint,
             Part::DiskFull,
+            Part::ClockSkew,
         ]
         .into(),
     }
