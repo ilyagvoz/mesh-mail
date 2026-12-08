@@ -48,6 +48,34 @@ struct Reached {
     dated: usize,
 }
 
+impl std::ops::AddAssign for Reached {
+    fn add_assign(&mut self, o: Self) {
+        self.questions += o.questions;
+        self.suspended += o.suspended;
+        self.at_edges += o.at_edges;
+        self.undecided += o.undecided;
+        self.excluded += o.excluded;
+        self.over_quota += o.over_quota;
+        self.voter_suspended += o.voter_suspended;
+        self.lifted += o.lifted;
+        self.lenient += o.lenient;
+        self.dated += o.dated;
+    }
+}
+
+/// `f` on each of `items`, each on a thread of its own, in their order: so
+/// a comparison over several seeds takes as long as its slowest seed, not
+/// their sum, wherever cores are free.
+fn side_by_side<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|s| {
+        let f = &f;
+        let runs: Vec<_> = items.into_iter().map(|i| s.spawn(move || f(i))).collect();
+        runs.into_iter()
+            .map(|r| r.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 fn vote(m: &mut Mesh, op: &str, subject: Kid, kind: u64, at: u64) -> SignedObject {
     let mesh = m.mesh;
     let o = m.ops.get_mut(op).unwrap();
@@ -445,14 +473,15 @@ fn compare(t: &TrustSet, tau: u64, clock: ClockState, d: &mut Dice, reached: &mu
 #[test]
 fn bounded_suspensions_match_their_reference() {
     let slow = cfg!(feature = "slow-tests");
-    let mut reached = Reached::default();
     let seeds: Vec<u64> = if slow {
         (0..24).collect()
     } else {
         vec![0, 1, 2, 3]
     };
     let taus = [T0 + 10 * DAY, T0 + 40 * DAY, T0 + 400 * DAY];
-    for seed in seeds {
+    // Each seed on a thread of its own.
+    let runs = side_by_side(seeds, |seed| {
+        let mut reached = Reached::default();
         let t = scenario(seed);
         let mut d = Dice(seed.wrapping_add(77) | 1);
         for tau in taus {
@@ -468,6 +497,11 @@ fn bounded_suspensions_match_their_reference() {
                 }
             }
         }
+        reached
+    });
+    let mut reached = Reached::default();
+    for r in runs {
+        reached += r;
     }
     eprintln!("{reached:?}");
     // The scenarios reach what they are for.
@@ -525,10 +559,23 @@ fn a_thiefs_votes_are_judged_as_the_reference_does() {
     for o in objs {
         let _ = t.insert(o);
     }
+    // Each τ on a thread of its own, with dice of its own.
+    let runs = side_by_side(
+        vec![
+            (T0 + DAY, 99u64),
+            (T0 + 10 * DAY, 101),
+            (T0 + 45 * DAY, 103),
+        ],
+        |(tau, seed)| {
+            let mut reached = Reached::default();
+            let mut d = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            compare(&t, tau, ClockState::Synced, &mut d, &mut reached);
+            reached
+        },
+    );
     let mut reached = Reached::default();
-    let mut d = Dice(99);
-    for tau in [T0 + DAY, T0 + 10 * DAY, T0 + 45 * DAY] {
-        compare(&t, tau, ClockState::Synced, &mut d, &mut reached);
+    for r in runs {
+        reached += r;
     }
     eprintln!("{reached:?}");
     assert!(

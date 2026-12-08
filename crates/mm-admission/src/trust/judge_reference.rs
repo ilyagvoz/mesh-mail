@@ -46,6 +46,34 @@ struct Reached {
     plans: usize,
 }
 
+impl std::ops::AddAssign for Reached {
+    fn add_assign(&mut self, o: Self) {
+        self.nodes += o.nodes;
+        self.allied += o.allied;
+        self.revoked += o.revoked;
+        self.counting += o.counting;
+        self.over_quota += o.over_quota;
+        self.renewals_outside += o.renewals_outside;
+        self.vouched += o.vouched;
+        self.dated += o.dated;
+        self.lenient += o.lenient;
+        self.plans += o.plans;
+    }
+}
+
+/// `f` on each of `items`, each on a thread of its own, in their order: so
+/// a comparison over several seeds takes as long as its slowest seed, not
+/// their sum, wherever cores are free.
+fn side_by_side<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|s| {
+        let f = &f;
+        let runs: Vec<_> = items.into_iter().map(|i| s.spawn(move || f(i))).collect();
+        runs.into_iter()
+            .map(|r| r.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 /// A NodeCert of `key` by `op`, renewing `renews` if given.
 fn cert(
     m: &mut Mesh,
@@ -527,14 +555,15 @@ const TAUS: [u64; 6] = [
 #[test]
 fn the_sharing_judge_matches_its_reference() {
     let slow = cfg!(feature = "slow-tests");
-    let mut reached = Reached::default();
-    let before = super::tally::SWEPT.get();
     let seeds: Vec<u64> = if slow {
         (0..32).collect()
     } else {
         vec![0, 1, 3, 6]
     };
-    for seed in seeds {
+    // Each seed on a thread of its own, counting its own passes.
+    let runs = side_by_side(seeds, |seed| {
+        let mut reached = Reached::default();
+        let before = super::tally::SWEPT.get();
         let t = scenario(seed);
         for tau in TAUS {
             for clock in [
@@ -549,10 +578,16 @@ fn the_sharing_judge_matches_its_reference() {
                 }
             }
         }
+        let after = super::tally::SWEPT.get();
+        (reached, [after[0] - before[0], after[1] - before[1]])
+    });
+    let mut reached = Reached::default();
+    let mut swept = [0; 2];
+    for (r, s) in runs {
+        reached += r;
+        swept = [swept[0] + s[0], swept[1] + s[1]];
     }
     // The scenarios reach what they are for.
-    let after = super::tally::SWEPT.get();
-    let swept = [after[0] - before[0], after[1] - before[1]];
     eprintln!("{reached:?}, renewals swept {swept:?}");
     assert!(reached.allied > 0 && reached.revoked > 0, "{reached:?}");
     assert!(
@@ -621,16 +656,26 @@ fn thief(seed: u64, n: u64, renewals: bool) -> TrustSet {
 /// The thief's shapes, with and without renewals, judged both ways.
 #[test]
 fn a_thiefs_node_revocations_are_judged_as_the_reference_does() {
+    // Each shape on a thread of its own, counting its own passes.
+    let runs = side_by_side(
+        vec![(0, false), (1, true), (2, true)],
+        |(seed, renewals)| {
+            let mut reached = Reached::default();
+            let before = super::tally::SWEPT.get();
+            let t = thief(seed, 48, renewals);
+            for tau in [T0 - DAY, T0, T0 + 30 * DAY] {
+                compare(&t, tau, ClockState::Synced, &mut reached);
+            }
+            let after = super::tally::SWEPT.get();
+            (reached, [after[0] - before[0], after[1] - before[1]])
+        },
+    );
     let mut reached = Reached::default();
-    let before = super::tally::SWEPT.get();
-    for (seed, renewals) in [(0, false), (1, true), (2, true)] {
-        let t = thief(seed, 48, renewals);
-        for tau in [T0 - DAY, T0, T0 + 30 * DAY] {
-            compare(&t, tau, ClockState::Synced, &mut reached);
-        }
+    let mut swept = [0; 2];
+    for (r, s) in runs {
+        reached += r;
+        swept = [swept[0] + s[0], swept[1] + s[1]];
     }
-    let after = super::tally::SWEPT.get();
-    let swept = [after[0] - before[0], after[1] - before[1]];
     eprintln!("{reached:?}, renewals swept {swept:?}");
     assert!(reached.vouched > 0 && reached.revoked > 0, "{reached:?}");
     assert!(reached.over_quota > 0, "{reached:?}");

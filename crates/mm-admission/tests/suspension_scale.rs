@@ -81,13 +81,13 @@ fn mesh(seed: u64, votes: u64) -> TrustSet {
     t
 }
 
-/// The least of three timings of the allied rule over every node the set
-/// knows, on a fresh judge each time, with how many it found allied.
-fn allied_rule(t: &TrustSet) -> (Duration, usize, usize) {
+/// The least of `times` timings of the allied rule over every node the
+/// set knows, on a fresh judge each time, with how many it found allied.
+fn allied_rule(t: &TrustSet, times: usize) -> (Duration, usize, usize) {
     let nodes: Vec<NodeId> = t.known_nodes();
     let mut best = Duration::MAX;
     let mut allied = 0;
-    for _ in 0..3 {
+    for _ in 0..times {
         let at = Instant::now();
         let j = t.judge(T0 + 6 * DAY, ClockState::Synced);
         let statuses: Vec<NodeStatus> = nodes.iter().map(|n| j.node(n)).collect();
@@ -114,12 +114,16 @@ fn the_allied_rule_grows_in_step_with_one_keys_votes() {
     } else {
         512
     };
-    let small = mesh(36_300, votes);
-    let large = mesh(36_301, 4 * votes);
+    // Built side by side, before anything is timed.
+    let (small, large) = std::thread::scope(|s| {
+        let small = s.spawn(|| mesh(36_300, votes));
+        let large = mesh(36_301, 4 * votes);
+        (small.join().unwrap(), large)
+    });
     // Warm both up once (allocator, caches).
-    let _ = (allied_rule(&small), allied_rule(&large));
-    let (s, allied_small, nodes_small) = allied_rule(&small);
-    let (l, allied_large, nodes_large) = allied_rule(&large);
+    let _ = (allied_rule(&small, 1), allied_rule(&large, 1));
+    let (s, allied_small, nodes_small) = allied_rule(&small, 3);
+    let (l, allied_large, nodes_large) = allied_rule(&large, 3);
     let ratio = l.as_secs_f64() / s.as_secs_f64().max(1e-6);
     eprintln!(
         "allied rule: {} votes {s:?} ({allied_small} of {nodes_small} allied), {} votes {l:?} ({allied_large} of {nodes_large} allied), ratio {ratio:.2}",

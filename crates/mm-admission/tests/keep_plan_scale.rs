@@ -8,10 +8,10 @@
 //! holds node Revocations: §6.8's test of each, as of its date, once judged
 //! the key's whole chain afresh, and the plan walked a renewed node's whole
 //! chain of renewals once for each of its NodeCerts. A binary of its own,
-//! its tests taking turns ([`CPU`]), so no other test shares its CPU while
-//! one times.
+//! its tests timing in turns ([`CPU`]), so no other test shares its CPU
+//! while one times.
 mod common;
-use std::sync::Mutex;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -21,8 +21,30 @@ use mm_admission::object::{Revocation, SignedObject, revoke};
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{ClockState, NodeStatus, Source, TrustSet};
 
-/// Held by each test while it runs, so they time one at a time.
-static CPU: Mutex<()> = Mutex::new(());
+/// Shared by the tests while they build their trust sets, which they do
+/// side by side, and held alone by each while it times: so no test times
+/// while another builds or times.
+static CPU: RwLock<()> = RwLock::new(());
+
+/// A turn to build, alongside the other tests' builds.
+fn build_turn() -> RwLockReadGuard<'static, ()> {
+    CPU.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A turn to time, alone.
+fn timing_turn() -> RwLockWriteGuard<'static, ()> {
+    CPU.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `small` and `large` built side by side, in a build turn.
+fn build_both<T: Send>(small: impl FnOnce() -> T + Send, large: impl FnOnce() -> T) -> (T, T) {
+    let _turn = build_turn();
+    std::thread::scope(|s| {
+        let small = s.spawn(small);
+        let large = large();
+        (small.join().unwrap(), large)
+    })
+}
 
 /// A trust set where op2 has signed `pairs` NodeCerts, each endorsed by
 /// op2 1 ms later, all within one quota window, so every Endorsement's
@@ -78,13 +100,13 @@ fn chain(seed: u64, pairs: usize) -> (Mesh, TrustSet) {
     (m, t)
 }
 
-/// The least of three timings of what a fetch round and an alert pass
+/// The least of `times` timings of what a fetch round and an alert pass
 /// build from the plan: the links to fetch, the NodeCerts to fetch, the
 /// chain alerts and the pruner's keep list.
-fn round(t: &TrustSet) -> (Duration, usize) {
+fn round(t: &TrustSet, times: usize) -> (Duration, usize) {
     let mut best = Duration::MAX;
     let mut kept = 0;
-    for _ in 0..3 {
+    for _ in 0..times {
         let at = Instant::now();
         let links = t.missing_link_details(T0);
         let subjects = t.missing_subjects(T0);
@@ -111,23 +133,19 @@ fn round(t: &TrustSet) -> (Duration, usize) {
     ignore = "plan-check builds the quadratic reference with every plan"
 )]
 fn a_rounds_keep_plan_grows_in_step_with_the_chain() {
-    let _turn = CPU.lock().unwrap_or_else(|e| e.into_inner());
     let pairs = if cfg!(feature = "slow-tests") {
         1024
     } else {
         512
     };
     // Built side by side, before anything is timed.
-    let (small, large) = std::thread::scope(|s| {
-        let small = s.spawn(|| chain(36_100, pairs).1);
-        let large = chain(36_101, 4 * pairs).1;
-        (small.join().unwrap(), large)
-    });
+    let (small, large) = build_both(|| chain(36_100, pairs).1, || chain(36_101, 4 * pairs).1);
     assert!(large.len() >= 8 * pairs, "{} held", large.len());
+    let _turn = timing_turn();
     // Warm both up once (allocator, caches).
-    let _ = (round(&small), round(&large));
-    let (s, kept_small) = round(&small);
-    let (l, kept_large) = round(&large);
+    let _ = (round(&small, 1), round(&large, 1));
+    let (s, kept_small) = round(&small, 3);
+    let (l, kept_large) = round(&large, 3);
     let ratio = l.as_secs_f64() / s.as_secs_f64().max(1e-6);
     eprintln!(
         "keep plan: {} statements {s:?} ({kept_small} kept), {} statements {l:?} ({kept_large} kept), ratio {ratio:.2}",
@@ -142,6 +160,8 @@ fn a_rounds_keep_plan_grows_in_step_with_the_chain() {
         ratio < 8.0,
         "a chain four times as long took {ratio:.1} times as long: {s:?} against {l:?}"
     );
+    // Freed within the turn, so no other test times while they are.
+    drop((small, large));
 }
 
 /// A trust set where a thief of op2 has signed, for each of `n` fresh node
@@ -259,13 +279,13 @@ fn renewals_between_revocations(seed: u64, n: u64) -> TrustSet {
     t
 }
 
-/// The least of three timings of a fetch round's keep plan and of the
+/// The least of `times` timings of a fetch round's keep plan and of the
 /// allied rule for every node held, with how many nodes are revoked and
 /// how many links the plan keeps.
-fn judged(t: &TrustSet) -> (Duration, Duration, usize, usize) {
+fn judged(t: &TrustSet, times: usize) -> (Duration, Duration, usize, usize) {
     let (mut plan, mut allied) = (Duration::MAX, Duration::MAX);
     let (mut revoked, mut kept) = (0, 0);
-    for _ in 0..3 {
+    for _ in 0..times {
         let at = Instant::now();
         kept = std::hint::black_box(t.kept_links(T0)).len();
         plan = plan.min(at.elapsed());
@@ -293,17 +313,19 @@ fn judged(t: &TrustSet) -> (Duration, Duration, usize, usize) {
     ignore = "plan-check builds the quadratic reference with every plan"
 )]
 fn node_revocations_by_one_key_are_judged_in_step_with_the_chain() {
-    let _turn = CPU.lock().unwrap_or_else(|e| e.into_inner());
     let n = if cfg!(feature = "slow-tests") {
         2048
     } else {
         512
     };
-    let small = node_revocations(36_200, n);
-    let large = node_revocations(36_201, 4 * n);
-    let _ = (judged(&small), judged(&large));
-    let (sp, sa, s_revoked, _) = judged(&small);
-    let (lp, la, l_revoked, _) = judged(&large);
+    let (small, large) = build_both(
+        || node_revocations(36_200, n),
+        || node_revocations(36_201, 4 * n),
+    );
+    let _turn = timing_turn();
+    let _ = (judged(&small, 1), judged(&large, 1));
+    let (sp, sa, s_revoked, _) = judged(&small, 3);
+    let (lp, la, l_revoked, _) = judged(&large, 3);
     let plan = lp.as_secs_f64() / sp.as_secs_f64().max(1e-6);
     let allied = la.as_secs_f64() / sa.as_secs_f64().max(1e-6);
     eprintln!(
@@ -324,6 +346,8 @@ fn node_revocations_by_one_key_are_judged_in_step_with_the_chain() {
         allied < 8.0,
         "four times the Revocations took {allied:.1} times as long to judge: {sa:?} against {la:?}"
     );
+    // Freed within the turn, so no other test times while they are.
+    drop((small, large));
 }
 
 /// 512 renewals of one node between as many node Revocations, against 128
@@ -339,17 +363,19 @@ fn node_revocations_by_one_key_are_judged_in_step_with_the_chain() {
     ignore = "plan-check builds the quadratic reference with every plan"
 )]
 fn renewals_between_node_revocations_are_judged_in_step_with_the_chain() {
-    let _turn = CPU.lock().unwrap_or_else(|e| e.into_inner());
     let n = if cfg!(feature = "slow-tests") {
         512
     } else {
         128
     };
-    let small = renewals_between_revocations(36_300, n);
-    let large = renewals_between_revocations(36_301, 4 * n);
-    let _ = (judged(&small), judged(&large));
-    let (sp, sa, s_revoked, s_kept) = judged(&small);
-    let (lp, la, l_revoked, l_kept) = judged(&large);
+    let (small, large) = build_both(
+        || renewals_between_revocations(36_300, n),
+        || renewals_between_revocations(36_301, 4 * n),
+    );
+    let _turn = timing_turn();
+    let _ = (judged(&small, 1), judged(&large, 1));
+    let (sp, sa, s_revoked, s_kept) = judged(&small, 3);
+    let (lp, la, l_revoked, l_kept) = judged(&large, 3);
     let plan = lp.as_secs_f64() / sp.as_secs_f64().max(1e-6);
     let allied = la.as_secs_f64() / sa.as_secs_f64().max(1e-6);
     eprintln!(
@@ -372,4 +398,6 @@ fn renewals_between_node_revocations_are_judged_in_step_with_the_chain() {
         allied < 8.0,
         "four times the renewals took {allied:.1} times as long to judge: {sa:?} against {la:?}"
     );
+    // Freed within the turn, so no other test times while they are.
+    drop((small, large));
 }
