@@ -90,7 +90,8 @@ pub struct AlliedAuthenticator {
     clock: Clock,
     /// This node's Hello; an empty map until set.
     hello: RwLock<Option<HelloSource>>,
-    /// The Hello each authenticated peer sent in its last handshake.
+    /// The Hello each authenticated peer sent in the last handshake with
+    /// it to finish (a session keeps its own: [`session_hello`]).
     peer_hellos: Mutex<HashMap<PeerId, Value>>,
     /// The rate at which this node receives from each peer, stated in its
     /// Hello to that peer (key 2, §14.6); none until set.
