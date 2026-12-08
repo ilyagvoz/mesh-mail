@@ -315,3 +315,30 @@ fn keys_in_doubt_are_settled_though_the_old_keys_serve_again() {
         assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
     }
 }
+
+/// Flooded records go in batches of bounded size, in order, so a node
+/// with many or large records never sends a delta over a frame; a record
+/// over the bound goes alone.
+#[test]
+fn floods_are_split_into_bounded_batches() {
+    use crate::node::flood_batches;
+    let rec = |v: u64, n: usize| (v, vec![0u8; n]);
+    let sizes = |b: &[Vec<(u64, Vec<u8>)>]| -> Vec<Vec<u64>> {
+        b.iter().map(|x| x.iter().map(|r| r.0).collect()).collect()
+    };
+    let small: Vec<_> = (1..=3).map(|v| rec(v, 10)).collect();
+    assert_eq!(sizes(&flood_batches(small, 100)), vec![vec![1, 2, 3]]);
+    let big = vec![
+        rec(1, 40),
+        rec(2, 40),
+        rec(3, 40),
+        rec(4, 150),
+        rec(5, 60),
+        rec(6, 40),
+    ];
+    assert_eq!(
+        sizes(&flood_batches(big, 100)),
+        vec![vec![1, 2], vec![3], vec![4], vec![5, 6]]
+    );
+    assert!(flood_batches(Vec::new(), 100).is_empty());
+}

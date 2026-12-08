@@ -846,30 +846,33 @@ impl MailCore {
         )
     }
 
-    /// Sends records to every live neighbour.
+    /// Sends records to every live neighbour: one STATE_DELTA per batch of
+    /// [`flood_batches`], so no request outgrows a frame.
     fn flood(&self, records: Vec<(u64, Vec<u8>)>) {
         if records.is_empty() {
             return;
         }
-        #[cfg(test)]
-        lock(&self.faults.flooded).push(records.clone());
         let sessions: Vec<Session> = {
             let mut s = lock(&self.sessions);
             s.retain(|x| !x.is_closed());
             s.clone()
         };
-        let req = Self::delta_request(&records);
-        for s in sessions {
-            let req = req.clone();
-            (self.spawn)(Box::pin(async move {
-                let _ = s
-                    .call(
-                        &req,
-                        mm_net::rpc::prio::STATE,
-                        std::time::Duration::from_secs(60),
-                    )
-                    .await;
-            }));
+        for batch in flood_batches(records, FLOOD_BATCH_BYTES) {
+            #[cfg(test)]
+            lock(&self.faults.flooded).push(batch.clone());
+            let req = Self::delta_request(&batch);
+            for s in &sessions {
+                let (s, req) = (s.clone(), req.clone());
+                (self.spawn)(Box::pin(async move {
+                    let _ = s
+                        .call(
+                            &req,
+                            mm_net::rpc::prio::STATE,
+                            std::time::Duration::from_secs(60),
+                        )
+                        .await;
+                }));
+            }
         }
     }
 
@@ -3379,6 +3382,31 @@ const NODE_KEYS_MARGIN_MS: u64 = 30 * DAY_MS;
 /// before it tries again.
 const RENEW_RETRY_MS: u64 = 60_000;
 
+/// The most record material one flooded STATE_DELTA carries (a record
+/// larger than this goes alone): well under the 1 MiB frame a receiver
+/// reads, with room for the encoding.
+const FLOOD_BATCH_BYTES: usize = 256 * 1024;
+
+/// Splits records, in order, into batches whose material adds up to at
+/// most `limit` bytes; a record over `limit` is a batch of its own.
+fn flood_batches(records: Vec<(u64, Vec<u8>)>, limit: usize) -> Vec<Vec<(u64, Vec<u8>)>> {
+    let mut out: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
+    let mut size = 0;
+    for r in records {
+        match out.last_mut() {
+            Some(batch) if size + r.1.len() <= limit => {
+                size += r.1.len();
+                batch.push(r);
+            }
+            _ => {
+                size = r.1.len();
+                out.push(vec![r]);
+            }
+        }
+    }
+    out
+}
+
 /// Whether NodeKeys valid from `not_before` to `not_after` serve at `now`:
 /// they have begun, and more than the margin is left.
 fn window_serves(now: u64, not_before: u64, not_after: u64) -> bool {
@@ -3521,19 +3549,26 @@ impl Service for MailCore {
         }
         let records: Vec<(u64, Vec<u8>)> =
             self.records().into_iter().map(|(_, v, m)| (v, m)).collect();
-        if records.is_empty() {
+        // In bounded batches, as a flood: every record held can outgrow
+        // one frame.
+        let reqs: Vec<Request> = flood_batches(records, FLOOD_BATCH_BYTES)
+            .iter()
+            .map(|b| Self::delta_request(b))
+            .collect();
+        if reqs.is_empty() {
             return;
         }
-        let req = Self::delta_request(&records);
         let s = session.clone();
         (self.spawn)(Box::pin(async move {
-            let _ = s
-                .call(
-                    &req,
-                    mm_net::rpc::prio::STATE,
-                    std::time::Duration::from_secs(60),
-                )
-                .await;
+            for req in reqs {
+                let _ = s
+                    .call(
+                        &req,
+                        mm_net::rpc::prio::STATE,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .await;
+            }
         }));
     }
 }
