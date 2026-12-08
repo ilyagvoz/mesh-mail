@@ -16,6 +16,10 @@ workspace = true
 # Slow suites run on request only, never in CI:
 #   cargo test -p mm-admission --locked --features slow-tests
 slow-tests = []
+# Checks every keep plan against the reference it replaced, the square of a
+# chain's length in cost (trust/plan_reference.rs): run a suite with
+# `--features mm-admission/plan-check` to compare them there.
+plan-check = []
 
 # The raw-quinn refusal test (about 5 s of refusal waits). tests/net.rs
 # covers the same refusals through mm-net's Transport in CI.
@@ -52,3 +56,8 @@ name = "integration"
 # Its own binary: it measures its own process's resident memory.
 [[test]]
 name = "trust_row_35_memory"
+
+# Its own binary: it times a fetch round's keep plan, so no other test
+# shares its CPU. A larger chain under slow-tests.
+[[test]]
+name = "keep_plan_scale"

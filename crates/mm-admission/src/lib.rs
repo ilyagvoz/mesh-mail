@@ -22,6 +22,11 @@
 //! - [`cbor`], [`ids`], [`sig`]: strict CBOR, identifiers and strict
 //!   Ed25519, kept here until the crypto core merges (see the crate README).
 
+// The unit tests of the keep plan build their meshes with the integration
+// tests' helpers (`tests/common`), which name this crate by its name.
+#[cfg(test)]
+extern crate self as mm_admission;
+
 pub mod auth;
 pub mod beacon;
 pub mod cbor;
