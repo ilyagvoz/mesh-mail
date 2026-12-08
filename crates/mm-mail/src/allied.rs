@@ -21,14 +21,15 @@
 //! - when the operator gives addresses, the node's own signed PeerRecord
 //!   (§7.1), stored in the trust store and so gossiped with mesh state,
 //!   and originated again as §7.1's rules say: when its addresses or its
-//!   discovery epoch change, and every `peer_record_refresh`, at most once
-//!   per `peer_record_min_interval`.
+//!   software version change, and every `peer_record_refresh`, at most
+//!   once per `peer_record_min_interval`.
 //!
 //! Every part judges by one clock, the node's mesh time (§13.3): the
 //! authenticator, the trust store, [`TrustSetMesh`], discovery and the node
 //! itself, so a session the handshake admits is never closed, and a peer
 //! the node routes for never refused, for a difference between two clocks.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use mm_admission::kit::NodeBootstrap;
@@ -152,6 +153,7 @@ pub struct AlliedNode {
     pub trust: NodeTrust,
     pub mesh: Arc<TrustSetMesh>,
     advertise: Arc<RwLock<Vec<PeerAddr>>>,
+    record_failures: Arc<AtomicU64>,
     stop: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -165,6 +167,13 @@ impl AlliedNode {
             .advertise
             .write()
             .unwrap_or_else(PoisonError::into_inner) = addrs;
+    }
+
+    /// How many times the node failed to sign or store its own PeerRecord
+    /// (each is logged, and tried again a `peer_record_min_interval`
+    /// later).
+    pub fn own_record_failures(&self) -> u64 {
+        self.record_failures.load(Ordering::Relaxed)
     }
 
     /// Stops the node and its discovery: no more beacons, dials or key
@@ -321,6 +330,7 @@ pub fn start_allied_node_with_time(
         node.time.clone(),
         advertise.clone(),
     );
+    let record_failures = record.failures.clone();
     let tick = disc.params().tick;
     disc_spawn(Box::pin(record.run(tick)));
     disc.start(
@@ -336,6 +346,7 @@ pub fn start_allied_node_with_time(
         trust: store,
         mesh,
         advertise,
+        record_failures,
         stop: Arc::new(stop),
     })
 }
@@ -354,11 +365,14 @@ struct Minted {
 }
 
 /// The node's own PeerRecord (§7.1), originated by the rules there: a new
-/// one when its addresses or its discovery epoch change, or
+/// one when its addresses or its software version change, or
 /// `peer_record_refresh` has passed, and never more than one per
 /// `peer_record_min_interval`; both are the Charter's. A clock that goes
 /// back restarts both waits from the time it reads, so it neither makes a
-/// record at once nor one a tick until it catches up. (The record carries
+/// record at once nor one a tick until it catches up. A new discovery
+/// epoch is no reason of its own (design v1.4 row 50): any allied node
+/// can raise it once a minute, and nothing reads it off a PeerRecord; the
+/// next record carries it. (The record carries
 /// no links yet, so the link rules have nothing to act on.) Across a
 /// restart it starts from the record the trust store holds, so restarting
 /// with nothing changed signs nothing new.
@@ -375,6 +389,7 @@ struct OwnRecord {
     /// When a mint or a store last failed: tried again a
     /// `peer_record_min_interval` later.
     failed_at: Mutex<Option<u64>>,
+    failures: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for OwnRecord {
@@ -427,6 +442,7 @@ impl OwnRecord {
             advertise,
             last: Mutex::new(last),
             failed_at: Mutex::new(None),
+            failures: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -441,6 +457,9 @@ impl OwnRecord {
 
     /// Originates a record if one is due; returns whether it stored one.
     fn step(&self) -> bool {
+        // The time first, then the addresses: a step that reads a time
+        // after a change of addresses also reads that change.
+        let now = self.time.now_ms();
         let addrs = self
             .advertise
             .read()
@@ -449,7 +468,6 @@ impl OwnRecord {
         if addrs.is_empty() {
             return false;
         }
-        let now = self.time.now_ms();
         let params = self.store.read().params();
         let (min_interval, refresh) = (params.peer_record_min_interval, params.peer_record_refresh);
         if let Some(at) = self
@@ -473,8 +491,9 @@ impl OwnRecord {
             None => true,
             Some(last) => {
                 clamp(&mut last.at, now);
-                let changed = (&last.addrs, last.disc_epoch, &last.sw)
-                    != (&want.addrs, want.disc_epoch, &want.sw);
+                // Not `disc_epoch` (row 50): the record carries the newest
+                // epoch, but a new one alone signs nothing.
+                let changed = (&last.addrs, &last.sw) != (&want.addrs, &want.sw);
                 passed(last.at, now, min_interval) && (changed || passed(last.at, now, refresh))
             }
         };
@@ -492,6 +511,7 @@ impl OwnRecord {
             }
             Err(e) => {
                 tracing::warn!(node = %self.me, "own PeerRecord not stored: {e}");
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 *self
                     .failed_at
                     .lock()

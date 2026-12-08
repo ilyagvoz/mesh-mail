@@ -707,11 +707,12 @@ async fn a_mail_server_judges_by_its_own_mesh_time() {
     n2.shutdown();
 }
 
-/// §7.1: a mail server signs a new PeerRecord when its discovery epoch or
-/// its addresses change, and every `peer_record_refresh` (1 h), never
-/// more than one per `peer_record_min_interval` (60 s). The node's clock
-/// is moved ahead rather than waited for. On the way, op 13 from a node
-/// that is not allied is refused, and the key it offered not taken.
+/// §7.1: a mail server signs a new PeerRecord when its addresses change,
+/// and every `peer_record_refresh` (1 h), never more than one per
+/// `peer_record_min_interval` (60 s); a new discovery epoch alone signs
+/// nothing, and the next record carries it (row 50). The node's clock is
+/// moved ahead rather than waited for. On the way, op 13 from a node that
+/// is not allied is refused, and the key it offered not taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mail_server_refreshes_its_peer_record() {
     let founding = found_at(&plan(), now_ms()).unwrap();
@@ -749,13 +750,22 @@ async fn a_mail_server_refreshes_its_peer_record() {
         .serve(PeerId(n1_id.0), &mm_discovery::wire::key_request(&offered));
     assert_eq!(r.status, status::OK, "{r:?}");
     assert_eq!(n2.discovery.epoch(), 5);
-    no_new_record("within the minimum interval", &n2, &boot, first.seq).await;
+    // A new epoch alone signs nothing (design v1.4 row 50): any allied
+    // node can raise it once a minute.
     clock.ahead(Duration::from_secs(61));
-    let second = record_where("the epoch in the record", &n2, &boot, |r| r.disc_epoch == 5).await;
-    assert!(second.seq > first.seq);
-    assert_eq!(second.addrs, vec![addr(7000)]);
+    no_new_record("a new epoch alone", &n2, &boot, first.seq).await;
 
-    // New addresses.
+    // New addresses: a record at once, as the minimum interval has
+    // passed, and it carries the new epoch.
+    n2.set_advertise(vec![addr(7001)]);
+    let second = record_where("the new address", &n2, &boot, |r| {
+        r.addrs == vec![addr(7001)]
+    })
+    .await;
+    assert!(second.seq > first.seq);
+    assert_eq!(second.disc_epoch, 5);
+
+    // New addresses again, within the minimum interval: they wait.
     n2.set_advertise(vec![addr(7001), addr(7002)]);
     no_new_record("within the minimum interval", &n2, &boot, second.seq).await;
     clock.ahead(Duration::from_secs(61));
@@ -971,5 +981,64 @@ async fn a_mail_server_hands_its_key_on_only_after_the_trust_sync() {
         n1.discovery.stats()
     );
     n1.shutdown();
+    n2.shutdown();
+}
+
+/// A record the trust store would not keep (it holds one of this node's
+/// key at the top `seq`, as one signed under a far-off clock, or by a
+/// holder of a stolen key, would be) is a failure, counted and logged,
+/// and tried again only a `peer_record_min_interval` later, never each
+/// tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_server_retries_a_record_it_could_not_store_a_minute_later() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let boot = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    let clock = Shifted::default();
+    let n2 = start_clocked(
+        &boot,
+        None,
+        dir.path(),
+        Advertise::These(vec![addr(7000)]),
+        Arc::new(clock.clone()),
+    );
+    record_where("the first record", &n2, &boot, |_| true).await;
+    let at = clock.now_ms();
+    let top = mm_admission::mint::peer_record(
+        &boot.identity(),
+        mm_admission::Oid(boot.kit.charter_chain[0].oid().0),
+        PeerRecord {
+            seq: u64::MAX,
+            addrs: vec![addr(9)],
+            links: Vec::new(),
+            queue: None,
+            time: None,
+            disc_epoch: 1,
+            sw: SOFTWARE.into(),
+            elog: None,
+        },
+        mm_admission::mint::hlc(at),
+    )
+    .unwrap();
+    n2.mail.handle.insert_trust(top).unwrap();
+    assert_eq!(own_record(&n2, &boot).map(|r| r.seq), Some(u64::MAX));
+    assert_eq!(n2.own_record_failures(), 0);
+
+    n2.set_advertise(vec![addr(7001)]);
+    clock.ahead(Duration::from_secs(61));
+    wait("the first failure", Duration::from_secs(5), || {
+        n2.own_record_failures() == 1
+    })
+    .await;
+    for _ in 0..6 {
+        tokio::time::sleep(ms(100)).await;
+        assert_eq!(n2.own_record_failures(), 1, "tried again within the minute");
+    }
+    assert_eq!(own_record(&n2, &boot).map(|r| r.addrs), Some(vec![addr(9)]));
+    clock.ahead(Duration::from_secs(61));
+    wait("the second try", Duration::from_secs(5), || {
+        n2.own_record_failures() == 2
+    })
+    .await;
     n2.shutdown();
 }
