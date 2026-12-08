@@ -385,3 +385,54 @@ fn a_very_long_body_waits_for_its_ask_on_a_slow_link() {
     assert_eq!(d.body_waits, None);
     assert_eq!(d.body, body);
 }
+
+/// A file shows that it waits for an ask as soon as its mail is here, even
+/// when the link drops before the pass reaches its fetch step.
+#[test]
+fn a_new_file_shows_it_waits_even_if_the_pass_stops_early() {
+    let (node, clock) = mesh();
+    node.set_user_link_speed("bob@south", LinkSpeed::Constrained);
+    let (alice, bob) = (
+        Device::new("alice@north", &clock),
+        Device::new("bob@south", &clock),
+    );
+    let (mut a, mut b) = (alice.open(&node), bob.open(&node));
+    // Bob reads a first message that asks for a read receipt: the receipt
+    // waits to go with his next sync.
+    a.send(&Draft {
+        read_receipt: true,
+        ..draft("bob@south", "first", "please confirm")
+    })
+    .unwrap();
+    settle(&mut a);
+    settle(&mut b);
+    let first = b.list(Folder::Inbox).unwrap()[0].id;
+    b.open_message(first).unwrap();
+
+    // The next sync brings mail with a large file, then drops while it
+    // sends that receipt, before it fetches anything.
+    a.send(&with_files(
+        "see the file",
+        vec![file("survey.bin", noise(LARGE, 4))],
+    ))
+    .unwrap();
+    settle(&mut a);
+    node.inject(Op::SendReceipt, mm_client::testing::Fault::Unreachable);
+    let report = b.sync_now().unwrap();
+    assert!(report.error.is_some(), "{report:?}");
+    let id = b
+        .list(Folder::Inbox)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id != first)
+        .unwrap()
+        .id;
+    assert!(
+        matches!(
+            b.message(id).unwrap().attachments[0].state,
+            AttachmentState::OnRequest { chunks_held: 0, .. }
+        ),
+        "{:?}",
+        b.message(id).unwrap().attachments
+    );
+}
