@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -286,6 +286,25 @@ CREATE INDEX raw_entries_waiting ON raw_entries (waits) WHERE waits = 1;
 CREATE INDEX raw_entries_msg_id ON raw_entries (msg_id);
 ";
 
+/// Version 7: the recipients' directory records each variant was sealed
+/// to. An evidence file names the KeyBundle a recipient's wrap was sealed
+/// to and carries it (design §11.7, keys 2 and 7); once the recipient
+/// rotates its keys the directory holds only the new ones, so the sealing
+/// device keeps the ones it used. Rows sealed before hold none.
+const SCHEMA_V7: &str = "
+-- A recipient's directory record as it was when a variant was sealed to
+-- it, by the SHA-256 of its material: variants sealed to the same keys
+-- share one row.
+CREATE TABLE sealed_keys (
+    digest BLOB PRIMARY KEY,
+    address TEXT NOT NULL,
+    mailbox BLOB NOT NULL,
+    material BLOB NOT NULL
+);
+-- CBOR [digest], one per recipient record the variant was sealed with.
+ALTER TABLE submissions ADD COLUMN keys BLOB;
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -366,7 +385,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=5 => {
+            0..=6 => {
                 let tx = self.conn.transaction()?;
                 // Builds of the attachments work made before it took
                 // version 5 wrote its tables as version 3 (with no home
@@ -420,9 +439,10 @@ impl Store {
                 if version <= 4 && !files_early {
                     tx.execute_batch(SCHEMA_V5)?;
                 }
-                if !claims_early {
+                if version <= 5 && !claims_early {
                     tx.execute_batch(SCHEMA_V6)?;
                 }
+                tx.execute_batch(SCHEMA_V7)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -647,7 +667,7 @@ mod tests {
     /// How an older database was laid out.
     #[derive(Clone, Copy, Debug)]
     enum Old {
-        /// A released schema version, 1 to 5, as that version made it.
+        /// A released schema version, 1 to 6, as that version made it.
         Released(i64),
         /// An unreleased build of the attachments work from before it took
         /// version 5: 3 is versions 1 and 2 with the files tables, 4 adds
@@ -676,12 +696,13 @@ mod tests {
     }
 
     /// Every layout an older build may have left, oldest first.
-    const OLD_LAYOUTS: [Old; 8] = [
+    const OLD_LAYOUTS: [Old; 9] = [
         Old::Released(1),
         Old::Released(2),
         Old::Released(3),
         Old::Released(4),
         Old::Released(5),
+        Old::Released(6),
         Old::EarlyFiles(3),
         Old::EarlyFiles(4),
         Old::EarlyClaims(4),
@@ -709,6 +730,9 @@ mod tests {
                 }
                 if version >= 5 {
                     conn.execute_batch(SCHEMA_V5).unwrap();
+                }
+                if version >= 6 {
+                    conn.execute_batch(SCHEMA_V6).unwrap();
                 }
             }
             Old::EarlyFiles(_) => {
@@ -750,7 +774,7 @@ mod tests {
         }
     }
 
-    /// A database written at a released `version` (1 to 5).
+    /// A database written at a released `version` (1 to 6).
     fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[SetAside<'_>]) {
         seed_db(path, key, Old::Released(version), set_aside);
     }

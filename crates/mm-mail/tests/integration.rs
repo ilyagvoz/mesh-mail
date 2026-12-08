@@ -25,6 +25,8 @@
 mod allied;
 #[path = "blobs.rs"]
 mod blobs;
+#[path = "evidence_rotation.rs"]
+mod evidence_rotation;
 
 /// Fails if a file in `tests/` is neither one of the modules above nor its
 /// own `[[test]]` target, so no test silently stops being built.

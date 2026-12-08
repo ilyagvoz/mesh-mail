@@ -1823,9 +1823,15 @@ impl DeviceLoop {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 let mailbox = MailboxId(mailbox.0);
                 return match (&sv.submission, &sv.sent_copy) {
-                    (Some(sub), _) => {
-                        evidence::export(&self.secrets, &self.dir, &v, sub, &held, &mailbox)
-                    }
+                    (Some(sub), _) => evidence::export(
+                        &self.secrets,
+                        &self.dir,
+                        &v,
+                        sub,
+                        &sv.sealed_to,
+                        &held,
+                        &mailbox,
+                    ),
                     (None, Some(copy)) => evidence::export_sent_copy(
                         &self.secrets,
                         &self.dir,
