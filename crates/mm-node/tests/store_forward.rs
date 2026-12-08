@@ -801,3 +801,89 @@ async fn mail_goes_around_a_peer_gone_silent() {
     assert_eq!(m.node("s2").stats().unwrap().items_received, relayed);
     assert_eq!(m.node("s1").stats().unwrap().sessions_opened, opened);
 }
+
+/// A direct link that dies in one direction only, s3 to s1. s1 hears
+/// nothing from s3 and routes around it, as for a link cut both ways. s3
+/// still hears s1's keep-alives, but s1 acknowledges nothing s3 sends, so
+/// s3 routes its mail for s1 through s2 too, well inside the idle timeout,
+/// instead of offering it down the dead direction again and again. When
+/// the direction comes back, both use the same session again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_goes_around_a_link_dead_one_way() {
+    let _t = TIMING.lock().await;
+    let m = TestMesh::new(37, LinkProfile::perfect().with_latency(ms(40)));
+    let mut p = params();
+    // Far longer than every wait below: only the rule can end the wait.
+    p.link.idle_timeout = Some(secs(120));
+    p.server_idle_timeout = secs(120);
+    p.link.keep_alive = Some(ms(500));
+    m.add_node("s1", p.clone(), &[("s3", &["s2"])]);
+    m.add_node("s2", p.clone(), &[]);
+    m.add_node("s3", p.clone(), &[("s1", &["s2"])]);
+    for n in ["s1", "s2", "s3"] {
+        m.wait_started(n).await;
+    }
+    for (a, b) in [("s1", "s3"), ("s1", "s2"), ("s2", "s3")] {
+        m.wait_connected(a, b, secs(30)).await;
+        m.wait_connected(b, a, secs(30)).await;
+    }
+    // Ready both ways: a message each way crosses the direct link.
+    let first = m.node("s1").submit(&mail("s1", "s3", 3, 0, 300)).unwrap();
+    let back = m.node("s3").submit(&mail("s3", "s1", 1, 9, 300)).unwrap();
+    wait_filed(&m, "s3", &[first], secs(30)).await;
+    wait_filed(&m, "s1", &[back], secs(30)).await;
+    wait_empty(&m, "s1", secs(30)).await;
+    wait_empty(&m, "s3", secs(30)).await;
+    assert_eq!(m.node("s2").stats().unwrap().items_received, 0);
+
+    m.mesh.net().set_link_up("s3", "s1", false);
+    let to_s3: Vec<_> = (1..4)
+        .map(|n| m.node("s1").submit(&mail("s1", "s3", 3, n, 300)).unwrap())
+        .collect();
+    let to_s1: Vec<_> = (0..2)
+        .map(|n| m.node("s3").submit(&mail("s3", "s1", 1, n, 300)).unwrap())
+        .collect();
+    // Well inside the idle timeout, and inside one request timeout (15 s):
+    // both ways went through s2, acceptances too.
+    wait_filed(&m, "s3", &to_s3, secs(10)).await;
+    wait_filed(&m, "s1", &to_s1, secs(10)).await;
+    wait_empty(&m, "s1", secs(10)).await;
+    wait_empty(&m, "s3", secs(10)).await;
+    let st1 = m.node("s1").stats().unwrap();
+    let st3 = m.node("s3").stats().unwrap();
+    assert!(st1.sessions_silent >= 1, "s1: {st1:?}");
+    // s3 still hears s1: it routed around s1 because s1 stopped
+    // acknowledging, not for silence.
+    assert_eq!(st3.sessions_silent, 0, "s3: {st3:?}");
+    assert!(st3.sessions_deaf >= 1, "s3: {st3:?}");
+    assert!(m.node("s2").stats().unwrap().items_received >= 3 + 2);
+    // The session was not closed: it is still open at both ends.
+    assert!(m.node("s1").connected().unwrap().contains(&id("s3")));
+    assert!(m.node("s3").connected().unwrap().contains(&id("s1")));
+
+    // The direction comes back: both route through the same session again.
+    m.mesh.net().set_link_up("s3", "s1", true);
+    let opened = (
+        m.node("s1").stats().unwrap().sessions_opened,
+        m.node("s3").stats().unwrap().sessions_opened,
+    );
+    m.wait(secs(60), "s1 and s3 to route to each other again", || {
+        m.node("s1").routable().unwrap().contains(&id("s3"))
+            && m.node("s3").routable().unwrap().contains(&id("s1"))
+    })
+    .await;
+    // What was still crossing s2 (copies of what went back to the queue,
+    // and their acceptances) settles first.
+    tokio::time::sleep(secs(2)).await;
+    wait_empty(&m, "s2", secs(30)).await;
+    let relayed = m.node("s2").stats().unwrap().items_received;
+    let last = m.node("s1").submit(&mail("s1", "s3", 3, 8, 300)).unwrap();
+    let reply = m.node("s3").submit(&mail("s3", "s1", 1, 8, 300)).unwrap();
+    wait_filed(&m, "s3", &[last], secs(30)).await;
+    wait_filed(&m, "s1", &[reply], secs(30)).await;
+    wait_empty(&m, "s1", secs(30)).await;
+    wait_empty(&m, "s3", secs(30)).await;
+    assert_eq!(m.node("s2").stats().unwrap().items_received, relayed);
+    assert_eq!(m.node("s1").stats().unwrap().sessions_opened, opened.0);
+    assert_eq!(m.node("s3").stats().unwrap().sessions_opened, opened.1);
+}

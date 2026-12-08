@@ -1357,6 +1357,8 @@ struct SessionInner {
     /// The Hello the peer sent in this session's own handshake (§8.4).
     peer_hello: Option<Vec<u8>>,
     timing: Timing,
+    /// Requests this side has sent, for [`Session::requests`].
+    requests: AtomicU64,
 }
 
 /// The stopped future of a finished send stream (see
@@ -1498,6 +1500,7 @@ impl Session {
                     slot: Arc::new(tokio::sync::Semaphore::new(1)),
                     samples: Mutex::new(Vec::new()),
                 },
+                requests: AtomicU64::new(0),
             }),
         }
     }
@@ -1569,6 +1572,58 @@ impl Session {
     pub fn heard(&self) -> u64 {
         let rx = self.inner.conn.stats().frame_rx;
         rx.acks + rx.ping + rx.stream
+    }
+
+    /// What the peer's QUIC has acknowledged of what this side sends, as
+    /// a value that changes when a new acknowledgement arrives (a new
+    /// round-trip sample, a congestion window grown or cut, a loss found
+    /// by a later acknowledgement) and stays still while only old
+    /// acknowledgements arrive, which QUIC ignores. A change shows that the
+    /// peer hears this side; no change shows nothing by itself: an idle
+    /// side sends nothing new to acknowledge (see [`Self::confirm`]).
+    pub fn acked(&self) -> Acked {
+        let path = self.inner.conn.stats().path;
+        Acked {
+            rtt: path.rtt,
+            cwnd: path.cwnd,
+            lost: path.lost_packets,
+        }
+    }
+
+    /// How many requests this side has sent on the session with
+    /// [`Self::call`] and its kin; [`Self::confirm`] does not count.
+    pub fn requests(&self) -> u64 {
+        self.inner.requests.load(Ordering::Relaxed)
+    }
+
+    /// Sends `req` on a stream of its own to learn whether the peer hears
+    /// this side: resolves once the peer's QUIC has acknowledged every
+    /// byte of it, or once the peer stopped the stream, which an honest
+    /// peer does only once it has received it.
+    ///
+    /// [`Self::heard`] cannot tell this: a peer that no longer hears this
+    /// side still sends its keep-alives, and they still arrive when only
+    /// the direction toward the peer has died. Nor can the acknowledgements
+    /// it counts, as QUIC repeats old ones in every packet until it learns
+    /// they arrived. The acknowledgement of new stream data can only come
+    /// from a peer that received it, and comes back without waiting on the
+    /// peer's application.
+    ///
+    /// Resolves with an error if the connection is lost first; it sets no
+    /// time limit of its own. The answer is left in the returned
+    /// [`Answer`], to be read or dropped.
+    pub async fn confirm(&self, req: &Request, prio: i32) -> Result<Answer, CallError> {
+        let (mut send, recv) = self.inner.conn.open_bi().await?;
+        let _ = send.set_priority(prio);
+        frame::write(&mut send, &req.to_value())
+            .await
+            .map_err(write_err)?;
+        let _ = send.finish();
+        match send.stopped().await {
+            Ok(_) => Ok(Answer { recv }),
+            Err(StoppedError::ConnectionLost(e)) => Err(CallError::Connection(e)),
+            Err(e) => Err(CallError::Stream(e.to_string())),
+        }
     }
 
     /// Reclassifies the session (design §14.1: every minute, from live
@@ -1753,6 +1808,7 @@ impl Session {
     where
         F: FnMut(Response) -> Result<bool, CallError>,
     {
+        self.inner.requests.fetch_add(1, Ordering::Relaxed);
         // The first look is taken before the request leaves, so the look
         // before the answer's first datagram is always one of the flight's.
         let timer = permit.map(|p| FlightTimer::new(self.clone(), p));
@@ -1796,6 +1852,35 @@ impl Session {
     pub async fn accept_stream(&self) -> Result<RequestStream, ConnectionError> {
         let (send, recv) = self.inner.conn.accept_bi().await?;
         Ok(RequestStream { send, recv })
+    }
+}
+
+/// See [`Session::acked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Acked {
+    rtt: Duration,
+    cwnd: u64,
+    lost: u64,
+}
+
+/// The answer to a request sent with [`Session::confirm`].
+#[derive(Debug)]
+pub struct Answer {
+    recv: RecvStream,
+}
+
+/// The most of an [`Answer`] that [`Answer::discard`] reads.
+const DISCARD_MAX: usize = 4096;
+
+impl Answer {
+    /// Reads the answer to its end and drops it, so the stream closes
+    /// without a STOP_SENDING. One still unfinished after `timeout`, or
+    /// longer than a few KiB, is stopped instead.
+    pub async fn discard(mut self, timeout: Duration) {
+        let read = tokio::time::timeout(timeout, self.recv.read_to_end(DISCARD_MAX)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            let _ = self.recv.stop(VarInt::from_u32(0));
+        }
     }
 }
 
