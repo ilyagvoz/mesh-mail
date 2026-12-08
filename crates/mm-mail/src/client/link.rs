@@ -339,7 +339,9 @@ impl QuicHomeNode {
         matches!(self.class(), LinkClass::Constrained | LinkClass::Severe)
     }
 
-    /// The live session's class, else the configured one (design §14.1).
+    /// The session's class, else the configured one (design §14.1). A
+    /// client's session takes its class from the configuration: only a
+    /// node's sessions are reclassified from measurements so far.
     fn class(&self) -> LinkClass {
         match &self.wire {
             Wire::Quic {

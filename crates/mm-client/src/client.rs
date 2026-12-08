@@ -162,6 +162,15 @@ pub struct SyncReport {
     pub error: Option<String>,
 }
 
+/// A message's files, whether its long body is still to come, why it
+/// never will, and the long body when it waits for an ask.
+type Summaries = (
+    Vec<AttachmentSummary>,
+    bool,
+    Option<String>,
+    Option<AttachmentSummary>,
+);
+
 /// One user's mailbox on this device.
 pub struct Client {
     store: Store,
@@ -887,7 +896,8 @@ impl Client {
             .then(|| note.as_deref().and_then(rejection_code))
             .flatten();
         let mut not_counted = Vec::new();
-        let (attachments, body_pending, body_failed) = self.attachment_summaries(id.0)?;
+        let (attachments, body_pending, body_failed, body_waits) =
+            self.attachment_summaries(id.0)?;
         let mut problem = None;
         let (k3_required, open_signed): (bool, bool) = if folder == "inbox" {
             let (incoming, signed): (Option<Vec<u8>>, bool) = self.store.conn.query_row(
@@ -934,6 +944,11 @@ impl Client {
             let locked =
                 locked
                     .or(body_failed.map(|why| format!("its text cannot be fetched: {why}")))
+                    .or(body_waits.as_ref().map(|_| {
+                        "its text is long and your connection is slow, so it is fetched only \
+                     when you ask for it"
+                            .into()
+                    }))
                     .or(body_pending
                         .then(|| "its text is still being fetched from your server".into()));
             (Folder::Inbox, locked, Vec::new(), None)
@@ -976,6 +991,7 @@ impl Client {
             problem,
             attachments,
             body_pending,
+            body_waits,
         })
     }
 
@@ -1040,11 +1056,9 @@ impl Client {
     }
 
     /// A message's files for the reader, whether its long body is still to
-    /// come, and why it never will, if so.
-    fn attachment_summaries(
-        &self,
-        message_id: i64,
-    ) -> Result<(Vec<AttachmentSummary>, bool, Option<String>), ClientError> {
+    /// come, why it never will, if so, and the long body when it waits for
+    /// the user's ask.
+    fn attachment_summaries(&self, message_id: i64) -> Result<Summaries, ClientError> {
         type Row = (
             i64,
             String,
@@ -1057,10 +1071,11 @@ impl Client {
             Option<String>,
             bool,
             bool,
+            i64,
         );
         let mut stmt = self.store.conn.prepare(
             "SELECT a.idx, a.name, a.mime, a.size, a.data IS NOT NULL, a.root, a.count,
-                    a.long_body, a.note, a.on_request AND NOT a.asked, a.failed
+                    a.long_body, a.note, a.on_request AND NOT a.asked, a.failed, a.chunk_size
              FROM attachments a WHERE a.message_id = ?1 ORDER BY a.idx",
         )?;
         let rows: Vec<Row> = stmt
@@ -1077,13 +1092,17 @@ impl Client {
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             })?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
         let mut body_pending = false;
         let mut body_failed = None;
-        for (idx, name, mime, size, ready, root, count, long_body, note, waits, failed) in rows {
+        let mut body_waits = None;
+        for (idx, name, mime, size, ready, root, count, long_body, note, waits, failed, chunk) in
+            rows
+        {
             let state = if ready {
                 AttachmentState::Ready
             } else if failed {
@@ -1101,9 +1120,7 @@ impl Client {
                 };
                 let chunks_held = u64::try_from(held).unwrap_or(0);
                 let chunks = u64::try_from(count).unwrap_or(0);
-                // A long body never waits for an ask (design §11.6 item
-                // 7), so it never shows as one that does.
-                if waits && !long_body {
+                if waits {
                     AttachmentState::OnRequest {
                         chunks_held,
                         chunks,
@@ -1115,12 +1132,39 @@ impl Client {
                     }
                 }
             };
+            // What the fetch still takes over the link at most: the chunks
+            // not here, at their stated size.
+            let download_bytes = match state {
+                AttachmentState::Fetching {
+                    chunks_held,
+                    chunks,
+                }
+                | AttachmentState::OnRequest {
+                    chunks_held,
+                    chunks,
+                } => chunks
+                    .saturating_sub(chunks_held)
+                    .saturating_mul(u64::try_from(chunk).unwrap_or(0)),
+                _ => 0,
+            };
             if long_body {
                 // The body itself, not a file: shown once it is here.
                 match state {
                     AttachmentState::Failed(why) => body_failed = Some(why),
-                    AttachmentState::Fetching { .. } | AttachmentState::OnRequest { .. } => {
-                        body_pending = true
+                    AttachmentState::Fetching { .. } => body_pending = true,
+                    AttachmentState::OnRequest { .. } => {
+                        body_pending = true;
+                        if body_waits.is_none() {
+                            body_waits = Some(AttachmentSummary {
+                                index: u32::try_from(idx).unwrap_or(u32::MAX),
+                                name,
+                                mime,
+                                size: u64::try_from(size).unwrap_or(0),
+                                download_bytes,
+                                state,
+                                note: None,
+                            });
+                        }
                     }
                     AttachmentState::Ready => {}
                 }
@@ -1136,11 +1180,12 @@ impl Client {
                 name,
                 mime,
                 size: u64::try_from(size).unwrap_or(0),
+                download_bytes,
                 state,
                 note,
             });
         }
-        Ok((out, body_pending, body_failed))
+        Ok((out, body_pending, body_failed, body_waits))
     }
 
     /// One file of a message, once held on this device (always, for mail
@@ -1186,7 +1231,8 @@ impl Client {
         }
     }
 
-    /// The user asks for one file of a received message: it is fetched by
+    /// The user asks for one file of a received message, or for its long
+    /// body when that waits ([`MessageDetail::body_waits`]): it is fetched by
     /// the next sync passes, whatever the link, ahead of files nobody asked
     /// for (design §14.1, §14.2), and resumes where a cut left it. The ask
     /// is kept on this device, so it holds over a dropped link and a
@@ -1198,7 +1244,7 @@ impl Client {
             .conn
             .query_row(
                 "SELECT data IS NOT NULL, failed FROM attachments
-                 WHERE message_id = ?1 AND idx = ?2 AND long_body = 0",
+                 WHERE message_id = ?1 AND idx = ?2",
                 params![id.0, i64::from(index)],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -2097,6 +2143,9 @@ impl Client {
         self.check_new_incoming()?;
         report.opened += self.release_pending()?;
         report.opened += self.open_pending()?;
+        // New mail's files show whether they wait for an ask at once, even
+        // if the link drops before this pass fetches anything.
+        self.mark_waiting_files()?;
         self.retry_read_receipts()?;
         report.receipts_sent += self.send_receipts()?;
         self.fetch_attachments()?;
@@ -2779,30 +2828,48 @@ impl Client {
         Ok(opened)
     }
 
-    /// Fetches the chunks of received files and long bodies from the home
-    /// node, resuming at byte offsets after a cut (§11.6 items 5 and 6),
-    /// and opens each once it is whole. Long bodies go first, then the
-    /// files the user asked for (§14.2). On a slow link only those come:
-    /// other files wait for an ask, but on a constrained link those up to
-    /// `eager_file_max_bytes` (§14.1). A refusal that may pass is noted on
-    /// the file and tried again with the next sync; only a sign that the
-    /// link is down stops the pass.
-    fn fetch_attachments(&mut self) -> Result<(), Halt> {
-        // Which files wait for an ask, by the link as it stands now. A pass
-        // on a fast link clears the mark, and fetches them all.
-        let wait_over: Option<i64> = match self.node.link_speed() {
+    /// Marks, by the link as it stands now, which received files wait for
+    /// the user's ask (design §14.1): none on a fast link; on a constrained
+    /// one those over `eager_file_max_bytes`; on a severe one all. A
+    /// message's long body (its first, §11.6 item 7) never waits unless it
+    /// is over `eager_body_max_bytes`. A file counts as large as the most
+    /// it can take over the link, its chunks at their stated size, and not
+    /// smaller than the sender says: a sender cannot make a large file look
+    /// small. An ask holds on any link. Only rows whose mark changes are
+    /// written.
+    fn mark_waiting_files(&self) -> Result<(), ClientError> {
+        let file_max: Option<i64> = match self.node.link_speed() {
             LinkSpeed::Fast => None,
             LinkSpeed::Constrained => {
                 Some(i64::try_from(self.params.eager_file_max_bytes).unwrap_or(i64::MAX))
             }
             LinkSpeed::Severe => Some(-1),
         };
+        let body_max = i64::try_from(self.params.eager_body_max_bytes).unwrap_or(i64::MAX);
+        let waits = "(?1 IS NOT NULL AND asked = 0
+             AND max(size, count * chunk_size) > CASE
+                 WHEN long_body = 1 AND idx = (SELECT min(b.idx) FROM attachments b
+                     WHERE b.message_id = attachments.message_id AND b.long_body = 1)
+                 THEN ?2 ELSE ?1 END)";
         self.store.conn.execute(
-            "UPDATE attachments
-             SET on_request = (?1 IS NOT NULL AND size > ?1 AND long_body = 0 AND asked = 0)
-             WHERE data IS NULL AND failed = 0",
-            [wait_over],
+            &format!(
+                "UPDATE attachments SET on_request = {waits}
+                 WHERE data IS NULL AND failed = 0 AND on_request IS NOT {waits}"
+            ),
+            params![file_max, body_max],
         )?;
+        Ok(())
+    }
+
+    /// Fetches the chunks of received files and long bodies from the home
+    /// node, resuming at byte offsets after a cut (§11.6 items 5 and 6),
+    /// and opens each once it is whole. Files the user asked for go first
+    /// (§14.2), then long bodies. On a slow link only those come that do
+    /// not wait for an ask ([`Self::mark_waiting_files`]). A refusal that
+    /// may pass is noted on the file and tried again with the next sync;
+    /// only a sign that the link is down stops the pass.
+    fn fetch_attachments(&mut self) -> Result<(), Halt> {
+        self.mark_waiting_files()?;
         type Row = (i64, i64, Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, bool);
         let rows: Vec<Row> = {
             let mut stmt = self.store.conn.prepare(
@@ -2810,7 +2877,7 @@ impl Client {
                  FROM attachments
                  WHERE data IS NULL AND failed = 0 AND root IS NOT NULL AND reference IS NOT NULL
                    AND on_request = 0
-                 ORDER BY long_body DESC, asked DESC, message_id, idx",
+                 ORDER BY asked DESC, long_body DESC, message_id, idx",
             )?;
             stmt.query_map([], |r| {
                 Ok((
@@ -3973,6 +4040,126 @@ mod tests {
             }
         }
         panic!("sync did not settle");
+    }
+
+    /// Bob's mail with `files` files of `len` bytes each and `body`, held
+    /// on a severe link so nothing of them is fetched; returns his
+    /// message's id.
+    fn files_waiting_at_bob(
+        node: &FakeNode,
+        clock: &ManualClock,
+        body: &str,
+        files: usize,
+        len: usize,
+    ) -> (Client, LocalId) {
+        for user in ["alice@north", "bob@south"] {
+            node.add_user(user);
+        }
+        node.set_user_link_speed("bob@south", LinkSpeed::Severe);
+        let (va, vb) = (MemoryVault::default(), MemoryVault::default());
+        let mut a = open(node, clock, "alice@north", &va);
+        let mut b = open(node, clock, "bob@south", &vb);
+        a.send(&Draft {
+            to: "bob@south".into(),
+            subject: "s".into(),
+            body: body.into(),
+            attachments: (0..files)
+                .map(|n| Attachment {
+                    name: format!("big{n}.bin"),
+                    mime: "application/octet-stream".into(),
+                    data: (0..len).map(|i| ((i + n) * 31 % 251) as u8).collect(),
+                })
+                .collect(),
+            ..Draft::default()
+        })
+        .unwrap();
+        settle(&mut a);
+        settle(&mut b);
+        let id = b.list(Folder::Inbox).unwrap()[0].id;
+        (b, id)
+    }
+
+    /// A sender cannot make a large file look small to have a slow link
+    /// fetch it unasked: what its chunks take counts, not the size it
+    /// states (design §14.1).
+    #[test]
+    fn a_file_stated_small_with_large_chunks_still_waits() {
+        let node = FakeNode::new();
+        let clock = ManualClock::new(1_800_000_000_000);
+        let (mut b, id) = files_waiting_at_bob(&node, &clock, "see the file", 1, 300_000);
+        b.store
+            .conn
+            .execute(
+                "UPDATE attachments SET size = 1 WHERE message_id = ?1",
+                [id.0],
+            )
+            .unwrap();
+        node.set_user_link_speed("bob@south", LinkSpeed::Constrained);
+        settle(&mut b);
+        b.sync_now().unwrap();
+        let f = &b.message(id).unwrap().attachments[0];
+        assert_eq!(f.size, 1);
+        assert!(
+            matches!(f.state, AttachmentState::OnRequest { .. }),
+            "{f:?}"
+        );
+        assert!(f.download_bytes >= 300_000, "{f:?}");
+        assert_eq!(node.pieces_served(), 0);
+    }
+
+    /// Only a message's first long body comes unasked on a slow link, and
+    /// only up to `eager_body_max_bytes`: a sender cannot pass files off as
+    /// long bodies to skip the ask.
+    #[test]
+    fn files_passed_off_as_long_bodies_still_wait() {
+        // The only long body, but over the cap.
+        let node = FakeNode::new();
+        let clock = ManualClock::new(1_800_000_000_000);
+        let (mut b, id) = files_waiting_at_bob(&node, &clock, "see the file", 1, 1_200_000);
+        b.store
+            .conn
+            .execute(
+                "UPDATE attachments SET long_body = 1 WHERE message_id = ?1",
+                [id.0],
+            )
+            .unwrap();
+        settle(&mut b);
+        b.sync_now().unwrap();
+        let d = b.message(id).unwrap();
+        assert!(d.body_waits.is_some(), "{d:?}");
+        assert!(
+            d.locked_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("when you ask")),
+            "{:?}",
+            d.locked_reason
+        );
+        assert_eq!(node.pieces_served(), 0);
+
+        // Two parts passed off as long bodies: one may come unasked as the
+        // message's text, the other waits like a file.
+        let node = FakeNode::new();
+        let (mut b, id) = files_waiting_at_bob(&node, &clock, "see the files", 2, 300_000);
+        b.store
+            .conn
+            .execute(
+                "UPDATE attachments SET long_body = 1 WHERE message_id = ?1",
+                [id.0],
+            )
+            .unwrap();
+        settle(&mut b);
+        b.sync_now().unwrap();
+        let held: i64 = b
+            .store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM attachments WHERE message_id = ?1 AND data IS NOT NULL",
+                [id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held, 1, "one part came, the other waits");
+        assert!(b.message(id).unwrap().body_waits.is_some());
     }
 
     /// Sent mail and receipts stored before homes were kept (schema 2)

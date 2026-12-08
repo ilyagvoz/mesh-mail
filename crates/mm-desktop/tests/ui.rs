@@ -1013,9 +1013,12 @@ fn a_large_file_on_a_slow_link_waits_for_its_download_button() {
     let _ = app.update(Message::SyncNow);
     let id = app.list()[0].id;
     let _ = app.update(Message::Select(id));
+    let fetch = app.detail().unwrap().attachments[0].download_bytes;
+    assert!(fetch >= 300_000, "{fetch}");
+    let label = format!("Download ({})", mm_desktop::format::size(fetch));
     let mut ui = simulator(app.view());
     assert!(ui.find("not downloaded: your connection is slow").is_ok());
-    let _ = ui.click("Download (293 KB)").unwrap();
+    let _ = ui.click(label.as_str()).unwrap();
     let pressed: Vec<Message> = ui.into_messages().collect();
     assert!(
         matches!(pressed[..], [Message::DownloadAttachment(i, 0)] if i == id),
@@ -1031,5 +1034,6 @@ fn a_large_file_on_a_slow_link_waits_for_its_download_button() {
     );
     let mut ui = simulator(app.view());
     assert!(ui.find("Save as…").is_ok());
-    assert!(ui.find("Download (293 KB)").is_err());
+    assert!(ui.find(label.as_str()).is_err());
+    assert_eq!(app.status(), "Up to date.");
 }

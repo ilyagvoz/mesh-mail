@@ -123,6 +123,11 @@ fn on_a_constrained_link_a_large_file_waits_for_the_ask_and_the_body_does_not() 
             }
         )
     );
+    assert_eq!(
+        large.download_bytes,
+        chunks_of(LARGE) * TEST_CHUNK_SIZE as u64,
+        "the button shows what the fetch takes"
+    );
     let err = b.attachment(id, 1).unwrap_err().to_string();
     assert!(err.contains("when you ask"), "{err}");
     let served = node.pieces_served();
@@ -263,8 +268,7 @@ fn waiting_files_come_once_the_link_is_fast_again() {
     assert_eq!(node.pieces_served(), pieces_of(SMALL) + pieces_of(LARGE));
 }
 
-/// Asking for a file that is not there, or for the long body (no file the
-/// user sees), is refused.
+/// Asking for a file that is not there is refused.
 #[test]
 fn an_ask_for_no_such_file_is_refused() {
     let (node, clock) = mesh();
@@ -285,7 +289,8 @@ fn an_ask_for_no_such_file_is_refused() {
     assert_eq!(shown.len(), 2);
     assert!(node.pieces_served() > 0, "the body travelled as chunks");
     let body = (0..3).find(|i| !shown.contains(i)).unwrap();
-    assert!(b.request_attachment(id, body).is_err(), "the long body");
+    // The long body is here: asking for it changes nothing.
+    b.request_attachment(id, body).unwrap();
     assert!(b.request_attachment(id, 7).is_err());
     assert!(b.request_attachment(LocalId(id.0 + 100), 0).is_err());
 }
@@ -341,4 +346,42 @@ fn an_asked_file_comes_ahead_of_the_others() {
     settle(&mut b);
     assert_eq!(b.attachment(id, 0).unwrap().data, noise(LARGE, 5));
     assert_eq!(b.attachment(id, 1).unwrap().data, noise(LARGE, 6));
+}
+
+/// A long body over what a slow link fetches unasked waits like a file:
+/// the message says so, and the text comes once the user asks.
+#[test]
+fn a_very_long_body_waits_for_its_ask_on_a_slow_link() {
+    let (node, clock) = mesh();
+    node.set_user_link_speed("bob@south", LinkSpeed::Constrained);
+    let (alice, mut bob) = (
+        Device::new("alice@north", &clock),
+        Device::new("bob@south", &clock),
+    );
+    bob.params.eager_body_max_bytes = 8 * 1024;
+    let (mut a, mut b) = (alice.open(&node), bob.open(&node));
+    let body = long_text(24_000);
+    a.send(&draft("bob@south", "the report", &body)).unwrap();
+    settle(&mut a);
+    settle(&mut b);
+    let id = b.list(Folder::Inbox).unwrap()[0].id;
+    let d = b.open_message(id).unwrap();
+    assert!(d.body_pending);
+    let waits = d.body_waits.expect("the body waits");
+    assert!(waits.download_bytes > 8 * 1024);
+    assert!(
+        d.locked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("when you ask")),
+        "{:?}",
+        d.locked_reason
+    );
+    assert_eq!(node.pieces_served(), 0);
+
+    b.request_attachment(id, waits.index).unwrap();
+    settle(&mut b);
+    let d = b.open_message(id).unwrap();
+    assert_eq!(d.locked_reason, None);
+    assert_eq!(d.body_waits, None);
+    assert_eq!(d.body, body);
 }

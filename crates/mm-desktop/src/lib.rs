@@ -273,8 +273,8 @@ pub enum Message {
     SaveAttachment(LocalId, u32),
     /// Opens the system's dialog to choose where to save a file.
     SaveAttachmentAs(LocalId, u32),
-    /// Fetches a received file that waits for the user's ask because the
-    /// link is slow (design §14.1).
+    /// Fetches a received file, or a long text, that waits for the user's
+    /// ask because the link is slow (design §14.1).
     DownloadAttachment(LocalId, u32),
     /// Where that dialog said to save it (`None` if it was cancelled).
     SaveAttachmentTo(LocalId, u32, Option<PathBuf>),
@@ -714,9 +714,9 @@ impl App {
                 match asked {
                     Ok(()) => {
                         self.status = if self.connectivity.is_online() {
-                            "Downloading the file…".into()
+                            "Downloading…".into()
                         } else {
-                            "The file downloads when your server is reachable.".into()
+                            "Offline: it downloads when your server is reachable.".into()
                         };
                         task = self.start_sync(true);
                     }
@@ -833,6 +833,7 @@ impl App {
                             if !parts.is_empty() {
                                 self.status = format!("Synced: {}.", parts.join(", "));
                             } else if self.status.starts_with("Offline")
+                                || self.status.starts_with("Downloading")
                                 || self.status.starts_with("Back online")
                                 || self.status.starts_with("Sending")
                             {
@@ -1220,9 +1221,12 @@ impl App {
                 .align_y(iced::Center);
                 if matches!(a.state, AttachmentState::OnRequest { .. }) {
                     line = line.push(
-                        button(text(format!("Download ({})", format::size(a.size))))
-                            .on_press(Message::DownloadAttachment(d.id, a.index))
-                            .style(button::secondary),
+                        button(text(format!(
+                            "Download ({})",
+                            format::size(a.download_bytes)
+                        )))
+                        .on_press(Message::DownloadAttachment(d.id, a.index))
+                        .style(button::secondary),
                     );
                 }
                 if a.state == AttachmentState::Ready {
@@ -1252,6 +1256,16 @@ impl App {
                     button("Open and sign a receipt")
                         .on_press(Message::OpenCertified(d.id))
                         .style(button::primary),
+                );
+            }
+            if let Some(b) = &d.body_waits {
+                page = page.push(
+                    button(text(format!(
+                        "Download the text ({})",
+                        format::size(b.download_bytes)
+                    )))
+                    .on_press(Message::DownloadAttachment(d.id, b.index))
+                    .style(button::primary),
                 );
             }
         } else if d.body_pending {

@@ -70,8 +70,12 @@ pub struct AttachmentSummary {
     pub index: u32,
     pub name: String,
     pub mime: String,
-    /// Plaintext bytes.
+    /// Plaintext bytes, as the sender states them.
     pub size: u64,
+    /// The most bytes its fetch still takes over the link: its encrypted
+    /// chunks not here yet, at their stated size. 0 once it is here. On a
+    /// slow link this, not `size`, decides whether it waits for an ask.
+    pub download_bytes: u64,
     pub state: AttachmentState,
     /// Why the last fetch did not finish, when it may still pass.
     pub note: Option<String>,
@@ -294,4 +298,8 @@ pub struct MessageDetail {
     /// The body was long, so it travels like an attachment, and is not
     /// here yet: `body` is empty until it is.
     pub body_pending: bool,
+    /// The long body, when it waits for the user's ask: it is larger than a
+    /// slow link fetches unasked. [`crate::Client::request_attachment`]
+    /// with its index fetches it.
+    pub body_waits: Option<AttachmentSummary>,
 }

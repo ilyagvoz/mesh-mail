@@ -31,6 +31,10 @@ pub struct Params {
     /// link (design §14.1: "on demand (eager ≤ 256 KiB)"). Long bodies
     /// always come at once; on a severe link no file does.
     pub eager_file_max_bytes: u64,
+    /// Largest long body (§11.6 item 7) fetched without the user's asking
+    /// on a slow link. Text is compressed before it is sealed, so 1 MiB is
+    /// a very long letter; a larger one waits for an ask like a file.
+    pub eager_body_max_bytes: u64,
 }
 
 impl Default for Params {
@@ -45,6 +49,7 @@ impl Default for Params {
             pull_pages_per_pass: 64,
             max_attachments: 127,
             eager_file_max_bytes: 256 * 1024,
+            eager_body_max_bytes: 1024 * 1024,
         }
     }
 }
