@@ -75,6 +75,12 @@ async fn a_node_restarted_on_a_full_disk_starts_and_recovers() {
         m.node("s2").filed_count(&before).unwrap_or(0) == 1
     })
     .await;
+    // Its acceptance back at s1 too, so the restart owes s1 nothing (an
+    // acceptance left unsent goes again only at a later resend).
+    m.wait(secs(10), "the first acceptance back at s1", || {
+        m.node("s1").queue_size().is_ok_and(|(n, _)| n == 0)
+    })
+    .await;
 
     m.node("s2").set_disk_full(true).unwrap();
     let s2 = m.restart("s2").await;
