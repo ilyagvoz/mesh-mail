@@ -111,9 +111,7 @@ pub(super) struct ChainTally<'a> {
 /// otherwise.
 pub(super) type ClassSweep = Option<Rc<Sweep>>;
 
-/// A key, a leniency and a class of dates: the index of the Charter in
-/// force, and how many root-dated statements and how many of the key's
-/// inverted endorsements are in time ([`Judge::class_sweep`]).
+/// A key, a leniency and a class of dates ([`Judge::class_of`]).
 pub(super) type ClassKey = (Kid, bool, usize, usize, usize);
 
 /// What may make two judges dated for §6.8's test ([`Judge::as_of`]) judge
@@ -336,6 +334,32 @@ impl<'a> Judge<'a> {
     /// than the other's; below `x`, which is dated no later than this
     /// judge's, such a one is inverted, and the class has none so dated.
     fn class_sweep(&self, op: &Kid, t: &ChainTally<'a>) -> ClassSweep {
+        let (class, last, _cut_short) = self.class_of(t)?;
+        let (k, r, c) = class;
+        let key: ClassKey = (*op, self.lenient, k, r, c);
+        if let Some(v) = self.shared.tops.borrow().get(&key) {
+            return v.clone();
+        }
+        let top = self.as_of(last);
+        let v = (top.class_of(t).is_some_and(|(there, ..)| there == class)
+            && top.tol == self.tol
+            && top.params == self.params)
+            .then(|| top.sweep(op, t));
+        #[cfg(test)]
+        if v.is_some() {
+            swept(usize::from(_cut_short));
+        }
+        self.shared.tops.borrow_mut().insert(key, v.clone());
+        v
+    }
+
+    /// On a judge dated for §6.8's test, its class of dates for `op`'s
+    /// chain `t`: how many Charters of the whole held chain are in force
+    /// (none before the genesis Charter's date), how many root-dated
+    /// statements and how many of `t`'s inverted endorsements are in time;
+    /// with the latest `hlc` of the class, and whether an inverted
+    /// endorsement ends it.
+    fn class_of(&self, t: &ChainTally<'a>) -> Option<((usize, usize, usize), u64, bool)> {
         let at = self.dated?;
         let (k, r, mut last) = self.date_class(at);
         let here = self.tau.saturating_add(self.tol);
@@ -344,26 +368,15 @@ impl<'a> Judge<'a> {
         if let Some(l) = cut {
             last = last.min(l).max(at);
         }
-        let key: ClassKey = (*op, self.lenient, k, r, c);
-        if let Some(v) = self.shared.tops.borrow().get(&key) {
-            return v.clone();
-        }
-        let top = self.as_of(last);
-        let (k_top, r_top, _) = top.date_class(last);
-        let there = top.tau.saturating_add(top.tol);
-        let c_top = t.inverted.partition_point(|h| *h <= there);
-        let v = (k_top == k
-            && r_top == r
-            && c_top == c
-            && top.tol == self.tol
-            && top.params == self.params)
-            .then(|| top.sweep(op, t));
-        #[cfg(test)]
-        if v.is_some() {
-            swept(usize::from(cut.is_some_and(|l| l == last)));
-        }
-        self.shared.tops.borrow_mut().insert(key, v.clone());
-        v
+        Some(((k, r, c), last, cut.is_some_and(|l| l == last)))
+    }
+
+    /// [`Self::class_of`] for `op`'s chain, and the latest `hlc` of the
+    /// class: for tests that pin the edges of classes.
+    #[cfg(test)]
+    pub(super) fn date_class_of(&self, op: &Kid) -> Option<((usize, usize, usize), u64)> {
+        let t = self.chain_tally(op);
+        self.class_of(&t).map(|(class, last, _)| (class, last))
     }
 
     /// The latest `hlc` at which a judge dated then, with this judge's
@@ -374,9 +387,10 @@ impl<'a> Judge<'a> {
     }
 
     /// The class of date `at` (an `hlc`) for a judge dated then with this
-    /// judge's tolerance: the Charter in force (by its place on the whole
-    /// held chain) and how many root-dated statements fall in time; and
-    /// the latest `hlc` that may share both.
+    /// judge's tolerance: how many Charters of the whole held chain are in
+    /// force, so 0 before the genesis Charter's date and 1 in its era, and
+    /// how many root-dated statements fall in time; and the latest `hlc`
+    /// that shares both.
     fn date_class(&self, at: u64) -> (usize, usize, u64) {
         let d = self.shared.dates.get_or_init(|| self.date_classes());
         let next = d.froms.partition_point(|f| *f <= at);
@@ -389,7 +403,7 @@ impl<'a> Judge<'a> {
         if let Some(h) = d.root_dates.get(r) {
             last = last.min(self.last_before(*h));
         }
-        (next.saturating_sub(1), r, last.max(at))
+        (next, r, last.max(at))
     }
 
     fn date_classes(&self) -> DateClasses {

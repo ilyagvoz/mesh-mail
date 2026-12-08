@@ -648,9 +648,42 @@ fn a_thiefs_node_revocations_are_judged_as_the_reference_does() {
 /// endorsement's date on, R's renewal is outside the quota and X counts.
 /// Were the class not cut short there, the judge would take the pass of
 /// its last date (no Charter or OperatorCert after these) and count X too
-/// early.
+/// early. A judge dated within the tolerance before P's endorsement has it
+/// in time, so it is of the later class: asked first, its pass must not
+/// serve the judge dated before.
 #[test]
 fn an_inverted_endorsement_cuts_its_judges_class_short() {
+    let (m, t, x, _) = inverted_case();
+    let view = t.view();
+    let op2 = m.ops["op2"].key.kid();
+    let j = t.judge(T0, ClockState::Synced);
+    let r = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+    let before = super::tally::SWEPT.get();
+    for (at, counts) in [
+        (hlc(T0 + 20 * DAY - HOUR / 2), true),
+        (hlc(T0 + 12 * DAY), false),
+        (hlc(T0 + 21 * DAY), true),
+    ] {
+        let (ja, ra) = (j.as_of(at), r.as_of(at));
+        let want = ra.tallies(&op2).get(&x).is_some_and(|t| t.counts);
+        assert_eq!(want, counts, "as of {at}: the reference");
+        assert_eq!(ja.counts_lazily(&op2, &x), want, "as of {at}");
+        same_counts(&ja, &ra, &format!("as of {at}"), &mut Reached::default());
+    }
+    // The first date's class runs to its end, the second's is cut short
+    // by P's endorsement.
+    let swept = super::tally::SWEPT.get();
+    assert!(
+        swept[0] > before[0] && swept[1] > before[1],
+        "{before:?} {swept:?}"
+    );
+}
+
+const HOUR: u64 = 3_600_000;
+
+/// The case of [`an_inverted_endorsement_cuts_its_judges_class_short`]:
+/// the mesh, the trust set, X and the `hlc` (ms) of P's late endorsement.
+fn inverted_case() -> (Mesh, TrustSet, Oid, u64) {
     let mut m = Mesh::new_with(9_900, vec![(2, Value::Uint(2)), (3, Value::Uint(3 * DAY))]);
     m.backdating = true;
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
@@ -676,26 +709,258 @@ fn an_inverted_endorsement_cuts_its_judges_class_short() {
     let qc = cert(&mut m, &q, "op2", validity, None, hlc(T0 + 11 * DAY) + 2);
     let x = m.endorse("op2", &qc, hlc(T0 + 11 * DAY) + 3);
     let rev = node_revocation(&mut m, "op2", q.kid(), T0, hlc(T0 + 12 * DAY));
-    for o in [p, late, r, renewal, qc, x.clone(), rev.clone()] {
+    let x_oid = x.oid();
+    for o in [p, late, r, renewal, qc, x, rev] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    (m, t, x_oid, T0 + 20 * DAY)
+}
+
+/// Dated judges share a pass over op2's renewals only with judges that
+/// have the same OperatorCerts in time, the tolerance included. Here op2
+/// endorses NodeCert P, renews it as R and endorses R, then endorses
+/// NodeCert X of node q, all a few hours before the OperatorCerts' date
+/// (one day after genesis). A judge dated within the tolerance before that
+/// date has op2 certified, so P's endorsement counts, R's renewal is
+/// outside the quota of 2 and X counts; a judge dated earlier has op2
+/// certified at none of these. Asked first, the earlier judge's pass must
+/// not serve the later one, which would then list R's renewal under the
+/// quota and put X over it.
+#[test]
+fn an_operator_cert_in_time_by_the_tolerance_splits_a_class() {
+    let (m, t, x, h) = tolerance_case();
+    let view = t.view();
+    let op2 = m.ops["op2"].key.kid();
+    let early = hlc(h - 3 * HOUR);
+    let edge = hlc(h - HOUR / 2);
+    let genesis = view.get(&t.mesh).unwrap().header.hlc;
+    let dates = [
+        (early, Some(false)),
+        (edge, Some(true)),
+        (hlc(h + HOUR), Some(true)),
+        (0, None),
+        (genesis - 1, None),
+        (genesis, None),
+        (u64::MAX, None),
+    ];
+    for order in [false, true] {
+        let j = t.judge(T0, ClockState::Synced);
+        let r = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+        let mut dates = dates.to_vec();
+        if order {
+            dates.reverse();
+        }
+        for (at, counts) in dates {
+            let (ja, ra) = (j.as_of(at), r.as_of(at));
+            let want = ra.tallies(&op2).get(&x).is_some_and(|t| t.counts);
+            if let Some(c) = counts {
+                assert_eq!(want, c, "as of {at}: the reference");
+            }
+            assert_eq!(ja.counts_lazily(&op2, &x), want, "as of {at}");
+            same_counts(&ja, &ra, &format!("as of {at}"), &mut Reached::default());
+        }
+    }
+}
+
+/// The case of [`an_operator_cert_in_time_by_the_tolerance_splits_a_class`]:
+/// the mesh, the trust set, X and the OperatorCerts' `hlc` (ms).
+fn tolerance_case() -> (Mesh, TrustSet, Oid, u64) {
+    let mut m = Mesh::new_with(9_910, vec![(2, Value::Uint(2)), (3, Value::Uint(3 * DAY))]);
+    m.backdating = true;
+    let mut t = m.trust(&[]);
+    let h = T0 - 29 * DAY;
+    let validity = (T0 - 30 * DAY, T0 + 270 * DAY);
+    let (y, q) = (
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+    );
+    let base = hlc(h - 5 * HOUR);
+    let p = cert(&mut m, &y, "op2", validity, None, base);
+    let pe = m.endorse("op2", &p, base + 1);
+    let r = cert(&mut m, &y, "op2", validity, Some(p.oid()), base + 2);
+    let renewal = m.endorse("op2", &r, base + 3);
+    let qc = cert(&mut m, &q, "op2", validity, None, base + 4);
+    let x = m.endorse("op2", &qc, base + 5);
+    let x_oid = x.oid();
+    for o in [p, pe, r, renewal, qc, x] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
+    (m, t, x_oid, h)
+}
+
+/// The class of dates of a dated judge, at the ends of the date range and
+/// on each side of every edge: the genesis Charter's date, the
+/// OperatorCerts' date less the tolerance, and P's late endorsement's date
+/// less the tolerance ([`inverted_case`]). Each class counts the Charters
+/// in force (none before genesis), the OperatorCerts in time and the
+/// inverted endorsements in time; its latest date is in it, and the next
+/// `hlc` is not. And at each of these dates, asked in either order, the
+/// sharing judge counts as the reference does.
+#[test]
+fn classes_of_dates_hold_at_their_edges_and_both_ends() {
+    let (m, t, _, v) = inverted_case();
+    let view = t.view();
+    let op2 = m.ops["op2"].key.kid();
+    let genesis = view.get(&t.mesh).unwrap().header.hlc;
+    let oc = view
+        .op_certs(&op2)
+        .first()
+        .map(|s| s.header.hlc_ms())
+        .unwrap();
+    let j = t.judge(T0, ClockState::Synced);
+    let tol = j.tol;
+    let mut dates = vec![
+        0,
+        1,
+        genesis - 1,
+        genesis,
+        genesis + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for ms in [oc - tol, v - tol] {
+        dates.extend([hlc(ms) - 1, hlc(ms), hlc(ms) + 1]);
+    }
+    for &at in &dates {
+        let ja = j.as_of(at);
+        let ms = (at >> 16).saturating_add(tol);
+        let want = (
+            usize::from(at >= genesis),
+            if oc <= ms { 3 } else { 0 },
+            usize::from(v <= ms),
+        );
+        let (class, last) = ja.date_class_of(&op2).unwrap();
+        assert_eq!(class, want, "as of {at}");
+        assert!(last >= at, "as of {at}: {last}");
+        let top = j.as_of(last).date_class_of(&op2).unwrap();
+        assert_eq!(top, (class, last), "as of {at}: its latest date {last}");
+        if let Some(next) = last.checked_add(1) {
+            let after = j.as_of(next).date_class_of(&op2).unwrap().0;
+            assert_ne!(after, class, "as of {at}: after its latest date {last}");
+        }
+    }
+    for order in [false, true] {
+        let j = t.judge(T0, ClockState::Synced);
+        let r = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+        let mut dates = dates.clone();
+        if order {
+            dates.reverse();
+        }
+        for at in dates {
+            let (ja, ra) = (j.as_of(at), r.as_of(at));
+            same_counts(&ja, &ra, &format!("as of {at}"), &mut Reached::default());
+        }
+    }
+}
+
+/// A judge dated before the genesis Charter's date and one dated in its
+/// era are of different classes: the reference judges them under the same
+/// parameters, but statements dated after genesis are in time only for
+/// the latter. Here op2 certifies node a, endorses it and revokes it, all
+/// dated before genesis (the tolerance of two days has the OperatorCerts
+/// in time then); then, after genesis, op2 renews a NodeCert of another
+/// node and certifies and endorses node q, which op1 also endorses, and
+/// revokes q. Judged in either order, the earlier Revocation first or
+/// last, every count, dated test, node and keep plan is the reference's.
+#[test]
+fn a_date_before_the_genesis_charter_is_a_class_of_its_own() {
+    let seeds: Vec<u64> = if cfg!(feature = "slow-tests") {
+        (9_950..9_966).collect()
+    } else {
+        vec![9_950, 9_951]
+    };
+    for seed in seeds {
+        for early_first in [true, false] {
+            before_genesis(seed, early_first);
+        }
+    }
+}
+
+fn before_genesis(seed: u64, early_first: bool) {
+    let mut m = Mesh::new_with(
+        seed,
+        vec![
+            (2, Value::Uint(3)),
+            (3, Value::Uint(30 * DAY)),
+            (10, Value::Uint(2 * DAY)),
+        ],
+    );
+    m.backdating = true;
+    let mut t = m.trust(&[]);
+    let g = T0 - 30 * DAY;
+    let validity = (T0 - 31 * DAY, T0 + 269 * DAY);
+    let (a, y, q) = (
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+        SigningKey::generate(&mut m.rng),
+    );
+    let ca = cert(&mut m, &a, "op2", validity, None, hlc(g - 3 * HOUR));
+    let x1 = m.endorse("op2", &ca, hlc(g - 3 * HOUR) + 1);
+    let rev1 = node_revocation(&mut m, "op2", a.kid(), g - 3 * HOUR, hlc(g - HOUR));
+    let base = hlc(T0 - 27 * DAY);
+    let p = cert(&mut m, &y, "op2", validity, None, base);
+    let pe = m.endorse("op2", &p, base + 1);
+    let r = cert(&mut m, &y, "op2", validity, Some(p.oid()), base + 2);
+    let renewal = m.endorse("op2", &r, base + 3);
+    let qc = cert(&mut m, &q, "op2", validity, None, base + 4);
+    let x2 = m.endorse("op2", &qc, base + 5);
+    let rev2 = node_revocation(&mut m, "op2", q.kid(), T0 - 27 * DAY, hlc(T0 - 26 * DAY));
+    let e1 = m.endorse("op1", &qc, base + 6);
+    // A second NodeCert of q, op1's, that a quorum vouched for.
+    let q1 = cert(&mut m, &q, "op1", validity, None, base + 7);
+    let q1a = m.endorse("op1", &q1, base + 8);
+    let q1b = m.endorse("op3", &q1, base + 9);
+    let (rev1_oid, rev2_oid) = (rev1.oid(), rev2.oid());
+    for o in [
+        e1, q1, q1a, q1b, ca, x1, rev1, p, pe, r, renewal, qc, x2, rev2,
+    ] {
         assert!(t.insert(o).unwrap().is_stored());
     }
     let view = t.view();
-    let op2 = m.ops["op2"].key.kid();
-    let j = t.judge(T0, ClockState::Synced);
-    let r = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
-    let before = super::tally::SWEPT.get();
-    for (at, counts) in [(hlc(T0 + 12 * DAY), false), (hlc(T0 + 21 * DAY), true)] {
-        let (ja, ra) = (j.as_of(at), r.as_of(at));
-        let want = ra.tallies(&op2).get(&x.oid()).is_some_and(|t| t.counts);
-        assert_eq!(want, counts, "as of {at}: the reference");
-        assert_eq!(ja.counts_lazily(&op2, &x.oid()), want, "as of {at}");
-        same_counts(&ja, &ra, &format!("as of {at}"), &mut Reached::default());
+    let at = format!("seed {seed}, earlier Revocation first: {early_first}");
+    let mut dated = [
+        (hlc(g - HOUR), rev1_oid, a.kid()),
+        (hlc(T0 - 26 * DAY), rev2_oid, q.kid()),
+    ];
+    if !early_first {
+        dated.reverse();
     }
-    // The first date's class is cut short by P's endorsement, the
-    // second's runs to its end.
-    let swept = super::tally::SWEPT.get();
-    assert!(
-        swept[0] > before[0] && swept[1] > before[1],
-        "{before:?} {swept:?}"
+    // Endorsement counts as of each Revocation's date.
+    let j = t.judge(T0, ClockState::Synced);
+    let rj = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+    for (date, ..) in dated {
+        let (ja, ra) = (j.as_of(date), rj.as_of(date));
+        same_counts(
+            &ja,
+            &ra,
+            &format!("{at}, as of {date}"),
+            &mut Reached::default(),
+        );
+    }
+    // The dated tests of each Revocation, on fresh judges.
+    let j = t.judge(T0, ClockState::Synced);
+    let rj = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+    for (_, rev, n) in dated {
+        let rv = view.get(&rev).unwrap();
+        for c in view.node_certs(&n) {
+            assert_eq!(j.vouches(&n, c, rv), rj.vouches(&n, c, rv), "{at}: {n}");
+        }
+    }
+    // The nodes, on fresh judges.
+    let j = t.judge(T0, ClockState::Synced);
+    let rj = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+    for (_, _, n) in dated {
+        assert_eq!(j.node(&n), rj.node(&n), "{at}: node {n}");
+    }
+    // And the keep plan.
+    let j = t.judge(T0, ClockState::Synced);
+    let rj = Judge::reference_judge(view, t.mesh, T0, ClockState::Synced);
+    assert_eq!(
+        t.plan_with(&j, T0),
+        t.plan_reference(&rj, T0),
+        "{at}: keep plan"
     );
+    // The case is reached: op1's NodeCert of q, vouched for by a quorum,
+    // does not save q from op2's Revocation of it.
+    assert_eq!(rj.node(&q.kid()), NodeStatus::Revoked, "{at}");
 }
