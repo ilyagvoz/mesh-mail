@@ -1345,6 +1345,13 @@ impl NodeHandle {
         Ok(self.get()?.link_rate(*peer).kbps())
     }
 
+    /// How long this node gives a peer to send it a whole request
+    /// (`NodeParams::request_timeout`). The nodes of a mesh share their
+    /// parameters, so it is the best guess of what a peer gives this one.
+    pub fn request_timeout(&self) -> Result<Duration, NodeError> {
+        Ok(self.get()?.params.request_timeout)
+    }
+
     /// Closes every connection.
     pub fn shutdown(&self) {
         if let Ok(inner) = self.get() {

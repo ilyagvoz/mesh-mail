@@ -83,8 +83,12 @@ pub(super) struct SentDeltas {
     pub(super) in_flight: std::collections::HashMap<u64, (u32, u32)>,
     /// This many more deltas fail as if they timed out, unsent.
     pub(super) fail: u32,
+    /// This many more deltas are answered BUSY, unsent.
+    pub(super) refuse: u32,
     /// Each delta waits this long before it goes, in flight: a slow link.
     pub(super) pause: std::time::Duration,
+    /// The pause after a delta failed twice, in place of the usual one.
+    pub(super) requeue_wait: Option<std::time::Duration>,
 }
 
 /// One STATE_DELTA as sent.
@@ -96,12 +100,16 @@ pub(super) struct Delta {
     pub(super) versions: Vec<u64>,
     /// Each record's address, where it decodes as one.
     pub(super) addresses: Vec<Option<String>>,
+    /// The frame it had to fit, and the link rate the sender took.
+    pub(super) limit: usize,
+    pub(super) kbps: Option<f64>,
     pub(super) timeout: std::time::Duration,
 }
 
-/// Marks one STATE_DELTA in flight on a session until dropped, and says
-/// whether it fails unsent (see [`SentDeltas::fail`]) and how long it
-/// waits first (see [`SentDeltas::pause`]).
+/// Marks one STATE_DELTA in flight on a session until dropped, and gives
+/// the answer it gets unsent, if any (see [`SentDeltas::fail`] and
+/// [`SentDeltas::refuse`]), and how long it waits first (see
+/// [`SentDeltas::pause`]).
 pub(super) struct Sending {
     sent: Arc<Mutex<SentDeltas>>,
     session: u64,
@@ -112,12 +120,25 @@ impl Sending {
         sent: &Arc<Mutex<SentDeltas>>,
         session: u64,
         batch: &[(u64, Vec<u8>)],
+        limit: usize,
+        kbps: Option<f64>,
         timeout: std::time::Duration,
-    ) -> (Self, bool, std::time::Duration) {
+    ) -> (
+        Self,
+        Option<Result<mm_net::Response, mm_net::session::CallError>>,
+        std::time::Duration,
+    ) {
         let frame = mm_net::frame::encode(&MailCore::delta_request(batch).to_value()).len();
         let mut s = sent.lock().unwrap();
-        let failed = s.fail > 0;
-        s.fail = s.fail.saturating_sub(1);
+        let faked = if s.fail > 0 {
+            s.fail -= 1;
+            Some(Err(mm_net::session::CallError::Timeout))
+        } else if s.refuse > 0 {
+            s.refuse -= 1;
+            Some(Ok(mm_net::Response::error(mm_net::rpc::status::BUSY)))
+        } else {
+            None
+        };
         s.deltas.push(Delta {
             session,
             frame,
@@ -126,6 +147,8 @@ impl Sending {
                 .iter()
                 .map(|r| crate::proto::Material::decode(&r.1).ok().map(|m| m.address))
                 .collect(),
+            limit,
+            kbps,
             timeout,
         });
         let f = s.in_flight.entry(session).or_default();
@@ -136,7 +159,7 @@ impl Sending {
                 sent: sent.clone(),
                 session,
             },
-            failed,
+            faked,
             s.pause,
         )
     }

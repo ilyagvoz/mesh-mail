@@ -15,7 +15,7 @@ use mm_node::PeerAddr;
 
 use super::*;
 use crate::node::{
-    DELTA_BASE_TIMEOUT, DELTA_MAX_TIMEOUT, FLOOD_MAX_FRAME, Neighbour, Outbox, RecordKey,
+    DELTA_MAX_ROUNDS, DELTA_READ_LIMIT, FLOOD_MAX_FRAME, Neighbour, Outbox, RecordKey, delta_frame,
     delta_frame_len, delta_timeout, flood_batches, lock,
 };
 
@@ -123,21 +123,56 @@ fn records_a_neighbour_holds_are_not_sent_again() {
     assert_eq!(got, vec![held[0].0 + 1]);
 }
 
-/// The time limit of a delta grows with its size over the link's rate,
-/// twice over, above the time any request gets, up to ten minutes; with
-/// no usable rate it assumes 9.6 kbit/s.
+/// A delta's frame is the link's, at most 256 KiB, and no more than the
+/// link carries at its rate in half the time the receiver gives a request
+/// to arrive whole; with no usable rate it assumes 9.6 kbit/s.
+#[test]
+fn a_delta_frame_fits_what_the_receiver_reads_in_time() {
+    let read = DELTA_READ_LIMIT;
+    // 16 KiB fits 30 s at 9 kbit/s (33,750 bytes).
+    assert_eq!(delta_frame(SEVERE_FRAME, Some(9.0), read), SEVERE_FRAME);
+    // A Severe link's frame takes 65 s at 2 kbit/s: 7,500 bytes instead.
+    assert_eq!(delta_frame(SEVERE_FRAME, Some(2.0), read), 7_500);
+    // 64 KiB at 9.6 kbit/s would take 55 s, alone on the link.
+    assert_eq!(delta_frame(64 * 1024, None, read), 36_000);
+    // A fast link: the link's frame, at most 256 KiB.
+    assert_eq!(delta_frame(64 * 1024, Some(50_000.0), read), 64 * 1024);
+    assert_eq!(delta_frame(1 << 20, Some(50_000.0), read), FLOOD_MAX_FRAME);
+    // A shorter read limit, a smaller frame.
+    let short = Duration::from_secs(15);
+    assert_eq!(delta_frame(1 << 20, Some(50_000.0), short), FLOOD_MAX_FRAME);
+    assert_eq!(delta_frame(1 << 20, None, short), 9_000);
+    for bad in [Some(0.0), Some(-3.0), Some(f64::NAN), Some(f64::INFINITY)] {
+        assert_eq!(delta_frame(1 << 20, bad, read), 36_000, "{bad:?}");
+    }
+    // Every frame it gives arrives within the read limit at that rate.
+    for kbps in [1.0, 2.0, 9.0, 9.6, 30.0, 500.0, 50_000.0] {
+        for link in [SEVERE_FRAME, 64 * 1024, 1 << 20] {
+            let f = delta_frame(link, Some(kbps), read);
+            assert!(f as f64 * 8.0 / kbps <= 30_000.0, "{f} at {kbps}");
+        }
+    }
+}
+
+/// The time limit of a delta is the receiver's read limit plus twice its
+/// transfer at the link's rate, at most twice the read limit; with no
+/// usable rate it assumes 9.6 kbit/s.
 #[test]
 fn a_delta_gets_time_for_its_size_at_the_link_rate() {
     let ms = |d: Duration| d.as_millis() as u64;
-    let base = ms(DELTA_BASE_TIMEOUT);
-    // 16 KiB at 9 kbit/s: 14.6 s on the wire, 29.2 s allowed.
-    assert_eq!(ms(delta_timeout(SEVERE_FRAME, Some(9.0))), base + 29_128);
+    let read = DELTA_READ_LIMIT;
+    let base = ms(read);
+    // 16 KiB at 9 kbit/s: 14.6 s on the wire, 29.1 s allowed.
+    assert_eq!(
+        ms(delta_timeout(SEVERE_FRAME, Some(9.0), read)),
+        base + 29_127
+    );
     // 256 KiB at 50 Mbit/s: 84 ms.
     assert_eq!(
-        ms(delta_timeout(FLOOD_MAX_FRAME, Some(50_000.0))),
-        base + 84
+        ms(delta_timeout(FLOOD_MAX_FRAME, Some(50_000.0), read)),
+        base + 83
     );
-    let assumed = delta_timeout(SEVERE_FRAME, Some(9.6));
+    let assumed = delta_timeout(SEVERE_FRAME, Some(9.6), read);
     for bad in [
         None,
         Some(0.0),
@@ -145,13 +180,16 @@ fn a_delta_gets_time_for_its_size_at_the_link_rate() {
         Some(f64::NAN),
         Some(f64::INFINITY),
     ] {
-        assert_eq!(delta_timeout(SEVERE_FRAME, bad), assumed, "{bad:?}");
+        assert_eq!(delta_timeout(SEVERE_FRAME, bad, read), assumed, "{bad:?}");
     }
-    // 256 KiB with nothing known: 437 s allowed, where a fixed 60 s
-    // limit could not carry it under 35 kbit/s.
-    assert!(delta_timeout(FLOOD_MAX_FRAME, None) > Duration::from_secs(60 + 436));
-    // A peer that answers slowly cannot stretch it past ten minutes.
-    assert_eq!(delta_timeout(1 << 20, Some(1.0)), DELTA_MAX_TIMEOUT);
+    // A frame sized to the link gets all it needs; past that, the
+    // receiver has dropped the request, and a peer that answers slowly
+    // cannot stretch the wait.
+    let frame = delta_frame(64 * 1024, None, read);
+    assert_eq!(ms(delta_timeout(frame, None, read)), 2 * base);
+    assert_eq!(delta_timeout(1 << 20, Some(1.0), read), 2 * read);
+    let short = Duration::from_secs(15);
+    assert_eq!(delta_timeout(1 << 20, Some(1.0), short), 2 * short);
 }
 
 /// Three nodes: n1 with accounts, n2 on a link n1's operator rates at
@@ -290,6 +328,14 @@ impl Mesh {
                 .is_none_or(|f| f.0 == 0)
     }
 
+    /// Whether no delta of n1's to `n` is in flight now.
+    fn idle_sender(&self, n: &Neighbour) -> bool {
+        self.sent()
+            .in_flight
+            .get(&n.session.id())
+            .is_none_or(|f| f.0 == 0)
+    }
+
     /// Waits until n1 sent at least `count` versions to `n` in all, and
     /// its sender stopped; returns the versions after the first `skip`.
     fn wait_sent(&self, n: &Neighbour, skip: usize, count: usize) -> Vec<u64> {
@@ -308,19 +354,25 @@ impl Mesh {
         }
     }
 
-    /// Checks every delta n1 sent to `n`: its frame fits `frame` (or holds
-    /// one record), its time limit covers it at `kbps` where that is the
-    /// rate (else at least the base), and only one was in flight on the
-    /// session at a time. Returns how many there were.
-    fn check_deltas(&self, n: &Neighbour, frame: usize, kbps: Option<f64>) -> usize {
+    /// Checks every delta n1 sent to `n`: the sender took the rate `kbps`
+    /// where that is set (else any), sized its frame to the link's
+    /// `link_frame` at that rate, and the delta fits it (or holds one
+    /// record); its time limit covers it at that rate; and only one was in
+    /// flight on the session at a time. Returns how many there were.
+    fn check_deltas(&self, n: &Neighbour, link_frame: usize, kbps: Option<f64>) -> usize {
         let deltas = self.deltas(n.session.id());
         for d in &deltas {
+            if kbps.is_some() {
+                assert_eq!(d.kbps, kbps, "{d:?}");
+            }
+            assert_eq!(d.limit, delta_frame(link_frame, d.kbps, DELTA_READ_LIMIT));
             assert!(
-                d.frame <= frame || d.versions.len() == 1,
-                "a {}-byte delta on a {frame}-byte link",
-                d.frame
+                d.frame <= d.limit || d.versions.len() == 1,
+                "a {}-byte delta in a {}-byte frame",
+                d.frame,
+                d.limit
             );
-            let least = kbps.map_or(DELTA_BASE_TIMEOUT, |k| delta_timeout(d.frame, Some(k)));
+            let least = delta_timeout(d.frame, d.kbps, DELTA_READ_LIMIT);
             assert!(d.timeout >= least, "{d:?}");
         }
         assert_eq!(
@@ -358,9 +410,17 @@ fn records_go_to_each_neighbour_in_frames_of_its_link_one_at_a_time() {
     // The session's start.
     assert_eq!(m.wait_sent(&slow, 0, versions.len()), versions);
     assert_eq!(m.wait_sent(&fast, 0, versions.len()), versions);
+    let lan = fast.session.link().max_frame;
     let slow_n = m.check_deltas(&slow, SEVERE_FRAME, Some(9.0));
-    let fast_n = m.check_deltas(&fast, FLOOD_MAX_FRAME, None);
+    let fast_n = m.check_deltas(&fast, lan, None);
     assert!(slow_n >= 3 && fast_n < slow_n, "{slow_n} and {fast_n}");
+    // Not yet measured, the LAN link is taken for 9.6 kbit/s: its frames
+    // are what that carries in half the receiver's read limit.
+    let first = &m.deltas(fast.session.id())[0];
+    if first.kbps.is_none() {
+        assert_eq!(first.limit, 36_000);
+        assert!(fast_n >= 2, "{total} bytes of records in 36 KB frames");
+    }
 
     // A flood of every record at a raised version.
     let flood = raised(&held, 1000);
@@ -370,7 +430,7 @@ fn records_go_to_each_neighbour_in_frames_of_its_link_one_at_a_time() {
     assert_eq!(m.wait_sent(&slow, n, flooded.len()), flooded);
     assert_eq!(m.wait_sent(&fast, n, flooded.len()), flooded);
     assert!(m.check_deltas(&slow, SEVERE_FRAME, Some(9.0)) >= 2 * slow_n);
-    m.check_deltas(&fast, FLOOD_MAX_FRAME, None);
+    m.check_deltas(&fast, lan, None);
 
     // n2 took them: it serves u0's record as n1 does.
     let address = "u0@n1".to_owned();
@@ -518,4 +578,88 @@ fn a_flood_skips_the_neighbour_it_came_from() {
         !m.versions(from.session.id()).contains(&fresh.0),
         "n2's record went back to n2"
     );
+}
+
+/// A delta answered with an error status is not delivered: it is sent
+/// once more, and then again after the deltas behind it, as one that got
+/// no answer is.
+#[test]
+fn a_refused_delta_is_not_delivered() {
+    let m = Mesh::new(1);
+    let a = m.neighbour(&m.n2);
+    let b = m.neighbour(&m.n3);
+    let start = m.held().len();
+    m.wait_sent(&a, 0, start);
+    m.wait_sent(&b, 0, start);
+    lock(&a.outbox).draining = true;
+    m.sent().refuse = 2;
+    m.n1.core
+        .flood(vec![(600, vec![7u8; 300_000]), (601, vec![8u8; 100])]);
+    assert_eq!(m.wait_sent(&b, start, 4), vec![600, 600, 601, 600]);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(m.versions(b.session.id()).len(), start + 4);
+}
+
+/// A record whose deltas keep failing (a neighbour that refuses it, or a
+/// link too slow to carry it before the receiver gives up) is dropped for
+/// the session after a few rounds, not sent for as long as it lasts; a
+/// newer version still goes.
+#[test]
+fn a_record_that_keeps_failing_is_dropped_for_the_session() {
+    let m = Mesh::new(1);
+    let a = m.neighbour(&m.n2);
+    let b = m.neighbour(&m.n3);
+    let start = m.held().len();
+    m.wait_sent(&a, 0, start);
+    m.wait_sent(&b, 0, start);
+    lock(&a.outbox).draining = true;
+    m.sent().fail = u32::MAX;
+    m.n1.core.flood(vec![(700, vec![7u8; 100])]);
+    let tries = 2 * DELTA_MAX_ROUNDS as usize;
+    assert_eq!(m.wait_sent(&b, start, tries), vec![700; tries]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(m.versions(b.session.id()).len(), start + tries, "no more");
+    assert!(lock(&b.outbox).records.is_empty());
+    m.sent().fail = 0;
+    m.n1.core.flood(vec![(701, vec![7u8; 100])]);
+    assert_eq!(m.wait_sent(&b, start + tries, 1), vec![701]);
+}
+
+/// A session that closes while its sender pauses after a failed delta
+/// ends the pause: the outbox, and the records it held, go at once, not
+/// when the pause is over.
+#[test]
+fn a_closed_session_ends_the_pause_after_a_failed_delta() {
+    let m = Mesh::new(1);
+    let a = m.neighbour(&m.n2);
+    let b = m.neighbour(&m.n3);
+    let start = m.held().len();
+    m.wait_sent(&a, 0, start);
+    m.wait_sent(&b, 0, start);
+    lock(&a.outbox).draining = true;
+    m.sent().requeue_wait = Some(Duration::from_secs(60));
+    m.sent().fail = 2;
+    m.n1.core.flood(vec![(800, vec![7u8; 100])]);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !(m.versions(b.session.id()).len() == start + 2
+        && lock(&b.outbox).records.len() == 1
+        && m.idle_sender(&b))
+    {
+        assert!(Instant::now() < until, "the delta failed twice");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let held = Arc::strong_count(&b.outbox);
+    b.session.close(0, b"bye");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let released = {
+            let o = lock(&b.outbox);
+            o.records.is_empty() && o.order.is_empty() && !o.draining
+        };
+        if released && Arc::strong_count(&b.outbox) < held {
+            break;
+        }
+        assert!(Instant::now() < until, "the pause held the outbox");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

@@ -960,19 +960,27 @@ impl MailCore {
     /// Starts the neighbour's sender, unless one runs or nothing waits.
     ///
     /// The sender takes records from the outbox, oldest first, in
-    /// STATE_DELTAs that fit the session's link frame
-    /// ([`Outbox::take`]), and sends one at a time: each waits for the
-    /// answer to the one before, so a slow link carries one batch at a
-    /// time and no batch spends its time limit queued behind another. The
-    /// frame is read again before each batch, so a link reclassified
-    /// mid-way sizes what is left to its new class. Each batch's limit
-    /// comes from the link's rate ([`delta_timeout`]), and bounds the whole
-    /// call. A batch that fails while the session stays up is sent once
-    /// more (a receiver keeps the highest version, so a repeat changes
-    /// nothing); one that fails twice goes back in the outbox, behind what
-    /// waits, and the sender pauses ([`DELTA_REQUEUE_WAIT`]). Once the
-    /// session is gone the outbox is dropped, as the next session's start
-    /// sends every record.
+    /// STATE_DELTAs that fit the session's frame ([`Outbox::take`],
+    /// [`delta_frame`]): the link's frame, made smaller where the link's
+    /// rate could not carry it in half the time the receiver gives a
+    /// request ([`MailCore::read_limit`]). It sends one at a time: each
+    /// waits for the answer to the one before, so a slow link carries one
+    /// batch at a time and no batch spends its time limit queued behind
+    /// another. The frame and rate are read again before each batch, so a
+    /// link reclassified or measured mid-way sizes what is left to suit.
+    /// Each batch's limit comes from the link's rate ([`delta_timeout`]),
+    /// and bounds the whole call.
+    ///
+    /// A batch is delivered once the neighbour answers OK; any other
+    /// answer, or none, is a failure. A batch that fails while the session
+    /// stays up is sent once more (a receiver keeps the highest version,
+    /// so a repeat changes nothing); one that fails twice goes back in the
+    /// outbox, behind what waits, and the sender pauses
+    /// ([`DELTA_REQUEUE_WAIT`]). A record whose batch failed
+    /// [`DELTA_MAX_ROUNDS`] times is dropped for this session
+    /// ([`Outbox::retake`]). Once the session is gone, also during a
+    /// pause, the outbox is dropped, as the next session's start sends
+    /// every record.
     fn drain(&self, n: &Neighbour) {
         {
             let mut o = lock(&n.outbox);
@@ -983,12 +991,16 @@ impl MailCore {
         }
         let n = n.clone();
         let node = self.node.get().cloned();
+        let read_limit = Self::read_limit(node.as_ref());
         #[cfg(test)]
         let sent = self.faults.sent.clone();
         (self.spawn)(Box::pin(async move {
             let s = &n.session;
             loop {
-                let frame = s.link().max_frame.min(FLOOD_MAX_FRAME);
+                let kbps = node
+                    .as_ref()
+                    .and_then(|h| h.link_rate(&s.peer()).ok().flatten());
+                let frame = delta_frame(s.link().max_frame, kbps, read_limit);
                 let keyed_batch = {
                     let mut o = lock(&n.outbox);
                     if s.is_closed() {
@@ -1007,35 +1019,36 @@ impl MailCore {
                     .map(|(_, v, m)| (*v, m.clone()))
                     .collect();
                 let req = Self::delta_request(&batch);
-                let kbps = node
-                    .as_ref()
-                    .and_then(|h| h.link_rate(&s.peer()).ok().flatten());
-                let timeout = delta_timeout(delta_frame_len(&batch), kbps);
+                let timeout = delta_timeout(delta_frame_len(&batch), kbps, read_limit);
                 let mut answered = false;
                 for _ in 0..2 {
                     #[cfg(test)]
-                    let (_sending, failed, pause) =
-                        tests::Sending::start(&sent, s.id(), &batch, timeout);
+                    let (_sending, faked, pause) =
+                        tests::Sending::start(&sent, s.id(), &batch, frame, kbps, timeout);
                     #[cfg(test)]
                     if !pause.is_zero() {
                         tokio::time::sleep(pause).await;
                     }
                     #[cfg(not(test))]
-                    let failed = false;
-                    let answer = if failed {
-                        Err(mm_net::session::CallError::Timeout)
-                    } else {
-                        tokio::time::timeout(
+                    let faked: Option<
+                        Result<Response, mm_net::session::CallError>,
+                    > = None;
+                    let answer = match faked {
+                        Some(a) => a,
+                        None => tokio::time::timeout(
                             timeout,
                             s.call(&req, mm_net::rpc::prio::STATE, timeout),
                         )
                         .await
-                        .unwrap_or(Err(mm_net::session::CallError::Timeout))
+                        .unwrap_or(Err(mm_net::session::CallError::Timeout)),
                     };
                     match answer {
-                        Ok(_) => {
+                        Ok(r) if r.status == status::OK => {
                             answered = true;
                             break;
+                        }
+                        Ok(r) => {
+                            tracing::debug!(peer = %s.peer(), "state delta: status {}", r.status);
                         }
                         Err(e) if e.is_connection_lost() || s.is_closed() => {
                             lock(&n.outbox).clear();
@@ -1046,14 +1059,43 @@ impl MailCore {
                         }
                     }
                 }
-                if !answered {
-                    // Back in the outbox, after a pause, so a peer that
-                    // fails at once is not asked again and again.
-                    lock(&n.outbox).retake(keyed_batch);
-                    tokio::time::sleep(DELTA_REQUEUE_WAIT).await;
+                if answered {
+                    lock(&n.outbox).delivered(&keyed_batch);
+                    continue;
+                }
+                // Back in the outbox, after a pause, so a peer that fails
+                // at once is not asked again and again. A session that
+                // closes meanwhile ends the pause, and the outbox with it.
+                let dropped = lock(&n.outbox).retake(keyed_batch);
+                if dropped > 0 {
+                    tracing::info!(
+                        peer = %s.peer(),
+                        "state delta: {dropped} records failed {DELTA_MAX_ROUNDS} times, \
+                         dropped for this session"
+                    );
+                }
+                #[cfg(test)]
+                let wait = lock(&sent).requeue_wait.unwrap_or(DELTA_REQUEUE_WAIT);
+                #[cfg(not(test))]
+                let wait = DELTA_REQUEUE_WAIT;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = s.closed() => {
+                        lock(&n.outbox).clear();
+                        return;
+                    }
                 }
             }
         }));
+    }
+
+    /// How long a neighbour gives this node to send it a whole request,
+    /// as best known: this node's own limit (the nodes of a mesh share
+    /// their parameters), else the default.
+    fn read_limit(node: Option<&NodeHandle>) -> Duration {
+        node.and_then(|h| h.request_timeout().ok())
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DELTA_READ_LIMIT)
     }
 
     fn publish_local(&self, mailbox: &MailboxId) {
@@ -3748,6 +3790,8 @@ struct Outbox {
     /// sent or in flight: it holds that one, or soon will, so an older or
     /// equal one is not sent again. A batch that fails is taken back.
     given: HashMap<RecordKey, u64>,
+    /// Per key, the version whose batches failed, and how many times.
+    failed: HashMap<RecordKey, (u64, u32)>,
     /// A sender drains this outbox now.
     draining: bool,
 }
@@ -3793,15 +3837,43 @@ impl Outbox {
         out
     }
 
+    /// Notes a batch the neighbour took: its failures are forgotten.
+    fn delivered(&mut self, batch: &[(RecordKey, u64, Vec<u8>)]) {
+        for (k, _, _) in batch {
+            self.failed.remove(k);
+        }
+    }
+
     /// Queues again a batch the neighbour did not answer, behind what
-    /// waits: a newer version queued meanwhile wins.
-    fn retake(&mut self, batch: Vec<(RecordKey, u64, Vec<u8>)>) {
+    /// waits: a newer version queued meanwhile wins. A record whose
+    /// batches failed [`DELTA_MAX_ROUNDS`] times at this version is
+    /// dropped instead (a neighbour that cannot take it, or a link that
+    /// cannot carry it in time, would have it sent for as long as the
+    /// session lasts); a newer version, or the next session's start, still
+    /// sends it. Returns how many were dropped.
+    fn retake(&mut self, batch: Vec<(RecordKey, u64, Vec<u8>)>) -> usize {
+        let mut dropped = 0;
         for (k, v, m) in batch {
             if self.given.get(&k) == Some(&v) {
                 self.given.remove(&k);
             }
-            self.put(&k, v, &m);
+            let rounds = match self.failed.get_mut(&k) {
+                Some(f) if f.0 == v => {
+                    f.1 += 1;
+                    f.1
+                }
+                _ => {
+                    self.failed.insert(k.clone(), (v, 1));
+                    1
+                }
+            };
+            if rounds >= DELTA_MAX_ROUNDS {
+                dropped += 1;
+            } else {
+                self.put(&k, v, &m);
+            }
         }
+        dropped
     }
 
     /// Drops what waits and what was sent, once the session is gone, and
@@ -3810,6 +3882,7 @@ impl Outbox {
         self.order.clear();
         self.records.clear();
         self.given.clear();
+        self.failed.clear();
         self.draining = false;
     }
 }
@@ -3852,33 +3925,51 @@ fn flood_batches(records: Vec<(u64, Vec<u8>)>, frame: usize) -> Vec<Vec<(u64, Ve
         .collect()
 }
 
-/// What a STATE_DELTA is allowed besides its transfer: the time a request
-/// on any link gets (the node's `request_timeout` by default), for the
-/// receiver to check the records and answer.
-const DELTA_BASE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a receiver gives a request to arrive whole, when the node's
+/// own `request_timeout` is not to hand: its default.
+const DELTA_READ_LIMIT: Duration = Duration::from_secs(60);
 
-/// The link rate a STATE_DELTA's limit assumes when the node has none for
-/// the peer (kbit/s): the slowest link the mesh is built for, 9.6 kbit/s,
-/// as the node's own `assumed_rate_bytes_per_sec` (1200) does. An
-/// unmeasured link may be that slow, and a limit too long costs only a
-/// later notice of a stuck request (a dead link closes the session first,
-/// by its idle timeout).
+/// The link rate a STATE_DELTA's frame and limit assume when the node has
+/// none for the peer (kbit/s): the slowest link the mesh is built for,
+/// 9.6 kbit/s, as the node's own `assumed_rate_bytes_per_sec` (1200)
+/// does. An unmeasured link may be that slow; a fast one only takes more,
+/// smaller deltas until it is measured.
 const DELTA_ASSUMED_KBPS: f64 = 9.6;
+
+/// The link rate, in bytes a second, that `kbps` gives: the node's figure
+/// for the peer, else [`DELTA_ASSUMED_KBPS`] (also for a figure that is
+/// not a positive number), at least 1 kbit/s.
+fn delta_rate(kbps: Option<f64>) -> f64 {
+    kbps.filter(|k| k.is_finite() && *k > 0.0)
+        .unwrap_or(DELTA_ASSUMED_KBPS)
+        .max(1.0)
+        * 1000.0
+        / 8.0
+}
+
+/// The largest STATE_DELTA frame for a session: its link's `link_frame`,
+/// at most [`FLOOD_MAX_FRAME`], and no more than the link carries at about
+/// `kbps` in half of `read_limit`, the time the receiver gives a request
+/// to arrive whole (it drops one that takes longer): the other half is
+/// for the traffic that shares the link, and for a rate that was a guess.
+fn delta_frame(link_frame: usize, kbps: Option<f64>, read_limit: Duration) -> usize {
+    let carried = delta_rate(kbps) * read_limit.as_secs_f64() / 2.0;
+    link_frame.min(FLOOD_MAX_FRAME).min(carried as usize)
+}
 
 /// The time limit of a STATE_DELTA of `frame` bytes on a link of about
 /// `kbps` (the node's figure for the peer: its operator's
-/// `link_rate_kbps`, else its own estimate): [`DELTA_BASE_TIMEOUT`] plus
-/// twice the transfer at that rate, as other traffic shares the link and
-/// an estimate is a sample, at most [`DELTA_MAX_TIMEOUT`]. With no rate,
-/// [`DELTA_ASSUMED_KBPS`].
-fn delta_timeout(frame: usize, kbps: Option<f64>) -> Duration {
-    let kbps = kbps
-        .filter(|k| k.is_finite() && *k > 0.0)
-        .unwrap_or(DELTA_ASSUMED_KBPS)
-        .max(1.0);
-    let transfer_ms = frame as f64 * 8.0 / kbps;
-    (DELTA_BASE_TIMEOUT + Duration::from_millis((2.0 * transfer_ms).ceil() as u64))
-        .min(DELTA_MAX_TIMEOUT)
+/// `link_rate_kbps`, else its own estimate), when the receiver gives a
+/// request `read_limit` to arrive: that much, for the receiver to take
+/// the records and answer, plus twice the transfer at that rate, as other
+/// traffic shares the link and an estimate is a sample. At most twice
+/// `read_limit`, which a frame sized by [`delta_frame`] stays within: a
+/// longer wait is for a request the receiver has dropped, and a peer
+/// that answers slowly cannot stretch it, and so the time its outbox
+/// waits.
+fn delta_timeout(frame: usize, kbps: Option<f64>, read_limit: Duration) -> Duration {
+    let transfer = Duration::from_secs_f64(frame as f64 / delta_rate(kbps));
+    (read_limit + 2 * transfer).min(2 * read_limit)
 }
 
 /// How long a neighbour's sender pauses after a batch failed twice, before
@@ -3892,12 +3983,9 @@ const DELTA_REQUEUE_WAIT: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
-/// The longest a STATE_DELTA may take, whatever the rate says: a peer's
-/// answers set the estimate of its link, so a peer that answers slowly
-/// could otherwise stretch the limit, and so the time its outbox waits,
-/// without end. Ten minutes carry a 256 KiB frame at 9.6 kbit/s twice
-/// over (437 s), and a 16 KiB one at 1 kbit/s (322 s).
-const DELTA_MAX_TIMEOUT: Duration = Duration::from_secs(600);
+/// How many times a record's batch may fail, twice each, before the
+/// record is dropped for the session ([`Outbox::retake`]).
+const DELTA_MAX_ROUNDS: u32 = 3;
 
 /// Whether NodeKeys valid from `not_before` to `not_after` serve at `now`:
 /// they have begun, and more than the margin is left.
