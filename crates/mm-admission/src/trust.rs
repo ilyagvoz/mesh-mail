@@ -3354,6 +3354,9 @@ impl TrustSet {
             v.sort_by(|a, b| b.cmp(a));
         }
         let mut node_revs_taken: HashMap<Kid, usize> = HashMap::new();
+        // Keys whose `from` fell since the last pass over them: only they
+        // can bring another node Revocation into the run.
+        let mut lowered: BTreeSet<Kid> = BTreeSet::new();
         // One resolver for each key and node, worked out once.
         let mut resolvers: HashMap<(Kid, Kid), Option<Oid>> = HashMap::new();
         let mut from: HashMap<Kid, u64> = HashMap::new();
@@ -3445,6 +3448,7 @@ impl TrustSet {
                 let old = from.get(&key).copied().unwrap_or(u64::MAX);
                 if keeps_run && pos.cseq < old {
                     from.insert(key, pos.cseq);
+                    lowered.insert(key);
                     let top = old.min(cap.get(&key).copied().unwrap_or(u64::MAX));
                     if let Some(stmts) = by_key.get(&key) {
                         let first = stmts.partition_point(|(c, _)| *c <= pos.cseq);
@@ -3477,7 +3481,11 @@ impl TrustSet {
             // its signer's chain does not exclude, lowest in that chain,
             // so a thief of a retired key cannot make nodes keep every
             // NodeCert it signs naming such a node.
-            for (key, revs) in &operator_node_revs {
+            for key in std::mem::take(&mut lowered) {
+                let Some(revs) = operator_node_revs.get(&key) else {
+                    continue;
+                };
+                let key = &key;
                 let Some(&f) = from.get(key) else { continue };
                 let top = cap.get(key).copied().unwrap_or(u64::MAX);
                 let taken = node_revs_taken.entry(*key).or_default();
