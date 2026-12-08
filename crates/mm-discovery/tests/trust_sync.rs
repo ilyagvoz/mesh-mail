@@ -453,7 +453,7 @@ async fn power_arrives_later(seed: u64, cut: bool) {
     let n3_id = net.id("N3");
     // Every key N3 ever held: a revoked node may keep them all.
     let mut n3_ever: HashSet<[u8; 32]> = HashSet::new();
-    let mut n3_look = |ever: &mut HashSet<[u8; 32]>| {
+    let n3_look = |ever: &mut HashSet<[u8; 32]>| {
         if let Some(k) = n3.disc.current_key() {
             ever.insert(k.key);
         }
@@ -494,15 +494,21 @@ async fn power_arrives_later(seed: u64, cut: bool) {
     }
     let power_oids: Vec<_> = power.endorsements.iter().map(|e| e.oid()).collect();
     let t0 = Instant::now();
-    let (mut rotated_at, mut settled_at) = (None, None);
+    // N1 moves past `early`: by its own rotation, or (joined) by taking
+    // N2's, made when the power reached N2; a rotation N1 planned is then
+    // dropped, as one key change is enough.
+    let (mut rotated_at, mut moved_at, mut settled_at) = (None, None, None);
     let mut healed = !cut;
     while t0.elapsed() < secs(20) {
         let now = t0.elapsed();
         if rotated_at.is_none() && n1.disc.stats().rotations > rotations {
             rotated_at = Some(now);
         }
+        if moved_at.is_none() && n1.disc.epoch() > early.epoch {
+            moved_at = Some(now);
+        }
         // Cut off, N1 rotates on its own; then the link comes back.
-        if !healed && rotated_at.is_some_and(|r| now > r + secs(1)) {
+        if !healed && moved_at.is_some_and(|r| now > r + secs(1)) {
             net.mesh
                 .net()
                 .set_profile_both("N1", "N2", LinkProfile::perfect());
@@ -538,7 +544,7 @@ async fn power_arrives_later(seed: u64, cut: bool) {
             n3_had.insert(k.key);
         }
         let k1 = n1.disc.current_key();
-        if settled_at.is_none() && healed && rotated_at.is_some() && k1 == k2 {
+        if settled_at.is_none() && healed && moved_at.is_some() && k1 == k2 {
             settled_at = Some(now);
         }
         if settled_at.is_some_and(|s| now > s + secs(2)) {
@@ -564,8 +570,14 @@ async fn power_arrives_later(seed: u64, cut: bool) {
         early, old,
         "N1 rotated for a Revocation that did not count yet"
     );
-    assert!(rotated_at.is_some(), "N1 rotated once N3 was revoked");
-    assert_eq!(n1.disc.stats().rotations, rotations + 1, "one rotation");
+    assert!(moved_at.is_some(), "N1's key moved on once N3 was revoked");
+    if cut {
+        assert!(rotated_at.is_some(), "N1, cut off, rotated on its own");
+    }
+    assert!(
+        n1.disc.stats().rotations <= rotations + 1,
+        "one rotation at most"
+    );
     assert!(settled_at.is_some(), "N1 and N2 on one key again");
     net.shutdown().await;
 }
