@@ -18,10 +18,12 @@
 //! Envelope and no key 9, from which the verifier names the server
 //! (design v1.4 §11.3, §11.7, rows 5 and 21).
 //!
-//! A copy that comes without its list cannot be checked, and is never shown
-//! as checked: the device shows [`Unchecked`], which names no culprit, since
-//! a node that could not read the list from its own disk sends the copy the
-//! same way. Only a list size that no list agreeing with the Submit can have
+//! A copy that comes without its list cannot be fully checked, and is never
+//! shown as checked. What it says of its body and attachments is still
+//! checked against the Submit ([`seal::check_sent_body`]); if that holds the
+//! device shows [`Unchecked`], which names no culprit, since a node that
+//! could not read the list from its own disk sends the copy the same way.
+//! Only a list size that no list agreeing with the Submit can have
 //! ([`SubmissionDest::max_list_bytes`]) is the server's change: an honest
 //! node writes the list's true size, and that size alone decides whether
 //! the list should have come inline.
@@ -324,6 +326,21 @@ impl HeldCopy {
         let dests = match &self.dests {
             CopyList::Sent(dests) => dests,
             CopyList::Bad => return failed,
+            // What the copy says of its body and attachments is checked
+            // against the Submit without the list: a change there shows
+            // whether or not the list came.
+            CopyList::Missing(_)
+                if seal::check_sent_body(
+                    &self.submit,
+                    &self.copy.body_salt,
+                    &self.copy.key_commit,
+                    &self.copy.sealed_body,
+                    &self.copy.attachments,
+                )
+                .is_err() =>
+            {
+                return failed;
+            }
             CopyList::Missing(why) => {
                 return CopyRebuild {
                     rebuild: Rebuild {

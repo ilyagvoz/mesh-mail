@@ -489,6 +489,27 @@ fn one_message_with_every_receipt() {
         },
         "a missing key 9 is unchecked, not a change"
     );
+    // Leaving the list out hides no change the copy shows without it: a
+    // body that does not give the Submit's msg_id is still a change.
+    let mut body_changed = withheld.clone();
+    let v = mm_core::cbor::decode(&body_changed.entry, limits.max_envelope_bytes).unwrap();
+    let mut sc = mm_core::types::SentCopy::from_value(&v, &limits).unwrap();
+    sc.sealed_body[0] ^= 1;
+    body_changed.entry = mm_core::cbor::encode(&sc.to_value());
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &body_changed,
+        &b_receipts,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        changed.changed && changed.unchecked.is_none(),
+        "a changed body shows without the list: {changed:?}"
+    );
     let why = evidence::export_sent_copy(
         &alice_b_secrets,
         &alice_b_dir,
