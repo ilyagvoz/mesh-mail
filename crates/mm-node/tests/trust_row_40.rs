@@ -772,3 +772,79 @@ fn a_kept_aside_row_that_does_not_match_its_revocation_is_not_trusted() {
     let nt = reopen();
     assert!(nt.own_revocations().is_empty());
 }
+
+/// §9.4, row 40 (d): an open Revocation a push did not get through to a
+/// peer is no longer counted as sent to it ([`NodeTrust::unsend_open`]),
+/// so the group's next turn carries it again; to that peer alone. The
+/// thief of op4's key signs the lowest, then a head whose first link it
+/// never sends.
+#[test]
+fn an_open_revocation_a_push_did_not_get_through_goes_again() {
+    let m = Mesh::new(40_905);
+    let (_d, nt) = open(&m);
+    let _now = clock(&nt, T0 + DAY);
+    let to = m.nodes["n1"].key.kid();
+    let other = m.nodes["n2"].key.kid();
+    let from = m.nodes["n3"].key.kid();
+    let o4 = &m.ops["op4"];
+    let op4 = o4.key.kid();
+    let key = SigningKey::from_seed(&o4.key.to_seed());
+    let pending = |chain: &mut mint::Chain, at: u64| {
+        mint::pending_admission(
+            &key,
+            chain,
+            m.mesh,
+            &m.nodes["n1"].cert,
+            T0 + 7 * DAY,
+            "p",
+            hlc(at),
+        )
+        .unwrap()
+    };
+    let own_rev = |chain: &mut mint::Chain, lg, at: u64| {
+        mint::revoke_chained(
+            &key,
+            chain,
+            m.mesh,
+            Revocation {
+                subject: op4,
+                subject_kind: revoke::OPERATOR,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(lg),
+                evidence: vec![],
+            },
+            hlc(at),
+        )
+        .unwrap()
+    };
+    let group = (op4, op4);
+    let mut lc = o4.chain.clone();
+    let p = pending(&mut lc, T0 + 1);
+    let low = own_rev(&mut lc, p.oid(), T0 + 2);
+    nt.insert(p).unwrap();
+    nt.insert_from(low.clone(), Source::Peer(from)).unwrap();
+    let mut c = o4.chain.clone();
+    let _unsent = pending(&mut c, T0 + 10);
+    let top = pending(&mut c, T0 + 11);
+    let head = own_rev(&mut c, top.oid(), T0 + 12);
+    nt.insert(top).unwrap();
+    nt.insert_from(head.clone(), Source::Peer(from)).unwrap();
+    assert_eq!(
+        nt.deciding_and_open(group),
+        (vec![low.oid()], vec![head.oid()])
+    );
+    let turn = |peer| {
+        let (send, owed) = nt.revocations_to_send(peer, false, &[(low.oid(), group)]);
+        assert!(owed.is_empty());
+        send[0].2.clone()
+    };
+    let both = vec![low.oid(), head.oid()];
+    assert_eq!(turn(to), both);
+    assert_eq!(turn(other), both);
+    assert_eq!(turn(to), vec![low.oid()], "the head counts as sent");
+    // The push to `to` that carried them got no answer.
+    nt.unsend_open(to, &[(group, low.oid()), (group, head.oid())]);
+    assert_eq!(turn(to), both, "the head goes again");
+    assert_eq!(turn(other), vec![low.oid()], "not to another peer");
+}

@@ -533,6 +533,10 @@ struct Inner {
     /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
     /// deciding Revocations it is still owed.
     revocation_backlog: Mutex<HashMap<NodeId, BTreeSet<trust::RevocationGroup>>>,
+    /// Trust objects an eager push did not get through to a Ready peer,
+    /// other than PeerRecords and paced Revocations, which their own
+    /// backlogs owe again (§9.4): per peer, in the order they were pushed.
+    trust_backlog: Mutex<HashMap<NodeId, Vec<Oid>>>,
     /// Mesh time, when the node keeps it (§13.2); then also `clock`.
     time: Option<Arc<MeshTime>>,
     /// The catch-up pulls of each Ready session, by id (see
@@ -808,6 +812,7 @@ impl Node {
             record_backlog: Mutex::new(HashMap::new()),
             acceptances_resent: Mutex::new(VecDeque::new()),
             revocation_backlog: Mutex::new(HashMap::new()),
+            trust_backlog: Mutex::new(HashMap::new()),
             time: config.mesh_time.clone(),
             catch_ups: Mutex::new(HashMap::new()),
             catch_up_ended: Notify::new(),
@@ -3252,12 +3257,7 @@ impl Inner {
             // decides of it then.
             let (revs, rest) = nt.paced_revocations(&rest);
             if revs.is_empty() {
-                self.push_pages(
-                    &targets,
-                    pages(nt.encoded(&rest), self.params.trust_page_bytes),
-                    true,
-                    &[],
-                );
+                self.push_pages(&targets, &rest, true, &[]);
             }
             let rest_set: HashSet<Oid> = rest.iter().copied().collect();
             for s in &targets {
@@ -3297,23 +3297,17 @@ impl Inner {
                             oids.extend(d);
                         }
                     }
-                    self.push_pages(
-                        std::slice::from_ref(s),
-                        pages(nt.encoded(&oids), self.params.trust_page_bytes),
-                        true,
-                        &gone,
-                    );
+                    self.push_pages(std::slice::from_ref(s), &oids, true, &gone);
                 }
                 let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
-                self.push_pages(
-                    std::slice::from_ref(s),
-                    pages(nt.encoded(&oids), self.params.trust_page_bytes),
-                    false,
-                    &[],
-                );
-                let mut b = lock(&self.record_backlog);
-                nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
+                // Settled before the push starts, so what a page that gets
+                // no answer owes again is not cleared after it.
+                {
+                    let mut b = lock(&self.record_backlog);
+                    nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
+                }
+                self.push_pages(std::slice::from_ref(s), &oids, false, &[]);
             }
         }
         // An own Revocation that decides again waits to go (row 40 (e)).
@@ -3322,38 +3316,52 @@ impl Inner {
         }
     }
 
-    /// Sends PutObjects `batches`, pages of one push, to each of
-    /// `targets`, one after another: a page goes only once the one before
-    /// it was answered, or got none after all its sends, so a peer stores
-    /// them in the order given. A Revocation may decide at a peer only
-    /// after another in the same push (a group's turn carries what the
-    /// node's own tools signed last, row 40 (e)); pages sent side by side
-    /// could arrive the other way round, and the peer would refuse it.
-    /// With `resend`, a send that gets no answer (it timed out, or its
-    /// stream failed) is sent again while the session lives, after
-    /// `backoff_base`, doubling up to `backoff_cap`, at most
-    /// `trust_push_sends` sends in all: a revocation must reach every
-    /// Ready peer (§8.6, §9.4), not only those whose link kept the first
-    /// send. Any answer ends it (12: the peer held it); a page with none
-    /// after all its sends ends the push to that peer, and puts `groups`,
-    /// the Revocation groups whose turn it carried, back in what the peer
-    /// is owed, so the next turn the pace gives sends what decides of each
-    /// again, in order, from its first page. PeerRecords go once: the pace
-    /// sends the newest later. A push may still arrive after
-    /// requests sent after it, so what a peer must hold before it takes a
-    /// discovery key it pulls (see [`Self::catch_up_trust`]).
+    /// Sends `oids`, held trust objects, as PutObjects pages of about
+    /// `trust_page_bytes` to each of `targets`, one after another: a page
+    /// goes only once the one before it was answered, or got none after
+    /// all its sends, so a peer stores them in the order given. A
+    /// Revocation may decide at a peer only after another in the same push
+    /// (a group's turn carries what the node's own tools signed last, row
+    /// 40 (e)); pages sent side by side could arrive the other way round,
+    /// and the peer would refuse it. With `resend`, a send that gets no
+    /// answer (it timed out, or its stream failed) is sent again while the
+    /// session lives, after `backoff_base`, doubling up to `backoff_cap`,
+    /// at most `trust_push_sends` sends in all: a revocation must reach
+    /// every Ready peer (§8.6, §9.4), not only those whose link kept the
+    /// first send. Any answer ends it (12: the peer held it); a page with
+    /// none after all its sends ends the push to that peer, and what it and
+    /// every page after it carried is owed again ([`Self::owe_again`]),
+    /// with `groups`, the Revocation groups whose turn the push carried, so
+    /// it goes in this session once the peer answers again: the next turn
+    /// the pace gives a group sends what decides of it again, in order,
+    /// from its first page. PeerRecords go once: the pace sends the newest
+    /// later. A push may still arrive after requests sent after it, so what
+    /// a peer must hold before it takes a discovery key it pulls (see
+    /// [`Self::catch_up_trust`]).
     fn push_pages(
         self: &Arc<Self>,
         targets: &[Session],
-        batches: Vec<Vec<Vec<u8>>>,
+        oids: &[Oid],
         resend: bool,
         groups: &[trust::RevocationGroup],
     ) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let batches = pages(nt.encoded_with_oids(oids), self.params.trust_page_bytes);
         if batches.is_empty() {
             return;
         }
-        let reqs: Arc<Vec<Request>> =
-            Arc::new(batches.iter().map(|b| trust::put_request(b)).collect());
+        // Each page's request, and the oids it carries.
+        let reqs: Arc<Vec<(Request, Vec<Oid>)>> = Arc::new(
+            batches
+                .into_iter()
+                .map(|b| {
+                    let (oids, objects): (Vec<Oid>, Vec<Vec<u8>>) = b.into_iter().unzip();
+                    (trust::put_request(&objects), oids)
+                })
+                .collect(),
+        );
         let p = &self.params;
         let sends = if resend { p.trust_push_sends.max(1) } else { 1 };
         let (timeout, first, cap) = (p.request_timeout, p.backoff_base, p.backoff_cap);
@@ -3367,7 +3375,7 @@ impl Inner {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                for req in reqs.iter() {
+                for (i, (req, _)) in reqs.iter().enumerate() {
                     let mut wait = first;
                     for n in 1..=sends {
                         // A dropped send stands for one that got no answer.
@@ -3381,16 +3389,14 @@ impl Inner {
                         }
                         // A page that got no answer ends the push: the next
                         // could overtake it, and a link that answers nothing
-                        // would hold every page's sends in turn. Its groups
-                        // are owed again; the rest goes with the peer's next
-                        // sync.
+                        // would hold every page's sends in turn. It and the
+                        // pages after it are owed again, with its groups.
                         if n == sends {
-                            if !groups.is_empty() {
-                                lock(&inner.revocation_backlog)
-                                    .entry(s.peer())
-                                    .or_default()
-                                    .extend(groups.iter().copied());
-                            }
+                            let unsent: Vec<Oid> = reqs[i..]
+                                .iter()
+                                .flat_map(|(_, oids)| oids.iter().copied())
+                                .collect();
+                            inner.owe_again(s.peer(), &unsent, &groups);
                             return;
                         }
                         tokio::select! {
@@ -3401,6 +3407,77 @@ impl Inner {
                     }
                 }
             });
+        }
+    }
+
+    /// Owes `peer` again what a push to it did not get through, `oids`
+    /// (the page that got no answer and every page after it), so it goes
+    /// in this session once the peer answers again, not only at its next
+    /// sync (§9.4): `groups`, the Revocation groups whose turn the push
+    /// carried, to the revocation backlog, with the open Revocations in
+    /// `oids` no longer counted as sent (row 40 (d)); the origin of each PeerRecord to the record backlog, which
+    /// sends the newest at the pace (row 35 (c)); and the rest to the trust
+    /// backlog ([`Self::flush_trust_backlog`]).
+    fn owe_again(&self, peer: NodeId, oids: &[Oid], groups: &[trust::RevocationGroup]) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let mut open = Vec::new();
+        let mut origins = BTreeSet::new();
+        let mut rest = Vec::new();
+        for o in oids {
+            if let Some(group) = nt.paced_revocation(o) {
+                open.push((group, *o));
+            } else if nt.object_type(o) == Some(ObjectType::PeerRecord) {
+                origins.extend(nt.signer_of(o));
+            } else if nt.contains(o) {
+                rest.push(*o);
+            }
+        }
+        // The marks go before the groups are owed, so the turn the flush
+        // gives a group sends its open ones again.
+        nt.unsend_open(kid(peer), &open);
+        if !groups.is_empty() {
+            lock(&self.revocation_backlog)
+                .entry(peer)
+                .or_default()
+                .extend(groups.iter().copied());
+        }
+        if !origins.is_empty() {
+            lock(&self.record_backlog)
+                .entry(peer)
+                .or_default()
+                .extend(origins);
+        }
+        if !rest.is_empty() {
+            let mut b = lock(&self.trust_backlog);
+            let owed = b.entry(peer).or_default();
+            let mut held: HashSet<Oid> = owed.iter().copied().collect();
+            owed.extend(rest.into_iter().filter(|o| held.insert(*o)));
+        }
+    }
+
+    /// Sends each Ready peer the trust objects a push did not get through
+    /// to it ([`Self::owe_again`]) that the node still holds, in the order
+    /// their pushes failed, sent again until answered like any push (§9.4).
+    /// What a peer that left Ready was owed is dropped: its next sync
+    /// brings it.
+    fn flush_trust_backlog(self: &Arc<Self>) {
+        let Some(nt) = &self.trust else {
+            return;
+        };
+        let ready: HashMap<NodeId, Session> = lock(&self.trust_ready)
+            .values()
+            .filter(|s| !s.is_closed())
+            .map(|s| (s.peer(), s.clone()))
+            .collect();
+        let owed: Vec<(NodeId, Vec<Oid>)> = lock(&self.trust_backlog).drain().collect();
+        for (peer, oids) in owed {
+            let Some(s) = ready.get(&peer) else {
+                continue;
+            };
+            let oids: Vec<Oid> = oids.into_iter().filter(|o| nt.contains(o)).collect();
+            self.push_pages(std::slice::from_ref(s), &oids, true, &[]);
         }
     }
 
@@ -3441,12 +3518,7 @@ impl Inner {
                         .remove(&origin);
                 }
             }
-            self.push_pages(
-                std::slice::from_ref(s),
-                pages(nt.encoded(&send), self.params.trust_page_bytes),
-                false,
-                &[],
-            );
+            self.push_pages(std::slice::from_ref(s), &send, false, &[]);
         }
     }
 
@@ -3496,12 +3568,7 @@ impl Inner {
                         .insert(group);
                 }
             }
-            self.push_pages(
-                std::slice::from_ref(s),
-                pages(nt.encoded(&send), self.params.trust_page_bytes),
-                true,
-                &gone,
-            );
+            self.push_pages(std::slice::from_ref(s), &send, true, &gone);
         }
         let ready: HashSet<Kid> = ready.keys().map(|p| kid(*p)).collect();
         nt.prune_revocation_paces(|p| ready.contains(p));
@@ -3719,19 +3786,20 @@ async fn catch_up_loop(inner: Arc<Inner>, nt: NodeTrust, s: Session) {
     }
 }
 
-/// Splits encoded objects into PutObjects batches of about `max_bytes`.
-fn pages(objects: Vec<Vec<u8>>, max_bytes: usize) -> Vec<Vec<Vec<u8>>> {
-    let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+/// Splits encoded objects, each beside its oid, into PutObjects batches of
+/// about `max_bytes`.
+fn pages(objects: Vec<(Oid, Vec<u8>)>, max_bytes: usize) -> Vec<Vec<(Oid, Vec<u8>)>> {
+    let mut out: Vec<Vec<(Oid, Vec<u8>)>> = Vec::new();
     let mut size = 0usize;
     for o in objects {
         let full = out.last().is_none_or(|b| {
-            !b.is_empty() && (size + o.len() > max_bytes || b.len() >= trust::MAX_PUT_OBJECTS)
+            !b.is_empty() && (size + o.1.len() > max_bytes || b.len() >= trust::MAX_PUT_OBJECTS)
         });
         if full {
             out.push(Vec::new());
             size = 0;
         }
-        size += o.len();
+        size += o.1.len();
         if let Some(b) = out.last_mut() {
             b.push(o);
         }
@@ -4000,6 +4068,9 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
         if inner.crashed() {
             return;
         }
+        // What a push did not get through first: certs and keys before
+        // the records and Revocations that rest on them.
+        inner.flush_trust_backlog();
         inner.flush_record_backlog();
         inner.flush_revocation_backlog();
         let now = inner.now();
