@@ -492,7 +492,8 @@ fn compare(t: &TrustSet, tau: u64, clock: ClockState, reached: &mut Reached) {
                 reached.dated += 1;
                 reached.vouched += usize::from(w);
             }
-            // Every count as of that date, on the first of each signer's.
+            // Every count as of that date, for the Revocations at every
+            // third `cseq`, to keep the test short.
             if rv.header.chain.is_some_and(|p| p.cseq.is_multiple_of(3)) {
                 same_counts(&ja, &ra, &dated, reached);
             }
@@ -520,13 +521,14 @@ const TAUS: [u64; 6] = [
 
 /// The sharing judge gives what the reference gives, on seeded meshes (32
 /// in the slow suite, 4 in CI to keep its test step short: one of each
-/// kind, seed 6 being one whose dated judges must sweep renewals
-/// themselves), at times from before the chains to years after, in every
-/// clock state (in CI, synced and loose).
+/// kind, seed 6 being one where a missing link hides a fall in `hlc`, so
+/// that dated judges' classes are cut short), at times from before the
+/// chains to years after, in every clock state (in CI, synced and loose).
 #[test]
 fn the_sharing_judge_matches_its_reference() {
     let slow = cfg!(feature = "slow-tests");
     let mut reached = Reached::default();
+    let before = super::tally::SWEPT.get();
     let seeds: Vec<u64> = if slow {
         (0..32).collect()
     } else {
@@ -549,7 +551,8 @@ fn the_sharing_judge_matches_its_reference() {
         }
     }
     // The scenarios reach what they are for.
-    let swept = super::tally::SWEPT.get();
+    let after = super::tally::SWEPT.get();
+    let swept = [after[0] - before[0], after[1] - before[1]];
     eprintln!("{reached:?}, renewals swept {swept:?}");
     assert!(reached.allied > 0 && reached.revoked > 0, "{reached:?}");
     assert!(
@@ -561,8 +564,8 @@ fn the_sharing_judge_matches_its_reference() {
         "{reached:?}"
     );
     assert!(reached.lenient > 0 && reached.plans > 0, "{reached:?}");
-    // Dated judges took their class's pass over renewals, and their own
-    // where an endorsement they read was dated between.
+    // Dated judges shared passes over renewals for classes that run to
+    // their end, and for classes cut short by an inverted endorsement.
     assert!(swept[0] > 0 && swept[1] > 0, "{swept:?}");
 }
 
@@ -619,32 +622,35 @@ fn thief(seed: u64, n: u64, renewals: bool) -> TrustSet {
 #[test]
 fn a_thiefs_node_revocations_are_judged_as_the_reference_does() {
     let mut reached = Reached::default();
+    let before = super::tally::SWEPT.get();
     for (seed, renewals) in [(0, false), (1, true), (2, true)] {
         let t = thief(seed, 48, renewals);
         for tau in [T0 - DAY, T0, T0 + 30 * DAY] {
             compare(&t, tau, ClockState::Synced, &mut reached);
         }
     }
-    let swept = super::tally::SWEPT.get();
+    let after = super::tally::SWEPT.get();
+    let swept = [after[0] - before[0], after[1] - before[1]];
     eprintln!("{reached:?}, renewals swept {swept:?}");
     assert!(reached.vouched > 0 && reached.revoked > 0, "{reached:?}");
     assert!(reached.over_quota > 0, "{reached:?}");
     assert!(swept[0] > 0, "{swept:?}");
 }
 
-/// A dated judge sweeps op2's renewals itself where an endorsement it reads
-/// is dated after its own date (beyond the tolerance) and no later than its
-/// class's last date: one that a missing link hides from the rule that
-/// `hlc` must not fall along a chain. Here op2's endorsement of NodeCert P,
-/// dated ten days late, sits below the endorsement of P's renewal R, and a
-/// link between them never arrives. At a node Revocation's date, before P's
-/// endorsement is in time, R's endorsement is listed under the quota of 2,
-/// so op2's endorsement X of NodeCert Q, above both, is over it; from P's
+/// Dated judges share a pass over op2's renewals only up to the date of
+/// the next endorsement dated after one higher in op2's chain: a fall in
+/// `hlc` that a missing link hides from the rule that `hlc` must not fall
+/// along a chain. Here op2's endorsement of NodeCert P, dated ten days
+/// late, sits below the endorsement of P's renewal R, and a link between
+/// them never arrives. At a node Revocation's date, before P's endorsement
+/// is in time, R's endorsement is listed under the quota of 2, so op2's
+/// endorsement X of NodeCert Q, above both, is over it; from P's
 /// endorsement's date on, R's renewal is outside the quota and X counts.
-/// The class's last date (no Charter or OperatorCert after these) sees
-/// the latter, so a judge that took its sweep would count X too early.
+/// Were the class not cut short there, the judge would take the pass of
+/// its last date (no Charter or OperatorCert after these) and count X too
+/// early.
 #[test]
-fn an_endorsement_dated_between_a_judge_and_its_class_is_swept_by_the_judge() {
+fn an_inverted_endorsement_cuts_its_judges_class_short() {
     let mut m = Mesh::new_with(9_900, vec![(2, Value::Uint(2)), (3, Value::Uint(3 * DAY))]);
     m.backdating = true;
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
@@ -685,7 +691,8 @@ fn an_endorsement_dated_between_a_judge_and_its_class_is_swept_by_the_judge() {
         assert_eq!(ja.counts_lazily(&op2, &x.oid()), want, "as of {at}");
         same_counts(&ja, &ra, &format!("as of {at}"), &mut Reached::default());
     }
-    // The first date swept by itself, the second took its class's sweep.
+    // The first date's class is cut short by P's endorsement, the
+    // second's runs to its end.
     let swept = super::tally::SWEPT.get();
     assert!(
         swept[0] > before[0] && swept[1] > before[1],

@@ -199,12 +199,29 @@ fn revoke_node(m: &mut Mesh, subject: Kid, at: u64) -> SignedObject {
 /// Revocation's test as of its date asks whether op2's endorsements fall
 /// outside its quota, which for a renewal turns on that date (§6.6 rule
 /// 3), and the keep plan pins the renewed node's whole chain of renewals
-/// (§8.3). `5 × n + 1` statements of op2 above its genesis ones.
+/// (§8.3). The first NodeCert renewed comes with op2's endorsement dated a
+/// month later, and the link after it never arrives, hiding that fall in
+/// `hlc`: so no Revocation's test has that endorsement in time. `5 × n + 4`
+/// statements of op2 above its genesis ones.
 fn renewals_between_revocations(seed: u64, n: u64) -> TrustSet {
     let mut m = Mesh::new(seed);
+    m.backdating = true;
     let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
     let renewed = SigningKey::generate(&mut m.rng);
-    let mut prev: Option<Oid> = None;
+    let first = m.cert_for(&renewed, "x", "op2", (T0, T0 + 300 * DAY), hlc(T0) - 3);
+    let late = m.endorse("op2", &first, hlc(T0 + 30 * DAY));
+    let withheld = SigningKey::generate(&mut m.rng);
+    let _ = m.cert_for(
+        &withheld,
+        "x",
+        "op2",
+        (T0, T0 + 300 * DAY),
+        hlc(T0 + 30 * DAY) + 1,
+    );
+    let mut prev = Some(first.oid());
+    for o in [first, late] {
+        assert!(t.insert(o).unwrap().is_stored());
+    }
     for i in 0..n {
         let at = hlc(T0) + 8 * i;
         let k = SigningKey::generate(&mut m.rng);

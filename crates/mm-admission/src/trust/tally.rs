@@ -21,20 +21,25 @@
 //! reads τ only through whether each endorsement of a renewed NodeCert is
 //! in time and its signer certified then, and judges dated between two
 //! [`DateClasses`] boundaries agree on the latter for every endorsement in
-//! time for both: so a dated judge takes the pass of the latest date of
-//! its class wherever no endorsement it reads falls between its date and
-//! that one ([`Judge::class_sweep`]), and a thief's renewals between its
-//! node Revocations are swept once, not once a Revocation. The result is
-//! what [`Judge::tallies`] gives, which tests and the `plan-check` feature
-//! hold it to.
+//! time for both. What a judge asks of the pass, about an endorsement in
+//! time for it, reads only endorsements below it in the chain, and those
+//! are dated no later than it unless a link withheld hides a fall in `hlc`
+//! (§3.2): so a dated judge takes the pass of the latest date of its class
+//! before the next such endorsement ([`ChainTally::inverted`],
+//! [`Judge::class_sweep`]). A thief's renewals between its node
+//! Revocations are then swept once for each such endorsement it dates
+//! between them, and once if it dates none, not once a Revocation. The
+//! result is what `Judge::tallies` gives, which tests and the
+//! `plan-check` feature hold it to.
 
 use super::*;
 
 #[cfg(test)]
 thread_local! {
-    /// How [`Judge::sweep_for`] answered on dated judges, on this thread:
-    /// with its class's sweep, and with its own as an endorsement it reads
-    /// falls between. So tests see both ways taken.
+    /// How dated judges' passes over renewals were shared, on this thread:
+    /// built for a class that runs to its end, and for one cut short by an
+    /// endorsement dated after a later one in its chain
+    /// ([`Judge::class_sweep`]). So tests see both kinds built.
     pub(super) static SWEPT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
@@ -57,7 +62,7 @@ enum Listing {
     /// A kind-2 endorsement in the counting part of its chain whose subject
     /// renews `prev`, a held NodeCert with the same `node_pk`, of which its
     /// signer holds a node endorsement at a lower `cseq`: outside the quota
-    /// if one of those counts, which turns on τ ([`Judge::tallies`]'s
+    /// if one of those counts, which turns on τ (`Judge::tallies`'s
     /// `renewal_vouched`).
     Renewal(Oid),
 }
@@ -87,21 +92,29 @@ struct Entry<'a> {
 /// τ, the clock state or the root view, for one leniency: built once for
 /// every judge of a view ([`Shared::tallies`]).
 pub(super) struct ChainTally<'a> {
-    /// In `cseq` order, then by `oid`, as [`Judge::tallies`] takes them.
+    /// In `cseq` order, then by `oid`, as `Judge::tallies` takes them.
     entries: Vec<Entry<'a>>,
     at: HashMap<Oid, usize>,
     /// The entries a [`Sweep`] visits, in chain order: the renewals whose
     /// listing turns on τ, and the endorsements of what they renew.
     sweep: Vec<usize>,
-    /// Of those endorsements, the ones relied on, as `(cseq, hlc)`: whether
-    /// any falls between two dates below an entry ([`Judge::sweep_for`]).
-    candidates: Dominance,
+    /// The `hlc` (ms), sorted, of each of those endorsements that is relied
+    /// on and dated after an entry higher in the chain: a fall in `hlc`
+    /// that only a withheld link can hide (§3.2, [`chain_fork_at`]). Only
+    /// these can be dated after a dated judge's τ + tolerance and below an
+    /// endorsement in time for it ([`Judge::class_sweep`]).
+    inverted: Vec<u64>,
 }
 
-/// The [`Sweep`] of a key's renewals at the latest date of a class of dates,
-/// with that date's τ + tolerance ([`Judge::class_sweep`]); `None` where
-/// that date turned out to judge otherwise.
-pub(super) type ClassSweep = Option<(u64, Rc<Sweep>)>;
+/// The [`Sweep`] of a key's renewals at the latest date of a class of dates
+/// ([`Judge::class_sweep`]); `None` where that date turned out to judge
+/// otherwise.
+pub(super) type ClassSweep = Option<Rc<Sweep>>;
+
+/// A key, a leniency and a class of dates: the index of the Charter in
+/// force, and how many root-dated statements and how many of the key's
+/// inverted endorsements are in time ([`Judge::class_sweep`]).
+pub(super) type ClassKey = (Kid, bool, usize, usize, usize);
 
 /// What may make two judges dated for §6.8's test ([`Judge::as_of`]) judge
 /// an endorsement's signer otherwise, for one in time for both: the Charter
@@ -126,7 +139,7 @@ pub(super) struct Sweep {
 
 impl<'a> Judge<'a> {
     /// Whether endorsement `e` in `op`'s chain counts under rule 3 here:
-    /// what [`Self::tallies`] gives it.
+    /// what `Self::tallies` gives it.
     pub(super) fn counts_lazily(&self, op: &Kid, e: &Oid) -> bool {
         let t = self.chain_tally(op);
         let Some(&i) = t.at.get(e) else {
@@ -139,7 +152,7 @@ impl<'a> Judge<'a> {
         if t.sweep.is_empty() {
             return x.listing != Listing::Fixed(true) || x.fixed_before < x.quota;
         }
-        let s = self.sweep_for(op, &t, x);
+        let s = self.sweep_for(op, &t);
         let listed = match x.listing {
             Listing::Fixed(v) => v,
             Listing::Renewal(_) => s.listed.get(&i).copied().unwrap_or(true),
@@ -188,7 +201,7 @@ impl<'a> Judge<'a> {
             while i < chain.len() && chain[i].0 == cseq {
                 let (_, e, en) = chain[i];
                 i += 1;
-                // As [`Judge::tallies`] lists them (design v1.4 row 27 (e)).
+                // As `Judge::tallies` lists them (design v1.4 row 27 (e)).
                 let node_kind = matches!(en.kind, endorse_kind::ADMIT | endorse_kind::RENEW);
                 let listing = match self.op_chain(e) {
                     ChainVerdict::Excluded => Listing::Fixed(false),
@@ -258,17 +271,30 @@ impl<'a> Judge<'a> {
                 sweep.push(k);
             }
         }
-        let points: Vec<(u64, u64)> = sweep
-            .iter()
-            .map(|k| &entries[*k])
-            .filter(|x| x.vouches_for.is_some() && x.relied)
-            .map(|x| (x.cseq, x.h))
-            .collect();
+        // From the top of the chain down, the least `hlc` at a higher
+        // `cseq`.
+        let mut inverted = Vec::new();
+        let mut above = u64::MAX;
+        let mut k = entries.len();
+        while k > 0 {
+            let cseq = entries[k - 1].cseq;
+            let mut least = u64::MAX;
+            while k > 0 && entries[k - 1].cseq == cseq {
+                k -= 1;
+                let x = &entries[k];
+                least = least.min(x.h);
+                if x.vouches_for.is_some() && x.relied && x.h > above {
+                    inverted.push(x.h);
+                }
+            }
+            above = above.min(least);
+        }
+        inverted.sort_unstable();
         ChainTally {
             entries,
             at,
             sweep,
-            candidates: Dominance::new(&points),
+            inverted,
         }
     }
 
@@ -287,46 +313,64 @@ impl<'a> Judge<'a> {
         .then_some(prev)
     }
 
-    /// The [`Sweep`] that lists the renewals below entry `x` of `op`'s
-    /// chain as this judge would: on a judge dated for §6.8's test, that of
-    /// the latest date of its class ([`Self::class_sweep`]) when no relied
-    /// endorsement of a renewed NodeCert below `x` is dated after this
-    /// judge's τ + tolerance and no later than that date's. For every
-    /// other, both judges ask the same (in time for both, so certified
-    /// alike, [`DateClasses`]; or in time for neither), and what the pass
-    /// gives below `x` reads only those below `x`.
-    fn sweep_for(&self, op: &Kid, t: &ChainTally<'a>, x: &Entry<'a>) -> Rc<Sweep> {
-        if let Some((top, s)) = self.class_sweep(op, t) {
-            let here = self.tau.saturating_add(self.tol);
-            if t.candidates.within(x.cseq, here, 0) == t.candidates.within(x.cseq, top, 0) {
-                #[cfg(test)]
-                swept(0);
-                return s;
-            }
-            #[cfg(test)]
-            swept(1);
-        }
-        self.sweep(op, t)
+    /// The [`Sweep`] that lists the renewals below an entry of `op`'s chain
+    /// as this judge would, for an entry in time here: on a judge dated for
+    /// §6.8's test, that of its class ([`Self::class_sweep`]).
+    fn sweep_for(&self, op: &Kid, t: &ChainTally<'a>) -> Rc<Sweep> {
+        self.class_sweep(op, t).unwrap_or_else(|| self.sweep(op, t))
     }
 
     /// On a judge dated for §6.8's test ([`Self::dated`]), the [`Sweep`] of
-    /// `op`'s chain at the latest date that judges every endorsement's
-    /// signer as this judge does, for every endorsement in time for both,
-    /// with that date's τ + tolerance: built once for every judge of its
-    /// class ([`Shared::tops`]).
+    /// `op`'s chain at the latest date with the same Charter in force, the
+    /// same root-dated statements in time ([`DateClasses`]) and the same
+    /// inverted endorsements of `op` in time ([`ChainTally::inverted`]):
+    /// built once for every judge of that class ([`Shared::tops`]).
+    ///
+    /// It lists every renewal below an endorsement `x` in time here as
+    /// this judge would. The pass reads τ only through whether each relied
+    /// endorsement of a renewed NodeCert is in time and its signer
+    /// certified then. One in time for both judges is certified alike for
+    /// both, as the class has the same parameters, OperatorCerts and lifts
+    /// in time, and the votes read are dated before it. So the two passes
+    /// part only at one dated after this judge's τ + tolerance and no later
+    /// than the other's; below `x`, which is dated no later than this
+    /// judge's, such a one is inverted, and the class has none so dated.
     fn class_sweep(&self, op: &Kid, t: &ChainTally<'a>) -> ClassSweep {
         let at = self.dated?;
-        let (k, r, last) = self.date_class(at);
-        let key = (*op, self.lenient, k, r);
+        let (k, r, mut last) = self.date_class(at);
+        let here = self.tau.saturating_add(self.tol);
+        let c = t.inverted.partition_point(|h| *h <= here);
+        let cut = t.inverted.get(c).map(|h| self.last_before(*h));
+        if let Some(l) = cut {
+            last = last.min(l).max(at);
+        }
+        let key: ClassKey = (*op, self.lenient, k, r, c);
         if let Some(v) = self.shared.tops.borrow().get(&key) {
             return v.clone();
         }
         let top = self.as_of(last);
         let (k_top, r_top, _) = top.date_class(last);
-        let v = (k_top == k && r_top == r && top.tol == self.tol && top.params == self.params)
-            .then(|| (top.tau.saturating_add(top.tol), top.sweep(op, t)));
+        let there = top.tau.saturating_add(top.tol);
+        let c_top = t.inverted.partition_point(|h| *h <= there);
+        let v = (k_top == k
+            && r_top == r
+            && c_top == c
+            && top.tol == self.tol
+            && top.params == self.params)
+            .then(|| top.sweep(op, t));
+        #[cfg(test)]
+        if v.is_some() {
+            swept(usize::from(cut.is_some_and(|l| l == last)));
+        }
         self.shared.tops.borrow_mut().insert(key, v.clone());
         v
+    }
+
+    /// The latest `hlc` at which a judge dated then, with this judge's
+    /// tolerance, does not have a statement dated `h` (ms) in time.
+    fn last_before(&self, h: u64) -> u64 {
+        let ms = h.saturating_sub(1).saturating_sub(self.tol);
+        ms.saturating_mul(1 << 16) | 0xFFFF
     }
 
     /// The class of date `at` (an `hlc`) for a judge dated then with this
@@ -343,8 +387,7 @@ impl<'a> Judge<'a> {
             last = last.min(f.saturating_sub(1));
         }
         if let Some(h) = d.root_dates.get(r) {
-            let ms = h.saturating_sub(1).saturating_sub(self.tol);
-            last = last.min(ms.saturating_mul(1 << 16) | 0xFFFF);
+            last = last.min(self.last_before(*h));
         }
         (next.saturating_sub(1), r, last.max(at))
     }
@@ -472,7 +515,7 @@ impl Dominance {
     }
 
     /// How many points at a `cseq` below `cseq` have an `hlc` within
-    /// `window` before `h`: `hlc + window > h`, as [`Judge::tallies`]
+    /// `window` before `h`: `hlc + window > h`, as `Judge::tallies`
     /// counts them.
     fn within(&self, cseq: u64, h: u64, window: u64) -> u64 {
         let len = self.cseqs.partition_point(|c| *c < cseq);

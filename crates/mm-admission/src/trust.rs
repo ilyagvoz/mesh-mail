@@ -5252,13 +5252,12 @@ struct Shared<'a> {
     /// The dates at which a judge dated for §6.8's test may judge an
     /// endorsement's signer otherwise ([`tally::DateClasses`]).
     dates: OnceCell<tally::DateClasses>,
-    /// [`tally::ClassSweep`] by key, leniency and class of dates (the
-    /// Charter in force, how many root-dated statements are in time).
-    tops: RefCell<HashMap<(Kid, bool, usize, usize), tally::ClassSweep>>,
+    /// [`tally::ClassSweep`] by key, leniency and class of dates.
+    tops: RefCell<HashMap<tally::ClassKey, tally::ClassSweep>>,
 }
 
 /// One endorsement in its signer's chain (§6.6 rule 3), as the reference
-/// [`Judge::tallies`] judges it.
+/// `Judge::tallies` judges it.
 #[cfg(any(test, feature = "plan-check"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tally {
@@ -6532,7 +6531,7 @@ impl<'a> Judge<'a> {
     }
 
     /// Whether endorsement `e` in `op`'s chain counts under rule 3, the
-    /// quota included: what [`Self::tallies`] gives it, worked out from
+    /// quota included: what `Self::tallies` gives it, worked out from
     /// what the view alone decides of the chain ([`tally::ChainTally`],
     /// shared by every judge of the view) and only the checks that read
     /// τ, the clock state or the root view made here, so a judge dated for
@@ -6646,7 +6645,7 @@ impl<'a> Judge<'a> {
         self.endorsement_relied(e, en) && self.endorsement_timely(e)
     }
 
-    /// What [`Self::endorsement_ok`] reads of the view alone: about the node
+    /// What `Self::endorsement_ok` reads of the view alone: about the node
     /// of the NodeCert it names, and in the counting part of its signer's
     /// chain (on the lenient twin, not excluded from it).
     fn endorsement_relied(&self, e: &Statement, en: &crate::object::Endorsement) -> bool {
@@ -6658,7 +6657,7 @@ impl<'a> Judge<'a> {
         self.op_relied(e)
     }
 
-    /// The rest of [`Self::endorsement_ok`], which reads τ, the clock state
+    /// The rest of `Self::endorsement_ok`, which reads τ, the clock state
     /// and the root view: in time, and the signer certified with right 1
     /// at its `hlc`.
     fn endorsement_timely(&self, e: &Statement) -> bool {
