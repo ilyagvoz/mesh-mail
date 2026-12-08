@@ -160,6 +160,9 @@ struct Flaws {
     /// closes: the close drops them before the rogue reads them, so only
     /// the frames counted on arrival show them.
     refusal_sends_frames: bool,
+    /// Nodes never decide on a rogue's AuthInit: their authentication
+    /// timer closes it, with the refusal's code, 10 s after they had it.
+    refusal_by_timer: bool,
     // ---- the run's quiet wait ------------------------------------------------
     /// The origin holds the "a1 to b1" message for 14 s after it is
     /// submitted before sending it on, reporting it in its backlog: a slow
@@ -1819,6 +1822,9 @@ impl RogueImpl for StandIn {
                         stream_frames: u64::from(accepted || flaws.refusal_sends_frames),
                         close_reason_bytes: 0,
                         auth_accepted: accepted,
+                        close_after_ack: close.map(|_| {
+                            Duration::from_millis(if flaws.refusal_by_timer { 10_800 } else { 800 })
+                        }),
                     });
                 }
             }
@@ -2504,6 +2510,20 @@ fn cases() -> Vec<Case> {
             name: "refusal-sends-frames",
             flaws: Flaws {
                 refusal_sends_frames: true,
+                ..f()
+            },
+            fails: &[
+                RogueNoCert,
+                RogueUncertifiedOperator,
+                RogueStolenKit,
+                RogueStolenKitAndKey,
+                RogueRevokedViaJoiner,
+            ],
+        },
+        Case {
+            name: "refusal-by-timer",
+            flaws: Flaws {
+                refusal_by_timer: true,
                 ..f()
             },
             fails: &[
