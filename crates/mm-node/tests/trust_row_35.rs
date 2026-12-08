@@ -22,8 +22,8 @@ use mm_admission::trust::{
     Sender, Source,
 };
 use mm_node::trust::{
-    CUT_OFF_MS, MAX_ALERT_LINKS_PER_KEY, MAX_GET_IDS, NodeTrust, PEER_JUNK_BUDGET,
-    PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS,
+    CUT_OFF_MS, MAX_ALERT_KEYS_PER_GROUP, MAX_ALERT_LINKS_PER_KEY, MAX_ALERT_WARNINGS, MAX_GET_IDS,
+    NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS, TrustAlerts,
 };
 
 /// A clock the test moves.
@@ -2053,6 +2053,147 @@ fn a_stolen_operator_keys_4095_minted_keys_do_not_push_back_its_own_revocation()
     assert_eq!(total, n + 2);
     assert_eq!(place, 2, "honest last_good at place {place} of {total}");
     assert!(asked, "not asked for in the first fetch");
+}
+
+/// What the operators' alert shows when a thief of op2 floods it: op2's
+/// holder revokes it, naming an Endorsement by op2 that no peer holds, and
+/// n1 revokes itself naming one of its PeerRecords that no peer holds
+/// either, both sent by an honest peer. The thief endorses n1's NodeCert
+/// with op2, mints `minted` node keys under op2 whose ids sort below n1's,
+/// each with a Revocation of itself naming a made-up `last_good`, and
+/// `fresh` operator keys whose walks break, and signs one more Revocation
+/// of op2 naming a made-up `last_good`, all sent from an allied peer that
+/// holds nothing, which alone is asked. Returns the alert, the warnings
+/// logged, the keys with links no peer held, n1's and op2's honest
+/// `last_good`s, and op2's id.
+fn alert_after_a_minting_thief(
+    seed: u64,
+    minted: usize,
+    fresh: usize,
+) -> (TrustAlerts, Vec<String>, usize, Oid, Oid, Kid) {
+    let mut m = Mesh::new(seed);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |m: &Mesh, n: &str| m.nodes[n].key.kid();
+    let (honest, rogue) = (kid(&m, "n2"), kid(&m, "n4"));
+    let n1 = kid(&m, "n1");
+    let op2 = m.ops["op2"].key.kid();
+    let (g1, r1) = honest_self_revocation(&m);
+    let k = SigningKey::generate(&mut m.rng);
+    let c = m.cert_for(&k, "j2", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let g2 = m.endorse("op2", &c, hlc(T0) + 1);
+    let r2 = op2_revokes_itself(&mut m, g2.oid(), hlc(T0) + 2);
+    for r in [&r1, &r2] {
+        assert!(
+            nt.insert_from(r.clone(), Source::Peer(honest))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let n1_cert = m.nodes["n1"].cert.clone();
+    let e = m.endorse("op2", &n1_cert, hlc(T0) + 3);
+    nt.insert_from(e, Source::Peer(rogue)).unwrap();
+    let mut t = Minter {
+        m: &mut m,
+        nt: &nt,
+        op: "op2",
+        rogue: Source::Peer(rogue),
+        at: 8,
+    };
+    for i in 0..minted as u32 {
+        assert!(t.node(n1, false, i + 1).1);
+    }
+    for _ in 0..fresh {
+        t.operator_with_a_gap();
+    }
+    let at = t.next();
+    let mut lg = [0u8; 32];
+    lg[31] = 1;
+    let fake = op2_revokes_itself(&mut m, Oid(lg), at);
+    assert!(matches!(nt.insert_from(fake, Source::Peer(rogue)), Ok(v) if v.is_empty()));
+    let details = nt.read().missing_link_details(T0);
+    let keys: BTreeSet<Kid> = details.iter().map(|d| d.key).collect();
+    // n1 and op2, the minted keys and the fresh operator keys.
+    assert_eq!(keys.len(), 2 + minted + fresh);
+    let ((), lines) = Warnings::of(|| {
+        futures_lite_block_on(
+            nt.fetch_missing_links(T0, &[(rogue, ())], |_, _| async { Some(Vec::new()) }),
+        );
+    });
+    (nt.alerts(), lines, keys.len(), g1.oid(), g2.oid(), op2)
+}
+
+/// Checks the alert of [`alert_after_a_minting_thief`]: whatever the thief
+/// mints adds at most [`MAX_ALERT_KEYS_PER_GROUP`] keys to it, all in op2's
+/// group, and a log line or two, while n1's and op2's honest gaps are both
+/// listed; the keys left out are counted under op2.
+fn check_minting_thiefs_alert(seed: u64, minted: usize, fresh: usize) {
+    let (a, lines, keys, g1, g2, op2) = alert_after_a_minting_thief(seed, minted, fresh);
+    let listed: BTreeSet<Kid> = a.missing_links.iter().map(|m| m.key).collect();
+    assert_eq!(listed, a.missing_link_counts.keys().copied().collect());
+    // op2's group lists op2 and 15 more; n1, which op1 vouches for too,
+    // is listed in op1's, wherever it comes in op2's.
+    assert!(
+        listed.len() <= MAX_ALERT_KEYS_PER_GROUP + 1,
+        "{} keys listed of {keys}",
+        listed.len()
+    );
+    assert!(
+        a.missing_links.len() <= (MAX_ALERT_KEYS_PER_GROUP + 1) * 2,
+        "{} links listed",
+        a.missing_links.len()
+    );
+    assert!(
+        a.missing_links.iter().any(|m| m.oid == g1),
+        "n1's gap hidden"
+    );
+    assert!(
+        a.missing_links.iter().any(|m| m.oid == g2),
+        "op2's gap hidden"
+    );
+    assert!(a.missing_link_counts.contains_key(&op2));
+    // The rest are counted under op2, the only group with more keys.
+    assert_eq!(a.unlisted_keys.keys().collect::<Vec<_>>(), vec![&op2]);
+    assert_eq!(a.unlisted_keys[&op2].keys, keys - listed.len());
+    assert_eq!(a.unlisted_keys[&op2].links, a.unlisted_keys[&op2].keys);
+    // A line for each listed key, at most MAX_ALERT_WARNINGS and one for
+    // the rest, and one for the keys left out.
+    assert!(lines.len() <= MAX_ALERT_WARNINGS + 2, "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("past the alert's")),
+        "{lines:?}"
+    );
+}
+
+/// A thief of an operator key floods no alert (row 53, draft): the alert
+/// listed an entry for each made-up `last_good` and each broken walk of
+/// each key the thief minted, 42 here, and thousands with 4096; it now
+/// lists at most [`MAX_ALERT_KEYS_PER_GROUP`] keys of the stolen key's
+/// group, the key's own first (the 16 minted operator keys' walk links
+/// come before its `last_good`), and counts the rest. n1's and op2's
+/// honest gaps are both listed: n1, which the thief endorsed, in op1's
+/// group, past op2's first keys. The full-size case is the slow test
+/// below.
+#[test]
+fn a_stolen_operator_keys_minted_keys_add_a_bounded_alert() {
+    check_minting_thiefs_alert(35_933, 24, 16);
+}
+
+/// The full-size case of `a_stolen_operator_keys_minted_keys_add_a_bounded_alert`:
+/// 4095 minted keys and the thief's fake fill the thief peer's bound of
+/// waiting Revocations, and the alert still lists at most
+/// [`MAX_ALERT_KEYS_PER_GROUP`] keys of op2's group, with n1's and op2's
+/// honest gaps.
+///
+/// Slow (4095 keys minted, certified, endorsed and checked): run with
+/// `--features slow-tests`.
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: run with --features slow-tests"
+)]
+fn a_stolen_operator_keys_4095_minted_keys_add_a_bounded_alert() {
+    check_minting_thiefs_alert(35_934, MAX_PENDING_REVOCATIONS_PER_PEER - 1, 0);
 }
 
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
