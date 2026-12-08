@@ -21,7 +21,9 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, MeshId, NodeId, Oid};
@@ -194,8 +196,14 @@ pub struct MailCore {
     /// left running never publishes keys near or past their end.
     node_keys: RwLock<HeldKeys>,
     /// Held while NodeKeys are renewed, so two callers renew once: the
-    /// time before which a renewal that failed is not tried again.
-    renewing: Mutex<u64>,
+    /// moment, on the monotonic clock, before which a renewal that failed
+    /// is not tried again. Not mesh time: a step back of the mesh's clock
+    /// would hold the retry for the whole step.
+    renewing: Mutex<Option<Instant>>,
+    /// A failed save of new NodeKeys left the store unread: they may be
+    /// kept at the raised versions, or not. No local record goes out until
+    /// a renewal settles it.
+    keys_in_doubt: AtomicBool,
     /// Each node's newest release key seen in a checked record (and this
     /// node's own), for sealing ReceiptEnvelopes to it (§11.7).
     release_keys: RwLock<HashMap<NodeId, (u64, KemPublicKey)>>,
@@ -356,7 +364,8 @@ impl MailCore {
             devices: RwLock::new(devices),
             sessions: Mutex::new(Vec::new()),
             node_keys: RwLock::new(node_keys),
-            renewing: Mutex::new(0),
+            renewing: Mutex::new(None),
+            keys_in_doubt: AtomicBool::new(false),
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
             pending_local: Mutex::new(HashMap::new()),
@@ -565,18 +574,21 @@ impl MailCore {
     /// Signs new NodeKeys once the held ones would not be reused at a
     /// start either ([`NODE_KEYS_MARGIN_MS`] or less left, or not begun);
     /// saves them with every local record's version raised, in one
-    /// transaction, and sends the records to the neighbours. Runs before
-    /// any local record is read, so a node left running never publishes
-    /// keys near or past their end. After a failure it waits
-    /// [`RENEW_RETRY_MS`] before it tries again.
+    /// transaction, and sends the records to the neighbours, in one batch.
+    /// Runs before any local record is read, so a node left running never
+    /// publishes keys near or past their end. After a failure it waits
+    /// [`RENEW_RETRY_MS`], on the monotonic clock, before it tries again.
     fn renew_node_keys(&self) {
         let now = self.clock.now_ms();
-        if read(&self.node_keys).serve(now) {
+        let settled =
+            || read(&self.node_keys).serve(now) && !self.keys_in_doubt.load(Ordering::SeqCst);
+        if settled() {
             return;
         }
         let renewed = {
             let mut retry_at = lock(&self.renewing);
-            if read(&self.node_keys).serve(now) || now < *retry_at {
+            let mono = self.mono_now();
+            if settled() || retry_at.is_some_and(|t| mono < t) {
                 return;
             }
             let renewed = self
@@ -587,23 +599,51 @@ impl MailCore {
                         .ok_or_else(|| invalid("new NodeKeys unreadable"))?;
                     let bump: Vec<MailboxId> = self.accounts.keys().copied().collect();
                     let mut store = self.store();
-                    store.save_node_keys(NODE_KEYS, &held.bytes, &bump)?;
+                    let versions = bump
+                        .iter()
+                        .map(|m| store.version(m))
+                        .collect::<Result<Vec<u64>, _>>()?;
+                    if let Err(e) = store.save_node_keys(NODE_KEYS, &held.bytes, &bump) {
+                        // A commit can report a failure though it may have
+                        // landed (a sync error after the write). Kept apart
+                        // from what the store holds, the old keys could go
+                        // out at the raised versions, which peers would
+                        // keep. So what the store holds decides; while it
+                        // cannot tell, no local record goes out.
+                        let old = read(&self.node_keys).bytes.clone();
+                        let outcome =
+                            store.node_keys_outcome(NODE_KEYS, &held.bytes, &old, &bump, &versions);
+                        self.keys_in_doubt
+                            .store(outcome.is_none(), Ordering::SeqCst);
+                        if outcome != Some(true) {
+                            return Err(e.into());
+                        }
+                        tracing::warn!(
+                            node = %self.me.name,
+                            "NodeKeys saved though the commit reported: {e}"
+                        );
+                    }
                     *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = held;
+                    self.keys_in_doubt.store(false, Ordering::SeqCst);
                     Ok(())
                 });
             // A failure (a full disk, say) is not tried again at every
             // read of a record, which a device's Lookups could repeat.
-            if renewed.is_err() {
-                *retry_at = now + RENEW_RETRY_MS;
-            }
+            *retry_at = renewed
+                .is_err()
+                .then(|| mono + Duration::from_millis(RENEW_RETRY_MS));
             renewed
         };
         match renewed {
             Ok(()) => {
                 tracing::info!(node = %self.me.name, "NodeKeys renewed before their end");
-                for mailbox in self.accounts.keys() {
-                    self.publish_local(mailbox);
-                }
+                let records: Vec<(u64, Vec<u8>)> = self
+                    .accounts
+                    .keys()
+                    .filter_map(|mb| self.local_material(mb).ok().flatten())
+                    .map(|(v, m)| (v, m.encode()))
+                    .collect();
+                self.flood(records);
             }
             Err(Refuse(_, why)) => {
                 tracing::warn!(node = %self.me.name, "cannot renew NodeKeys: {why}");
@@ -611,9 +651,31 @@ impl MailCore {
         }
     }
 
+    /// The monotonic clock, for waits that a step of the mesh's clock must
+    /// not stretch or cut (tests move it ahead).
+    fn mono_now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now
+            + Duration::from_millis(
+                self.faults
+                    .mono_ahead_ms
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            );
+        now
+    }
+
     fn local_material(&self, mailbox: &MailboxId) -> Result<Option<(u64, Material)>, Refuse> {
         self.renew_node_keys();
+        // Under the store's lock, which a renewal holds from its save until
+        // it settled the doubt: a reader that waited on it sees the doubt.
         let store = self.store();
+        if self.keys_in_doubt.load(Ordering::SeqCst) {
+            return Err(Refuse(
+                status::INTERNAL,
+                "whether new NodeKeys were saved is not known yet".into(),
+            ));
+        }
         let Some(user_cert) = store.user_cert(mailbox)? else {
             return Ok(None);
         };
@@ -786,7 +848,8 @@ impl MailCore {
         )
     }
 
-    /// Sends records to every live neighbour.
+    /// Sends records to every live neighbour: one STATE_DELTA per batch of
+    /// [`flood_batches`], so no request outgrows a frame.
     fn flood(&self, records: Vec<(u64, Vec<u8>)>) {
         if records.is_empty() {
             return;
@@ -796,18 +859,22 @@ impl MailCore {
             s.retain(|x| !x.is_closed());
             s.clone()
         };
-        let req = Self::delta_request(&records);
-        for s in sessions {
-            let req = req.clone();
-            (self.spawn)(Box::pin(async move {
-                let _ = s
-                    .call(
-                        &req,
-                        mm_net::rpc::prio::STATE,
-                        std::time::Duration::from_secs(60),
-                    )
-                    .await;
-            }));
+        for batch in flood_batches(records, FLOOD_BATCH_BYTES) {
+            #[cfg(test)]
+            lock(&self.faults.flooded).push(batch.clone());
+            let req = Self::delta_request(&batch);
+            for s in &sessions {
+                let (s, req) = (s.clone(), req.clone());
+                (self.spawn)(Box::pin(async move {
+                    let _ = s
+                        .call(
+                            &req,
+                            mm_net::rpc::prio::STATE,
+                            std::time::Duration::from_secs(60),
+                        )
+                        .await;
+                }));
+            }
         }
     }
 
@@ -3317,6 +3384,31 @@ const NODE_KEYS_MARGIN_MS: u64 = 30 * DAY_MS;
 /// before it tries again.
 const RENEW_RETRY_MS: u64 = 60_000;
 
+/// The most record material one flooded STATE_DELTA carries (a record
+/// larger than this goes alone): well under the 1 MiB frame a receiver
+/// reads, with room for the encoding.
+const FLOOD_BATCH_BYTES: usize = 256 * 1024;
+
+/// Splits records, in order, into batches whose material adds up to at
+/// most `limit` bytes; a record over `limit` is a batch of its own.
+fn flood_batches(records: Vec<(u64, Vec<u8>)>, limit: usize) -> Vec<Vec<(u64, Vec<u8>)>> {
+    let mut out: Vec<Vec<(u64, Vec<u8>)>> = Vec::new();
+    let mut size = 0;
+    for r in records {
+        match out.last_mut() {
+            Some(batch) if size + r.1.len() <= limit => {
+                size += r.1.len();
+                batch.push(r);
+            }
+            _ => {
+                size = r.1.len();
+                out.push(vec![r]);
+            }
+        }
+    }
+    out
+}
+
 /// Whether NodeKeys valid from `not_before` to `not_after` serve at `now`:
 /// they have begun, and more than the margin is left.
 fn window_serves(now: u64, not_before: u64, not_after: u64) -> bool {
@@ -3459,19 +3551,26 @@ impl Service for MailCore {
         }
         let records: Vec<(u64, Vec<u8>)> =
             self.records().into_iter().map(|(_, v, m)| (v, m)).collect();
-        if records.is_empty() {
+        // In bounded batches, as a flood: every record held can outgrow
+        // one frame.
+        let reqs: Vec<Request> = flood_batches(records, FLOOD_BATCH_BYTES)
+            .iter()
+            .map(|b| Self::delta_request(b))
+            .collect();
+        if reqs.is_empty() {
             return;
         }
-        let req = Self::delta_request(&records);
         let s = session.clone();
         (self.spawn)(Box::pin(async move {
-            let _ = s
-                .call(
-                    &req,
-                    mm_net::rpc::prio::STATE,
-                    std::time::Duration::from_secs(60),
-                )
-                .await;
+            for req in reqs {
+                let _ = s
+                    .call(
+                        &req,
+                        mm_net::rpc::prio::STATE,
+                        std::time::Duration::from_secs(60),
+                    )
+                    .await;
+            }
         }));
     }
 }

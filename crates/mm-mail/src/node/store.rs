@@ -197,7 +197,46 @@ impl MailStore {
         for mailbox in bump {
             bump_version(&tx, mailbox)?;
         }
-        tx.commit()
+        tx.commit()?;
+        #[cfg(test)]
+        super::tests::after_key_commit()?;
+        Ok(())
+    }
+
+    /// After a save of new NodeKeys reported a failure: `Some(true)` if
+    /// the store holds `keys` with each of `bump`'s versions one above
+    /// `versions` and no transaction open (the commit landed), `Some(false)`
+    /// if it holds `old` at `versions` (it did not), `None` if neither, or
+    /// a read fails.
+    pub fn node_keys_outcome(
+        &self,
+        key: &str,
+        keys: &[u8],
+        old: &[u8],
+        bump: &[MailboxId],
+        versions: &[u64],
+    ) -> Option<bool> {
+        #[cfg(test)]
+        if super::tests::fail_key_reread() {
+            return None;
+        }
+        if !self.conn.is_autocommit() {
+            return None;
+        }
+        let saved = self.meta(key).ok()??;
+        let now: Vec<u64> = bump
+            .iter()
+            .map(|m| self.version(m))
+            .collect::<Result<_>>()
+            .ok()?;
+        let raised = now.iter().zip(versions).all(|(n, v)| *n == v + 1);
+        if saved == keys && raised {
+            Some(true)
+        } else if saved == old && now == versions {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     // ----- directory -----

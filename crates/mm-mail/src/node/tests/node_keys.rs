@@ -4,13 +4,14 @@
 //! transaction with the record versions they raise, and renewed while the
 //! node runs before they near their end.
 //!
-//! From the review of #51 (findings 1 and 3).
+//! From the review of #51 (findings 1 and 3), and of #83 (findings 1, 3,
+//! 4 and 5).
 
 use mm_core::types::NodeKeys;
 
 use super::*;
 use crate::node::store::MailStore;
-use crate::node::{DAY_MS, NODE_KEYS};
+use crate::node::{DAY_MS, NODE_KEYS, RENEW_RETRY_MS};
 use crate::proto::Material;
 
 /// This node's own records (alice's and bob's), in address order.
@@ -38,6 +39,14 @@ fn node_keys(bytes: &[u8]) -> NodeKeys {
         .parse::<NodeKeys>(&limits)
         .unwrap()
         .body
+}
+
+/// Moves the core's monotonic clock ahead by `ms`.
+fn mono_advance(f: &Fixture, ms: u64) {
+    f.core()
+        .faults
+        .mono_ahead_ms
+        .fetch_add(ms, Ordering::SeqCst);
 }
 
 fn one_up(before: &[u64], after: &[u64]) {
@@ -149,7 +158,7 @@ fn a_failed_renewal_leaves_neither_and_waits_before_it_tries_again() {
         "neither is left"
     );
     assert_eq!(own(f.core()), before, "not tried again at once");
-    f.clock.advance(super::super::RENEW_RETRY_MS as i64);
+    mono_advance(&f, RENEW_RETRY_MS);
     let renewed = own(f.core());
     let (new_keys, new_versions) = kept(&f);
     assert_ne!(new_keys, keys);
@@ -173,4 +182,212 @@ fn a_running_node_renews_keys_whose_window_has_not_begun() {
     for (old, new) in before.iter().zip(&renewed) {
         assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
     }
+}
+
+/// The wait after a failed renewal runs on the monotonic clock: a step
+/// back of the mesh's clock neither holds the retry for the step's length
+/// nor lets it go early.
+#[test]
+fn the_retry_wait_ignores_a_step_back_of_the_mesh_clock() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_SAVE.with(|x| x.set(true));
+    assert_eq!(own(f.core()), before, "failed: the old records");
+    // The mesh's clock steps back an hour, and moves on past the wait.
+    f.clock.advance(-3_600_000);
+    f.clock.advance(2 * RENEW_RETRY_MS as i64);
+    assert_eq!(own(f.core()), before, "the wait is not over");
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "renewed once the wait is over");
+    one_up(&versions, &new_versions);
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// A renewal whose commit went through but reported a failure serves the
+/// keys the store holds with the versions it raised, and is not repeated:
+/// the old keys never go out at the new versions.
+#[test]
+fn a_commit_reported_failed_that_went_through_serves_the_saved_keys() {
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "the commit went through");
+    one_up(&versions, &new_versions);
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(
+            Material::decode(m).unwrap().node_keys,
+            new_keys,
+            "version {v} with the saved keys"
+        );
+    }
+    mono_advance(&f, RENEW_RETRY_MS);
+    assert_eq!(own(f.core()), renewed, "not renewed again");
+    assert_eq!(kept(&f), (new_keys, new_versions));
+}
+
+/// A device's sync renews keys near their end, though no record is read.
+#[test]
+fn a_device_sync_renews_keys_near_their_end() {
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    pull(&f, &f.alice.kid());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "renewed at the sync");
+    one_up(&versions, &new_versions);
+}
+
+/// A renewal hands every local record, at its new version with the new
+/// keys, to one flood (one delta to each neighbour), not one per record.
+#[test]
+fn a_renewal_floods_the_new_records_in_one_batch() {
+    let f = Fixture::new();
+    f.clock.advance(336 * DAY_MS as i64);
+    super::super::lock(&f.core().faults.flooded).clear();
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    let flooded = std::mem::take(&mut *super::super::lock(&f.core().faults.flooded));
+    assert_eq!(flooded.len(), 1, "one batch");
+    let mut sent = flooded[0].clone();
+    sent.sort_by_key(|(_, m)| Material::decode(m).unwrap().address);
+    assert_eq!(sent.len(), 2, "alice's and bob's records");
+    for ((v, m), (_, rv, rm)) in sent.iter().zip(&renewed) {
+        assert!(new_versions.contains(v));
+        assert_eq!((v, m), (rv, rm), "the records served");
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// A renewal whose commit reported a failure, when the store cannot be
+/// read back either, sends no local record until a later renewal settles
+/// what is kept: never the old keys at a raised version.
+#[test]
+fn keys_in_doubt_after_a_failed_commit_are_not_served() {
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    FAIL_KEY_REREAD.with(|x| x.set(true));
+    assert!(own(f.core()).is_empty(), "no local record while in doubt");
+    let (landed, raised) = kept(&f);
+    assert_ne!(landed, keys, "the commit went through");
+    one_up(&versions, &raised);
+    assert!(own(f.core()).is_empty(), "still in doubt during the wait");
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    one_up(&raised, &new_versions);
+    assert_eq!(renewed.len(), 2);
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// Keys in doubt that come to serve again (the mesh's clock stepped back
+/// past their start, then forward) are still settled by a renewal once
+/// the wait is over, so local records do not stay held back.
+#[test]
+fn keys_in_doubt_are_settled_though_the_old_keys_serve_again() {
+    let f = Fixture::new();
+    f.clock.advance(-2 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    FAIL_KEY_REREAD.with(|x| x.set(true));
+    assert!(own(f.core()).is_empty(), "no local record while in doubt");
+    f.clock.advance(2 * DAY_MS as i64);
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_eq!(renewed.len(), 2, "settled");
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// Flooded records go in batches of bounded size, in order, so a node
+/// with many or large records never sends a delta over a frame; a record
+/// over the bound goes alone.
+#[test]
+fn floods_are_split_into_bounded_batches() {
+    use crate::node::flood_batches;
+    let rec = |v: u64, n: usize| (v, vec![0u8; n]);
+    let sizes = |b: &[Vec<(u64, Vec<u8>)>]| -> Vec<Vec<u64>> {
+        b.iter().map(|x| x.iter().map(|r| r.0).collect()).collect()
+    };
+    let small: Vec<_> = (1..=3).map(|v| rec(v, 10)).collect();
+    assert_eq!(sizes(&flood_batches(small, 100)), vec![vec![1, 2, 3]]);
+    let big = vec![
+        rec(1, 40),
+        rec(2, 40),
+        rec(3, 40),
+        rec(4, 150),
+        rec(5, 60),
+        rec(6, 40),
+    ];
+    assert_eq!(
+        sizes(&flood_batches(big, 100)),
+        vec![vec![1, 2], vec![3], vec![4], vec![5, 6]]
+    );
+    assert!(flood_batches(Vec::new(), 100).is_empty());
+}
+
+/// A reader that finds the keys serving (the mesh's clock stepped back)
+/// while a renewal saves new keys, and then waits on the store behind it:
+/// when that save's commit reports a failure and cannot be read back, the
+/// reader sends nothing, never the old keys at the raised version. From
+/// the review of #86.
+#[test]
+fn a_reader_waiting_behind_an_in_doubt_save_sends_nothing() {
+    use std::sync::mpsc;
+    let alice = user_keys("alice").0;
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    let core = f.core().clone();
+    let (committed, on_commit) = mpsc::channel();
+    let (go, wait_go) = mpsc::channel::<()>();
+    f.clock.advance(336 * DAY_MS as i64);
+    let c = core.clone();
+    let renewer = std::thread::spawn(move || {
+        FAIL_KEY_COMMIT.with(|x| x.set(true));
+        FAIL_KEY_REREAD.with(|x| x.set(true));
+        // Paused right after the commit, the store still held.
+        AFTER_KEY_COMMIT.with(|s| {
+            *s.borrow_mut() = Some(Box::new(move || {
+                committed.send(()).unwrap();
+                wait_go.recv().unwrap();
+            }))
+        });
+        c.renew_node_keys();
+    });
+    on_commit.recv().unwrap();
+    // The mesh's clock steps back: to a reader the old keys serve again.
+    f.clock.advance(-(336 * DAY_MS as i64));
+    let c = core.clone();
+    let reader = std::thread::spawn(move || c.local_material(&alice));
+    // Time for the reader to come to the store's lock.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    go.send(()).unwrap();
+    renewer.join().unwrap();
+    let got = reader.join().unwrap();
+    let (_, raised) = kept(&f);
+    one_up(&versions, &raised);
+    if let Ok(Some((v, m))) = &got {
+        assert!(
+            !(*v == raised[0] && m.node_keys == keys),
+            "old keys went out at the raised version {v}"
+        );
+    }
+    assert!(got.is_err(), "nothing goes out while in doubt");
 }
