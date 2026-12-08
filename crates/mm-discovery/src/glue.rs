@@ -6,8 +6,8 @@
 //! Wiring, in order:
 //! 1. make the [`Discovery`], with the authenticator's trust set;
 //! 2. `auth.set_hello(hello_source(&disc))`;
-//! 3. put `NodeHook::new(disc.clone(), auth.clone())` in the node config's
-//!    `hooks`, and start the node;
+//! 3. put `NodeHook::new(disc.clone())` in the node config's `hooks`,
+//!    and start the node;
 //! 4. `disc.start(Arc::new(handle), lan, resolver, spawner)`.
 
 use std::net::SocketAddr;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use mm_admission::NodeId;
 use mm_admission::ids::Kid;
-use mm_admission::net::{AlliedAuthenticator, HelloSource};
+use mm_admission::net::{HelloSource, session_hello};
 use mm_net::rpc::op;
 use mm_net::{PeerId, Request, Response, Session};
 use mm_node::{NodeHandle, PeerAddr, SessionHook};
@@ -53,18 +53,17 @@ impl Dialer for NodeHandle {
 }
 
 /// The node's hook: serves op 13 and tells discovery of each session,
-/// with the epoch the peer's Hello stated. A node with a trust store does
+/// with the epoch the peer stated in that session's own Hello. A node with a trust store does
 /// both only once the session's trust sync is done (Ready, §8.6, §9.4), so
 /// a key goes to, or is taken from, no peer before it.
 #[derive(Debug)]
 pub struct NodeHook {
     disc: Arc<Discovery>,
-    auth: Arc<AlliedAuthenticator>,
 }
 
 impl NodeHook {
-    pub fn new(disc: Arc<Discovery>, auth: Arc<AlliedAuthenticator>) -> Arc<Self> {
-        Arc::new(Self { disc, auth })
+    pub fn new(disc: Arc<Discovery>) -> Arc<Self> {
+        Arc::new(Self { disc })
     }
 }
 
@@ -79,12 +78,12 @@ impl SessionHook for NodeHook {
         self.disc.serve(peer, request)
     }
 
+    /// The epoch comes from the Hello of this session's own handshake,
+    /// not the one kept for the peer: when two nodes dial each other at
+    /// once, the other handshake (perhaps the one whose session is
+    /// dropped) may finish last.
     fn session_up(&self, session: &Session) {
-        let epoch = self
-            .auth
-            .peer_hello(&session.peer())
-            .as_ref()
-            .and_then(wire::hello_epoch);
+        let epoch = session_hello(session).as_ref().and_then(wire::hello_epoch);
         self.disc.on_session(session, epoch);
     }
 }

@@ -60,12 +60,19 @@ impl fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 
 /// Who the peer proved to be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authenticated {
     pub peer: PeerId,
     /// The rate the peer stated in its Hello (key 2 `bw_kbps`, design
     /// §8.4, §14.6): the rate at which it receives from this side.
     pub stated_kbps: Option<u64>,
+    /// The Hello the peer sent in this very handshake (design §8.4), as
+    /// the CBOR it sent, if the authenticator has one. It goes on the
+    /// [`crate::Session`] this handshake makes ([`crate::Session::peer_hello`]),
+    /// so what is decided for a session reads its own handshake's Hello,
+    /// never that of another handshake with the same peer (two nodes that
+    /// dial each other at once finish two).
+    pub peer_hello: Option<Vec<u8>>,
 }
 
 impl Authenticated {
@@ -74,6 +81,7 @@ impl Authenticated {
         Self {
             peer,
             stated_kbps: None,
+            peer_hello: None,
         }
     }
 }
@@ -97,6 +105,9 @@ pub struct Responded {
     /// The rate the initiator stated in its Hello (key 2 `bw_kbps`,
     /// §8.4, §14.6), as in [`Authenticated::stated_kbps`].
     pub stated_kbps: Option<u64>,
+    /// The Hello the initiator sent in this handshake, as in
+    /// [`Authenticated::peer_hello`].
+    pub peer_hello: Option<Vec<u8>>,
 }
 
 impl From<Authenticated> for Responded {
@@ -105,6 +116,7 @@ impl From<Authenticated> for Responded {
             peer: a.peer,
             last: None,
             stated_kbps: a.stated_kbps,
+            peer_hello: a.peer_hello,
         }
     }
 }
@@ -335,6 +347,7 @@ impl Authenticator for SharedSecretTrust {
                 peer: PeerId(initiator),
                 last: Some(send),
                 stated_kbps: None,
+                peer_hello: None,
             })
         })
     }

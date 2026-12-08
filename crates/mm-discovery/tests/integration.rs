@@ -25,6 +25,8 @@
 mod common;
 mod epoch_sim;
 
+#[path = "crossed_dials.rs"]
+mod crossed_dials;
 #[path = "epoch_bound.rs"]
 mod epoch_bound;
 #[path = "held_over.rs"]

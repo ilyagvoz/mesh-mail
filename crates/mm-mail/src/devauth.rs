@@ -257,6 +257,7 @@ impl DualAuth {
             peer: PeerId(device_id.0),
             last: Some(send),
             stated_kbps: None,
+            peer_hello: None,
         })
     }
 }
