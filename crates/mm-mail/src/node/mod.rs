@@ -21,6 +21,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -199,6 +200,10 @@ pub struct MailCore {
     /// is not tried again. Not mesh time: a step back of the mesh's clock
     /// would hold the retry for the whole step.
     renewing: Mutex<Option<Instant>>,
+    /// A failed save of new NodeKeys left the store unread: they may be
+    /// kept at the raised versions, or not. No local record goes out until
+    /// a renewal settles it.
+    keys_in_doubt: AtomicBool,
     /// Each node's newest release key seen in a checked record (and this
     /// node's own), for sealing ReceiptEnvelopes to it (§11.7).
     release_keys: RwLock<HashMap<NodeId, (u64, KemPublicKey)>>,
@@ -360,6 +365,7 @@ impl MailCore {
             sessions: Mutex::new(Vec::new()),
             node_keys: RwLock::new(node_keys),
             renewing: Mutex::new(None),
+            keys_in_doubt: AtomicBool::new(false),
             release_keys: RwLock::new(release_keys),
             envelope_msgs: Mutex::new(HashMap::new()),
             pending_local: Mutex::new(HashMap::new()),
@@ -574,13 +580,15 @@ impl MailCore {
     /// [`RENEW_RETRY_MS`], on the monotonic clock, before it tries again.
     fn renew_node_keys(&self) {
         let now = self.clock.now_ms();
-        if read(&self.node_keys).serve(now) {
+        let settled =
+            || read(&self.node_keys).serve(now) && !self.keys_in_doubt.load(Ordering::SeqCst);
+        if settled() {
             return;
         }
         let renewed = {
             let mut retry_at = lock(&self.renewing);
             let mono = self.mono_now();
-            if read(&self.node_keys).serve(now) || retry_at.is_some_and(|t| mono < t) {
+            if settled() || retry_at.is_some_and(|t| mono < t) {
                 return;
             }
             let renewed = self
@@ -591,15 +599,23 @@ impl MailCore {
                         .ok_or_else(|| invalid("new NodeKeys unreadable"))?;
                     let bump: Vec<MailboxId> = self.accounts.keys().copied().collect();
                     let mut store = self.store();
+                    let versions = bump
+                        .iter()
+                        .map(|m| store.version(m))
+                        .collect::<Result<Vec<u64>, _>>()?;
                     if let Err(e) = store.save_node_keys(NODE_KEYS, &held.bytes, &bump) {
-                        // A commit can report a failure though it landed (a
-                        // sync error after the log frame was written). The
-                        // store then holds the new keys at the raised
-                        // versions: kept apart from them, the old keys
-                        // would go out at the new versions. So what the
-                        // store holds decides.
-                        let saved = store.meta(NODE_KEYS).ok().flatten();
-                        if saved.as_deref() != Some(&held.bytes[..]) {
+                        // A commit can report a failure though it may have
+                        // landed (a sync error after the write). Kept apart
+                        // from what the store holds, the old keys could go
+                        // out at the raised versions, which peers would
+                        // keep. So what the store holds decides; while it
+                        // cannot tell, no local record goes out.
+                        let old = read(&self.node_keys).bytes.clone();
+                        let outcome =
+                            store.node_keys_outcome(NODE_KEYS, &held.bytes, &old, &bump, &versions);
+                        self.keys_in_doubt
+                            .store(outcome.is_none(), Ordering::SeqCst);
+                        if outcome != Some(true) {
                             return Err(e.into());
                         }
                         tracing::warn!(
@@ -608,6 +624,7 @@ impl MailCore {
                         );
                     }
                     *self.node_keys.write().unwrap_or_else(|e| e.into_inner()) = held;
+                    self.keys_in_doubt.store(false, Ordering::SeqCst);
                     Ok(())
                 });
             // A failure (a full disk, say) is not tried again at every
@@ -650,6 +667,12 @@ impl MailCore {
 
     fn local_material(&self, mailbox: &MailboxId) -> Result<Option<(u64, Material)>, Refuse> {
         self.renew_node_keys();
+        if self.keys_in_doubt.load(Ordering::SeqCst) {
+            return Err(Refuse(
+                status::INTERNAL,
+                "whether new NodeKeys were saved is not known yet".into(),
+            ));
+        }
         let store = self.store();
         let Some(user_cert) = store.user_cert(mailbox)? else {
             return Ok(None);

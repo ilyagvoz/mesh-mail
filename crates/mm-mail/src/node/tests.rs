@@ -64,8 +64,11 @@ pub(super) struct Faults {
     /// How far the core's monotonic clock runs ahead of the real one.
     pub(super) mono_ahead_ms: AtomicU64,
     /// Every batch of records flooded to the neighbours, in order.
-    pub(super) flooded: Mutex<Vec<Vec<(u64, Vec<u8>)>>>,
+    pub(super) flooded: Mutex<Vec<Batch>>,
 }
+
+/// Records as one flood sends them: (version, material).
+pub(super) type Batch = Vec<(u64, Vec<u8>)>;
 
 std::thread_local! {
     /// The next save of new NodeKeys on this thread fails after it wrote
@@ -74,6 +77,14 @@ std::thread_local! {
     /// The next save of new NodeKeys on this thread reports a failure
     /// after its commit went through (a sync error after the write).
     static FAIL_KEY_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next look at what a failed save of NodeKeys left fails too.
+    static FAIL_KEY_REREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called by [`super::store::MailStore::node_keys_outcome`]: true once if
+/// a test on this thread armed [`FAIL_KEY_REREAD`].
+pub(super) fn fail_key_reread() -> bool {
+    FAIL_KEY_REREAD.with(|f| f.replace(false))
 }
 
 /// Called by [`super::store::MailStore::save_node_keys`] right after its

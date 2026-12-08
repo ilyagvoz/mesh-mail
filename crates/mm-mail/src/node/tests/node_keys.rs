@@ -248,8 +248,8 @@ fn a_device_sync_renews_keys_near_their_end() {
     one_up(&versions, &new_versions);
 }
 
-/// A renewal sends every local record, at its new version with the new
-/// keys, to the neighbours in one batch.
+/// A renewal hands every local record, at its new version with the new
+/// keys, to one flood (one delta to each neighbour), not one per record.
 #[test]
 fn a_renewal_floods_the_new_records_in_one_batch() {
     let f = Fixture::new();
@@ -265,6 +265,53 @@ fn a_renewal_floods_the_new_records_in_one_batch() {
     for ((v, m), (_, rv, rm)) in sent.iter().zip(&renewed) {
         assert!(new_versions.contains(v));
         assert_eq!((v, m), (rv, rm), "the records served");
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// A renewal whose commit reported a failure, when the store cannot be
+/// read back either, sends no local record until a later renewal settles
+/// what is kept: never the old keys at a raised version.
+#[test]
+fn keys_in_doubt_after_a_failed_commit_are_not_served() {
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    FAIL_KEY_REREAD.with(|x| x.set(true));
+    assert!(own(f.core()).is_empty(), "no local record while in doubt");
+    let (landed, raised) = kept(&f);
+    assert_ne!(landed, keys, "the commit went through");
+    one_up(&versions, &raised);
+    assert!(own(f.core()).is_empty(), "still in doubt during the wait");
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    one_up(&raised, &new_versions);
+    assert_eq!(renewed.len(), 2);
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
+        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    }
+}
+
+/// Keys in doubt that come to serve again (the mesh's clock stepped back
+/// past their start, then forward) are still settled by a renewal once
+/// the wait is over, so local records do not stay held back.
+#[test]
+fn keys_in_doubt_are_settled_though_the_old_keys_serve_again() {
+    let f = Fixture::new();
+    f.clock.advance(-2 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    FAIL_KEY_REREAD.with(|x| x.set(true));
+    assert!(own(f.core()).is_empty(), "no local record while in doubt");
+    f.clock.advance(2 * DAY_MS as i64);
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_eq!(renewed.len(), 2, "settled");
+    for (_, v, m) in &renewed {
+        assert!(new_versions.contains(v));
         assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
     }
 }
