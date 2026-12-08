@@ -337,10 +337,24 @@ async fn record_where(
     own_record(n, boot).unwrap()
 }
 
-/// Checks for a while that the node signs no new PeerRecord.
+/// Checks that the node signs no new PeerRecord: after each of its next
+/// six checks of whether one is due, five of which began after this was
+/// called (so after whatever the test changed before it). That is as many
+/// checks as the 600 ms this watched for before at the tests' 100 ms
+/// tick, and a check's state may carry over from one to the next (mesh
+/// time settling, a failure's retry wait), so fewer would not do. Waiting
+/// on the node's own count rather than on time also fails, rather than
+/// passes, if the node stops checking.
 async fn no_new_record(what: &str, n: &AlliedNode, boot: &NodeBootstrap, seq: u64) {
-    for _ in 0..6 {
-        tokio::time::sleep(ms(100)).await;
+    let from = n.own_record_checks();
+    // The check under way when this was called may have begun before the
+    // change; the ones after it did not.
+    for k in 1..=6 {
+        let until = Instant::now() + Duration::from_secs(5);
+        while n.own_record_checks() < from + k {
+            assert!(Instant::now() < until, "{what}: the node stopped checking");
+            tokio::time::sleep(ms(5)).await;
+        }
         let now = own_record(n, boot).map(|r| r.seq);
         assert_eq!(now, Some(seq), "{what}");
     }

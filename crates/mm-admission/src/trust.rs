@@ -662,10 +662,26 @@ impl<'a> View<'a> {
     /// each preceded by those operators' OperatorCerts. Empty when `cert`
     /// renews nothing held.
     fn renewal_part(&self, cert: &'a Statement) -> Vec<&'a Statement> {
+        self.renewal_part_beyond(cert, &mut HashSet::new())
+    }
+
+    /// [`Self::renewal_part`] of `cert`, less what an earlier call with the
+    /// same `walked` gave: the walk back along `renews` stops at a NodeCert
+    /// it walked back from before, since what lies below it was given
+    /// then. So the parts of every NodeCert on one long chain of renewals
+    /// cost the chain once, not its square.
+    fn renewal_part_beyond(
+        &self,
+        cert: &'a Statement,
+        walked: &mut HashSet<Oid>,
+    ) -> Vec<&'a Statement> {
         let mut out = Vec::new();
         let mut seen: HashSet<Oid> = HashSet::new();
         let mut cur = cert;
         while let Body::NodeCert(n) = &cur.body {
+            if !walked.insert(cur.oid()) {
+                break;
+            }
             let Some(prev_oid) = n.renews else { break };
             if !seen.insert(prev_oid) {
                 break;
@@ -2495,6 +2511,9 @@ impl TrustSet {
         // What the kit carries of each operator key, worked out once per
         // key: each of its Revocations asks.
         let mut carried_of: HashMap<Kid, HashSet<Oid>> = HashMap::new();
+        // By node, the NodeCerts whose renewal part its group holds, with
+        // all below them ([`View::renewal_part_beyond`]).
+        let mut walked_of: HashMap<Kid, HashSet<Oid>> = HashMap::new();
         for oid in &self.index.order {
             let Some(s) = self.index.stmts.get(oid) else {
                 continue;
@@ -2539,6 +2558,10 @@ impl TrustSet {
                 // design v1.4 row 22).
                 Body::Revocation(r) if r.subject_kind == revoke::NODE => {
                     let mut v: Vec<&Statement> = op_cert().into_iter().collect();
+                    // A renewal part that the node's group holds already
+                    // adds nothing to it: each group is kept or left out
+                    // whole, and holds each object once.
+                    let walked = walked_of.entry(r.subject).or_default();
                     for c in view
                         .node_certs(&r.subject)
                         .into_iter()
@@ -2546,7 +2569,7 @@ impl TrustSet {
                     {
                         v.push(c);
                         v.extend(view.endorsements_with_signers(&c.oid()));
-                        v.extend(view.renewal_part(c));
+                        v.extend(view.renewal_part_beyond(c, walked));
                     }
                     v
                 }
@@ -3117,6 +3140,10 @@ impl TrustSet {
         // Rows 22 and 27 (a): what each node Revocation by an operator that
         // counts, or would but for a missing link or a dispute, relies on.
         let mut pinned: HashSet<Oid> = HashSet::new();
+        // The NodeCerts whose renewal part is pinned already, with all
+        // below them: each NodeCert of a node may be vouched for by many
+        // Revocations, and a node renewed many times has a long part.
+        let mut walked: HashSet<Oid> = HashSet::new();
         for r in view.all_revocations() {
             let Body::Revocation(rv) = &r.body else {
                 continue;
@@ -3150,7 +3177,7 @@ impl TrustSet {
                 pinned.insert(c.oid());
                 pinned.extend(l.vouchers_for(&rv.subject, c, r));
                 pinned.extend(
-                    view.renewal_part(c)
+                    view.renewal_part_beyond(c, &mut walked)
                         .into_iter()
                         .filter(|x| x.header.chain.is_some())
                         .map(Statement::oid),
@@ -3530,6 +3557,17 @@ impl TrustSet {
             plan == self.plan_reference(j, tau_ms),
             "the keep plan differs from its reference at {tau_ms}"
         );
+        // And against the reference on a judge built the way judges were
+        // before they shared what the view decides.
+        // Every caller judges at `tau_ms`, synced.
+        #[cfg(feature = "plan-check")]
+        if !j.reference {
+            let r = Judge::reference_judge(view, self.mesh, tau_ms, ClockState::Synced);
+            assert!(
+                plan == self.plan_reference(&r, tau_ms),
+                "the keep plan on a reference judge differs at {tau_ms}"
+            );
+        }
         plan
     }
 
@@ -5154,22 +5192,24 @@ pub struct Judge<'a> {
     /// ([`Self::suspended_reference`]).
     #[cfg(any(test, feature = "plan-check"))]
     suspensions: RefCell<HashMap<SuspensionAsk, bool>>,
-    /// Each operator key's endorsements, judged once per judge (§6.6
-    /// rule 3).
+    /// What this judge, its twins and the judges dated from it share: all
+    /// that the view alone decides ([`Shared`]).
+    shared: Rc<Shared<'a>>,
+    /// Rule 3's quota for each operator key's renewals, judged here
+    /// ([`tally::Sweep`]): built when first needed, for a key whose
+    /// renewals' listing turns on an earlier endorsement's count.
+    sweeps: RefCell<HashMap<Kid, Rc<tally::Sweep>>>,
+    /// Each operator key's endorsements, judged once per judge the way they
+    /// were before [`tally::ChainTally`]: only on a reference judge
+    /// ([`Self::reference`]).
+    #[cfg(any(test, feature = "plan-check"))]
     tallies: RefCell<HashMap<Kid, Arc<HashMap<Oid, Tally>>>>,
-    /// Each key's fork point, kept for the life of the judge: every
-    /// statement of a chain asks it.
-    forks: RefCell<HashMap<Kid, Option<u64>>>,
-    /// Each revoked operator key whose own Revocations of itself hold
-    /// [`MAX_OWN_REVOCATION_HEADS`] highest ones on a branch (row 40 (d)).
-    own_heads_full: RefCell<HashMap<Kid, bool>>,
-    /// Each walk down a revoked key's chain from a `last_good` (rows 23 and
-    /// 26).
-    walks: RefCell<HashMap<(Kid, Oid), Arc<Walk>>>,
-    /// Revoked operator keys with undecided statements: a walk that breaks,
-    /// or own Revocations that disagree (rows 23 and 26). Read from the
-    /// synced twin, so it does not depend on the clock state.
-    gapped: OnceCell<HashSet<Kid>>,
+    /// A judge built the way judges were before they shared what the view
+    /// decides: every twin and dated judge with caches of its own, and each
+    /// key's endorsements judged whole, once per judge. The reference that
+    /// tests and the `plan-check` feature hold the sharing judge to.
+    #[cfg(any(test, feature = "plan-check"))]
+    reference: bool,
     /// Judges as if every undecided statement a node Revocation relies on
     /// counted (§6.8 "Chain links"): only the twin of [`Self::lenient`].
     lenient: bool,
@@ -5180,22 +5220,64 @@ pub struct Judge<'a> {
     /// The same view and τ judged as if synced. Built when first needed by
     /// a judge whose clock is not synced.
     synced: OnceCell<Box<Judge<'a>>>,
-    /// The root view of the whole held Charter chain, whatever τ and the
-    /// clock state, for §6.8's test as of a Revocation's date (design v1.4
-    /// row 33 (b)). Built when first needed, and handed to the judges made
-    /// from this one.
-    full_root: OnceCell<Arc<RootView>>,
     /// §6.8's test of an operator's node Revocation, by (NodeCert,
     /// Revocation): whether that NodeCert gave the Revocation rule K's
     /// power (design v1.4 rows 22, 25 (b) and 27 (d)).
     vouching: RefCell<HashMap<(Oid, Oid), bool>>,
-    /// [`Self::deciding`] by operator key, kept for the life of the judge:
-    /// every Revocation of a revoked key asks it, and each answer reads all
-    /// the key's Revocations.
-    deciding: RefCell<HashMap<Kid, (Vec<&'a Statement>, bool)>>,
+    /// The `hlc` of the node Revocation this judge is dated for
+    /// ([`Self::as_of`]), on such a judge and its synced twins: rule 3's
+    /// [`tally::Sweep`] of a key's renewals may then be shared with the
+    /// latest date that judges them alike ([`Shared::tops`]).
+    dated: Option<u64>,
 }
 
-/// One endorsement in its signer's chain (§6.6 rule 3).
+/// What every judge of one view shares, whatever its τ, clock state,
+/// leniency or root view: each answer here is decided by the held
+/// statements alone. A judge hands it to its twins and to the judges it
+/// dates for §6.8's test of each operator's node Revocation
+/// ([`Judge::as_of`]), so that test, asked once for each such Revocation,
+/// reads each key's chain once, not once a Revocation: a thief of one
+/// operator key that signs NodeCerts, endorsements and node Revocations
+/// would otherwise make every judgement cost Revocations times chain.
+#[derive(Default)]
+struct Shared<'a> {
+    /// Each key's fork point: every statement of a chain asks it.
+    forks: RefCell<HashMap<Kid, Option<u64>>>,
+    /// Each revoked operator key whose own Revocations of itself hold
+    /// [`MAX_OWN_REVOCATION_HEADS`] highest ones on a branch (row 40 (d)).
+    own_heads_full: RefCell<HashMap<Kid, bool>>,
+    /// Each walk down a revoked key's chain from a `last_good` (rows 23 and
+    /// 26).
+    walks: RefCell<HashMap<(Kid, Oid), Arc<Walk>>>,
+    /// Revoked operator keys with undecided statements: a walk that breaks,
+    /// or own Revocations that disagree (rows 23 and 26). It reads no clock
+    /// state (each judge read it from its synced twin).
+    gapped: OnceCell<HashSet<Kid>>,
+    /// The root view of the whole held Charter chain, whatever τ and the
+    /// clock state, for §6.8's test as of a Revocation's date (design v1.4
+    /// row 33 (b)).
+    full_root: OnceCell<Arc<RootView>>,
+    /// [`Judge::deciding`] by operator key: every Revocation of a revoked
+    /// key asks it, and each answer reads all the key's Revocations.
+    deciding: RefCell<HashMap<Kid, (Vec<&'a Statement>, bool)>>,
+    /// [`Judge::op_chain`] by statement: it reads the key's Revocations,
+    /// walks and fork point, never τ.
+    verdicts: RefCell<HashMap<Oid, ChainVerdict>>,
+    /// [`Judge::quota_schedule`], read from the whole Charter chain.
+    schedule: OnceCell<Vec<(u64, u64, u64)>>,
+    /// What each operator key's endorsements give rule 3 whatever τ, by key
+    /// and leniency ([`tally::ChainTally`]).
+    tallies: RefCell<HashMap<(Kid, bool), Rc<tally::ChainTally<'a>>>>,
+    /// The dates at which a judge dated for §6.8's test may judge an
+    /// endorsement's signer otherwise ([`tally::DateClasses`]).
+    dates: OnceCell<tally::DateClasses>,
+    /// [`tally::ClassSweep`] by key, leniency and class of dates.
+    tops: RefCell<HashMap<tally::ClassKey, tally::ClassSweep>>,
+}
+
+/// One endorsement in its signer's chain (§6.6 rule 3), as the reference
+/// `Judge::tallies` judges it.
+#[cfg(any(test, feature = "plan-check"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tally {
     /// Listed under the quota: kind 1, or kind 2 not outside it.
@@ -5563,14 +5645,46 @@ impl<'a> Judge<'a> {
     fn build(view: View<'a>, mesh: MeshId, tau: u64, clock: ClockState, lenient: bool) -> Self {
         let root = Arc::new(Self::root_view(&view, mesh, tau, clock));
         let params = Params::from_charter(&root.current.params);
-        let whole = (tau == u64::MAX && clock == ClockState::Synced).then(|| Arc::clone(&root));
-        let j = Self::with_root(view, mesh, tau, clock, lenient, root, params);
-        if let Some(w) = whole {
-            let _ = j.full_root.set(w);
+        let shared = Rc::new(Shared::default());
+        if tau == u64::MAX && clock == ClockState::Synced {
+            let _ = shared.full_root.set(Arc::clone(&root));
         }
+        Self::with_root(view, mesh, tau, clock, lenient, root, params, shared)
+    }
+
+    /// A judge of `view` at `tau` built the way judges were before they
+    /// shared what the view decides ([`Self::reference`]), for tests and the
+    /// `plan-check` feature to hold [`TrustSet::judge`]'s to.
+    #[cfg(any(test, feature = "plan-check"))]
+    fn reference_judge(view: View<'a>, mesh: MeshId, tau: u64, clock: ClockState) -> Self {
+        let mut j = Self::build(view, mesh, tau, clock, false);
+        j.reference = true;
         j
     }
 
+    /// A reference judge ([`Self::reference`]) of this judge's view, τ,
+    /// clock state, leniency and root view, with caches of its own.
+    #[cfg(feature = "plan-check")]
+    fn reference_twin(&self) -> Judge<'a> {
+        let shared = Shared::default();
+        if let Some(f) = self.shared.full_root.get() {
+            let _ = shared.full_root.set(Arc::clone(f));
+        }
+        let mut j = Judge::with_root(
+            self.view,
+            self.mesh,
+            self.tau,
+            self.clock,
+            self.lenient,
+            Arc::clone(&self.root),
+            self.params.clone(),
+            Rc::new(shared),
+        );
+        j.reference = true;
+        j
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn with_root(
         view: View<'a>,
         mesh: MeshId,
@@ -5579,6 +5693,7 @@ impl<'a> Judge<'a> {
         lenient: bool,
         root: Arc<RootView>,
         params: Params,
+        shared: Rc<Shared<'a>>,
     ) -> Self {
         let tol = match clock {
             ClockState::Synced | ClockState::Unsynced => params.cert_skew_tolerance,
@@ -5597,18 +5712,43 @@ impl<'a> Judge<'a> {
             vote_quotas: RefCell::default(),
             #[cfg(any(test, feature = "plan-check"))]
             suspensions: RefCell::default(),
+            shared,
+            sweeps: RefCell::default(),
+            #[cfg(any(test, feature = "plan-check"))]
             tallies: RefCell::default(),
-            forks: RefCell::default(),
-            own_heads_full: RefCell::default(),
-            walks: RefCell::default(),
-            gapped: OnceCell::new(),
+            #[cfg(any(test, feature = "plan-check"))]
+            reference: false,
             lenient,
             lenient_twin: OnceCell::new(),
             mesh,
             synced: OnceCell::new(),
-            full_root: OnceCell::new(),
             vouching: RefCell::default(),
-            deciding: RefCell::default(),
+            dated: None,
+        }
+    }
+
+    /// What a judge made from this one shares with it: all of [`Shared`],
+    /// except on a reference judge, whose twins and dated judges each
+    /// start their own, as every judge did before (only the whole root
+    /// view handed on, as then).
+    fn shared_onward(&self) -> Rc<Shared<'a>> {
+        #[cfg(any(test, feature = "plan-check"))]
+        if self.reference {
+            let s = Shared::default();
+            if let Some(f) = self.shared.full_root.get() {
+                let _ = s.full_root.set(Arc::clone(f));
+            }
+            return Rc::new(s);
+        }
+        Rc::clone(&self.shared)
+    }
+
+    /// A judge made from this one, with its reference mark.
+    fn derived(&self, j: Judge<'a>) -> Judge<'a> {
+        Judge {
+            #[cfg(any(test, feature = "plan-check"))]
+            reference: self.reference,
+            ..j
         }
     }
 
@@ -5617,7 +5757,7 @@ impl<'a> Judge<'a> {
     /// hold-back twin and the set of disputed keys use the root view of
     /// the judge they serve, whatever its clock state).
     fn twin(&self, clock: ClockState, lenient: bool) -> Judge<'a> {
-        let j = Judge::with_root(
+        let j = self.derived(Judge::with_root(
             self.view,
             self.mesh,
             self.tau,
@@ -5625,16 +5765,19 @@ impl<'a> Judge<'a> {
             lenient,
             Arc::clone(&self.root),
             self.params.clone(),
-        );
-        if let Some(f) = self.full_root.get() {
-            let _ = j.full_root.set(Arc::clone(f));
+            self.shared_onward(),
+        ));
+        // A dated judge is synced, so its synced twin is the judge
+        // `as_of` would date with that leniency.
+        Judge {
+            dated: self.dated.filter(|_| clock == ClockState::Synced),
+            ..j
         }
-        j
     }
 
-    /// [`Self::full_root`]'s view, built once.
+    /// [`Shared::full_root`]'s view, built once.
     fn whole_root(&self) -> Arc<RootView> {
-        Arc::clone(self.full_root.get_or_init(|| {
+        Arc::clone(self.shared.full_root.get_or_init(|| {
             Arc::new(Self::root_view(
                 &self.view,
                 self.mesh,
@@ -5668,20 +5811,27 @@ impl<'a> Judge<'a> {
     /// that whole chain (row 33 (b)): so every node holding the same objects
     /// judges the Revocation the same way, and what strikes the vouching is
     /// read whatever its date.
+    ///
+    /// It shares [`Shared`] with this judge: what the view alone decides,
+    /// each key's chain verdicts and what rule 3 reads of its endorsements
+    /// whatever τ included, is worked out once for every Revocation's date.
     fn as_of(&self, at_hlc: u64) -> Judge<'a> {
         let root = self.whole_root();
         let params = self.params_at(&root, at_hlc);
-        let j = Judge::with_root(
+        let j = self.derived(Judge::with_root(
             self.view,
             self.mesh,
             at_hlc >> 16,
             ClockState::Synced,
             self.lenient,
-            Arc::clone(&root),
+            root,
             params,
-        );
-        let _ = j.full_root.set(root);
-        j
+            self.shared_onward(),
+        ));
+        Judge {
+            dated: Some(at_hlc),
+            ..j
+        }
     }
 
     /// The Charters of `root`'s chain, oldest first, each with the `hlc`
@@ -5725,7 +5875,13 @@ impl<'a> Judge<'a> {
     /// chain, oldest first: (the `hlc` from which it is in force,
     /// `endorse_quota`, `quota_window`), for [`quota_at`] (§6.6 rule 3,
     /// design v1.4 row 33 (e) and as settled after pull request #32).
-    fn quota_schedule(&self) -> Vec<(u64, u64, u64)> {
+    fn quota_schedule(&self) -> &[(u64, u64, u64)] {
+        self.shared
+            .schedule
+            .get_or_init(|| self.quota_schedule_uncached())
+    }
+
+    fn quota_schedule_uncached(&self) -> Vec<(u64, u64, u64)> {
         let root = self.whole_root();
         let out: Vec<(u64, u64, u64)> = self
             .in_force(&root)
@@ -5791,7 +5947,7 @@ impl<'a> Judge<'a> {
         if self.clock != ClockState::Synced {
             return self.as_synced().gapped();
         }
-        self.gapped.get_or_init(|| {
+        self.shared.gapped.get_or_init(|| {
             // A kit's key 9 leaves every statement of the keys it names
             // undecided (row 33 (c)).
             let mut keys: HashSet<Kid> = self
@@ -5824,13 +5980,14 @@ impl<'a> Judge<'a> {
         })
     }
 
-    /// [`walk`], kept for the life of the judge.
+    /// [`walk`], kept in [`Shared`].
     fn walk(&self, key: &Kid, from: &Oid) -> Arc<Walk> {
-        if let Some(w) = self.walks.borrow().get(&(*key, *from)) {
+        if let Some(w) = self.shared.walks.borrow().get(&(*key, *from)) {
             return Arc::clone(w);
         }
         let w = Arc::new(walk(&self.view, key, from));
-        self.walks
+        self.shared
+            .walks
             .borrow_mut()
             .insert((*key, *from), Arc::clone(&w));
         w
@@ -6006,11 +6163,11 @@ impl<'a> Judge<'a> {
     /// statement it follows (§3.2 "within one chain hlc MUST NOT decrease";
     /// both are evidence of a misused key).
     fn chain_fork_at(&self, signer: &Kid) -> Option<u64> {
-        if let Some(f) = self.forks.borrow().get(signer) {
+        if let Some(f) = self.shared.forks.borrow().get(signer) {
             return *f;
         }
         let f = chain_fork_at(&self.view, signer);
-        self.forks.borrow_mut().insert(*signer, f);
+        self.shared.forks.borrow_mut().insert(*signer, f);
         f
     }
 
@@ -6036,11 +6193,11 @@ impl<'a> Judge<'a> {
     /// key's own. With whether the root's decide. Empty when the key is
     /// not revoked.
     fn deciding(&self, op: &Kid) -> (Vec<&'a Statement>, bool) {
-        if let Some(d) = self.deciding.borrow().get(op) {
+        if let Some(d) = self.shared.deciding.borrow().get(op) {
             return d.clone();
         }
         let d = self.deciding_uncached(op);
-        self.deciding.borrow_mut().insert(*op, d.clone());
+        self.shared.deciding.borrow_mut().insert(*op, d.clone());
         d
     }
 
@@ -6130,6 +6287,16 @@ impl<'a> Judge<'a> {
     /// otherwise (a dispute, or a walk that does not know) it is undecided.
     /// `effective` plays no part (row 26 (c)).
     fn op_chain(&self, s: &Statement) -> ChainVerdict {
+        if let Some(v) = self.shared.verdicts.borrow().get(&s.oid()) {
+            return *v;
+        }
+        let v = self.op_chain_uncached(s);
+        self.shared.verdicts.borrow_mut().insert(s.oid(), v);
+        v
+    }
+
+    /// [`Self::op_chain`], worked out afresh.
+    fn op_chain_uncached(&self, s: &Statement) -> ChainVerdict {
         let op = s.header.signer;
         let Some(pos) = s.header.chain else {
             return ChainVerdict::Excluded;
@@ -6183,11 +6350,11 @@ impl<'a> Judge<'a> {
     /// then have let a further one go (row 40 (d)), so what every kept walk
     /// leaves out is undecided, not excluded.
     fn own_heads_full(&self, op: &Kid, own: &[&Statement]) -> bool {
-        if let Some(v) = self.own_heads_full.borrow().get(op) {
+        if let Some(v) = self.shared.own_heads_full.borrow().get(op) {
             return *v;
         }
         let v = own_heads_full(&self.view, op, own);
-        self.own_heads_full.borrow_mut().insert(*op, v);
+        self.shared.own_heads_full.borrow_mut().insert(*op, v);
         v
     }
 
@@ -6544,10 +6711,36 @@ impl<'a> Judge<'a> {
         false
     }
 
+    /// Whether endorsement `e` in `op`'s chain counts under rule 3, the
+    /// quota included: what `Self::tallies` gives it, worked out from
+    /// what the view alone decides of the chain ([`tally::ChainTally`],
+    /// shared by every judge of the view) and only the checks that read
+    /// τ, the clock state or the root view made here, so a judge dated for
+    /// one node Revocation pays for the endorsements it asks about, not
+    /// for the whole chain.
+    fn tally_counts(&self, op: &Kid, e: &Oid) -> bool {
+        #[cfg(any(test, feature = "plan-check"))]
+        if self.reference {
+            return self.tallies(op).get(e).is_some_and(|t| t.counts);
+        }
+        let counts = self.counts_lazily(op, e);
+        // Every count checked against the whole chain judged the old way,
+        // in every suite: `--features mm-admission/plan-check`.
+        #[cfg(feature = "plan-check")]
+        assert_eq!(
+            counts,
+            self.tallies(op).get(e).is_some_and(|t| t.counts),
+            "rule 3's count of {e} differs from its reference"
+        );
+        counts
+    }
+
     /// The endorsements in `op`'s chain, each judged under rule 3. They are
     /// taken in `cseq` order, so whether a kind-2 endorsement is outside
     /// the quota depends only on earlier ones, and every chain is judged in
-    /// one pass, however its renewals nest.
+    /// one pass, however its renewals nest. The reference
+    /// [`Self::tally_counts`] is held to.
+    #[cfg(any(test, feature = "plan-check"))]
     fn tallies(&self, op: &Kid) -> Arc<HashMap<Oid, Tally>> {
         if let Some(t) = self.tallies.borrow().get(op) {
             return Arc::clone(t);
@@ -6557,6 +6750,7 @@ impl<'a> Judge<'a> {
         t
     }
 
+    #[cfg(any(test, feature = "plan-check"))]
     fn tally_chain(&self, op: &Kid) -> HashMap<Oid, Tally> {
         let mut chain: Vec<(u64, &'a Statement, &'a crate::object::Endorsement)> = self
             .view
@@ -6603,7 +6797,7 @@ impl<'a> Judge<'a> {
                     },
                 };
                 let h = e.header.hlc_ms();
-                let (quota, window) = quota_at(&schedule, e.header.hlc);
+                let (quota, window) = quota_at(schedule, e.header.hlc);
                 // Earlier listed ones with hlc + window > h.
                 let in_window = || {
                     let first = listed_before.partition_point(|lh| lh.saturating_add(window) <= h);
@@ -6627,14 +6821,28 @@ impl<'a> Judge<'a> {
     /// NodeCert, of kind 1 or 2 and about the node it certifies (design
     /// v1.4 row 25 (d)); in time, in the counting part of its signer's
     /// chain, and the signer certified with right 1 at its `hlc`.
+    #[cfg(any(test, feature = "plan-check"))]
     fn endorsement_ok(&self, e: &Statement, en: &crate::object::Endorsement) -> bool {
+        self.endorsement_relied(e, en) && self.endorsement_timely(e)
+    }
+
+    /// What `Self::endorsement_ok` reads of the view alone: about the node
+    /// of the NodeCert it names, and in the counting part of its signer's
+    /// chain (on the lenient twin, not excluded from it).
+    fn endorsement_relied(&self, e: &Statement, en: &crate::object::Endorsement) -> bool {
         if let Some(Body::NodeCert(n)) = self.view.get(&en.subject).map(|c| &c.body)
             && !is_node_endorsement(e, &n.node_id())
         {
             return false;
         }
+        self.op_relied(e)
+    }
+
+    /// The rest of `Self::endorsement_ok`, which reads τ, the clock state
+    /// and the root view: in time, and the signer certified with right 1
+    /// at its `hlc`.
+    fn endorsement_timely(&self, e: &Statement) -> bool {
         self.in_time(e)
-            && self.op_relied(e)
             && self
                 .certified(&e.header.signer, e.header.hlc_ms(), rights::ENDORSE)
                 .is_some()
@@ -6649,6 +6857,7 @@ impl<'a> Judge<'a> {
     /// (succession) endorsement is outside the quota itself, so it vouches
     /// for no predecessor (design v1.4 row 25 (d)): otherwise each
     /// throwaway NodeCert endorsed so would admit a node for free.
+    #[cfg(any(test, feature = "plan-check"))]
     fn renewal_vouched(
         &self,
         op: &Kid,
@@ -6829,6 +7038,23 @@ impl<'a> Judge<'a> {
 
     /// The allied rule for one node at τ (§6.6 rule 4).
     pub fn node(&self, node: &NodeId) -> NodeStatus {
+        let status = self.node_status(node);
+        // Every answer checked against a judge built the way judges were
+        // before they shared what the view decides, in every suite:
+        // `--features mm-admission/plan-check`.
+        #[cfg(feature = "plan-check")]
+        if !self.reference {
+            assert_eq!(
+                status,
+                self.reference_twin().node_status(node),
+                "the allied rule for {node} differs from its reference at {}",
+                self.tau
+            );
+        }
+        status
+    }
+
+    fn node_status(&self, node: &NodeId) -> NodeStatus {
         if self.node_revoked(node) {
             return NodeStatus::Revoked;
         }
@@ -6884,6 +7110,19 @@ impl<'a> Judge<'a> {
     /// presents first, when another of its NodeCerts made it allied
     /// (§8.3, design v1.4 row 25 (f)).
     pub fn cert(&self, node: &NodeId, cert: &Oid) -> NodeStatus {
+        let status = self.cert_status(node, cert);
+        #[cfg(feature = "plan-check")]
+        if !self.reference {
+            assert_eq!(
+                status,
+                self.reference_twin().cert_status(node, cert),
+                "the allied rule for {node}'s NodeCert {cert} differs from its reference"
+            );
+        }
+        status
+    }
+
+    fn cert_status(&self, node: &NodeId, cert: &Oid) -> NodeStatus {
         if self.node_revoked(node) {
             return NodeStatus::Revoked;
         }
@@ -6936,11 +7175,7 @@ impl<'a> Judge<'a> {
             }
             // Rule 3, the quota included: a renewal outside the quota needs
             // its signer's counting endorsement of the renewed NodeCert.
-            if !self
-                .tallies(&e.header.signer)
-                .get(&e.oid())
-                .is_some_and(|t| t.counts)
-            {
+            if !self.tally_counts(&e.header.signer, &e.oid()) {
                 continue;
             }
             let Some((oc_s, oc)) =
@@ -7080,11 +7315,14 @@ impl<'a> Judge<'a> {
     }
 }
 
+#[cfg(test)]
+mod judge_reference;
 #[cfg(any(test, feature = "plan-check"))]
 mod plan_reference;
 mod suspension;
 #[cfg(test)]
 mod suspension_reference;
+mod tally;
 
 #[cfg(test)]
 mod tests {
