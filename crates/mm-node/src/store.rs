@@ -401,6 +401,17 @@ CREATE TABLE IF NOT EXISTS unsent_acceptances (
     eid BLOB PRIMARY KEY,
     since_ms INTEGER NOT NULL
 );
+-- Receipts filed here whose content the codec has not filed yet (in the
+-- senders' logs, for the real codec): noted in the filing's own
+-- transaction with their bytes, which nothing else keeps, and cleared once
+-- the codec has filed them, so a crash or a failed write in between is
+-- tried again by housekeeping. Dropped an hour past the receipt's ttl.
+CREATE TABLE IF NOT EXISTS unfiled_receipts (
+    eid BLOB PRIMARY KEY,
+    bytes BLOB NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    since_ms INTEGER NOT NULL
+);
 -- Each peer link's rate estimate (design §14.6, §18.1 peers row): the
 -- estimate with its times, a held one-sample value, the rate the peer last
 -- stated with its time, the path floor and the host last dialled, and the
@@ -729,6 +740,13 @@ impl Store {
         let mut accepted = 0;
         if meta.kind == ItemKind::Receipt {
             new = first_delivery;
+            if first_delivery {
+                tx.execute(
+                    "INSERT OR IGNORE INTO unfiled_receipts (eid, bytes, expires_ms, since_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&eid.0[..], bytes, meta.ttl_ms, now],
+                )?;
+            }
             // Applied on every filing, not only the first: idempotent.
             accepted = Self::apply_accepts(&tx, bytes, meta)?;
         }
@@ -2173,6 +2191,10 @@ impl Store {
             "DELETE FROM delivered WHERE expires_ms + ?2 <= ?1",
             params![now, grace_ms],
         )?;
+        tx.execute(
+            "DELETE FROM unfiled_receipts WHERE expires_ms + ?2 <= ?1",
+            params![now, grace_ms],
+        )?;
         // Custody owed stays until it is sent, or 30 days past the item's
         // ttl (since it was owed, if the ttl is unknown): a sender back
         // from a long outage still gets it, and does not re-send a copy.
@@ -2239,14 +2261,24 @@ impl Store {
         Ok(rows)
     }
 
-    /// Mail filed here at `before_ms` or earlier whose acceptance is not
-    /// queued yet.
-    pub fn unsent_acceptances(&self, before_ms: u64) -> Result<Vec<ItemId>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT eid FROM unsent_acceptances WHERE since_ms <= ?1")?;
+    /// Mail filed here whose acceptance is not queued yet, due for a try:
+    /// noted (or last tried) at `before_ms` or earlier, or dated after
+    /// `now_ms` (noted before the clock stepped back, design v1.4 row 48).
+    /// Oldest first, at most `limit`.
+    pub fn unsent_acceptances(
+        &self,
+        before_ms: u64,
+        now_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<ItemId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT eid FROM unsent_acceptances WHERE since_ms <= ?1 OR since_ms > ?2
+             ORDER BY since_ms LIMIT ?3",
+        )?;
         let rows = stmt
-            .query_map([before_ms], |r| r.get::<_, Vec<u8>>(0))?
+            .query_map(params![before_ms, now_ms, limit], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?
             .map(|r| r.map(|v| ItemId(id32(v))))
             .collect::<std::result::Result<_, _>>()?;
         Ok(rows)
@@ -2258,6 +2290,46 @@ impl Store {
             "DELETE FROM unsent_acceptances WHERE eid = ?1",
             [&eid.0[..]],
         )?;
+        Ok(())
+    }
+
+    /// Receipts filed here whose content the codec has not filed yet, due
+    /// for a try as in [`Self::unsent_acceptances`]: their ids and bytes.
+    pub fn unfiled_receipts(
+        &self,
+        before_ms: u64,
+        now_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<(ItemId, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT eid, bytes FROM unfiled_receipts WHERE since_ms <= ?1 OR since_ms > ?2
+             ORDER BY since_ms LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![before_ms, now_ms, limit], |r| {
+                Ok((ItemId(id32(r.get::<_, Vec<u8>>(0)?)), r.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// What is owed for item `eid` filed here (its acceptance, or its
+    /// receipt's filing) was tried at `now_ms` and is still owed: the next
+    /// try waits as for a new filing.
+    pub fn owed_tried(&mut self, eid: &ItemId, now_ms: u64) -> Result<()> {
+        for table in ["unsent_acceptances", "unfiled_receipts"] {
+            self.conn.execute(
+                &format!("UPDATE {table} SET since_ms = ?2 WHERE eid = ?1"),
+                params![&eid.0[..], now_ms],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The codec has filed the content of receipt `eid` (or it has none).
+    pub fn receipt_filed(&mut self, eid: &ItemId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM unfiled_receipts WHERE eid = ?1", [&eid.0[..]])?;
         Ok(())
     }
 
@@ -2890,18 +2962,89 @@ mod tests {
         let mut s = Store::open_in_memory().unwrap();
         let (eid, bytes, meta) = mail("unsent");
         s.file(&eid, &bytes, &meta, Some(node("b")), 100).unwrap();
-        assert_eq!(s.unsent_acceptances(99).unwrap(), vec![]);
-        assert_eq!(s.unsent_acceptances(100).unwrap(), vec![eid]);
+        assert_eq!(s.unsent_acceptances(99, 1_000, 64).unwrap(), vec![]);
+        assert_eq!(s.unsent_acceptances(100, 100, 64).unwrap(), vec![eid]);
         // A duplicate does not note it again once it is queued.
         s.acceptance_queued(&eid).unwrap();
         s.file(&eid, &bytes, &meta, Some(node("b")), 200).unwrap();
-        assert_eq!(s.unsent_acceptances(1_000).unwrap(), vec![]);
+        assert_eq!(s.unsent_acceptances(1_000, 1_000, 64).unwrap(), vec![]);
         // A receipt filed here has no acceptance to send.
         let r = TestCodec.accept_receipt(eid, &meta, node("c")).unwrap();
         let r_meta = TestCodec.parse(&r).unwrap();
         s.file(&TestCodec.id(&r), &r, &r_meta, Some(node("b")), 300)
             .unwrap();
-        assert_eq!(s.unsent_acceptances(1_000).unwrap(), vec![]);
+        assert_eq!(s.unsent_acceptances(1_000, 1_000, 64).unwrap(), vec![]);
+    }
+
+    /// A receipt filed here is kept with its bytes until the codec has
+    /// filed it too, and dropped an hour past its ttl if it never is.
+    #[test]
+    fn a_receipt_is_kept_unfiled_until_the_codec_files_it() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (eid, _, meta) = mail("receipted");
+        let r = TestCodec.accept_receipt(eid, &meta, node("c")).unwrap();
+        let (r_id, r_meta) = (TestCodec.id(&r), TestCodec.parse(&r).unwrap());
+        s.file(&r_id, &r, &r_meta, Some(node("b")), 100).unwrap();
+        assert_eq!(s.unfiled_receipts(99, 1_000, 64).unwrap(), vec![]);
+        assert_eq!(
+            s.unfiled_receipts(100, 100, 64).unwrap(),
+            vec![(r_id, r.clone())]
+        );
+        // A duplicate does not note it again once it is filed.
+        s.receipt_filed(&r_id).unwrap();
+        s.file(&r_id, &r, &r_meta, Some(node("b")), 200).unwrap();
+        assert_eq!(s.unfiled_receipts(1_000, 1_000, 64).unwrap(), vec![]);
+        // One never filed goes with the delivered set's entry.
+        let (eid2, _, meta2) = mail("receipted, never filed");
+        let r2 = TestCodec.accept_receipt(eid2, &meta2, node("c")).unwrap();
+        let r2_meta = TestCodec.parse(&r2).unwrap();
+        s.file(&TestCodec.id(&r2), &r2, &r2_meta, None, 300)
+            .unwrap();
+        let ttl = r2_meta.ttl_ms;
+        s.expire(ttl + 3_599_999, 3_600_000, &|_, _| None).unwrap();
+        assert_eq!(
+            s.unfiled_receipts(i64::MAX as u64, i64::MAX as u64, 64)
+                .unwrap()
+                .len(),
+            1
+        );
+        s.expire(ttl + 3_600_000, 3_600_000, &|_, _| None).unwrap();
+        assert_eq!(
+            s.unfiled_receipts(i64::MAX as u64, i64::MAX as u64, 64)
+                .unwrap(),
+            vec![]
+        );
+    }
+
+    /// What is owed is due ten ticks after its note or its last try, or at
+    /// once when the note is dated ahead of the clock (taken before the
+    /// clock stepped back); a pass takes the oldest first, up to its limit.
+    #[test]
+    fn owed_items_are_due_after_a_try_or_a_clock_step_back() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (old, bytes, meta) = mail("noted first");
+        s.file(&old, &bytes, &meta, None, 100).unwrap();
+        let (ahead, bytes, meta) = mail("noted a day ahead");
+        s.file(&ahead, &bytes, &meta, None, 86_400_000).unwrap();
+        let r = TestCodec.accept_receipt(old, &meta, node("c")).unwrap();
+        let (r_id, r_meta) = (TestCodec.id(&r), TestCodec.parse(&r).unwrap());
+        s.file(&r_id, &r, &r_meta, None, 86_400_000).unwrap();
+        // At 1000, with tries due from before 500: the first, and those
+        // dated ahead.
+        assert_eq!(
+            s.unsent_acceptances(500, 1_000, 64).unwrap(),
+            vec![old, ahead]
+        );
+        assert_eq!(s.unsent_acceptances(500, 1_000, 1).unwrap(), vec![old]);
+        assert_eq!(s.unfiled_receipts(500, 1_000, 64).unwrap().len(), 1);
+        // Tried at 1000 and still owed: not due again until 1000 is old.
+        for eid in [old, ahead, r_id] {
+            s.owed_tried(&eid, 1_000).unwrap();
+        }
+        assert_eq!(s.unsent_acceptances(999, 1_000, 64).unwrap(), vec![]);
+        assert_eq!(s.unfiled_receipts(999, 1_000, 64).unwrap(), vec![]);
+        assert_eq!(s.unsent_acceptances(1_000, 2_000, 64).unwrap().len(), 2);
+        assert_eq!(s.unfiled_receipts(1_000, 2_000, 64).unwrap().len(), 1);
     }
 
     #[test]

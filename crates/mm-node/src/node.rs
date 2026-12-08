@@ -677,6 +677,11 @@ struct CatchUp {
 /// How many re-sent acceptances a node remembers for its report.
 const RESENT_LOG: usize = 1024;
 
+/// At most this many owed acceptances, and as many unfiled receipts, are
+/// tried in one housekeeping pass: a backlog of filings that keep failing
+/// costs a bounded amount of work per tick.
+const RETRY_BATCH: u32 = 64;
+
 /// Picks the acceptance a [`NodeHandle::arm_lose_acceptance`] fault drops:
 /// given a ReceiptEnvelope addressed to this node, whether it is the one.
 #[cfg(feature = "fault-hooks")]
@@ -2041,6 +2046,11 @@ impl Inner {
     /// content and returns the acceptance to route to its origin. A
     /// receipt's acceptances were applied by the filing itself, in its
     /// transaction (see [`Store::file`]); here they are only counted.
+    ///
+    /// What is owed for the item (mail's acceptance, a receipt's filing in
+    /// the codec) was noted by the filing in its transaction, and is
+    /// cleared only once it is done: when the codec cannot file the content
+    /// yet, the note stays and housekeeping hands the item over again.
     fn on_filed(&self, eid: ItemId, bytes: &[u8], meta: &ItemMeta, filing: Filing) {
         if filing.newly {
             add(&self.stats.items_filed, 1);
@@ -2049,15 +2059,17 @@ impl Inner {
         if filing.accepted > 0 {
             tracing::debug!(node = %self.name, item = %eid, accepts = ?meta.accepts, "acceptance filed: origin copy ended");
         }
-        let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly) else {
-            // Before mesh time settles the mail store may refuse to file
-            // (row 48): the acceptance stays noted unsent, and housekeeping
-            // files it again once settled, rather than the origin waiting
-            // out its e2e timeout.
-            if self.clock.settled() {
-                self.acceptance_queued(&eid);
+        let back = match self.codec.filed(eid, bytes, meta, self.id, filing.newly) {
+            Ok(Some(back)) => back,
+            Ok(None) => return self.nothing_owed(&eid, meta.kind),
+            // Not filed yet (a failed write, or mesh time not settled, row
+            // 48): what is owed stays noted, and housekeeping files it
+            // again, rather than the origin waiting out its e2e timeout
+            // or a receipt being lost.
+            Err(e) => {
+                tracing::debug!(node = %self.name, item = %eid, kind = ?meta.kind, "{e}: kept to try again");
+                return self.owed_tried(&eid);
             }
-            return;
         };
         #[cfg(feature = "fault-hooks")]
         if filing.newly
@@ -2075,10 +2087,38 @@ impl Inner {
             return;
         }
         match self.submit_local(&back) {
-            Ok(_) => self.acceptance_queued(&eid),
+            Ok(_) => self.nothing_owed(&eid, meta.kind),
             // Not lost: it stays noted unsent, so housekeeping tries again,
             // and on_offer re-issues it when the origin re-sends.
-            Err(e) => tracing::warn!(node = %self.name, "cannot queue acceptance: {e}"),
+            Err(e) => {
+                tracing::warn!(node = %self.name, "cannot queue acceptance: {e}");
+                self.owed_tried(&eid);
+            }
+        }
+    }
+
+    /// What is owed for item `eid` was tried now and is still owed: the
+    /// next try waits ten ticks, so an item whose filing keeps failing
+    /// costs one try per ten ticks, not one per tick.
+    fn owed_tried(&self, eid: &ItemId) {
+        let now = self.now();
+        let done = self.store().owed_tried(eid, now);
+        if let Err(e) = done {
+            tracing::warn!(node = %self.name, "cannot note a try: {e}");
+        }
+    }
+
+    /// Nothing more is owed for item `eid` filed here: its acceptance is
+    /// queued (or it has none), or the codec has filed the receipt.
+    fn nothing_owed(&self, eid: &ItemId, kind: ItemKind) {
+        match kind {
+            ItemKind::Mail => self.acceptance_queued(eid),
+            ItemKind::Receipt => {
+                let done = self.store().receipt_filed(eid);
+                if let Err(e) = done {
+                    tracing::warn!(node = %self.name, "cannot note a receipt filed: {e}");
+                }
+            }
         }
     }
 
@@ -2094,9 +2134,13 @@ impl Inner {
     /// filing's commit and the queuing, or the queuing failed. Design §18.1:
     /// what was committed and not sent is sent from the database. A filing
     /// younger than ten ticks is still in hand and is left alone.
+    ///
+    /// The same for receipts filed here whose content the codec has not
+    /// filed. Each pass tries at most [`RETRY_BATCH`] of each, oldest
+    /// first, and one that fails waits ten ticks again.
     fn send_unsent_acceptances(&self, now: u64) {
         let before = now.saturating_sub((self.params.tick * 10).as_millis() as u64);
-        let unsent = self.store().unsent_acceptances(before);
+        let unsent = self.store().unsent_acceptances(before, now, RETRY_BATCH);
         let unsent = match unsent {
             Ok(u) => u,
             Err(e) => {
@@ -2107,10 +2151,30 @@ impl Inner {
         for eid in unsent {
             let body = self.store().filed_body(&eid);
             match body.map(|b| b.map(|b| (self.codec.parse(&b), b))) {
-                Ok(Some((Ok(meta), body))) => self.on_filed(eid, &body, &meta, Filing::default()),
-                // Expired, or not an item this node reads: nothing to send.
-                Ok(Some((Err(_), _)) | None) => self.acceptance_queued(&eid),
+                Ok(Some((Ok(meta), body))) if meta.ttl_ms > now => {
+                    self.on_filed(eid, &body, &meta, Filing::default());
+                }
+                // Expired (its origin has given up on it), or not an item
+                // this node reads: nothing to send.
+                Ok(Some(_) | None) => self.acceptance_queued(&eid),
                 Err(e) => tracing::warn!(node = %self.name, "cannot read a filed item: {e}"),
+            }
+        }
+        // The same for receipts filed here whose content the codec did not
+        // file: they are kept with their bytes until it has.
+        let unfiled = self.store().unfiled_receipts(before, now, RETRY_BATCH);
+        let unfiled = match unfiled {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(node = %self.name, "cannot read unfiled receipts: {e}");
+                return;
+            }
+        };
+        for (eid, bytes) in unfiled {
+            match self.codec.parse(&bytes) {
+                Ok(meta) => self.on_filed(eid, &bytes, &meta, Filing::default()),
+                // Not an item this node reads any more: nothing to file.
+                Err(_) => self.nothing_owed(&eid, ItemKind::Receipt),
             }
         }
     }
@@ -5889,6 +5953,45 @@ mod start_tests {
         node.shutdown();
     }
 
+    /// An acceptance owed for mail whose ttl has passed is dropped, not
+    /// queued: its origin has given up on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn housekeeping_drops_the_owed_acceptance_of_expired_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let now = SystemClock.now_ms();
+        let item = TestItem::mail(a, b, [1; 16], now - 1, "filed, then it expired");
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        {
+            let mut store = Store::open(&dir.path().join("node.db")).unwrap();
+            store
+                .file(&eid, &bytes, &item.meta, Some(a), now - 60_000)
+                .unwrap();
+        }
+        let (node, inner) = node_b(dir.path(), NodeParams::for_tests());
+        let start = Instant::now();
+        while !inner
+            .store()
+            .unsent_acceptances(i64::MAX as u64, i64::MAX as u64, 64)
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "housekeeping never dropped the owed acceptance"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A queued acceptance would carry the mail's ttl, so the same pass
+        // or the next would expire it.
+        tokio::time::sleep(NodeParams::for_tests().tick * 3).await;
+        assert_eq!(node.stats().unwrap().expired, 0, "an acceptance was queued");
+        let back = TestCodec.accept_receipt(eid, &item.meta, b).unwrap();
+        assert_eq!(node.lookup(&TestCodec.id(&back)).unwrap(), Held::Unknown);
+        node.shutdown();
+    }
+
     /// Design §18.1: what was committed and not sent is sent from the
     /// database. Mail filed here before a crash, whose acceptance was
     /// noted unsent and never queued, gets its acceptance queued toward
@@ -5908,7 +6011,7 @@ mod start_tests {
             let mut store = Store::open(&dir.path().join("node.db")).unwrap();
             let filing = store.file(&eid, &bytes, &item.meta, Some(a), now - 60_000);
             assert!(filing.unwrap().newly);
-            assert_eq!(store.unsent_acceptances(now).unwrap(), vec![eid]);
+            assert_eq!(store.unsent_acceptances(now, now, 64).unwrap(), vec![eid]);
         }
         let (node, inner) = node_b(dir.path(), NodeParams::for_tests());
         let back = TestCodec.accept_receipt(eid, &item.meta, b).unwrap();
@@ -5916,7 +6019,7 @@ mod start_tests {
         let start = Instant::now();
         while !inner
             .store()
-            .unsent_acceptances(i64::MAX as u64)
+            .unsent_acceptances(i64::MAX as u64, i64::MAX as u64, 64)
             .unwrap()
             .is_empty()
         {

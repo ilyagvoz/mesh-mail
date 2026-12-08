@@ -107,6 +107,21 @@ impl std::error::Error for ItemError {}
 /// id and its bytes.
 pub type Bounce = (MailboxId, ItemId, Vec<u8>);
 
+/// [`ItemCodec::filed`] could not file an item's content yet, for a reason
+/// that may pass (a full disk, a store error, mesh time not settled). The
+/// node keeps what is owed for the item, its acceptance or its receipts,
+/// and housekeeping hands the item over again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotFiled;
+
+impl fmt::Display for NotFiled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("item content not filed yet")
+    }
+}
+
+impl std::error::Error for NotFiled {}
+
 /// Reads, checks and names routable items.
 pub trait ItemCodec: Send + Sync + fmt::Debug + 'static {
     /// The content id (for the real Envelope: its `oid`).
@@ -129,6 +144,8 @@ pub trait ItemCodec: Send + Sync + fmt::Debug + 'static {
     /// [`accept_receipt`](Self::accept_receipt) for mail from another
     /// node. A real codec files the item's content here (design §11.4,
     /// §20.1); it must be idempotent and return the same bytes each time.
+    /// `Ok(None)`: nothing is owed for the item. [`NotFiled`]: its content
+    /// is not filed yet, and the node offers it again later.
     fn filed(
         &self,
         id: ItemId,
@@ -136,12 +153,12 @@ pub trait ItemCodec: Send + Sync + fmt::Debug + 'static {
         meta: &ItemMeta,
         filed_by: NodeId,
         newly: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, NotFiled> {
         let _ = (bytes, newly);
         if meta.kind == ItemKind::Mail && meta.origin != filed_by {
-            self.accept_receipt(id, meta, filed_by)
+            Ok(self.accept_receipt(id, meta, filed_by))
         } else {
-            None
+            Ok(None)
         }
     }
 

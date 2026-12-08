@@ -40,7 +40,7 @@ use mm_crypto::sig::{self, PublicKey, Signer, SigningKey, Verified};
 use mm_crypto::{KemPublicKey, KemSecretKey, node as cnode, receipt as creceipt};
 use mm_net::cbor::Value;
 use mm_net::{PeerId, Request, Response, Session};
-use mm_node::item::{ItemError, ItemId, ItemKind, ItemMeta};
+use mm_node::item::{ItemError, ItemId, ItemKind, ItemMeta, NotFiled};
 use mm_node::{BoxFuture, Clock, ItemCodec, NodeHandle, Service, Spawner};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -172,6 +172,17 @@ fn over_quota() -> Refuse {
 
 fn invalid(why: impl fmt::Display) -> Refuse {
     Refuse(status::INVALID_OBJECT, why.to_string())
+}
+
+/// After filing an item failed: `Ok` when it can never be filed (it does
+/// not verify or open here), so nothing is owed for it; else the failure,
+/// for the node to try again.
+fn owed_unless_invalid(r: Refuse) -> Result<(), Refuse> {
+    if r.0 == status::INVALID_OBJECT {
+        Ok(())
+    } else {
+        Err(r)
+    }
 }
 
 /// Counters for tests and the harness.
@@ -2172,14 +2183,15 @@ impl MailCore {
 
     /// Files an Envelope addressed here. Returns the ReceiptEnvelope to
     /// route back to its origin (`None` when the origin is this node, whose
-    /// sender's log gets the acceptances directly); a list of more than 32
-    /// entries needs more than one, and the others are queued. Idempotent:
-    /// an Envelope filed before gets its stored ReceiptEnvelopes again,
-    /// byte for byte.
-    pub fn file_envelope(&self, eid: &ItemId, bytes: &[u8]) -> Option<Vec<u8>> {
-        match self.try_file_envelope(&Oid(eid.0), bytes) {
-            Ok(r) => r,
-            Err(Refuse(code, why)) => {
+    /// sender's log gets the acceptances directly, or when the Envelope can
+    /// never be filed); a list of more than 32 entries needs more than one,
+    /// and the others are queued. Idempotent: an Envelope filed before gets
+    /// its stored ReceiptEnvelopes again, byte for byte. A failure that may
+    /// pass (a store error, mesh time not settled) is returned, so the node
+    /// keeps the acceptance owed and hands the Envelope over again.
+    fn file_envelope(&self, eid: &ItemId, bytes: &[u8]) -> Result<Option<Vec<u8>>, Refuse> {
+        self.try_file_envelope(&Oid(eid.0), bytes)
+            .or_else(|Refuse(code, why)| {
                 tracing::warn!(node = %self.me.name, code, "filing failed: {why}");
                 // No origin re-offers mail this node originated: keep it
                 // to file again on the next Pull.
@@ -2189,9 +2201,8 @@ impl MailCore {
                 if mine {
                     self.keep_pending(&[bytes.to_vec()]);
                 }
-                None
-            }
-        }
+                owed_unless_invalid(Refuse(code, why)).map(|()| None)
+            })
     }
 
     fn try_file_envelope(&self, eid: &Oid, bytes: &[u8]) -> Result<Option<Vec<u8>>, Refuse> {
@@ -2206,7 +2217,7 @@ impl MailCore {
         // then this one).
         let stored = self.store().filed_envelope(eid)?;
         if let Some(stored) = stored {
-            return Ok(self.filed_before(&origin, &stored));
+            return self.filed_before(&origin, &stored);
         }
         let origin_key = if origin == self.me.id() {
             self.me.signing.public_key()
@@ -2254,7 +2265,7 @@ impl MailCore {
             if let Some(stored) = store::filed_envelope(&tx, eid)? {
                 drop(tx);
                 drop(st);
-                return Ok(self.filed_before(&origin, &stored));
+                return self.filed_before(&origin, &stored);
             }
             match opened {
                 Err(reason) => {
@@ -2429,39 +2440,40 @@ impl MailCore {
             tx.commit()?;
             drop(st);
             lock(&self.stats).envelopes_filed += 1;
-            Ok(self.hand_back(envelopes))
+            self.hand_back(envelopes)
         }
     }
 
     /// The answer for an Envelope filed before: its stored ReceiptEnvelopes
     /// again (none when this node is its origin).
-    fn filed_before(&self, origin: &NodeId, stored: &[u8]) -> Option<Vec<u8>> {
+    fn filed_before(&self, origin: &NodeId, stored: &[u8]) -> Result<Option<Vec<u8>>, Refuse> {
         if *origin == self.me.id() {
-            return None;
+            return Ok(None);
         }
         self.hand_back(split_stored(stored))
     }
 
     /// The first ReceiptEnvelope to hand back to the node; any others are
     /// queued.
-    fn hand_back(&self, mut envelopes: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    fn hand_back(&self, mut envelopes: Vec<Vec<u8>>) -> Result<Option<Vec<u8>>, Refuse> {
         if envelopes.is_empty() {
-            return None;
+            return Ok(None);
         }
         let first = envelopes.remove(0);
         // The others are queued first, and the first goes back only if
         // they all were: it names the Envelope in `accepts`, so once it is
         // routed the origin stops offering the Envelope, and nothing would
         // prompt this node to queue the others again. On a failure none
-        // goes back; the origin re-offers, and the repeat hands back the
-        // stored copies again.
+        // goes back: the node keeps the acceptance owed and hands the
+        // Envelope over again (as does an origin's re-offer), and the
+        // repeat hands back the stored copies again.
         if !envelopes.is_empty()
-            && let Err(Refuse(_, why)) = self.queue(&envelopes)
+            && let Err(Refuse(code, why)) = self.queue(&envelopes)
         {
             tracing::warn!(node = %self.me.name, "acceptance held back: {why}");
-            return None;
+            return Err(Refuse(code, why));
         }
-        Some(first)
+        Ok(Some(first))
     }
 
     /// Files the items of a ReceiptEnvelope addressed here (this node is
@@ -2470,13 +2482,17 @@ impl MailCore {
     /// this node's release key (§11.7). Statements a node signs must be
     /// signed by the ReceiptEnvelope's signer; a device's statements are
     /// checked by the sender's devices, which hold the keys.
-    pub fn file_receipts(&self, bytes: &[u8]) {
-        let result = self
-            .open_receipts(bytes)
-            .and_then(|items| self.file_receipt_items(&items));
-        if let Err(Refuse(code, why)) = result {
-            tracing::warn!(node = %self.me.name, code, "receipts not filed: {why}");
-        }
+    ///
+    /// A failure that may pass (a store error, mesh time not settled) is
+    /// returned, so the node keeps the ReceiptEnvelope and hands it over
+    /// again; one that can never be filed is logged and dropped.
+    fn file_receipts(&self, bytes: &[u8]) -> Result<(), Refuse> {
+        self.open_receipts(bytes)
+            .and_then(|items| self.file_receipt_items(&items))
+            .or_else(|Refuse(code, why)| {
+                tracing::warn!(node = %self.me.name, code, "receipts not filed: {why}");
+                owed_unless_invalid(Refuse(code, why))
+            })
     }
 
     fn open_receipts(&self, bytes: &[u8]) -> Result<Vec<ReceiptItem>, Refuse> {
@@ -4727,13 +4743,11 @@ impl ItemCodec for MailCodec {
         meta: &ItemMeta,
         _filed_by: PeerId,
         _newly: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, NotFiled> {
         match meta.kind {
             ItemKind::Mail => self.core.file_envelope(&id, bytes),
-            ItemKind::Receipt => {
-                self.core.file_receipts(bytes);
-                None
-            }
+            ItemKind::Receipt => self.core.file_receipts(bytes).map(|()| None),
         }
+        .map_err(|_| NotFiled)
     }
 }

@@ -1083,7 +1083,7 @@ fn n2_files(f: &Fixture, items: &[ReceiptItem]) {
         },
     )
     .unwrap();
-    f.core().file_receipts(&env.to_bytes());
+    f.core().file_receipts(&env.to_bytes()).unwrap();
 }
 
 /// Through the real app: a rogue allied server files receipts for Alice's
