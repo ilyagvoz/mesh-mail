@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rusqlite::{OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
 
 use crate::address::{normalize_address, parse_address_list};
 use crate::backoff::Backoff;
@@ -141,7 +142,20 @@ pub struct SentVariant {
     /// with the key-9 list if the node sent it (design §11.3, "Rebuilding
     /// the Envelopes"). `None` on the sealing device.
     pub sent_copy: Option<SentCopy>,
+    /// On the sealing device: the recipients' directory records as they
+    /// were when it sealed the variant, whose KeyBundles the wraps were
+    /// sealed to. Its evidence names and carries those (design §11.7, keys
+    /// 2 and 7), also once a recipient has rotated its keys and the
+    /// directory holds only the new ones. Empty on another device, and for
+    /// a variant sealed before this device kept them.
+    pub sealed_to: Vec<DirectoryRecord>,
 }
+
+/// A variant's `keys` column: the SHA-256 of each recipient record it was
+/// sealed with, as CBOR byte strings (rows of `sealed_keys`).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+struct SealedKeys(#[serde(with = "crate::store::serde_bytes_list")] Vec<Vec<u8>>);
 
 /// What one sync pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -764,16 +778,17 @@ impl Client {
     /// variant (it holds the Sent copy), and `None` overall for an unknown
     /// variant.
     pub fn sent_variant(&self, msg_id: &MessageId) -> Result<Option<SentVariant>, ClientError> {
-        let row: Option<(Vec<u8>, Vec<u8>)> = self
+        type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+        let row: Option<Row> = self
             .store
             .conn
             .query_row(
-                "SELECT recipients, submission FROM submissions WHERE msg_id = ?1",
+                "SELECT recipients, submission, keys FROM submissions WHERE msg_id = ?1",
                 [id_blob(msg_id)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((recipients, submission)) = row else {
+        let Some((recipients, submission, keys)) = row else {
             return Ok(None);
         };
         let sent_copy = if submission.is_empty() {
@@ -781,10 +796,36 @@ impl Client {
         } else {
             None
         };
+        let mut sealed_to = Vec::new();
+        if let Some(keys) = keys {
+            let SealedKeys(digests) = from_cbor(&keys)?;
+            for digest in digests {
+                let row: Option<(String, Vec<u8>, Vec<u8>)> = self
+                    .store
+                    .conn
+                    .query_row(
+                        "SELECT address, mailbox, material FROM sealed_keys WHERE digest = ?1",
+                        [digest.as_slice()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((address, mailbox, material)) = row else {
+                    continue;
+                };
+                let mailbox = <[u8; 16]>::try_from(mailbox.as_slice())
+                    .map_err(|_| ClientError::Store("bad stored mailbox id".into()))?;
+                sealed_to.push(DirectoryRecord {
+                    address,
+                    mailbox: MailboxId(mailbox),
+                    material,
+                });
+            }
+        }
         Ok(Some(SentVariant {
             recipients: from_cbor(&recipients)?,
             submission: (!submission.is_empty()).then_some(submission),
             sent_copy,
+            sealed_to,
         }))
     }
 
@@ -1859,17 +1900,34 @@ impl Client {
             .filter(|v| v.recipients.iter().any(|(a, _)| !covered.contains(a)))
             .collect();
         for v in &variants {
+            // The records this variant's recipients were sealed with, kept
+            // for its evidence (design §11.7, key 7).
+            let mut keys = Vec::new();
+            for r in records.iter().filter(|r| {
+                v.recipients
+                    .iter()
+                    .any(|(a, _)| a.eq_ignore_ascii_case(&r.address))
+            }) {
+                let digest: [u8; 32] = Sha256::digest(&r.material).into();
+                tx.execute(
+                    "INSERT OR IGNORE INTO sealed_keys (digest, address, mailbox, material)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![digest.to_vec(), r.address, r.mailbox.0.to_vec(), r.material],
+                )?;
+                keys.push(digest.to_vec());
+            }
             tx.execute(
                 "INSERT INTO submissions (msg_id, outbox_id, recipients, submission, blobs, state,
-                     homes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'sealed', ?6)",
+                     homes, keys)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'sealed', ?6, ?7)",
                 params![
                     id_blob(&v.msg_id),
                     outbox_id,
                     to_cbor(&v.recipients),
                     v.submission,
                     to_cbor(&v.blobs),
-                    to_cbor(&v.homes)
+                    to_cbor(&v.homes),
+                    to_cbor(&SealedKeys(keys))
                 ],
             )?;
         }

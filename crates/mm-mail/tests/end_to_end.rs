@@ -351,10 +351,8 @@ fn one_message_with_every_receipt() {
 
     // Alice's device rebuilds the one Envelope its node signed for, and its
     // evidence file for Bob checks out with a third party's verifier.
-    let submission = alice
-        .sent_variant(&msg_id)
-        .unwrap()
-        .unwrap()
+    let sent = alice.sent_variant(&msg_id).unwrap().unwrap();
+    let submission = sent
         .submission
         .expect("the sealing device keeps its Submission");
     let limits = mm_core::params::Limits::default();
@@ -368,6 +366,7 @@ fn one_message_with_every_receipt() {
         &alice_dir,
         &msg_id,
         &submission,
+        &sent.sealed_to,
         &receipts,
         &users[1].mailbox,
     )
