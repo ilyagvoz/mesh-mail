@@ -70,6 +70,13 @@ struct Flaws {
     clock_dragged: bool,
     /// N3 claims synced time though its clock is a day off.
     clock_claims_synced: bool,
+    /// The nodes date the AcceptReceipts they sign a day ahead, as N3 did
+    /// with its own clock before its mesh time settled (design v1.4 row
+    /// 48).
+    receipts_dated_ahead: bool,
+    /// N3's mail clock took its own clock's time before mesh time settled,
+    /// and so reads a day ahead for good (design v1.4 row 48).
+    mail_clock_ahead: bool,
     /// Nodes write every body zstd-compressed but unencrypted, as a client
     /// that compressed and never encrypted would leave them.
     leak_compressed: bool,
@@ -145,6 +152,14 @@ struct Flaws {
     /// Nodes ignore the run's per-host refusal bound and keep the design's
     /// 20 a minute, so the rogues' refusals block the shared loopback host.
     default_host_bound: bool,
+    /// A refused rogue's credentials are kept in the node's trust store,
+    /// waiting for a signer: the allied set and the directory stay as they
+    /// were, so only the trust store's fingerprint shows it.
+    refusal_keeps_creds: bool,
+    /// A refusal writes a few bytes on the auth stream just before it
+    /// closes: the close drops them before the rogue reads them, so only
+    /// the frames counted on arrival show them.
+    refusal_sends_frames: bool,
     // ---- the run's quiet wait ------------------------------------------------
     /// The origin holds the "a1 to b1" message for 14 s after it is
     /// submitted before sending it on, reporting it in its backlog: a slow
@@ -188,6 +203,8 @@ struct NodeState {
     /// per-host bound blocked it.
     host_refusals: u32,
     hosts_blocked: u64,
+    /// What the node's trust store took from refused peers.
+    kept_creds: BTreeSet<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -354,7 +371,10 @@ impl World {
         self.drafts[msg].0.clone()
     }
 
-    fn receipt_to_sender(&mut self, msg: &MsgId, r: Receipt) {
+    fn receipt_to_sender(&mut self, msg: &MsgId, mut r: Receipt) {
+        if self.flaws.receipts_dated_ahead && r.kind == ReceiptKind::AcceptReceipt {
+            r.signed_ms = r.signed_ms.map(|t| t + 86_400_000);
+        }
         let dev = self.sender_device_of(msg);
         self.relay_device_receipt(msg, &dev, &r);
         if let Some(c) = self.clients.get_mut(&dev) {
@@ -378,15 +398,24 @@ fn receipt(kind: ReceiptKind, rcpt: Option<&str>, device: Option<&str>) -> Recei
         verified: true,
         linked: true,
         stamped: false,
+        // Dated as signed, by the true time.
+        signed_ms: Some(wall_ms() as u64),
+        stamp_ms: None,
         status: None,
         code: None,
     }
 }
 
+/// Puts a Stamp, dated now, on `r`.
+fn stamp(r: &mut Receipt) {
+    r.stamped = true;
+    r.stamp_ms = Some(wall_ms() as u64);
+}
+
 /// A stamped status-3 ReadReceipt with reason `code`.
 fn rejection(rcpt: &str, device: &str, code: u8, flaws: Flaws) -> Receipt {
     let mut r = receipt(ReceiptKind::ReadReceipt, Some(rcpt), Some(device));
-    r.stamped = true;
+    stamp(&mut r);
     r.status = Some(3);
     r.code = Some(if flaws.wrong_reason_codes { 3 } else { code });
     r
@@ -1279,7 +1308,7 @@ impl NodeImpl for StandIn {
             let mesh_offset =
                 (!flaws.clock_never_syncs && !n.allied.is_empty()).then_some(-own_offset);
             let mut hlc = wall_ms() + own_offset + mesh_offset.unwrap_or(0);
-            if flaws.clock_dragged && !skewed {
+            if (flaws.clock_dragged && !skewed) || (flaws.mail_clock_ahead && skewed) {
                 hlc += 86_400_000;
             }
             let time = if flaws.clock_never_syncs {
@@ -1297,6 +1326,10 @@ impl NodeImpl for StandIn {
             Ok(NodeView {
                 allied: n.allied.clone(),
                 state_fingerprint,
+                trust_held: std::iter::once(b"charter".to_vec())
+                    .chain(n.kept_creds.iter().cloned())
+                    .collect(),
+                trust_peers: BTreeSet::new(),
                 origin_copies: n.origin.len() + kept,
                 filed: n.filed.clone(),
                 time,
@@ -1423,7 +1456,7 @@ impl ClientImpl for StandIn {
             }
             if !flaws.no_read_receipts {
                 let mut r = receipt(ReceiptKind::ReadReceipt, Some(&addr), Some(&device));
-                r.stamped = true;
+                stamp(&mut r);
                 r.status = Some(1);
                 w.receipt_to_sender(&msg, r);
             }
@@ -1718,7 +1751,11 @@ impl RogueImpl for StandIn {
         let me = self.clone();
         Box::pin(async move {
             let mut rx = spec.lan.attach(&ctx);
-            let mut report = RogueReport::default();
+            let mut report = RogueReport {
+                identity: spec.name.as_bytes().to_vec(),
+                presented: [rogue_cert(&spec.name)].into(),
+                ..RogueReport::default()
+            };
             // Listen for a beacon interval (longer, up to 3 s, until one is
             // heard, so a busy machine still hears one), then dial every
             // target once.
@@ -1761,6 +1798,9 @@ impl RogueImpl for StandIn {
                             close = None; // dropped without reply
                         } else {
                             n.refusals.push(Refusal { code });
+                            if flaws.refusal_keeps_creds {
+                                n.kept_creds.insert(rogue_cert(&spec.name));
+                            }
                             n.host_refusals += 1;
                             let bound = if flaws.default_host_bound {
                                 20
@@ -1776,6 +1816,8 @@ impl RogueImpl for StandIn {
                         target: t.clone(),
                         close_code: close,
                         app_bytes: if accepted { 100 } else { 0 },
+                        stream_frames: u64::from(accepted || flaws.refusal_sends_frames),
+                        close_reason_bytes: 0,
                         auth_accepted: accepted,
                     });
                 }
@@ -1789,6 +1831,11 @@ impl RogueImpl for StandIn {
     fn report(&self, spec: &RogueSpec) -> RogueReport {
         self.w().rogues.get(&spec.name).cloned().unwrap_or_default()
     }
+}
+
+/// The id of the one object a stand-in rogue presents: its certificate.
+fn rogue_cert(name: &str) -> Vec<u8> {
+    format!("{name}'s NodeCert").into_bytes()
 }
 
 /// Replace `path` with `bytes` in one step: write a temporary file beside
@@ -2063,6 +2110,22 @@ fn cases() -> Vec<Case> {
             name: "clock-claims-synced",
             flaws: Flaws {
                 clock_claims_synced: true,
+                ..f()
+            },
+            fails: &[ClockSkew],
+        },
+        Case {
+            name: "mail-clock-ahead",
+            flaws: Flaws {
+                mail_clock_ahead: true,
+                ..f()
+            },
+            fails: &[ClockSkew],
+        },
+        Case {
+            name: "receipts-dated-ahead",
+            flaws: Flaws {
+                receipts_dated_ahead: true,
                 ..f()
             },
             fails: &[ClockSkew],
@@ -2422,6 +2485,34 @@ fn cases() -> Vec<Case> {
                 ..f()
             },
             fails: &[RogueStolenKitAndKey, RogueRevokedViaJoiner],
+        },
+        Case {
+            name: "refusal-keeps-creds",
+            flaws: Flaws {
+                refusal_keeps_creds: true,
+                ..f()
+            },
+            fails: &[
+                RogueNoCert,
+                RogueUncertifiedOperator,
+                RogueStolenKit,
+                RogueStolenKitAndKey,
+                RogueRevokedViaJoiner,
+            ],
+        },
+        Case {
+            name: "refusal-sends-frames",
+            flaws: Flaws {
+                refusal_sends_frames: true,
+                ..f()
+            },
+            fails: &[
+                RogueNoCert,
+                RogueUncertifiedOperator,
+                RogueStolenKit,
+                RogueStolenKitAndKey,
+                RogueRevokedViaJoiner,
+            ],
         },
         Case {
             name: "revoked-refused-as-unknown",

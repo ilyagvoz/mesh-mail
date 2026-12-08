@@ -64,6 +64,16 @@ pub fn tokio_spawner() -> Spawner {
 pub trait Clock: Send + Sync + fmt::Debug + 'static {
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> u64;
+
+    /// Whether the time read now may date what the node signs, sends or
+    /// files (design §13.1, v1.4 row 48). Always, for a plain clock; mesh
+    /// time ([`crate::MeshTime`]) only once settled, so a node whose own
+    /// clock is far off never dates a statement by it before its
+    /// neighbours could tell it so. While not, the node answers Offers and
+    /// Transfers with BUSY, and the sender keeps the items for later.
+    fn settled(&self) -> bool {
+        true
+    }
 }
 
 /// A boxed future, as [`Service`] returns.
@@ -87,6 +97,11 @@ pub trait Service: Send + Sync + 'static {
     fn node_session(&self, session: &Session) {
         let _ = session;
     }
+
+    /// The node's time has settled (design v1.4 row 48): what the service
+    /// held back until then may be signed and sent now. Called once, from
+    /// housekeeping, the first tick the clock reports it settled.
+    fn time_settled(&self) {}
 
     /// Whether the device `peer` may read the chunked object `root` with
     /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
@@ -783,6 +798,7 @@ impl Node {
         let clock = match &config.mesh_time {
             Some(t) => {
                 t.set_name(&config.name);
+                t.set_settle_wait(config.params.time_settle_wait);
                 t.clone() as Arc<dyn Clock>
             }
             None => clock,
@@ -1357,10 +1373,15 @@ impl NodeHandle {
         Ok(self.get()?.params.request_timeout)
     }
 
-    /// Closes every connection.
+    /// Closes every connection, and keeps the mesh offset in force with
+    /// the system clock's reading now (design v1.4 row 48), so the next
+    /// start can tell whether the clock was set back while stopped.
     pub fn shutdown(&self) {
         if let Ok(inner) = self.get() {
             inner.transport.shutdown();
+            if let Some(time) = &inner.time {
+                time.keep_now();
+            }
         }
     }
 }
@@ -1920,7 +1941,13 @@ impl Inner {
         }
         add(&self.stats.accepted, filing.accepted as u64);
         let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly) else {
-            self.acceptance_queued(&eid);
+            // Before mesh time settles the mail store may refuse to file
+            // (row 48): the acceptance stays noted unsent, and housekeeping
+            // files it again once settled, rather than the origin waiting
+            // out its e2e timeout.
+            if self.clock.settled() {
+                self.acceptance_queued(&eid);
+            }
             return;
         };
         #[cfg(feature = "fault-hooks")]
@@ -2494,6 +2521,12 @@ impl Inner {
             && self.faults.disk_full.load(Ordering::SeqCst)
         {
             add(&self.faults.busy_answers, 1);
+            return Response::busy(1_000);
+        }
+        // Design v1.4 row 48: an item taken now would be filed, or its
+        // acceptance signed, before the node's time is settled; the
+        // sender keeps it and offers it again.
+        if matches!(req.op, op::OFFER | op::TRANSFER) && !self.clock.settled() {
             return Response::busy(1_000);
         }
         let result = match req.op {
@@ -3896,8 +3929,9 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
 /// Samples one neighbour's clock (§13.2) while its session lasts: at once,
 /// then every `time_sample_interval` (jittered by a tenth either way), or
 /// after `time_sample_retry` when a sample is lost (a timeout, a cut
-/// link). An answer refused or not given (unsigned, forged, malformed, an
-/// error status) waits the full interval, so a neighbour that cannot
+/// link) or the node's time has not settled yet (row 48). An answer
+/// refused or not given (unsigned, forged, malformed, an error status)
+/// waits the full interval, so a neighbour that cannot
 /// answer is not asked every half minute. A sample travels at the
 /// priority of authentication, ahead of mail and chunks, so a busy link
 /// widens its interval less.
@@ -3913,6 +3947,10 @@ async fn time_loop(inner: Arc<Inner>, s: Session, time: Arc<MeshTime>) {
                 tracing::debug!(node = %inner.name, %peer, "time sample lost: {why}");
                 inner.params.time_sample_retry
             }
+            // Not settled yet (row 48): the node holds its mail until a
+            // decision settles it, and a neighbour that answered a day off
+            // may have stepped since, so ask again soon.
+            Ok(()) if !time.settled() => inner.params.time_sample_retry,
             other => {
                 if let Err(Sampled::Refused(why)) = other {
                     tracing::info!(node = %inner.name, %peer, "time sample refused: {why}");
@@ -4070,6 +4108,7 @@ pub fn upload_quota(params: &NodeParams) -> u64 {
 async fn housekeeping_loop(inner: Arc<Inner>) {
     let mut last_rotation = Instant::now();
     let mut last_upload_sweep = Instant::now();
+    let mut settled = false;
     loop {
         tokio::time::sleep(inner.params.tick).await;
         if inner.crashed() {
@@ -4080,6 +4119,20 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
         inner.flush_trust_backlog();
         inner.flush_record_backlog();
         inner.flush_revocation_backlog();
+        // Design v1.4 row 48: until the node's time settles, no sweep acts
+        // on it: expiry (and its TTL Bounces), resends and unsent
+        // acceptances wait, for a clock read before mesh time corrected it
+        // could drop live items or date what is filed ahead. Then the
+        // service signs what it held back.
+        if !settled {
+            settled = inner.clock.settled();
+            if !settled {
+                continue;
+            }
+            if let Some(service) = &inner.service {
+                service.time_settled();
+            }
+        }
         let now = inner.now();
         let mut changed = false;
         inner.send_unsent_acceptances(now);
