@@ -11,6 +11,7 @@ mod flood_lanes;
 mod node_keys;
 mod open_tx;
 mod renewal;
+mod restart_clock;
 mod row_34;
 mod sealed_versions;
 mod settle;
@@ -432,6 +433,27 @@ fn start(
     dir: &std::path::Path,
     clock: Arc<TestClock>,
 ) -> MailNode {
+    // These tests date by the node's own clock from the start; the hold of
+    // design v1.4 row 48 has its own (`settle`, `restart_clock`).
+    let params = NodeParams {
+        time_settle_wait: std::time::Duration::ZERO,
+        ..NodeParams::default()
+    };
+    start_with(rt, mesh, name, locals, allies, dir, clock, params)
+}
+
+/// [`start`] with the node's own `params`.
+#[allow(clippy::too_many_arguments)]
+fn start_with(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    name: &str,
+    locals: &[&str],
+    allies: &[NodeEntry],
+    dir: &std::path::Path,
+    clock: Arc<TestClock>,
+    params: NodeParams,
+) -> MailNode {
     let _g = rt.enter();
     let h = rt.handle().clone();
     let me = identity(name, mesh);
@@ -452,12 +474,7 @@ fn start(
                 .collect(),
             trust: Arc::new(StaticTrust::new(allies.to_vec())),
             node_auth: Arc::new(SharedSecretTrust::new(PeerId(kid.0), mesh.0, [0x42; 32])),
-            // These tests date by the node's own clock from the start; the
-            // hold of design v1.4 row 48 has its own (`settle`).
-            params: NodeParams {
-                time_settle_wait: std::time::Duration::ZERO,
-                ..NodeParams::default()
-            },
+            params,
             seed: 1,
             hooks: Vec::new(),
             trust_store: None,
