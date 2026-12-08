@@ -1417,13 +1417,51 @@ impl Run {
         .await
         .map_err(|e| format!("after A2's renewal: {e}"))?;
         // Opening the certified message releases its K3 now, after the
-        // renewal.
+        // renewal. The open is the user's act: A2 signs its status-2
+        // receipt at once, and its next sync pass hands it to N1
+        // (OpenRelease, design §11.5 step 2), whose K3 grant opens the
+        // message. Over P2 that is the rest of the pass in hand and the
+        // next one's calls, each a 1.2 s round trip or more, and a lost
+        // packet adds a retransmit: one display, which looks for about 6 s,
+        // is no bound for it. So A2 looks again, as a user would, until the
+        // message opens, within the round trips receipts get after display.
+        // The receipt is signed once however often it looks.
         let spec = &self.clients[a2];
+        let started = Instant::now();
+        let bound = self.bound(topology::LONGEST_RTT * 20);
+        let deadline = started + bound;
+        let passes = |b: Result<Option<Backlog>, Error>| b.ok().flatten().map_or(0, |b| b.passes);
+        let passes_before = passes(client.backlog(spec).await);
         for m in [&certified, &after] {
-            match timeout(INSPECT_TIMEOUT, client.display(spec, &m.id)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(format!("{}: A2 could not open it: {e}", m.label)),
-                Err(_) => return Err(format!("{}: A2 timed out opening it", m.label)),
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let failed = match timeout(INSPECT_TIMEOUT, client.display(spec, &m.id)).await {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => format!("{}: A2 could not open it: {e}", m.label),
+                    Err(_) => format!("{}: A2 timed out opening it", m.label),
+                };
+                if Instant::now() >= deadline {
+                    self.wait_ended(format!(
+                        "A2's opens after its renewal: bound of {}s reached",
+                        bound.as_secs()
+                    ));
+                    return Err(format!(
+                        "{failed} (tried {tries} times in {}s)",
+                        started.elapsed().as_secs()
+                    ));
+                }
+                // A look that fails at once (not filed yet, say) waits too.
+                sleep(POLL).await;
+            }
+            if m.label == CERTIFIED_ACROSS {
+                let made = passes(client.backlog(spec).await).saturating_sub(passes_before);
+                self.wait_ended(format!(
+                    "A2's certified open after its renewal: met after {:.1}s of up to {}s \
+                     ({tries} looks, {made} sync passes)",
+                    started.elapsed().as_secs_f64(),
+                    bound.as_secs()
+                ));
             }
         }
         let both = [certified.clone(), after.clone()];
