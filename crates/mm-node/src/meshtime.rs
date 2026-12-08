@@ -874,9 +874,13 @@ impl MeshTime {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, path)?;
-            // The rename itself, past a power loss.
-            if let Some(dir) = path.parent() {
-                std::fs::File::open(dir)?.sync_all()?;
+            // The rename itself, past a power loss, where the platform
+            // lets a directory be synced (not every one does, Windows
+            // among them); the rename is still atomic without it.
+            if let Some(dir) = path.parent()
+                && let Ok(d) = std::fs::File::open(dir)
+            {
+                let _ = d.sync_all();
             }
             Ok(())
         };
