@@ -1833,9 +1833,15 @@ impl DeviceLoop {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 let mailbox = MailboxId(mailbox.0);
                 return match (&sv.submission, &sv.sent_copy) {
-                    (Some(sub), _) => {
-                        evidence::export(&self.secrets, &self.dir, &v, sub, &held, &mailbox)
-                    }
+                    (Some(sub), _) => evidence::export(
+                        &self.secrets,
+                        &self.dir,
+                        &v,
+                        sub,
+                        &sv.sealed_to,
+                        &held,
+                        &mailbox,
+                    ),
                     (None, Some(copy)) => evidence::export_sent_copy(
                         &self.secrets,
                         &self.dir,
@@ -2175,13 +2181,24 @@ impl EvidenceVerifier for MailEvidence {
         let limits = Limits::default();
         let bundle = EvidenceBundle::decode(bytes, MAX_EVIDENCE, &limits)
             .map_err(|e| format!("evidence file: {e}"))?;
-        let mailbox = bundle
-            .wraps
-            .first()
-            .ok_or("the file discloses no recipient's wrap")?
-            .mailbox;
         let report = mm_crypto::evidence::verify(&bundle, &facts.mesh, &facts.dir, &limits)
             .map_err(|e| format!("verifier: {e}"))?;
+        // The recipient the file is for: the one whose wrap it discloses,
+        // or, in a file that discloses none (its sender no longer holds the
+        // key the wrap was sealed to), the one recipient it reports on.
+        let mailbox = match bundle.wraps.first() {
+            Some(w) => w.mailbox,
+            None => {
+                let mut reported = report.recipients.iter().map(|r| r.mailbox);
+                let first = reported.next().ok_or("the file names no recipient")?;
+                if reported.any(|m| m != first) {
+                    return Err(
+                        "the file discloses no wrap and reports on several recipients".into(),
+                    );
+                }
+                first
+            }
+        };
         Ok(verdict_of(&report, &bundle, &mailbox, &limits))
     }
 }
