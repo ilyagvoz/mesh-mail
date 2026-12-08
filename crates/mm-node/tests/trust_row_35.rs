@@ -1829,6 +1829,148 @@ fn nodekeys_are_judged_at_the_authenticators_clock() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// A round's link list against a long chain (§6.8 "Chain links").
+// ---------------------------------------------------------------------------
+
+/// A thief of op2's key grows its chain and makes its Revocations of itself
+/// wait: `certs` NodeCerts of fresh node keys, each after an Endorsement of
+/// it by the stolen key, sent from n4 (two chain statements each, all
+/// stored, signed from `at` on), then `revs` Revocations of op2 by itself, each naming a made-up
+/// `last_good`, half from n4 and half from n3 (one peer's bytes bound
+/// holds about 3700 of them). Returns the first NodeCert and how many
+/// Revocations wait.
+fn long_chain_and_waiting_self_revocations(
+    m: &mut Mesh,
+    nt: &NodeTrust,
+    at: u64,
+    certs: usize,
+    revs: usize,
+) -> (SignedObject, usize) {
+    let op2 = m.ops["op2"].key.kid();
+    let (n3, n4) = (m.nodes["n3"].key.kid(), m.nodes["n4"].key.kid());
+    let mut first = None;
+    for i in 0..certs as u64 {
+        let k = SigningKey::generate(&mut m.rng);
+        let c = m.cert_for(&k, "x", "op2", (T0, T0 + 300 * DAY), at + 2 * i);
+        let e = m.endorse("op2", &c, at + 2 * i + 1);
+        assert!(!nt.insert_from(e, Source::Peer(n4)).unwrap().is_empty());
+        assert!(
+            !nt.insert_from(c.clone(), Source::Peer(n4))
+                .unwrap()
+                .is_empty()
+        );
+        first.get_or_insert(c);
+    }
+    let at = at + 2 * certs as u64 + 10;
+    let mut waiting = 0;
+    for i in 0..revs {
+        let mut lg = [0u8; 32];
+        lg[28..].copy_from_slice(&(i as u32 + 1).to_be_bytes());
+        let o = m.ops.get_mut("op2").unwrap();
+        let rv = mint::revoke_chained(
+            &o.key,
+            &mut o.chain,
+            m.mesh,
+            Revocation {
+                subject: op2,
+                subject_kind: revoke::OPERATOR,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(Oid(lg)),
+                evidence: vec![],
+            },
+            at + i as u64,
+        )
+        .unwrap();
+        let from = if i % 2 == 0 { n4 } else { n3 };
+        if matches!(nt.insert_from(rv, Source::Peer(from)), Ok(v) if v.is_empty()) {
+            waiting += 1;
+        }
+    }
+    (first.unwrap(), waiting)
+}
+
+/// One stolen operator key's long chain and its many waiting Revocations of
+/// itself leave a fetch round's link list, and the alert built from it,
+/// within a bound of what the node holds plus what waits (§6.8 "Chain
+/// links"): every link of the key shares one list of its chain. With a copy
+/// of the chain for each link, 3744 Revocations and a chain of 8194 took
+/// 1.8 GB and 68 s a round (a debug build). Every made-up `last_good` is still a link, and
+/// every alert still shows the whole chain it leaves undecided.
+fn a_long_chain_is_held_once_in_a_round(seed: u64, certs: usize, revs: usize) {
+    let mut m = Mesh::new(seed);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let op2 = m.ops["op2"].key.kid();
+    let (cert, waiting) =
+        long_chain_and_waiting_self_revocations(&mut m, &nt, hlc(T0), certs, revs);
+    assert_eq!(waiting, revs);
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(details.len(), revs);
+    let chain = details[0].undecided.len();
+    assert!(chain >= 2 * certs, "{chain}");
+    for d in &details {
+        assert_eq!((d.key, d.kind), (op2, LinkKind::LastGood));
+        assert_eq!(d.undecided.len(), chain);
+        assert!(d.undecided.contains(&cert.oid()));
+    }
+    let bound = chain + revs;
+    assert!(MissingLink::held_size(&details) <= bound);
+    // No peer holds any: the alert keeps every link with its evidence,
+    // the chain shared alike, and a second round leaves it as it was.
+    let peers = [(m.nodes["n2"].key.kid(), ())];
+    for _ in 0..2 {
+        futures_lite_block_on(
+            nt.fetch_missing_links(T0, &peers, |_, _| async { Some(Vec::new()) }),
+        );
+        let alerts = nt.alerts().missing_links;
+        assert_eq!(alerts.len(), revs);
+        assert!(alerts.iter().all(|a| a.undecided.len() == chain));
+        assert!(alerts.iter().all(|a| a.undecided.contains(&cert.oid())));
+        assert!(MissingLink::held_size(&alerts) <= bound);
+        assert!(MissingLink::same_lists(&alerts, &{
+            let mut d = details.clone();
+            // As the alert does, leave out who sent and who vouches.
+            d.iter_mut().for_each(|x| {
+                x.senders.clear();
+                x.vouchers.clear();
+            });
+            d
+        }));
+    }
+    // The chain grows by two: the next round's alert shows them.
+    let before = nt.alerts().missing_links;
+    let later = hlc(T0) + 2 * (certs + revs) as u64 + 100;
+    long_chain_and_waiting_self_revocations(&mut m, &nt, later, 1, 0);
+    futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |_, _| async { Some(Vec::new()) }));
+    let after = nt.alerts().missing_links;
+    assert_eq!(after.len(), revs);
+    assert!(!MissingLink::same_lists(&before, &after));
+    assert!(after.iter().all(|a| a.undecided.len() == chain + 2));
+}
+
+/// [`a_long_chain_is_held_once_in_a_round`] at a size CI runs in about a
+/// second: a chain of 512 statements and more, and 512 waiting
+/// Revocations.
+#[test]
+fn a_long_chain_is_held_once_in_a_round_quick() {
+    a_long_chain_is_held_once_in_a_round(35_930, 256, 512);
+}
+
+/// [`a_long_chain_is_held_once_in_a_round`] at the size of the attack:
+/// 4096 waiting Revocations and a chain of 8192 statements and more. Slow (about
+/// 16,000 statements signed and checked): run with `--features
+/// slow-tests`.
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: run with --features slow-tests"
+)]
+fn a_long_chain_is_held_once_in_a_round_at_attack_size() {
+    a_long_chain_is_held_once_in_a_round(35_931, 4096, 4096);
+}
+
 fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .build()
