@@ -13,6 +13,7 @@ mod open_tx;
 mod renewal;
 mod row_34;
 mod sealed_versions;
+mod settle;
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -451,7 +452,12 @@ fn start(
                 .collect(),
             trust: Arc::new(StaticTrust::new(allies.to_vec())),
             node_auth: Arc::new(SharedSecretTrust::new(PeerId(kid.0), mesh.0, [0x42; 32])),
-            params: NodeParams::default(),
+            // These tests date by the node's own clock from the start; the
+            // hold of design v1.4 row 48 has its own (`settle`).
+            params: NodeParams {
+                time_settle_wait: std::time::Duration::ZERO,
+                ..NodeParams::default()
+            },
             seed: 1,
             hooks: Vec::new(),
             trust_store: None,

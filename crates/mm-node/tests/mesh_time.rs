@@ -44,6 +44,9 @@ fn params() -> NodeParams {
     NodeParams {
         time_sample_interval: secs(2),
         time_sample_retry: ms(500),
+        // Longer than any test here: a node that settles did so by a
+        // decision (design v1.4 row 48).
+        time_settle_wait: secs(600),
         ..NodeParams::for_tests()
     }
 }
@@ -177,6 +180,15 @@ async fn day_ahead(m: &TimeMesh, timeout: Duration) {
         matches!(n3.state, TimeState::Loose { .. }),
         "N3 should be loose: two unsynced sources agree, {n3:?}"
     );
+    // Row 48: N3's step settled it. The good nodes settle once a sample
+    // of N3 taken after its step agrees with their own (synced or loose
+    // by rule (a)); a stay under rule (b) on each other alone does not
+    // settle them. The wait (600 s here) is far off: a decision does it.
+    assert!(m.time("N3").settled(), "N3 not settled by its step");
+    m.wait(timeout, "N1 and N2 to settle by a decision", || {
+        ["N1", "N2"].iter().all(|n| m.time(n).settled())
+    })
+    .await;
     // The good nodes are not moved. (Whether they saw N3 a day off
     // depends on whether they sampled it before it stepped; the last test
     // here shows the flagging with a node that cannot step.)

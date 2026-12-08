@@ -452,7 +452,9 @@ pub struct NodeView {
     /// milliseconds since the Unix epoch. `None` if it keeps no HLC yet.
     ///
     /// The run compares it with the harness's own clock: a node a day-ahead
-    /// peer dragged forward shows here, since an HLC never goes back.
+    /// peer dragged forward shows here, since an HLC never goes back, and
+    /// so does one that dated by its own far-off clock before its mesh
+    /// time settled (design v1.4 row 48).
     pub hlc_ms: Option<u64>,
     /// The mesh offset of design §13.2: what the node's time samples say to
     /// add to its own system clock (which includes
@@ -729,6 +731,15 @@ pub struct Receipt {
     pub linked: bool,
     /// It carries its node's Stamp (ReadReceipt).
     pub stamped: bool,
+    /// The time its signer put on it: the milliseconds of its header's
+    /// HLC (design §13.1). `None` where the device cannot read it (a read
+    /// receipt sealed in its capsule). The run checks that a node dated
+    /// each one it signed within two hours of the true time (§19.3 step
+    /// 7, design v1.4 row 48).
+    pub signed_ms: Option<u64>,
+    /// The same for its Stamp, the node's own statement of the time
+    /// (§11.7, §13.4).
+    pub stamp_ms: Option<u64>,
     /// ReadReceipt status (1 displayed, 2 certified open, 3 rejected, 4
     /// declined).
     pub status: Option<u8>,
