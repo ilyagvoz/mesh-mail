@@ -13,7 +13,7 @@ use mm_admission::TrustSet;
 use mm_admission::beacon::{self, DiscKey, FLAG_JOINERS};
 use mm_admission::ids::Kid;
 use mm_admission::net::system_clock;
-use mm_admission::object::{Revocation, revoke};
+use mm_admission::object::{ObjectType, Revocation, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::Signer;
 use mm_admission::trust::ClockState;
@@ -1124,18 +1124,28 @@ fn a_revocation_of_an_operator_plans_a_rotation_at_once() {
     assert!(d.planned_rotation().is_some(), "planned at once");
 }
 
-/// A store kept before removed nodes were (schema 1) takes the nodes
-/// removed then as no news: upgrading rotates nothing.
-#[test]
-fn a_store_from_before_removed_nodes_were_kept_rotates_nothing_at_upgrade() {
-    let net = Net::new(59, LinkProfile::perfect());
-    let boot = net.boot("N1");
-    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
-    let n3 = revocation(&net, "N3");
-    let oid = n3.oid();
-    trust.write().unwrap().insert(n3).unwrap();
-    let dir = common::tempdir();
-    let c = rusqlite::Connection::open(dir.path().join(mm_discovery::store::FILE_NAME)).unwrap();
+/// The revocations and suspension votes a trust set holds.
+fn held_ids(trust: &RwLock<TrustSet>) -> Vec<mm_admission::Oid> {
+    trust
+        .read()
+        .unwrap()
+        .objects()
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.object_type(),
+                ObjectType::Revocation | ObjectType::SuspensionVote
+            )
+        })
+        .map(|o| o.oid())
+        .collect()
+}
+
+/// A store kept before removed nodes were (schema 1): what it acted on is
+/// no news at the upgrade, and what it had not acted on still is.
+fn schema_1_store(net: &Net, dir: &std::path::Path, acted: &[mm_admission::Oid]) {
+    let kit = net.boot("N1").kit.disc_key.clone().unwrap();
+    let c = rusqlite::Connection::open(dir.join(mm_discovery::store::FILE_NAME)).unwrap();
     c.execute_batch(
         "CREATE TABLE discovery (id INTEGER PRIMARY KEY CHECK (id = 1), cur_epoch INTEGER,
              cur_key BLOB, began_ms INTEGER, prev_epoch INTEGER, prev_key BLOB,
@@ -1145,18 +1155,54 @@ fn a_store_from_before_removed_nodes_were_kept_rotates_nothing_at_upgrade() {
          PRAGMA user_version = 1;",
     )
     .unwrap();
-    let kit = boot.kit.disc_key.clone().unwrap();
     c.execute(
         "INSERT INTO discovery (id, cur_epoch, cur_key, began_ms) VALUES (1, ?1, ?2, ?3)",
         rusqlite::params![kit.epoch, kit.key.to_vec(), now_ms()],
     )
     .unwrap();
-    c.execute(
-        "INSERT INTO discovery_acted (oid) VALUES (?1)",
-        [oid.0.to_vec()],
-    )
-    .unwrap();
-    drop(c);
+    for oid in acted {
+        c.execute(
+            "INSERT INTO discovery_acted (oid) VALUES (?1)",
+            [oid.0.to_vec()],
+        )
+        .unwrap();
+    }
+}
+
+/// A revocation held but not acted on by a schema 1 store (learned just
+/// before a crash) is still news at the upgrade.
+#[test]
+fn a_revocation_not_acted_on_before_the_upgrade_plans_a_rotation() {
+    let net = Net::new(60, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let acted = held_ids(&trust);
+    trust
+        .write()
+        .unwrap()
+        .insert(revocation(&net, "N3"))
+        .unwrap();
+    let dir = common::tempdir();
+    schema_1_store(&net, dir.path(), &acted);
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert!(d.planned_rotation().is_some(), "planned at start");
+}
+
+/// A store kept before removed nodes were (schema 1) takes the nodes
+/// removed by what it acted on as no news: upgrading rotates nothing.
+#[test]
+fn a_store_from_before_removed_nodes_were_kept_rotates_nothing_at_upgrade() {
+    let net = Net::new(59, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    trust
+        .write()
+        .unwrap()
+        .insert(revocation(&net, "N3"))
+        .unwrap();
+    let dir = common::tempdir();
+    schema_1_store(&net, dir.path(), &held_ids(&trust));
     let t = Arc::new(AtomicU64::new(now_ms()));
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     d.tick();

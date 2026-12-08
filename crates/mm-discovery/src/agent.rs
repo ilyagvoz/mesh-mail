@@ -385,8 +385,22 @@ impl Discovery {
         let stored = {
             let (trust, mut st) = d.lock_with_trust();
             let held = revocation_ids(&trust);
-            if acted_on.is_some() {
-                st.revocations = acted_on.unwrap_or_default();
+            if let Some(acted) = acted_on {
+                // A store kept before removed nodes were: the nodes that
+                // revocations it acted on name, and that are removed now,
+                // are its baseline; those that only news names are news.
+                if st.removed.is_none() {
+                    let (tau, clock) = (d.clock)();
+                    let judge = trust.judge(tau, clock);
+                    st.removed = Some(
+                        held.iter()
+                            .filter(|(oid, _)| acted.contains(*oid))
+                            .filter_map(|(_, node)| *node)
+                            .filter(|n| !judge.node(n).is_allied())
+                            .collect(),
+                    );
+                }
+                st.revocations = acted;
                 d.note_news(&mut st, &held, now);
             }
             st.revocations.extend(held.into_keys());
