@@ -381,6 +381,11 @@ struct Index {
     /// down a key's branch goes on through them, as through a held link.
     ghosts: HashMap<Oid, Ghost>,
     ghost_order: VecDeque<Oid>,
+    /// Row 40 (c), for the sweep ([`sweep`]): the held Revocations that
+    /// name each oid as `last_good`.
+    lg_refs: HashMap<Oid, HashSet<Oid>>,
+    /// What changed since the last sweep ([`sweep::Dirt`]).
+    dirt: sweep::Dirt,
 }
 
 /// Row 40 (d): of a chained Revocation by an operator key that a node
@@ -450,6 +455,7 @@ impl Index {
             Body::PendingAdmission(_) => {}
             Body::PeerRecord(_) => {
                 if let Some(old) = self.peer_records.insert(h.signer, oid) {
+                    self.note_removed(&old);
                     self.stmts.remove(&old);
                     self.order.retain(|o| *o != old);
                 }
@@ -457,6 +463,7 @@ impl Index {
         }
         self.order.push(oid);
         self.stmts.insert(oid, Arc::new(s));
+        self.note_added(&oid);
         oid
     }
 
@@ -487,6 +494,9 @@ impl Index {
     /// chain, or, since row 40 (c), a chain statement that nothing kept
     /// rests on ([`free_revocations`]).
     fn remove_revocation(&mut self, oid: &Oid) {
+        let Some(s) = self.stmts.get(oid) else { return };
+        let Body::Revocation(_) = &s.body else { return };
+        self.note_removed(oid);
         let Some(s) = self.stmts.get(oid) else { return };
         let Body::Revocation(r) = &s.body else { return };
         if s.header.chain.is_some() {
@@ -988,6 +998,8 @@ pub struct TrustSet {
     /// Revocations row 35 (d) displaced, deleted from this set, until the
     /// node takes them ([`Self::take_displaced`]).
     displaced: Vec<Oid>,
+    /// What the sweep worked out last time, kept in step ([`sweep`]).
+    swept: sweep::Cache,
 }
 
 /// Whether `e` is an Endorsement that can vouch for a NodeCert of `node`:
@@ -1031,6 +1043,7 @@ impl TrustSet {
             now: None,
             junk: Vec::new(),
             displaced: Vec::new(),
+            swept: sweep::Cache::default(),
         };
         let key = View {
             layers: [Some(&t.index), None],
@@ -1171,15 +1184,15 @@ impl TrustSet {
     /// Row 40 (c): deletes every held Revocation by a key other than a root
     /// key that the keep rule frees ([`free_revocations`]), as the keep
     /// plan judges them, so no free one stays held to keep what it names.
+    /// Worked out from what changed since the last sweep
+    /// ([`Self::sweep_gone`]), so a peer's Revocations cost in step with
+    /// what they change, not with all that is held.
     fn sweep(&mut self) {
-        let view = self.view();
-        let deciding = deciding_revocations(&view);
-        let waiting = self.waiting_last_goods();
-        let run = self.longest_chain_run();
-        let mut gone: Vec<Oid> = free_revocations(&view, &deciding, &waiting, run)
-            .into_iter()
-            .collect();
-        gone.sort();
+        #[cfg(any(test, feature = "plan-check"))]
+        let whole = self.sweep_reference();
+        let gone = self.sweep_gone();
+        #[cfg(any(test, feature = "plan-check"))]
+        assert_eq!(gone, whole, "the sweep differs from the whole sweep");
         for o in gone {
             self.index.remove_revocation(&o);
             self.displaced.push(o);
@@ -1211,6 +1224,9 @@ impl TrustSet {
             .collect();
         let grew = !new.is_empty();
         self.index.branch.extend(new);
+        if grew {
+            self.index.note_branch(key);
+        }
         grew
     }
 
@@ -1649,6 +1665,7 @@ impl TrustSet {
                     "peer is past its bound of waiting revocations",
                 ));
             }
+            self.index.note_wait(&key);
             self.waiting_by_key.entry(key).or_default().insert(oid);
             self.pending_revocations.insert(
                 oid,
@@ -1958,6 +1975,7 @@ impl TrustSet {
     /// index entries and its senders' counts.
     fn take_waiting(&mut self, oid: &Oid) -> Option<Waiting> {
         let w = self.pending_revocations.remove(oid)?;
+        self.index.note_wait(&w.key);
         if let Some(set) = self.waiting_by_key.get_mut(&w.key) {
             set.remove(oid);
             if set.is_empty() {
@@ -1989,6 +2007,7 @@ impl TrustSet {
                 e.1 += w.bytes;
             }
         }
+        self.index.note_wait(&w.key);
         self.waiting_by_key.entry(w.key).or_default().insert(oid);
         self.pending_revocations.insert(oid, w);
     }
@@ -6900,6 +6919,8 @@ impl<'a> Judge<'a> {
 
 #[cfg(any(test, feature = "plan-check"))]
 mod plan_reference;
+
+mod sweep;
 
 #[cfg(test)]
 mod tests {
