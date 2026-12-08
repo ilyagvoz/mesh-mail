@@ -887,7 +887,8 @@ impl MailCore {
     /// none runs. The outbox holds one record per address, its newest
     /// version, so what waits for a slow link is bounded by the directory
     /// however many floods come meanwhile, and a record superseded while it
-    /// waited never goes.
+    /// waited never goes. Nor does one already sent to the neighbour on
+    /// this session, at that version or newer.
     fn send_records(&self, n: &Neighbour, records: &[(RecordKey, u64, Vec<u8>)]) {
         {
             let mut o = lock(&n.outbox);
@@ -910,8 +911,10 @@ impl MailCore {
     /// comes from the link's rate ([`delta_timeout`]), and bounds the whole
     /// call. A batch that fails while the session stays up is sent once
     /// more (a receiver keeps the highest version, so a repeat changes
-    /// nothing); once the session is gone the outbox is dropped, as the
-    /// next session's start sends every record.
+    /// nothing); one that fails twice goes back in the outbox, behind what
+    /// waits, and the sender pauses ([`DELTA_REQUEUE_WAIT`]). Once the
+    /// session is gone the outbox is dropped, as the next session's start
+    /// sends every record.
     fn drain(&self, n: &Neighbour) {
         {
             let mut o = lock(&n.outbox);
@@ -928,24 +931,29 @@ impl MailCore {
             let s = &n.session;
             loop {
                 let frame = s.link().max_frame.min(FLOOD_MAX_FRAME);
-                let batch = {
+                let keyed_batch = {
                     let mut o = lock(&n.outbox);
-                    let batch = if s.is_closed() {
-                        Vec::new()
-                    } else {
-                        o.take(frame)
-                    };
-                    if batch.is_empty() {
+                    if s.is_closed() {
                         o.clear();
+                        return;
+                    }
+                    let batch = o.take(frame);
+                    if batch.is_empty() {
+                        o.draining = false;
                         return;
                     }
                     batch
                 };
+                let batch: Vec<(u64, Vec<u8>)> = keyed_batch
+                    .iter()
+                    .map(|(_, v, m)| (*v, m.clone()))
+                    .collect();
                 let req = Self::delta_request(&batch);
                 let kbps = node
                     .as_ref()
                     .and_then(|h| h.link_rate(&s.peer()).ok().flatten());
                 let timeout = delta_timeout(delta_frame_len(&batch), kbps);
+                let mut answered = false;
                 for _ in 0..2 {
                     #[cfg(test)]
                     let (_sending, failed, pause) =
@@ -967,7 +975,10 @@ impl MailCore {
                         .unwrap_or(Err(mm_net::session::CallError::Timeout))
                     };
                     match answer {
-                        Ok(_) => break,
+                        Ok(_) => {
+                            answered = true;
+                            break;
+                        }
                         Err(e) if e.is_connection_lost() || s.is_closed() => {
                             lock(&n.outbox).clear();
                             return;
@@ -976,6 +987,12 @@ impl MailCore {
                             tracing::debug!(peer = %s.peer(), "state delta: {e}");
                         }
                     }
+                }
+                if !answered {
+                    // Back in the outbox, after a pause, so a peer that
+                    // fails at once is not asked again and again.
+                    lock(&n.outbox).retake(keyed_batch);
+                    tokio::time::sleep(DELTA_REQUEUE_WAIT).await;
                 }
             }
         }));
@@ -3669,14 +3686,22 @@ fn keyed(records: Vec<(u64, Vec<u8>)>) -> Vec<(RecordKey, u64, Vec<u8>)> {
 struct Outbox {
     order: std::collections::VecDeque<RecordKey>,
     records: HashMap<RecordKey, (u64, Vec<u8>)>,
+    /// The newest version per key taken for the neighbour on this session,
+    /// sent or in flight: it holds that one, or soon will, so an older or
+    /// equal one is not sent again. A batch that fails is taken back.
+    given: HashMap<RecordKey, u64>,
     /// A sender drains this outbox now.
     draining: bool,
 }
 
 impl Outbox {
-    /// Queues a record, unless one as new or newer for its key waits: a
-    /// newer one takes the older one's place in the queue.
+    /// Queues a record, unless one as new or newer for its key waits, or
+    /// went to the neighbour: a newer one takes the older one's place in
+    /// the queue.
     fn put(&mut self, key: &RecordKey, version: u64, material: &[u8]) {
+        if self.given.get(key).is_some_and(|v| *v >= version) {
+            return;
+        }
         match self.records.get_mut(key) {
             Some(held) if held.0 >= version => {}
             Some(held) => *held = (version, material.to_vec()),
@@ -3692,7 +3717,7 @@ impl Outbox {
     /// stays within `frame` bytes ([`delta_frame_len`]): at least one, as a
     /// record too large for the frame goes alone (a receiver reads frames
     /// up to 1 MiB whatever the link). Empty when nothing waits.
-    fn take(&mut self, frame: usize) -> Vec<(u64, Vec<u8>)> {
+    fn take(&mut self, frame: usize) -> Vec<(RecordKey, u64, Vec<u8>)> {
         let mut out = Vec::new();
         let mut size = DELTA_FRAME_OVERHEAD;
         while let Some(key) = self.order.front() {
@@ -3702,15 +3727,31 @@ impl Outbox {
             }
             size += add;
             let key = self.order.pop_front().expect("a key is queued");
-            out.push(self.records.remove(&key).expect("each key queued is held"));
+            let (v, m) = self.records.remove(&key).expect("each key queued is held");
+            let given = self.given.entry(key.clone()).or_insert(v);
+            *given = (*given).max(v);
+            out.push((key, v, m));
         }
         out
     }
 
-    /// Drops what waits, and marks the sender stopped.
+    /// Queues again a batch the neighbour did not answer, behind what
+    /// waits: a newer version queued meanwhile wins.
+    fn retake(&mut self, batch: Vec<(RecordKey, u64, Vec<u8>)>) {
+        for (k, v, m) in batch {
+            if self.given.get(&k) == Some(&v) {
+                self.given.remove(&k);
+            }
+            self.put(&k, v, &m);
+        }
+    }
+
+    /// Drops what waits and what was sent, once the session is gone, and
+    /// marks the sender stopped.
     fn clear(&mut self) {
         self.order.clear();
         self.records.clear();
+        self.given.clear();
         self.draining = false;
     }
 }
@@ -3748,7 +3789,9 @@ fn flood_batches(records: Vec<(u64, Vec<u8>)>, frame: usize) -> Vec<Vec<(u64, Ve
     for (i, (v, m)) in records.into_iter().enumerate() {
         o.put(&RecordKey::Raw(i.to_be_bytes().to_vec()), v, &m);
     }
-    std::iter::from_fn(|| Some(o.take(frame)).filter(|b| !b.is_empty())).collect()
+    std::iter::from_fn(|| Some(o.take(frame)).filter(|b| !b.is_empty()))
+        .map(|b| b.into_iter().map(|(_, v, m)| (v, m)).collect())
+        .collect()
 }
 
 /// What a STATE_DELTA is allowed besides its transfer: the time a request
@@ -3779,6 +3822,17 @@ fn delta_timeout(frame: usize, kbps: Option<f64>) -> Duration {
     (DELTA_BASE_TIMEOUT + Duration::from_millis((2.0 * transfer_ms).ceil() as u64))
         .min(DELTA_MAX_TIMEOUT)
 }
+
+/// How long a neighbour's sender pauses after a batch failed twice, before
+/// it goes on with the outbox (the failed batch now behind what waited):
+/// half the time any request gets, so a peer that refuses at once is not
+/// asked again and again, while records still reach one that recovers
+/// without a new session. Short in tests.
+const DELTA_REQUEUE_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(30)
+};
 
 /// The longest a STATE_DELTA may take, whatever the rate says: a peer's
 /// answers set the estimate of its link, so a peer that answers slowly

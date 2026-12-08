@@ -74,10 +74,14 @@ fn delta_batches_fill_the_link_frame_and_no_more() {
 }
 
 /// An outbox holds one record per address, the newest, in the place the
-/// address was first queued; once taken, a newer one queues again.
+/// address was first queued; once taken, an older or equal one does not
+/// queue again and a newer one does, unless the batch is taken back.
 #[test]
 fn an_outbox_keeps_the_newest_record_per_address() {
     let key = |a: &str| RecordKey::Address(a.into());
+    let plain = |b: Vec<(RecordKey, u64, Vec<u8>)>| -> Vec<(u64, Vec<u8>)> {
+        b.into_iter().map(|(_, v, m)| (v, m)).collect()
+    };
     let mut o = Outbox::default();
     o.put(&key("a"), 1, b"a1");
     o.put(&key("b"), 5, b"b5");
@@ -85,12 +89,38 @@ fn an_outbox_keeps_the_newest_record_per_address() {
     o.put(&key("a"), 2, b"a2");
     o.put(&key("b"), 5, b"b5 again");
     assert_eq!(
-        o.take(FLOOD_MAX_FRAME),
+        plain(o.take(FLOOD_MAX_FRAME)),
         vec![(3, b"a3".to_vec()), (5, b"b5".to_vec())]
     );
     assert!(o.take(FLOOD_MAX_FRAME).is_empty());
+    for (k, v) in [("a", 3), ("a", 1), ("b", 5), ("b", 2)] {
+        o.put(&key(k), v, b"given");
+    }
+    assert!(o.take(FLOOD_MAX_FRAME).is_empty(), "given already");
     o.put(&key("a"), 4, b"a4");
-    assert_eq!(o.take(FLOOD_MAX_FRAME), vec![(4, b"a4".to_vec())]);
+    let batch = o.take(FLOOD_MAX_FRAME);
+    assert_eq!(plain(batch.clone()), vec![(4, b"a4".to_vec())]);
+    // Not answered: taken back, it queues again, behind a newer b.
+    o.put(&key("b"), 6, b"b6");
+    o.retake(batch);
+    assert_eq!(
+        plain(o.take(FLOOD_MAX_FRAME)),
+        vec![(6, b"b6".to_vec()), (4, b"a4".to_vec())]
+    );
+}
+
+/// Records the neighbour already got from this session, at those versions,
+/// are not sent again: a flood of them sends nothing.
+#[test]
+fn records_a_neighbour_holds_are_not_sent_again() {
+    let m = Mesh::new(3);
+    let slow = m.neighbour(&m.n2);
+    let held = m.held();
+    m.wait_sent(&slow, 0, held.len());
+    m.n1.core.flood(held.clone());
+    m.n1.core.flood(vec![(held[0].0 + 1, held[0].1.clone())]);
+    let got = m.wait_sent(&slow, held.len(), 1);
+    assert_eq!(got, vec![held[0].0 + 1]);
 }
 
 /// The time limit of a delta grows with its size over the link's rate,
@@ -294,8 +324,8 @@ impl Mesh {
             assert!(d.timeout >= least, "{d:?}");
         }
         assert_eq!(
-            self.sent().in_flight[&n.session.id()].1,
-            1,
+            self.sent().in_flight.get(&n.session.id()).map(|f| f.1),
+            Some(1),
             "one delta at a time"
         );
         deltas.len()
@@ -405,7 +435,8 @@ fn a_record_superseded_while_it_waits_never_goes() {
 }
 
 /// A delta that fails while its session stays up is sent once more; one
-/// that fails twice is given up, and the deltas after it still go.
+/// that fails twice goes back in the outbox behind the deltas after it,
+/// which still go, and is sent again after them.
 #[test]
 fn a_failed_delta_is_sent_once_more() {
     let m = Mesh::new(1);
@@ -419,12 +450,12 @@ fn a_failed_delta_is_sent_once_more() {
     m.sent().fail = 1;
     m.n1.core.flood(vec![(500, vec![7u8; 100])]);
     assert_eq!(m.wait_sent(&b, start, 2), vec![500, 500]);
-    // Two failures: given up, and the next batch goes. A 300 KB record
-    // fills any frame alone.
+    // Two failures: back in the outbox, and the next batch goes first. A
+    // 300 KB record fills any frame alone.
     m.sent().fail = 2;
     m.n1.core
         .flood(vec![(501, vec![7u8; 300_000]), (502, vec![8u8; 100])]);
-    assert_eq!(m.wait_sent(&b, start + 2, 3), vec![501, 501, 502]);
+    assert_eq!(m.wait_sent(&b, start + 2, 4), vec![501, 501, 502, 501]);
     lock(&a.outbox).draining = false;
     m.n1.core.drain(&a);
     assert_eq!(m.wait_sent(&a, start, 3), vec![500, 501, 502]);
