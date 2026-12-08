@@ -472,6 +472,13 @@ impl OwnRecord {
 
     /// Originates a record if one is due; returns whether it stored one.
     fn step(&self) -> bool {
+        // Design v1.4 row 48: nothing until mesh time settles. A trust
+        // statement counts on other nodes only once their time reaches its
+        // `hlc` (§6.6), so a record dated by a far-off clock would not count
+        // for as long as that clock is off, and its `seq` would stay ahead.
+        if !self.time.settled() {
+            return false;
+        }
         // The time first, then the addresses: a step that reads a time
         // after a change of addresses also reads that change.
         let now = self.time.now_ms();

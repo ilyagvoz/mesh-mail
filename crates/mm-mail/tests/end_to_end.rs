@@ -110,7 +110,12 @@ fn start(
             mesh.0,
             SECRET,
         )),
-        params: NodeParams::default(),
+        // These tests are about the mail; the hold of design v1.4 row 48
+        // is the acceptance run's and the mail core's own tests'.
+        params: NodeParams {
+            time_settle_wait: Duration::ZERO,
+            ..NodeParams::default()
+        },
         seed: i as u64 + 1,
         hooks: Vec::new(),
         trust_store: None,

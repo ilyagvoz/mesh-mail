@@ -940,12 +940,16 @@ impl Discovery {
                     retry_after_ms: (p.key_resend.as_millis() as u64).max(1),
                 };
             }
+            // Counted before the lock is let go: whoever sees the new key
+            // (`current_key`) sees it counted too.
+            if answer == Offer::Adopted {
+                add(&self.counters.keys_adopted);
+            }
             self.note_epoch(&st);
             answer
         };
         match answer {
             Offer::Adopted => {
-                add(&self.counters.keys_adopted);
                 tracing::debug!(me = %self.config.me, %peer, epoch = self.epoch(), "adopted a discovery key");
                 self.spread(Some(peer));
             }
@@ -1009,6 +1013,10 @@ impl Discovery {
                 st.rotation = Rotation::from_planned(Some((now_ms, baseline)));
                 rotate = false;
             }
+            // Counted under the lock, as an adoption is.
+            if rotate {
+                add(&self.counters.rotations);
+            }
             self.note_epoch(st);
             let review = Instant::now() >= st.next_review;
             if review {
@@ -1017,7 +1025,6 @@ impl Discovery {
             (rotate, review)
         };
         if rotate {
-            add(&self.counters.rotations);
             self.spread(None);
         }
         if review {

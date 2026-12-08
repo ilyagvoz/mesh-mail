@@ -64,6 +64,16 @@ pub fn tokio_spawner() -> Spawner {
 pub trait Clock: Send + Sync + fmt::Debug + 'static {
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> u64;
+
+    /// Whether the time read now may date what the node signs, sends or
+    /// files (design §13.1, v1.4 row 48). Always, for a plain clock; mesh
+    /// time ([`crate::MeshTime`]) only once settled, so a node whose own
+    /// clock is far off never dates a statement by it before its
+    /// neighbours could tell it so. While not, the node answers Offers and
+    /// Transfers with BUSY, and the sender keeps the items for later.
+    fn settled(&self) -> bool {
+        true
+    }
 }
 
 /// A boxed future, as [`Service`] returns.
@@ -87,6 +97,11 @@ pub trait Service: Send + Sync + 'static {
     fn node_session(&self, session: &Session) {
         let _ = session;
     }
+
+    /// The node's time has settled (design v1.4 row 48): what the service
+    /// held back until then may be signed and sent now. Called once, from
+    /// housekeeping, the first tick the clock reports it settled.
+    fn time_settled(&self) {}
 
     /// Whether the device `peer` may read the chunked object `root` with
     /// ChunkHave, ManifestGet and ChunkGet (ops 8, 14 and 9, design §8.5).
@@ -295,6 +310,9 @@ pub struct NodeStats {
     /// and sent the acceptance it kept back toward the item's origin
     /// (design v1.4 §10.7). See [`NodeHandle::acceptances_resent`].
     pub acceptances_resent: u64,
+    /// Times a session's peer went silent and mail was routed around it
+    /// (see [`SILENT_KEEP_ALIVES`]).
+    pub sessions_silent: u64,
 }
 
 #[derive(Default)]
@@ -322,6 +340,7 @@ struct Stats {
     sessions_ready: AtomicU64,
     trust_pushes: AtomicU64,
     acceptances_resent: AtomicU64,
+    sessions_silent: AtomicU64,
 }
 
 fn add(c: &AtomicU64, n: u64) {
@@ -356,6 +375,7 @@ impl Stats {
             trust_pushes: g(&self.trust_pushes),
             hosts_blocked: 0,
             acceptances_resent: g(&self.acceptances_resent),
+            sessions_silent: g(&self.sessions_silent),
         }
     }
 }
@@ -529,6 +549,9 @@ struct Inner {
     /// acceptance back toward their origin, newest last, at most
     /// [`RESENT_LOG`].
     acceptances_resent: Mutex<VecDeque<ItemId>>,
+    /// Sessions whose peer has gone silent (see [`silence_watch`]): open,
+    /// but not Ready for routing until the peer is heard again.
+    silent: Mutex<HashSet<u64>>,
     /// Revocations by keys other than root keys held back by their pace
     /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
     /// deciding Revocations it is still owed.
@@ -783,6 +806,7 @@ impl Node {
         let clock = match &config.mesh_time {
             Some(t) => {
                 t.set_name(&config.name);
+                t.set_settle_wait(config.params.time_settle_wait);
                 t.clone() as Arc<dyn Clock>
             }
             None => clock,
@@ -811,6 +835,7 @@ impl Node {
             refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
             acceptances_resent: Mutex::new(VecDeque::new()),
+            silent: Mutex::new(HashSet::new()),
             revocation_backlog: Mutex::new(HashMap::new()),
             trust_backlog: Mutex::new(HashMap::new()),
             time: config.mesh_time.clone(),
@@ -1357,10 +1382,15 @@ impl NodeHandle {
         Ok(self.get()?.params.request_timeout)
     }
 
-    /// Closes every connection.
+    /// Closes every connection, and keeps the mesh offset in force with
+    /// the system clock's reading now (design v1.4 row 48), so the next
+    /// start can tell whether the clock was set back while stopped.
     pub fn shutdown(&self) {
         if let Ok(inner) = self.get() {
             inner.transport.shutdown();
+            if let Some(time) = &inner.time {
+                time.keep_now();
+            }
         }
     }
 }
@@ -1415,10 +1445,13 @@ impl Inner {
         }
     }
 
+    /// The peers to route through now (design §10.3): those with an open
+    /// session whose peer has not gone silent.
     fn ready_set(&self) -> HashSet<NodeId> {
+        let silent = lock(&self.silent);
         lock(&self.peers)
             .iter()
-            .filter(|(_, p)| p.live().is_some())
+            .filter(|(_, p)| p.live().is_some_and(|s| !silent.contains(&s.id())))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -1853,6 +1886,7 @@ impl Inner {
     /// session is Ready.
     fn start_flow(self: &Arc<Self>, s: Session) {
         self.go(link_probe(self.clone(), s.clone()));
+        self.go(silence_watch(self.clone(), s.clone()));
         self.go(send_loop(self.clone(), s.clone()));
         if let Some(service) = &self.service {
             service.node_session(&s);
@@ -1897,7 +1931,7 @@ impl Inner {
         } else {
             let deadline = (meta.kind == ItemKind::Mail)
                 .then(|| now + self.params.e2e_timeout.as_millis() as u64);
-            self.store().insert_origin(
+            let new = self.store().insert_origin(
                 &eid,
                 bytes,
                 &meta,
@@ -1905,6 +1939,9 @@ impl Inner {
                 deadline,
                 now,
             )?;
+            if new {
+                tracing::debug!(node = %self.name, item = %eid, kind = ?meta.kind, dest = %meta.dest, "queued as origin");
+            }
             self.queue_changed.notify_waiters();
         }
         Ok(eid)
@@ -1919,8 +1956,17 @@ impl Inner {
             add(&self.stats.items_filed, 1);
         }
         add(&self.stats.accepted, filing.accepted as u64);
+        if filing.accepted > 0 {
+            tracing::debug!(node = %self.name, item = %eid, accepts = ?meta.accepts, "acceptance filed: origin copy ended");
+        }
         let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly) else {
-            self.acceptance_queued(&eid);
+            // Before mesh time settles the mail store may refuse to file
+            // (row 48): the acceptance stays noted unsent, and housekeeping
+            // files it again once settled, rather than the origin waiting
+            // out its e2e timeout.
+            if self.clock.settled() {
+                self.acceptance_queued(&eid);
+            }
             return;
         };
         #[cfg(feature = "fault-hooks")]
@@ -2114,6 +2160,7 @@ impl Inner {
         {
             Ok(r) => r,
             Err(e) => {
+                tracing::debug!(node = %self.name, %peer, items = ?all, "offer got no answer: {e}");
                 let _ = self.store().release(&all, peer, 0);
                 return Err(e);
             }
@@ -2137,6 +2184,7 @@ impl Inner {
         let want = ids_of(0);
         let have = ids_of(1);
         let refused = refusals(b);
+        tracing::debug!(node = %self.name, %peer, items = ?all, want = want.len(), have = have.len(), refused = refused.len(), "offer answered");
         if let Some(c) = b.get(3).and_then(Value::as_u64)
             && let Some(p) = lock(&self.peers).get_mut(&peer)
         {
@@ -2482,7 +2530,7 @@ impl Inner {
         }
         *armed = None;
         lock(&self.faults.acceptances_dropped).extend(meta.accepts.iter().copied());
-        tracing::warn!(node = %self.name, "fault: losing an acceptance after signing custody");
+        tracing::warn!(node = %self.name, accepts = ?meta.accepts, "fault: losing an acceptance after signing custody");
         true
     }
 
@@ -2494,6 +2542,12 @@ impl Inner {
             && self.faults.disk_full.load(Ordering::SeqCst)
         {
             add(&self.faults.busy_answers, 1);
+            return Response::busy(1_000);
+        }
+        // Design v1.4 row 48: an item taken now would be filed, or its
+        // acceptance signed, before the node's time is settled; the
+        // sender keeps it and offers it again.
+        if matches!(req.op, op::OFFER | op::TRANSFER) && !self.clock.settled() {
             return Response::busy(1_000);
         }
         let result = match req.op {
@@ -2607,6 +2661,7 @@ impl Inner {
                                 )?;
                                 match requeue {
                                     Some(new) => {
+                                        tracing::debug!(node = %self.name, %peer, item = %eid, acceptance = %r_id, new, "re-offered item delivered: kept acceptance sent back");
                                         requeued |= new;
                                         self.note_resent(eid);
                                     }
@@ -2729,6 +2784,7 @@ impl Inner {
                 // Relaying an acceptance: remember the delivery and drop
                 // stray copies (design §10.7).
                 self.store().accepted(bytes, &meta)?;
+                tracing::debug!(node = %self.name, %peer, item = %eid, accepts = ?meta.accepts, "relaying an acceptance: delivery noted");
             }
             #[cfg(feature = "fault-hooks")]
             if meta.kind == ItemKind::Receipt && meta.dest == self.id && self.lose_this(&meta) {
@@ -2826,6 +2882,9 @@ impl Inner {
             &self.stats.custody_received,
             (out.dropped + out.awaiting) as u64,
         );
+        if out.awaiting > 0 {
+            tracing::debug!(node = %self.name, %peer, items = ?eids, awaiting = out.awaiting, "custody received: origin copies await acceptance");
+        }
         self.queue_changed.notify_waiters();
         Ok(Response::ok(Value::map([])))
     }
@@ -3896,8 +3955,9 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
 /// Samples one neighbour's clock (§13.2) while its session lasts: at once,
 /// then every `time_sample_interval` (jittered by a tenth either way), or
 /// after `time_sample_retry` when a sample is lost (a timeout, a cut
-/// link). An answer refused or not given (unsigned, forged, malformed, an
-/// error status) waits the full interval, so a neighbour that cannot
+/// link) or the node's time has not settled yet (row 48). An answer
+/// refused or not given (unsigned, forged, malformed, an error status)
+/// waits the full interval, so a neighbour that cannot
 /// answer is not asked every half minute. A sample travels at the
 /// priority of authentication, ahead of mail and chunks, so a busy link
 /// widens its interval less.
@@ -3913,6 +3973,10 @@ async fn time_loop(inner: Arc<Inner>, s: Session, time: Arc<MeshTime>) {
                 tracing::debug!(node = %inner.name, %peer, "time sample lost: {why}");
                 inner.params.time_sample_retry
             }
+            // Not settled yet (row 48): the node holds its mail until a
+            // decision settles it, and a neighbour that answered a day off
+            // may have stepped since, so ask again soon.
+            Ok(()) if !time.settled() => inner.params.time_sample_retry,
             other => {
                 if let Err(Sampled::Refused(why)) = other {
                     tracing::info!(node = %inner.name, %peer, "time sample refused: {why}");
@@ -4070,6 +4134,7 @@ pub fn upload_quota(params: &NodeParams) -> u64 {
 async fn housekeeping_loop(inner: Arc<Inner>) {
     let mut last_rotation = Instant::now();
     let mut last_upload_sweep = Instant::now();
+    let mut settled = false;
     loop {
         tokio::time::sleep(inner.params.tick).await;
         if inner.crashed() {
@@ -4080,6 +4145,20 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
         inner.flush_trust_backlog();
         inner.flush_record_backlog();
         inner.flush_revocation_backlog();
+        // Design v1.4 row 48: until the node's time settles, no sweep acts
+        // on it: expiry (and its TTL Bounces), resends and unsent
+        // acceptances wait, for a clock read before mesh time corrected it
+        // could drop live items or date what is filed ahead. Then the
+        // service signs what it held back.
+        if !settled {
+            settled = inner.clock.settled();
+            if !settled {
+                continue;
+            }
+            if let Some(service) = &inner.service {
+                service.time_settled();
+            }
+        }
         let now = inner.now();
         let mut changed = false;
         inner.send_unsent_acceptances(now);
@@ -4107,6 +4186,9 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
                 inner.params.spray_budget,
             ) {
                 add(&inner.stats.resends, resent.len() as u64);
+                if !resent.is_empty() {
+                    tracing::debug!(node = %inner.name, items = ?resent, "re-sending origin copies past their deadline");
+                }
                 changed |= !resent.is_empty();
             }
             let stale = now.saturating_sub(inner.params.custody_wait.as_millis() as u64);
@@ -4338,6 +4420,7 @@ async fn watch_close(inner: Arc<Inner>, s: Session) {
     tracing::debug!(node = %inner.name, peer = %s.peer(), "session closed: {reason}");
     lock(&inner.catch_ups).remove(&s.id());
     lock(&inner.probe_answers).remove(&s.id());
+    lock(&inner.silent).remove(&s.id());
     let (wake, failures) = {
         let mut peers = lock(&inner.peers);
         let Some(p) = peers.get_mut(&s.peer()) else {
@@ -4499,6 +4582,71 @@ async fn device_loop(inner: Arc<Inner>, service: Arc<dyn Service>, s: Session) {
             let resp = service.handle(peer, req.request.clone()).await;
             let _ = req.respond(&resp).await;
         });
+    }
+}
+
+/// How many keep-alive intervals a session's peer may go unheard before
+/// mail is routed around it (see [`silence_watch`]).
+pub const SILENT_KEEP_ALIVES: u32 = 3;
+
+/// Routes around a session whose peer has gone silent.
+///
+/// A link that dies without a word, as a cut cable or a dropped radio
+/// link does, leaves its session open until QUIC's idle timeout: 5 or 10
+/// minutes on a constrained or severe link (§14.1). Until then the peer
+/// would count as Ready, and §10.3 rule 2 would send everything for it
+/// down the dead session, where each offer waits out its request timeout
+/// and is offered to the same peer again, while a working route through
+/// another neighbour sits unused.
+///
+/// QUIC sends a keep-alive whenever this side has been quiet for its
+/// keep-alive interval, and a live peer acknowledges it (or anything else
+/// sent) within a round trip and its ACK delay. So once nothing at all has
+/// been heard from the peer for [`SILENT_KEEP_ALIVES`] keep-alive intervals
+/// and two round trips, the session no longer counts as Ready for routing,
+/// and what was handed to the peer without its custody goes back to the
+/// queue for the next hop (§10.9: no progress). The session itself stays
+/// open, as §14.1 wants: the moment the peer is heard again it is Ready
+/// again; if it never is, the idle timeout closes it as before.
+async fn silence_watch(inner: Arc<Inner>, s: Session) {
+    let peer = s.peer();
+    let look = (s.keep_alive() / 4).max(inner.params.tick);
+    let mut heard = s.heard();
+    let mut since = Instant::now();
+    let mut silent = false;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(look) => {}
+            _ = s.closed() => return,
+        }
+        let now = s.heard();
+        if now != heard {
+            heard = now;
+            since = Instant::now();
+            if silent {
+                silent = false;
+                lock(&inner.silent).remove(&s.id());
+                tracing::debug!(node = %inner.name, %peer, "peer heard again: Ready for routing");
+                inner.queue_changed.notify_waiters();
+            }
+            continue;
+        }
+        let limit = s.keep_alive() * SILENT_KEEP_ALIVES + s.rtt() * 2;
+        if silent || since.elapsed() < limit {
+            continue;
+        }
+        silent = true;
+        lock(&inner.silent).insert(s.id());
+        add(&inner.stats.sessions_silent, 1);
+        let requeued = inner.store().requeue_handed_to(peer).unwrap_or(0);
+        tracing::debug!(
+            node = %inner.name,
+            %peer,
+            unheard = ?since.elapsed(),
+            requeued,
+            "peer silent: routing around it"
+        );
+        inner.queue_changed.notify_waiters();
     }
 }
 

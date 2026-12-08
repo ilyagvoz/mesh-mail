@@ -399,7 +399,7 @@ impl TrustSet {
 /// forked and revoked operator chains.
 #[cfg(test)]
 #[path = "../../tests/common/mod.rs"]
-mod common;
+pub(super) mod common;
 
 #[cfg(test)]
 mod tests {

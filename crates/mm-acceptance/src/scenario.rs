@@ -138,12 +138,19 @@ pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
     }
     let _ = std::fs::remove_dir_all(&cfg.data_root);
     let mut run = Run::new(system.clone(), cfg.clone(), board);
+    tracing::info!("phase: genesis");
     run.genesis().await;
+    tracing::info!("phase: mail under faults");
     run.mail().await;
+    tracing::info!("phase: cheating cases");
     run.cheats().await;
+    tracing::info!("phase: relayed acceptance");
     run.relay().await;
+    tracing::info!("phase: joiner");
     run.joiner().await;
+    tracing::info!("phase: rogues");
     run.rogues().await;
+    tracing::info!("phase: done");
     run.mesh.shutdown().await;
     for check in CheckId::ALL {
         if run.board_open(check) {
@@ -457,7 +464,8 @@ const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
 /// How far a node's time may be from the truth and still count as right:
 /// one hour for an unsynced responder's radius (§13.2) plus one hour for
 /// how far an unsynced HLC may run ahead of its clock (Δ, §13.1). A day off
-/// is far outside it.
+/// is far outside it. The same bound holds for the time on every receipt
+/// a node signs (design v1.4 row 48).
 const CLOCK_TOLERANCE_MS: i64 = 2 * 3_600_000;
 const POLL: Duration = Duration::from_millis(500);
 /// `min_padded_receipts` (design v1.4 §11.7, §16): the least a sealed
@@ -500,6 +508,9 @@ struct Run {
     clients: BTreeMap<String, ClientSpec>,
     /// Address to home node name.
     homes: BTreeMap<String, String>,
+    /// The harness's clock when the run began: nothing in it was signed
+    /// earlier.
+    started_ms: i64,
 }
 
 impl Run {
@@ -519,6 +530,7 @@ impl Run {
             founding: Founding::default(),
             nodes: BTreeMap::new(),
             clients: BTreeMap::new(),
+            started_ms: wall_clock_ms(),
             homes: BTreeMap::new(),
         }
     }
@@ -1084,6 +1096,8 @@ impl Run {
         let nodes_read_at_ms = wall_clock_ms();
         let nodes = self.inspect_nodes(&GENESIS).await?;
         let clients = self.inspect_clients().await?;
+        // Every receipt the clients hold was signed before this.
+        let clients_read_at_ms = wall_clock_ms();
         let offline_done = lock(&faults.offline_done).clone();
         let fault_plan = {
             let mut p = Problems::default();
@@ -1132,7 +1146,15 @@ impl Run {
                     .filter(|m| m.involves_node("N3", &self.homes))
                     .cloned()
                     .collect();
-                check_clocks(&nodes, nodes_read_at_ms)
+                check_clocks(&nodes, self.started_ms, nodes_read_at_ms)
+                    .and_then(|()| {
+                        check_receipt_dates(
+                            &clients,
+                            &self.homes,
+                            self.started_ms,
+                            clients_read_at_ms,
+                        )
+                    })
                     .and_then(|()| check_delivered(&on_n3, &nodes, &clients, None))
             } else {
                 Err("N3, a day ahead, never reported loose or unsynced time".into())
@@ -2287,10 +2309,19 @@ impl Run {
             Duration::ZERO
         };
         let bound = self.bound(heal_bound(&msgs) + resend);
-        let deadline = Instant::now() + bound;
+        let start = Instant::now();
+        let deadline = start + bound;
+        tracing::info!(
+            one = ?one.id,
+            two = ?two.id,
+            bound_s = bound.as_secs(),
+            armed = armed.is_ok(),
+            "relay phase: sender online, N1-N3 cut"
+        );
         // Every relayed receipt seen while waiting, from every genesis node.
         let mut seen: Vec<(String, StoredReceipt)> = Vec::new();
         let mut last;
+        let mut said = String::new();
         loop {
             let nodes = self.inspect_nodes(&GENESIS).await;
             let sender = self.inspect_client(SENDER).await;
@@ -2337,6 +2368,15 @@ impl Run {
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
+            let now = match &last {
+                Ok(_) => "all there".to_string(),
+                Err(e) => e.clone(),
+            };
+            if now != said {
+                let at = start.elapsed().as_secs_f64();
+                tracing::info!(at_s = at, "relay phase: {now}");
+                said = now;
+            }
             if last.is_ok() || Instant::now() >= deadline {
                 break;
             }
@@ -3524,9 +3564,17 @@ fn wall_clock_ms() -> i64 {
 }
 
 /// §13's real effect, beyond N3's own report: N3 found it is about a day
-/// ahead (so it samples mesh time at all), and N1 and N2 were not dragged
-/// forward by it. A node that never syncs has no offset and fails here.
-fn check_clocks(nodes: &BTreeMap<String, NodeView>, now_ms: i64) -> Result<(), String> {
+/// ahead (so it samples mesh time at all), N1 and N2 were not dragged
+/// forward by it, and no node's mail clock reads far from the true time
+/// (design v1.4 row 48): each HLC's last value lies within the run, give
+/// or take [`CLOCK_TOLERANCE_MS`]. A node that never syncs has no offset
+/// and fails here; so does one that dated its mail by its own clock a day
+/// ahead before its mesh time settled, since its HLC can never come back.
+fn check_clocks(
+    nodes: &BTreeMap<String, NodeView>,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<(), String> {
     let mut p = Problems::default();
     let near = |v: i64, want: i64| (v - want).abs() <= CLOCK_TOLERANCE_MS;
     let hours = |ms: i64| ms as f64 / 3_600_000.0;
@@ -3539,22 +3587,32 @@ fn check_clocks(nodes: &BTreeMap<String, NodeView>, now_ms: i64) -> Result<(), S
         )),
         Some(Some(_)) => {}
     }
-    for n in ["N1", "N2"] {
+    for n in ["N1", "N2", "N3"] {
         let Some(v) = nodes.get(n) else {
             p.push(format!("no view of {n}"));
             continue;
         };
-        match v.hlc_ms {
+        match v.hlc_ms.map(|h| h as i64) {
             None => p.push(format!("{n} reports no HLC")),
-            // One-sided: an HLC that reads behind (its last event's time) is
-            // not dragged.
-            Some(h) if h as i64 - now_ms > CLOCK_TOLERANCE_MS => p.push(format!(
-                "{n}'s HLC is {:+.1} h ahead of the true time: dragged by N3's clock",
-                hours(h as i64 - now_ms)
+            Some(h) if h - to_ms > CLOCK_TOLERANCE_MS => p.push(if n == "N3" {
+                format!(
+                    "N3's mail clock is {:+.1} h ahead of the true time: it dated mail by its own clock",
+                    hours(h - to_ms)
+                )
+            } else {
+                format!(
+                    "{n}'s HLC is {:+.1} h ahead of the true time: dragged by N3's clock",
+                    hours(h - to_ms)
+                )
+            }),
+            Some(h) if from_ms - h > CLOCK_TOLERANCE_MS => p.push(format!(
+                "{n}'s HLC is {:.1} h before the run began",
+                hours(from_ms - h)
             )),
             Some(_) => {}
         }
-        if let Some(o) = v.mesh_offset_ms
+        if n != "N3"
+            && let Some(o) = v.mesh_offset_ms
             && !near(o, 0)
         {
             p.push(format!(
@@ -3562,6 +3620,87 @@ fn check_clocks(nodes: &BTreeMap<String, NodeView>, now_ms: i64) -> Result<(), S
                 hours(o)
             ));
         }
+    }
+    p.result()
+}
+
+/// The times nodes signed on the receipts the senders hold (design v1.4
+/// row 48): each SubmissionReceipt, AcceptReceipt, ReleaseReceipt and
+/// Bounce, and each Stamp, lies within the run, give or take
+/// [`CLOCK_TOLERANCE_MS`]. A receipt dated a day ahead is weak evidence of
+/// when a message was taken, delivered or read. Devices' own statements
+/// are held to the same bound where their dates can be read. At least one
+/// that N3, the node a day ahead, signed must be among them: an
+/// AcceptReceipt or ReleaseReceipt for a recipient homed there (`homes`:
+/// address to home node).
+fn check_receipt_dates(
+    clients: &BTreeMap<String, ClientView>,
+    homes: &BTreeMap<String, String>,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<(), String> {
+    let mut p = Problems::default();
+    let hours = |ms: i64| ms as f64 / 3_600_000.0;
+    let mut checked = 0usize;
+    let mut by_n3 = 0usize;
+    let mut check = |what: String, at: Option<u64>, needed: bool, p: &mut Problems| match at {
+        None if needed => p.push(format!("{what} reports no date")),
+        None => {}
+        Some(at) => {
+            checked += 1;
+            let at = at as i64;
+            if at - to_ms > CLOCK_TOLERANCE_MS {
+                p.push(format!(
+                    "{what} is dated {:+.1} h ahead of the true time",
+                    hours(at - to_ms)
+                ));
+            } else if from_ms - at > CLOCK_TOLERANCE_MS {
+                p.push(format!(
+                    "{what} is dated {:.1} h before the run began",
+                    hours(from_ms - at)
+                ));
+            }
+        }
+    };
+    for (device, view) in clients {
+        for s in &view.sent {
+            for r in &s.receipts {
+                let node_signed = matches!(
+                    r.kind,
+                    ReceiptKind::SubmissionReceipt
+                        | ReceiptKind::AcceptReceipt
+                        | ReceiptKind::ReleaseReceipt
+                        | ReceiptKind::Bounce
+                );
+                let what = format!(
+                    "{device}'s {:?}{}",
+                    r.kind,
+                    r.recipient
+                        .as_deref()
+                        .map_or(String::new(), |a| format!(" for {a}"))
+                );
+                check(what.clone(), r.signed_ms, node_signed, &mut p);
+                let n3_signed = matches!(
+                    r.kind,
+                    ReceiptKind::AcceptReceipt | ReceiptKind::ReleaseReceipt
+                ) && r
+                    .recipient
+                    .as_ref()
+                    .and_then(|a| homes.get(a))
+                    .is_some_and(|h| h == "N3");
+                if n3_signed && r.signed_ms.is_some() {
+                    by_n3 += 1;
+                }
+                if r.stamped {
+                    check(format!("the Stamp on {what}"), r.stamp_ms, true, &mut p);
+                }
+            }
+        }
+    }
+    if checked == 0 {
+        p.push("no receipt carries a date to check");
+    } else if by_n3 == 0 {
+        p.push("no receipt N3 signed carries a date to check");
     }
     p.result()
 }
@@ -3650,6 +3789,7 @@ mod tests {
     #[test]
     fn the_clock_check_needs_a_real_offset_and_undragged_clocks() {
         let now = 1_800_000_000_000_i64;
+        let start = now - 10 * 60_000;
         let day = N3_CLOCK_OFFSET_MS;
         let views = |n1: NodeView, n3: NodeView| {
             BTreeMap::from([
@@ -3659,20 +3799,108 @@ mod tests {
             ])
         };
         let good_n1 = clock_view(Some(now as u64 + 5_000), Some(0));
-        let good_n3 = clock_view(Some((now + day) as u64), Some(-day + 30_000));
-        assert_eq!(
-            check_clocks(&views(good_n1.clone(), good_n3.clone()), now),
-            Ok(())
-        );
+        let good_n3 = clock_view(Some(now as u64 - 20_000), Some(-day + 30_000));
+        let check = |n1: NodeView, n3: NodeView| check_clocks(&views(n1, n3), start, now);
+        assert_eq!(check(good_n1.clone(), good_n3.clone()), Ok(()));
         // A node that never syncs: no offset at all.
-        let never = clock_view(Some((now + day) as u64), None);
-        assert!(check_clocks(&views(good_n1.clone(), never), now).is_err());
+        let never = clock_view(Some(now as u64), None);
+        assert!(check(good_n1.clone(), never).is_err());
         // N1 dragged a day forward by N3.
         let dragged = clock_view(Some((now + day) as u64), Some(day));
-        assert!(check_clocks(&views(dragged, good_n3.clone()), now).is_err());
+        assert!(check(dragged, good_n3.clone()).is_err());
         // N3 thinks it is right.
-        let wrong = clock_view(Some((now + day) as u64), Some(0));
-        assert!(check_clocks(&views(good_n1, wrong), now).is_err());
+        let wrong = clock_view(Some(now as u64), Some(0));
+        assert!(check(good_n1.clone(), wrong).is_err());
+        // Design v1.4 row 48: N3 found its offset, but its mail clock had
+        // already taken its own time, a day ahead, and kept it.
+        let ahead = clock_view(Some((now + day) as u64), Some(-day + 30_000));
+        let e = check(good_n1.clone(), ahead).unwrap_err();
+        assert!(e.contains("N3's mail clock is +24.0 h ahead"), "{e}");
+        // A mail clock that never took the time at all (1970) is no better.
+        let stuck = clock_view(Some(5), Some(-day + 30_000));
+        assert!(check(good_n1.clone(), stuck).is_err());
+        let unused = clock_view(None, Some(-day + 30_000));
+        assert!(check(good_n1, unused).is_err());
+    }
+
+    fn dated(kind: ReceiptKind, signed_ms: Option<u64>, stamp_ms: Option<u64>) -> Receipt {
+        Receipt {
+            kind,
+            recipient: Some("c1@N3".into()),
+            device: None,
+            verified: true,
+            linked: true,
+            stamped: stamp_ms.is_some(),
+            signed_ms,
+            stamp_ms,
+            status: None,
+            code: None,
+        }
+    }
+
+    /// Design v1.4 row 48: every time a node put on a receipt lies within
+    /// the run; one dated a day ahead fails, and so does a node-signed
+    /// receipt with no date to read.
+    #[test]
+    fn the_receipt_dates_must_lie_within_the_run() {
+        let now = 1_800_000_000_000_u64;
+        let start = now as i64 - 10 * 60_000;
+        let day = N3_CLOCK_OFFSET_MS as u64;
+        let views = |receipts: Vec<Receipt>| {
+            BTreeMap::from([(
+                "A1".to_string(),
+                ClientView {
+                    sent: vec![Sent {
+                        receipts,
+                        ..Sent::default()
+                    }],
+                    ..ClientView::default()
+                },
+            )])
+        };
+        let homes = BTreeMap::from([("c1@N3".to_string(), "N3".to_string())]);
+        let check = |r: Vec<Receipt>| check_receipt_dates(&views(r), &homes, start, now as i64);
+        let good = vec![
+            dated(ReceiptKind::Submit, Some(now - 60_000), None),
+            dated(ReceiptKind::SubmissionReceipt, Some(now - 59_000), None),
+            dated(ReceiptKind::AcceptReceipt, Some(now - 30_000), None),
+            dated(ReceiptKind::ReleaseReceipt, Some(now - 20_000), None),
+            dated(ReceiptKind::ReadReceipt, None, Some(now - 10_000)),
+        ];
+        assert_eq!(check(good.clone()), Ok(()));
+        // The node a day ahead signed the acceptance by its own clock.
+        let mut ahead = good.clone();
+        ahead[2].signed_ms = Some(now + day);
+        let e = check(ahead).unwrap_err();
+        assert!(
+            e.contains("AcceptReceipt for c1@N3 is dated +24.0 h ahead"),
+            "{e}"
+        );
+        // Its Stamp on a read receipt.
+        let mut stamp = good.clone();
+        stamp[4].stamp_ms = Some(now + day);
+        assert!(check(stamp).is_err());
+        // A ReleaseReceipt dated long before the run.
+        let mut early = good.clone();
+        early[3].signed_ms = Some(now - day);
+        assert!(check(early).is_err());
+        // A node-signed receipt whose date the device could not read.
+        let mut blank = good.clone();
+        blank[1].signed_ms = None;
+        assert!(check(blank).is_err());
+        // Nothing to check at all.
+        assert!(check(Vec::new()).is_err());
+        // Nothing N3 signed: the node a day ahead goes unchecked.
+        let elsewhere: Vec<Receipt> = good
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.recipient = r.recipient.map(|_| "a1@N1".into());
+                r
+            })
+            .collect();
+        let e = check(elsewhere).unwrap_err();
+        assert!(e.contains("no receipt N3 signed"), "{e}");
     }
 
     /// The scenario's Bcc message: B2 sends to a2 on N1 with c2 on N3 in
