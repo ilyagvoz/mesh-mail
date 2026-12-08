@@ -452,6 +452,16 @@ const E2E_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// far above what five rogues and the honest nodes' retries can reach in a
 /// minute, since every peer comes through the loopback relays.
 pub(crate) const REFUSAL_HOST_LIMIT: u32 = 10_000;
+
+/// How long after a node has a rogue's whole AuthInit its refusal may take
+/// to reach the rogue: the node's longest refusal delay (§8.3), and two
+/// round trips of the slowest link for its ACK and its close to travel. A
+/// node that judges the AuthInit refuses well within it; one that never
+/// decides and leaves the rogue to its authentication timer (10 s) does
+/// not, though the timer's close carries the same code.
+pub(crate) fn refusal_promptness() -> Duration {
+    crate::mail::node_params(REFUSAL_HOST_LIMIT).refusal_delay.1 + topology::LONGEST_RTT * 2
+}
 /// N3's clock is a day ahead (§19.3 step 7).
 const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
 /// How far a node's time may be from the truth and still count as right:
@@ -2722,6 +2732,17 @@ impl Run {
                 }
                 if s.auth_accepted {
                     p.push(format!("{t} sent the rogue an AuthAccept"));
+                }
+                let prompt = refusal_promptness();
+                if let Some(after) = s.close_after_ack
+                    && after > prompt
+                {
+                    p.push(format!(
+                        "{t} closed the rogue {:.1}s after it had the rogue's AuthInit, past \
+                         {:.1}s: a timer's close, not a refusal on judgment",
+                        after.as_secs_f64(),
+                        prompt.as_secs_f64()
+                    ));
                 }
                 if s.close_reason_bytes > 0 {
                     p.push(format!(

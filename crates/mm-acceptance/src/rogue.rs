@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mm_admission::auth::{Creds, Initiator};
 use mm_admission::beacon::{self, DiscKey};
@@ -70,8 +70,13 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 ///
 /// So: the node's window (its auth timeout and its longest refusal delay),
 /// once more for a handshake that finished late at the node, and a few
-/// round trips of the slowest link for the close to travel. A node that
-/// never answers still fails the checks: the rogue sees no close code.
+/// round trips of the slowest link for the close to travel. Waiting this
+/// long lets a node that never decides on the AuthInit be closed by its own
+/// authentication timer, with the refusal's code: so the rogue times the
+/// close from the node's ACK of its AuthInit, and the run fails a close
+/// that came later than a refusal on judgment can (see
+/// [`crate::scenario::refusal_promptness`]). A node that never closes at
+/// all still fails too: the rogue sees no close code.
 fn auth_patience() -> Duration {
     let node = node_params(REFUSAL_HOST_LIMIT);
     let window = mm_net::auth::auth_timeout(node.auth_timeout_min, node.server_initial_rtt)
@@ -109,6 +114,7 @@ struct Seen {
     app_bytes: u64,
     stream_frames: u64,
     auth_accepted: bool,
+    close_after_ack: Option<Duration>,
 }
 
 /// The rogue's side of the handshake: a well-formed AuthInit with whatever
@@ -135,15 +141,19 @@ fn exporter(conn: &Connection, label: &[u8], mesh: &MeshId) -> Result<[u8; 32], 
     Ok(out)
 }
 
-/// The application close code the peer closed `conn` with, and the length
-/// of the reason it gave with it, waiting a moment for the close to arrive.
-async fn close_code(conn: &Connection) -> (Option<u64>, u64) {
+/// The application close code the peer closed `conn` with, the length of
+/// the reason it gave with it, and when the close was seen, waiting a moment
+/// for the close to arrive.
+async fn close_code(conn: &Connection) -> (Option<u64>, u64, Option<Instant>) {
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    let seen = Instant::now();
     match conn.close_reason() {
-        Some(quinn::ConnectionError::ApplicationClosed(c)) => {
-            (Some(c.error_code.into_inner()), c.reason.len() as u64)
-        }
-        _ => (None, 0),
+        Some(quinn::ConnectionError::ApplicationClosed(c)) => (
+            Some(c.error_code.into_inner()),
+            c.reason.len() as u64,
+            Some(seen),
+        ),
+        _ => (None, 0, None),
     }
 }
 
@@ -231,6 +241,17 @@ impl Authenticator for RogueAuth {
                 .map_err(|e| AuthError::Connection(e.to_string()))?;
             write_raw_frame(&mut send, &bytes).await?;
             let _ = send.finish();
+            // When the node had the whole AuthInit: its ACK of the finished
+            // stream. Its close is timed from here (see
+            // `RogueSession::close_after_ack`).
+            let acked: Arc<Mutex<Option<Instant>>> = Arc::default();
+            let stopped = send.stopped();
+            let ack_slot = acked.clone();
+            tokio::spawn(async move {
+                if let Ok(None) = stopped.await {
+                    *lock(&ack_slot) = Some(Instant::now());
+                }
+            });
             // Count every byte the node sends on the auth stream, a partial
             // or malformed frame included, until it closes the stream or
             // the connection. Once a whole frame is in (an AuthAccept: the
@@ -256,9 +277,13 @@ impl Authenticator for RogueAuth {
                 seen.stream_frames += stream_frames(conn);
                 return Err(AuthError::Refused("a rogue does not finish".into()));
             }
-            let (code, reason) = close_code(conn).await;
+            let (code, reason, closed_at) = close_code(conn).await;
+            let acked_at = *lock(&acked);
             let mut seen = lock(&self.seen);
             seen.close_code = code;
+            seen.close_after_ack = closed_at
+                .zip(acked_at)
+                .and_then(|(closed, acked)| closed.checked_duration_since(acked));
             seen.close_reason_bytes += reason;
             seen.stream_frames += stream_frames(conn);
             drop(seen);
@@ -370,6 +395,7 @@ async fn run_rogue(
             app_bytes: seen.app_bytes,
             stream_frames: seen.stream_frames,
             auth_accepted: seen.auth_accepted || matches!(dialled, Ok(Ok(_))),
+            close_after_ack: seen.close_after_ack,
         });
         publish(&report);
     }
