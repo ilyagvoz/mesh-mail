@@ -8,6 +8,12 @@
 //! `max(persisted + 10 s, now)`. Row 30's choice of certificate leans on
 //! this: once op 28 answers success for a certificate, every later release
 //! is dated at or after its `not_before`.
+//!
+//! Because it never moves back, it takes no wall-clock time before the
+//! node's mesh time is settled (v1.4 row 48): the caller asks
+//! [`mm_node::Clock::settled`] before [`Hlc::tick`]. The one use that
+//! cannot wait, a TTL Bounce, takes [`Hlc::tick_logical`], which moves
+//! only the counter.
 
 use std::fs;
 use std::io::{self, Write};
@@ -85,7 +91,17 @@ impl Hlc {
     /// The next HLC (a local event, §13.1), persisted first if it is 10 s
     /// or more past the persisted value.
     pub fn tick(&mut self, wall_ms: u64) -> io::Result<u64> {
-        let t = (wall_ms << 16).max(self.last + 1);
+        self.take((wall_ms << 16).max(self.last + 1))
+    }
+
+    /// The next HLC from the counter alone, with no wall-clock time: for a
+    /// use that cannot wait while the node's time is not settled (v1.4
+    /// row 48). It dates at the last time used, never ahead of it.
+    pub fn tick_logical(&mut self) -> io::Result<u64> {
+        self.take(self.last + 1)
+    }
+
+    fn take(&mut self, t: u64) -> io::Result<u64> {
         if ms(t) >= self.persisted_ms.saturating_add(PERSIST_MS) {
             if let Some(path) = &self.path {
                 persist(path, t)?;
@@ -167,6 +183,24 @@ mod tests {
         fs::write(&path, u64::MAX.to_be_bytes()).unwrap();
         let e = Hlc::open(&path).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_logical_tick_never_takes_the_wall_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.hlc");
+        let mut h = Hlc::open(&path).unwrap();
+        let wall = 1_800_000_000_000;
+        let first = h.tick(wall).unwrap();
+        let next = h.tick_logical().unwrap();
+        assert_eq!(next, first + 1);
+        // A restart: it starts past every value used, and a logical tick
+        // stays there, however far ahead the wall clock reads.
+        let mut h = Hlc::open(&path).unwrap();
+        let after = h.tick_logical().unwrap();
+        assert!(after > next);
+        assert_eq!(ms(after), wall + PERSIST_MS);
+        assert_eq!(h.last_ms(), wall + PERSIST_MS);
     }
 
     #[test]

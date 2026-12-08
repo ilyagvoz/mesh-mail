@@ -67,7 +67,9 @@ pub fn start_node(
 /// authenticator, so certificates are judged by mesh time and its state
 /// (design §13.3). The node signs its time answers with its
 /// identity key and checks its neighbours' against the keys `setup.trust`
-/// holds for them; the mail service dates everything by it.
+/// holds for them; the mail service dates everything by it, once it is
+/// settled (`setup.params.time_settle_wait`, design v1.4 row 48). The
+/// offset it adopts is kept in `data_dir/mesh.offset`.
 pub fn start_node_with_time(
     me: NodeIdentity,
     setup: NodeSetup,
@@ -79,6 +81,10 @@ pub fn start_node_with_time(
     let name = me.name.clone();
     let id = me.id();
     let mesh = me.mesh;
+    // Design v1.4 row 48: the node dates nothing until its time settles,
+    // and starts from the offset it last adopted.
+    time.set_settle_wait(setup.params.time_settle_wait);
+    time.keep_in(&data_dir.join("mesh.offset"));
     let identity = mm_crypto::SigningKey::from_seed(&me.signing.to_seed());
     time.set_signer(
         mm_node::meshtime::SigningKey::from_seed(&me.signing.to_seed()),
