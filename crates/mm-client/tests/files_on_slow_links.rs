@@ -436,3 +436,33 @@ fn a_new_file_shows_it_waits_even_if_the_pass_stops_early() {
         b.message(id).unwrap().attachments
     );
 }
+
+/// A file the user asked for comes ahead of a long body that arrives
+/// later, so parts a sender adds cannot hold back the ask (design §14.2).
+#[test]
+fn an_asked_file_comes_ahead_of_new_long_bodies() {
+    let (node, clock) = mesh();
+    node.set_user_link_speed("bob@south", LinkSpeed::Constrained);
+    let (alice, bob) = (
+        Device::new("alice@north", &clock),
+        Device::new("bob@south", &clock),
+    );
+    let (mut a, mut b) = (alice.open(&node), bob.open(&node));
+    let id = deliver(&node, &mut a, &mut b, "see the files");
+    b.request_attachment(id, 1).unwrap();
+    a.send(&draft("bob@south", "the report", &long_text(24_000)))
+        .unwrap();
+    settle(&mut a);
+    // One chunk's pieces, then the link drops.
+    node.cut_after_pieces((TEST_CHUNK_SIZE / 4096) as u32);
+    assert!(b.sync_now().unwrap().error.is_some());
+    assert_eq!(
+        b.message(id).unwrap().attachments[1].state,
+        AttachmentState::Fetching {
+            chunks_held: 1,
+            chunks: chunks_of(LARGE),
+        }
+    );
+    settle(&mut b);
+    assert_eq!(b.attachment(id, 1).unwrap().data, noise(LARGE, 4));
+}
