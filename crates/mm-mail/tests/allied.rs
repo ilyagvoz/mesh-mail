@@ -763,8 +763,9 @@ async fn a_mail_server_judges_by_its_own_mesh_time() {
 }
 
 /// §7.1: a mail server signs a new PeerRecord when its addresses change,
-/// and every `peer_record_refresh` (1 h), never more than one per
-/// `peer_record_min_interval` (60 s); a new discovery epoch alone signs
+/// and every `peer_record_refresh` (1 h; that part in
+/// [`a_mail_server_refreshes_its_peer_record_hourly`]), never more than one
+/// per `peer_record_min_interval` (60 s); a new discovery epoch alone signs
 /// nothing, and the next record carries it (row 50). The node's clock is
 /// moved ahead rather than waited for. On the way, op 13 from a node that
 /// is not allied is refused, and the key it offered not taken.
@@ -832,12 +833,42 @@ async fn a_mail_server_refreshes_its_peer_record() {
     assert_eq!(third.disc_epoch, 5);
     no_new_record("nothing changed", &n2, &boot, third.seq).await;
 
+    // No addresses: no more records.
+    n2.set_advertise(Vec::new());
+    clock.ahead(Duration::from_secs(2 * 3600));
+    no_new_record("with no addresses", &n2, &boot, third.seq).await;
+    n2.shutdown();
+}
+
+/// §7.1, as [`a_mail_server_refreshes_its_peer_record`] goes on, on a node
+/// of its own so that the two wait side by side: with nothing changed, a
+/// mail server signs a new PeerRecord every `peer_record_refresh` (1 h),
+/// carrying what the last one did; a clock that goes back restarts the
+/// hour from the time it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_server_refreshes_its_peer_record_hourly() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let boot = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    let clock = Shifted::default();
+    let n2 = start_clocked(
+        &boot,
+        None,
+        dir.path(),
+        Advertise::These(vec![addr(7001), addr(7002)]),
+        Arc::new(clock.clone()),
+    );
+    let third = record_where("the first record", &n2, &boot, |_| true).await;
+
     // Nothing changes for an hour.
     clock.ahead(Duration::from_secs(59 * 60));
     no_new_record("before the hour", &n2, &boot, third.seq).await;
     clock.ahead(Duration::from_secs(2 * 60));
     let fourth = record_where("the hourly record", &n2, &boot, |r| r.seq > third.seq).await;
-    assert_eq!((&fourth.addrs, fourth.disc_epoch), (&third.addrs, 5));
+    assert_eq!(
+        (&fourth.addrs, fourth.disc_epoch),
+        (&third.addrs, third.disc_epoch)
+    );
     assert_eq!(fourth.sw, SOFTWARE);
 
     // The clock goes back two hours: no record for that, nor one a tick
@@ -855,11 +886,6 @@ async fn a_mail_server_refreshes_its_peer_record() {
     )
     .await;
     no_new_record("after the hourly record", &n2, &boot, fifth.seq).await;
-
-    // No addresses: no more records.
-    n2.set_advertise(Vec::new());
-    clock.ahead(Duration::from_secs(2 * 3600));
-    no_new_record("with no addresses", &n2, &boot, fifth.seq).await;
     n2.shutdown();
 }
 
