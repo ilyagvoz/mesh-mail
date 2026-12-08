@@ -61,3 +61,8 @@ name = "trust_row_35_memory"
 # shares its CPU. A larger chain under slow-tests.
 [[test]]
 name = "keep_plan_scale"
+
+# Its own binary: it times the allied rule over one key's many suspension
+# votes, so no other test shares its CPU.
+[[test]]
+name = "suspension_scale"
