@@ -514,7 +514,12 @@ impl Store {
                                    WHERE p.root = b.root AND p.owner = b.owner)",
             )?;
         }
-        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        // Only when it changes: a store at this version writes nothing
+        // here, so a node restarted on a full disk still opens its store
+        // (and answers busy until a write succeeds again).
+        if version != SCHEMA_VERSION {
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        }
         tx.commit()?;
         Ok(Self { conn })
     }

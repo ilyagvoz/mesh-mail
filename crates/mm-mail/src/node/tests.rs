@@ -7,6 +7,8 @@
 //! From the review of #26 (findings 1–5).
 
 mod certified;
+#[cfg(feature = "fault-hooks")]
+mod disk_full;
 mod flood_lanes;
 mod node_keys;
 mod open_tx;

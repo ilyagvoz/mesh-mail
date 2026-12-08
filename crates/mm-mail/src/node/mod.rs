@@ -154,6 +154,18 @@ impl From<rusqlite::Error> for Refuse {
     }
 }
 
+impl From<mm_node::NodeError> for Refuse {
+    fn from(e: mm_node::NodeError) -> Self {
+        // The node's own store full, as for the mail store's above: the
+        // write kept nothing, and the device is told to come back.
+        let code = match &e {
+            mm_node::NodeError::Store(s) if s.disk_full() => status::BUSY,
+            _ => status::INTERNAL,
+        };
+        Refuse(code, e.to_string())
+    }
+}
+
 impl From<proto::WireError> for Refuse {
     fn from(e: proto::WireError) -> Self {
         Refuse(status::BAD_REQUEST, e.to_string())
@@ -473,9 +485,7 @@ impl MailCore {
             let live = parsed.as_ref().is_some_and(|e| e.body.ttl > now);
             let to_me = parsed.as_ref().is_some_and(|e| e.body.dest == self.me.id());
             let eid = ItemId(obj.oid().0);
-            let held = node
-                .lookup(&eid)
-                .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?;
+            let held = node.lookup(&eid).map_err(Refuse::from)?;
             if matches!(held, mm_node::Held::Unknown) {
                 if live {
                     lost.push(env);
@@ -1741,7 +1751,7 @@ impl MailCore {
             .node
             .get()
             .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
-        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        let internal = Refuse::from;
         for a in attachments {
             // One read, so a stale upload collected meanwhile is seen
             // as gone (status 20, upload again), never as held for
@@ -1796,7 +1806,7 @@ impl MailCore {
         let roots: Vec<[u8; 32]> = attachments.iter().map(|a| a.root).collect();
         if node
             .claim_uploads(&roots, &mailbox.0)
-            .map_err(|e| Refuse(status::INTERNAL, e.to_string()))?
+            .map_err(Refuse::from)?
         {
             Ok(())
         } else {
@@ -1859,7 +1869,7 @@ impl MailCore {
             mm_node::NodeError::Store(e) if e.message().contains("does not match its root") => {
                 invalid(e)
             }
-            e => Refuse(status::INTERNAL, e.to_string()),
+            e => Refuse::from(e),
         };
         let page = match body.get(1).filter(|v| !matches!(v, Value::Null)) {
             Some(page) => Some((
@@ -1993,9 +2003,9 @@ impl MailCore {
         };
         node.check_chunking(object).map_err(|e| match e {
             mm_node::NodeError::Item(e) => invalid(e),
-            e => Refuse(status::INTERNAL, e.to_string()),
+            e => Refuse::from(e),
         })?;
-        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        let internal = Refuse::from;
         // A new upload's chunk list is refused before it is gathered when
         // the room the upload may need is not left in the mailbox's quota:
         // the device learns at once, and sends nothing more.
@@ -2057,7 +2067,7 @@ impl MailCore {
             .get()
             .ok_or_else(|| Refuse(status::INTERNAL, "node not attached".into()))?;
         let bytes = mm_core::cbor::encode(&SubmissionDest::list_value(dests));
-        let internal = |e: mm_node::NodeError| Refuse(status::INTERNAL, e.to_string());
+        let internal = Refuse::from;
         let r = node.put_blob(&bytes).map_err(internal)?;
         node.pin_blob(&r.root, &sender.0).map_err(internal)?;
         Ok(BlobRef {
@@ -2082,10 +2092,8 @@ impl MailCore {
             if let Err(e) = node.submit_local(item) {
                 tracing::warn!(node = %self.me.name, "cannot queue an item: {e}");
                 if first.is_ok() {
-                    first = Err(Refuse(
-                        status::INTERNAL,
-                        format!("cannot queue an item: {e}"),
-                    ));
+                    let Refuse(code, why) = Refuse::from(e);
+                    first = Err(Refuse(code, format!("cannot queue an item: {why}")));
                 }
             }
         }
