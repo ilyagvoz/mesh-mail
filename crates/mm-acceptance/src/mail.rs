@@ -926,6 +926,91 @@ mod alias_tests {
         assert_eq!(a.message_of(&bcc2), run);
     }
 }
+
+#[cfg(test)]
+mod file_recipient_tests {
+    use mm_core::types::DisclosedWrap;
+    use mm_crypto::evidence::Content;
+
+    use super::*;
+
+    fn mailbox(b: u8) -> MailboxId {
+        MailboxId([b; 16])
+    }
+
+    fn report_on(recipients: &[(MailboxId, u8)]) -> Report {
+        Report {
+            msg_id: mm_core::MessageId([1; 32]),
+            envelopes: Vec::new(),
+            origin: Kid([2; 32]),
+            envelope_hlc: 0,
+            content: Content::NotDisclosed,
+            sender: None,
+            recipients: recipients
+                .iter()
+                .map(|(mailbox, home)| RecipientReport {
+                    mailbox: *mailbox,
+                    home: Kid([*home; 32]),
+                    accept: Oid([*home; 32]),
+                    eid: Oid([3; 32]),
+                    accepted_at: 0,
+                    origin: Check::Passed,
+                    commitment: Check::Passed,
+                    reseal: Check::NotChecked("no wrap secret disclosed for this mailbox"),
+                    addressed: Check::Passed,
+                    node_conflict: false,
+                    devices: Vec::new(),
+                    rejections: Vec::new(),
+                })
+                .collect(),
+            bounces: Vec::new(),
+            problems: Vec::new(),
+        }
+    }
+
+    fn file(wraps: &[MailboxId]) -> EvidenceBundle {
+        EvidenceBundle {
+            statements: Vec::new(),
+            certificates: Vec::new(),
+            revocations: Vec::new(),
+            envelopes: Vec::new(),
+            sealed_body: Vec::new(),
+            cek: None,
+            wraps: wraps
+                .iter()
+                .map(|m| DisclosedWrap {
+                    mailbox: *m,
+                    rs: [4; 32],
+                    key_bundle: Oid([5; 32]),
+                })
+                .collect(),
+            capsules: Vec::new(),
+            list_hashes: None,
+            committed: Vec::new(),
+        }
+    }
+
+    /// A sender whose recipient rotated its keys since a variant it sealed
+    /// before it kept the sealed-to records exports a file with no wrap
+    /// secret. That file is still read, for the one recipient the verifier
+    /// reports on: on the node that accepted it, and on a namesake's too.
+    #[test]
+    fn a_file_without_a_wrap_is_read_for_its_one_recipient() {
+        let (a, b) = (mailbox(0xa), mailbox(0xb));
+        let found = |wraps: &[MailboxId], reported: &[(MailboxId, u8)]| {
+            file_recipient(&file(wraps), &report_on(reported)).map_err(|e| e.to_string())
+        };
+        assert_eq!(found(&[], &[(a, 1)]), Ok(a));
+        assert_eq!(found(&[], &[(a, 1), (a, 2)]), Ok(a));
+        // A disclosed wrap names the recipient, whatever else is reported.
+        assert_eq!(found(&[b], &[(a, 1)]), Ok(b));
+        assert_eq!(found(&[b], &[]), Ok(b));
+        // With no wrap, a file must name exactly one recipient.
+        assert!(found(&[], &[]).is_err());
+        assert!(found(&[], &[(a, 1), (b, 1)]).is_err());
+    }
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -2237,24 +2322,25 @@ impl EvidenceVerifier for MailEvidence {
             .map_err(|e| format!("evidence file: {e}"))?;
         let report = mm_crypto::evidence::verify(&bundle, &facts.mesh, &facts.dir, &limits)
             .map_err(|e| format!("verifier: {e}"))?;
-        // The recipient the file is for: the one whose wrap it discloses,
-        // or, in a file that discloses none (its sender no longer holds the
-        // key the wrap was sealed to), the one recipient it reports on.
-        let mailbox = match bundle.wraps.first() {
-            Some(w) => w.mailbox,
-            None => {
-                let mut reported = report.recipients.iter().map(|r| r.mailbox);
-                let first = reported.next().ok_or("the file names no recipient")?;
-                if reported.any(|m| m != first) {
-                    return Err(
-                        "the file discloses no wrap and reports on several recipients".into(),
-                    );
-                }
-                first
-            }
-        };
+        let mailbox = file_recipient(&bundle, &report)?;
         Ok(verdict_of(&report, &bundle, &mailbox, &limits))
     }
+}
+
+/// The recipient an evidence file is for: the one whose wrap it discloses,
+/// or, in a file that discloses none (its sender no longer holds the key
+/// the wrap was sealed to), the one recipient it reports on, on any number
+/// of nodes.
+fn file_recipient(bundle: &EvidenceBundle, report: &Report) -> Result<MailboxId, Error> {
+    if let Some(w) = bundle.wraps.first() {
+        return Ok(w.mailbox);
+    }
+    let mut reported = report.recipients.iter().map(|r| r.mailbox);
+    let first = reported.next().ok_or("the file names no recipient")?;
+    if reported.any(|m| m != first) {
+        return Err("the file discloses no wrap and reports on several recipients".into());
+    }
+    Ok(first)
 }
 
 fn check_result(c: &Check) -> CheckResult {
