@@ -470,7 +470,7 @@ fn a_transaction_that_cannot_be_rolled_back_holds_records_back() {
 /// open no longer brings this about: no read sees inside one
 /// ([`MailStore`]'s guard), so this lowers the version by hand.
 #[test]
-fn a_version_rolled_back_below_one_sent_is_raised_above_it() {
+fn a_version_held_below_one_sent_is_raised_above_it() {
     let f = Fixture::new();
     let (keys, sent) = kept(&f);
     f.clock.advance(336 * DAY_MS as i64);

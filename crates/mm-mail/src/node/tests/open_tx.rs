@@ -35,14 +35,22 @@ fn committed(f: &Fixture, local: &str) -> (Option<Vec<u8>>, u64) {
 }
 
 /// Leaves a transaction open on the core's store, as a failed commit
-/// whose rollback on drop failed too does. It raised alice's version, a
-/// write that was reported failed and must never be seen.
+/// whose rollback on drop failed too does. It changed alice's UserCert and
+/// raised her version, writes that were reported failed and must never be
+/// seen: read, they would go out at a version that comes back with other
+/// content once the transaction is rolled back.
 fn leave_open(f: &Fixture) {
+    let alice = &user_keys("alice").0.0[..];
     let mut store = f.core().store();
     let tx = store.tx().unwrap();
     tx.execute(
+        "UPDATE user_certs SET cert = ?2 WHERE mailbox = ?1",
+        rusqlite::params![alice, b"a cert never committed".as_slice()],
+    )
+    .unwrap();
+    tx.execute(
         "UPDATE versions SET version = version + 1 WHERE mailbox = ?1",
-        [&user_keys("alice").0.0[..]],
+        [alice],
     )
     .unwrap();
     std::mem::forget(tx);
@@ -158,9 +166,9 @@ impl Served {
 /// The case of the review of #90: a cert change and its version bump made
 /// after another path left a transaction open, then a renewal of the
 /// NodeKeys, then another committed change. Under every count of failed
-/// rollbacks, with the renewal's own save failing or not, alice's record
-/// never goes out twice at one version with other content, and records go
-/// out again at the end.
+/// rollbacks, with the renewal's own save left open too or not (where it
+/// gets that far), alice's record never goes out twice at one version with
+/// other content, and records go out again at the end.
 #[test]
 fn no_version_goes_out_twice_with_other_content() {
     let alice = user_keys("alice").0;
@@ -181,6 +189,7 @@ fn no_version_goes_out_twice_with_other_content() {
             LEAVE_KEY_TX_OPEN.with(|x| x.set(key_tx_left_open));
             served.look(&f, "with a renewal due");
             served.look(&f, "again");
+            LEAVE_KEY_TX_OPEN.with(|x| x.set(false));
             rollbacks_fail(0);
             served.look(&f, "once rollbacks work");
             let _ = f.core().store().bump_version(&alice);
@@ -192,7 +201,6 @@ fn no_version_goes_out_twice_with_other_content() {
                 2,
                 "{fails} failed rollbacks, key save left open {key_tx_left_open}: records out again"
             );
-            LEAVE_KEY_TX_OPEN.with(|x| x.set(false));
         }
     }
 }

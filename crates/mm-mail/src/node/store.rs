@@ -121,8 +121,8 @@ pub struct MailStore {
 }
 
 /// The store's connection. Each use first ends a transaction left open
-/// (a failed commit whose rollback on drop failed too), and fails if it
-/// cannot: a write would join it, reported saved though it is never
+/// (one dropped, after a failed commit or an early return, whose rollback
+/// on drop failed too), and fails if it cannot: a write would join it, reported saved though it is never
 /// committed, and a read would see its writes, which never will be. A
 /// version read there could go out, and the same version go out again
 /// with other content once the transaction is gone, which peers, taking a
@@ -294,7 +294,7 @@ impl MailStore {
     /// with, or every version is above `sent`'s: other keys at a version
     /// already sent would never reach a peer that took the first copy,
     /// which takes a record only at a higher version. A transaction left
-    /// open (a failed commit whose rollback failed too) is rolled back
+    /// open (one whose rollback on drop failed) is rolled back
     /// first, as at every use of the store ([`Conn`]); `None` while it
     /// cannot be. A version lower than one that went out (a store put back
     /// from a copy, say) holds the keys back until a save raises it above.
