@@ -40,6 +40,7 @@ use crate::proto::{self, NodeEntry};
 use crate::wiring::{self, MailNode, NodeSetup};
 
 mod cloned_device;
+mod filing_retry;
 mod self_mail;
 
 /// What a test injects into a [`MailCore`].
@@ -919,7 +920,7 @@ fn acceptance_waits_for_its_other_receipt_envelopes() {
     let f = Fixture::new();
     let (a, b) = (b"first".to_vec(), b"second".to_vec());
     f.core().faults.queue.store(1, Ordering::SeqCst);
-    assert_eq!(f.core().hand_back(vec![a, b]), None);
+    assert!(f.core().hand_back(vec![a, b]).is_err());
 }
 
 /// Finding 4, the other half: of the ReceiptEnvelopes of one filing, only
@@ -1637,7 +1638,10 @@ fn only_own_mail_is_kept_for_the_next_pull() {
     )
     .unwrap();
     let eid = mm_node::item::ItemId(env.oid().0);
-    assert_eq!(f.core().file_envelope(&eid, &env.to_bytes()), None);
+    assert!(matches!(
+        f.core().file_envelope(&eid, &env.to_bytes()),
+        Ok(None)
+    ));
     assert!(super::lock(&f.core().pending_local).is_empty());
 }
 

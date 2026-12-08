@@ -32,7 +32,7 @@ pub mod store;
 pub mod trust;
 
 pub use hook::SessionHook;
-pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
+pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, NotFiled, TestCodec, TestItem};
 pub use meshtime::{MeshTime, TimeReport, TimeState};
 #[cfg(feature = "fault-hooks")]
 pub use node::LoseFilter;
