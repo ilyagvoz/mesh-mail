@@ -75,6 +75,12 @@ fn a_write_after_a_transaction_left_open_is_committed() {
     // refused as one inside another.
     leave_open(&f);
     f.core().store().tx().unwrap().commit().unwrap();
+    leave_open(&f);
+    f.core()
+        .store()
+        .save_node_keys("a test key", b"kept", &[(alice, 0)])
+        .unwrap();
+    assert_eq!(committed(&f, "alice").1, version + 2, "the save's bump");
 }
 
 /// A renewal of the NodeKeys after a transaction was left open rolls it
