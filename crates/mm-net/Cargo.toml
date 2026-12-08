@@ -7,6 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[lib]
+# No doc examples in this crate: skip its doc-test run, which builds
+# the crate's docs only to find none (CI time). Turn it back on with the
+# first example.
+doctest = false
+
 [lints]
 workspace = true
 

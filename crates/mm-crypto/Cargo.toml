@@ -9,6 +9,12 @@ repository.workspace = true
 # Test targets are listed below; see tests/integration.rs.
 autotests = false
 
+[lib]
+# No doc examples in this crate: skip its doc-test run, which builds
+# the crate's docs only to find none (CI time). Turn it back on with the
+# first example.
+doctest = false
+
 [features]
 default = []
 # Suite 2: HPKE with the X-Wing hybrid post-quantum KEM (X25519 +
