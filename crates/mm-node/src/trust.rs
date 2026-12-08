@@ -113,8 +113,35 @@ pub const MAX_FETCH_ASKS: usize = 16;
 /// listed in the turns the fetch asks for them in, one `last_good` of
 /// each sender a turn, so a key's honest `last_good` is listed unless 16
 /// links of it come first: its walk links, or `last_good`s of senders
-/// that come before its own (row 35 (e)); it is still counted.
+/// that come before its own (row 35 (e)); it is still counted, with its
+/// key's links if the alert lists the key, else in its voucher groups'
+/// [`TrustAlerts::unlisted_keys`] (see [`MAX_ALERT_KEYS_PER_GROUP`]).
 pub const MAX_ALERT_LINKS_PER_KEY: usize = 16;
+
+/// Most keys of one voucher group whose links [`TrustAlerts::missing_links`]
+/// lists: the rest are counted in [`TrustAlerts::unlisted_keys`]. A thief of
+/// an operator key can mint node keys at will, each naming made-up
+/// `last_good`s, thousands a peer, but whatever it mints is vouched for by
+/// that key alone (design v1.4 row 35 (e)), so the alert is bounded by the
+/// keys with standing, not by the keys: at most this many keys, and
+/// [`MAX_ALERT_LINKS_PER_KEY`] links of each, a key with standing.
+///
+/// A group lists its own key first, then its other keys in the group's
+/// own turns of the fetch (keys with walk links first, then by id), which
+/// nothing outside the group changes. So the minted keys fill only the
+/// stolen key's group: they push no key out of another group, and the
+/// stolen key's own honest Revocation of itself is listed first of its
+/// group's. A key the thief endorses joins the stolen key's group too, and
+/// may be listed there as well; it is listed if any of its groups lists it.
+///
+/// What this does not keep: the stolen key's own honest node keys, which
+/// only it vouches for, look like the keys the thief mints, and are listed
+/// only if they come among its group's first keys (a thief that mints
+/// keys with walk links, or with ids that sort first, pushes them out); an
+/// honest group with more keys missing links than this lists its first
+/// ones; and the keys that no key with standing vouches for share one
+/// group with no key of its own. Those keys are still counted, by group.
+pub const MAX_ALERT_KEYS_PER_GROUP: usize = 16;
 
 /// Most keys newly alerted on for missing links that the node logs a line
 /// each for when its alert changes; one more line counts the rest.
@@ -334,7 +361,9 @@ impl From<mm_admission::Error> for TrustError {
 pub struct TrustAlerts {
     /// Chain links that no Ready peer held when the node last asked, each
     /// with the revoked key, its `last_good` and the statements the gap
-    /// leaves undecided: at most [`MAX_ALERT_LINKS_PER_KEY`] of each key
+    /// leaves undecided: at most [`MAX_ALERT_KEYS_PER_GROUP`] keys of each
+    /// voucher group (its own key first, then in the order the links are
+    /// asked for), at most [`MAX_ALERT_LINKS_PER_KEY`] links of each key
     /// (its walk links first, then in the order they are asked for),
     /// sorted by `oid`, then key.
     pub missing_links: Vec<MissingLink>,
@@ -342,6 +371,12 @@ pub struct TrustAlerts {
     /// asked, those `missing_links` leaves out included: each key that
     /// `missing_links` names, once.
     pub missing_link_counts: BTreeMap<Kid, usize>,
+    /// The keys with links no Ready peer held that `missing_links` names
+    /// none of, by each key with standing that vouches for them (design
+    /// v1.4 row 35 (e); `NO_VOUCHER` for the keys nobody with standing
+    /// vouches for): how many, and their links. A key with several
+    /// vouchers that no group lists is counted under each.
+    pub unlisted_keys: BTreeMap<Kid, UnlistedKeys>,
     /// Held statements of a revoked key that no link the node asks for
     /// would settle (a dispute, a walk ending at a link signed by another
     /// key, a `last_good` not held where no fetch is due).
@@ -360,10 +395,22 @@ impl TrustAlerts {
     pub fn is_empty(&self) -> bool {
         self.missing_links.is_empty()
             && self.missing_link_counts.is_empty()
+            && self.unlisted_keys.is_empty()
             && self.chain_alerts.is_empty()
             && self.withheld.is_empty()
             && self.cut_off.is_empty()
     }
+}
+
+/// Keys of one voucher group with links that no Ready peer held, which
+/// [`TrustAlerts::missing_links`] leaves out (past
+/// [`MAX_ALERT_KEYS_PER_GROUP`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnlistedKeys {
+    /// How many keys.
+    pub keys: usize,
+    /// How many links of theirs.
+    pub links: usize,
 }
 
 /// The node's trust store. Cheap to clone; every clone is the same store.
@@ -1661,6 +1708,7 @@ impl NodeTrust {
                 let mut a = lock(&self.shared.alerts);
                 a.missing_links.clear();
                 a.missing_link_counts.clear();
+                a.unlisted_keys.clear();
                 break;
             }
             let mut got = false;
@@ -1718,19 +1766,39 @@ impl NodeTrust {
                     .collect();
                 // Who sent a waiting Revocation, and who vouches for a
                 // key, is no evidence, and a new sender or endorser raises
-                // no new alert: at most, through the order, it changes
-                // which of a key's links are listed, one line.
+                // no new alert: at most, through the order and the groups,
+                // it changes which keys and links are listed, a few lines
+                // a fetch (a key newly listed is logged as new).
+                // `alert_links` groups the keys by their vouchers, then
+                // leaves both out.
                 let unheld: Vec<MissingLink> = details
                     .into_iter()
                     .filter(|d| want.contains(&d.oid))
-                    .map(|mut d| {
-                        d.senders.clear();
-                        d.vouchers.clear();
-                        d
-                    })
                     .collect();
-                let (listed, counts) = alert_links(unheld, &rank);
+                let AlertList {
+                    listed,
+                    counts,
+                    unlisted,
+                    unlisted_keys,
+                    unlisted_links,
+                } = alert_links(unheld, &rank);
                 let mut a = lock(&self.shared.alerts);
+                // The keys no group lists, one line for all of them, so a
+                // thief's thousands of minted keys cannot fill the log
+                // either.
+                if a.unlisted_keys != unlisted {
+                    if !unlisted.is_empty() {
+                        tracing::warn!(
+                            groups = unlisted.len(),
+                            keys = unlisted_keys,
+                            links = unlisted_links,
+                            "operator chain links held by no Ready peer, of keys \
+                             past the alert's {MAX_ALERT_KEYS_PER_GROUP} a voucher: \
+                             see the node's trust alerts"
+                        );
+                    }
+                    a.unlisted_keys = unlisted;
+                }
                 // Compared and logged in time bounded by the links and the
                 // chains they share (thousands of links can share one): one
                 // line for each key newly alerted on, up to
@@ -1849,32 +1917,107 @@ fn alert_rank(m: &MissingLink, rank: &HashMap<Oid, usize>) -> (LinkKind, usize, 
     )
 }
 
-/// The links an alert lists, at most [`MAX_ALERT_LINKS_PER_KEY`] of each
-/// key, picked by [`alert_rank`] and kept in `unheld`'s order, and how
-/// many links of each key no peer held.
-fn alert_links(
-    unheld: Vec<MissingLink>,
-    rank: &HashMap<Oid, usize>,
-) -> (Vec<MissingLink>, BTreeMap<Kid, usize>) {
+/// What an alert lists of the links that no peer held, from [`alert_links`].
+struct AlertList {
+    /// The links listed, without who sent them or who vouches for their
+    /// keys, which are no evidence.
+    listed: Vec<MissingLink>,
+    /// How many links each key `listed` names has.
+    counts: BTreeMap<Kid, usize>,
+    /// The keys `listed` names none of, by voucher group: a key under each
+    /// of its groups.
+    unlisted: BTreeMap<Kid, UnlistedKeys>,
+    /// How many keys `listed` names none of, each once, and their links.
+    unlisted_keys: usize,
+    unlisted_links: usize,
+}
+
+/// What an alert lists of `unheld`, the links that no peer held.
+///
+/// The keys go in groups by the keys with standing that vouch for them
+/// ([`MissingLink::vouchers`]; none counts as the key itself, as in
+/// [`MissingLink::fetch_order`]), and each group lists at most
+/// [`MAX_ALERT_KEYS_PER_GROUP`] of its keys: its own key first, then the
+/// others in the group's own turns of the fetch, keys with walk links
+/// first, then by id. That order rests on nothing outside the group, so no
+/// key that another group holds, or that another key with standing
+/// endorses, moves a group's keys. A key is listed if any of its groups
+/// lists it. A thief of an operator key mints keys that only that key
+/// vouches for, so however many it mints they add at most that many keys
+/// to the alert. Each listed key gets at most [`MAX_ALERT_LINKS_PER_KEY`]
+/// links, picked by [`alert_rank`]; the listed links keep `unheld`'s
+/// order.
+fn alert_links(unheld: Vec<MissingLink>, rank: &HashMap<Oid, usize>) -> AlertList {
     let mut by_key: HashMap<Kid, Vec<usize>> = HashMap::new();
     for (i, m) in unheld.iter().enumerate() {
         by_key.entry(m.key).or_default().push(i);
     }
+    // Each key's links in the order an alert picks them.
+    for at in by_key.values_mut() {
+        at.sort_by_cached_key(|&i| alert_rank(&unheld[i], rank));
+    }
+    let mut groups: BTreeMap<Kid, Vec<Kid>> = BTreeMap::new();
+    for (key, at) in &by_key {
+        let vouchers: BTreeSet<Kid> = at
+            .iter()
+            .flat_map(|&i| {
+                let v = &unheld[i].vouchers;
+                if v.is_empty() { vec![*key] } else { v.clone() }
+            })
+            .collect();
+        for v in vouchers {
+            groups.entry(v).or_default().push(*key);
+        }
+    }
+    // A key's first turn in a group's fetch: walk links before
+    // `last_good`s (alert_rank sorts a key's walk links first).
+    let kind = |k: &Kid| unheld[by_key[k][0]].kind;
+    let mut listed_keys: HashSet<Kid> = HashSet::new();
+    for (v, keys) in &mut groups {
+        keys.sort_by_key(|k| (k != v, kind(k), *k));
+        listed_keys.extend(keys.iter().take(MAX_ALERT_KEYS_PER_GROUP));
+    }
+    let mut unlisted: BTreeMap<Kid, UnlistedKeys> = BTreeMap::new();
+    for (v, keys) in &groups {
+        for k in keys.iter().filter(|k| !listed_keys.contains(*k)) {
+            let u = unlisted.entry(*v).or_default();
+            u.keys += 1;
+            u.links += by_key[k].len();
+        }
+    }
+    let (mut unlisted_keys, mut unlisted_links) = (0, 0);
+    for (k, at) in &by_key {
+        if !listed_keys.contains(k) {
+            unlisted_keys += 1;
+            unlisted_links += at.len();
+        }
+    }
     let mut keep = vec![false; unheld.len()];
     let mut counts = BTreeMap::new();
-    for (key, mut at) in by_key {
-        counts.insert(key, at.len());
-        at.sort_by_cached_key(|&i| alert_rank(&unheld[i], rank));
-        for i in at.into_iter().take(MAX_ALERT_LINKS_PER_KEY) {
+    for key in &listed_keys {
+        let at = &by_key[key];
+        counts.insert(*key, at.len());
+        for &i in at.iter().take(MAX_ALERT_LINKS_PER_KEY) {
             keep[i] = true;
         }
     }
     let listed = unheld
         .into_iter()
         .zip(keep)
-        .filter_map(|(m, k)| k.then_some(m))
+        .filter(|(_, k)| *k)
+        .map(|(mut m, _)| {
+            m.senders.clear();
+            m.vouchers.clear();
+            m
+        })
         .collect();
-    (listed, counts)
+    AlertList {
+        listed,
+        counts,
+        unlisted,
+        unlisted_keys,
+        unlisted_links,
+    }
 }
 
 /// Appends `oids`, which `set` holds, in that order, to the end of the log,
@@ -2399,4 +2542,165 @@ impl NodeTrust {
 /// Whether `code` is a mesh-state operation this module serves.
 pub fn is_trust_op(code: u64) -> bool {
     matches!(code, op::STATE_DELTA | op::GET_OBJECTS | op::PUT_OBJECTS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mm_admission::trust::{NO_VOUCHER, Sender, Undecided};
+
+    fn id(tag: u8, i: u32) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0] = tag;
+        b[28..].copy_from_slice(&i.to_be_bytes());
+        b
+    }
+
+    /// A `last_good` link of `key`, vouched for by `vouchers`.
+    fn last_good(key: Kid, oid: Oid, vouchers: &[Kid]) -> MissingLink {
+        MissingLink {
+            oid,
+            key,
+            last_good: oid,
+            undecided: Undecided::default(),
+            kind: LinkKind::LastGood,
+            senders: vec![Sender::Own],
+            vouchers: vouchers.to_vec(),
+        }
+    }
+
+    fn alert(links: Vec<MissingLink>) -> AlertList {
+        let rank = MissingLink::fetch_order(&links)
+            .into_iter()
+            .enumerate()
+            .map(|(i, o)| (o, i))
+            .collect();
+        alert_links(links, &rank)
+    }
+
+    /// `n` keys under `t` whose walks break, tagged `tag`: they come first
+    /// of `t`'s group.
+    fn walks(tag: u8, n: u32, t: Kid) -> impl Iterator<Item = MissingLink> {
+        (0..n).map(move |i| MissingLink {
+            kind: LinkKind::Walk,
+            senders: Vec::new(),
+            ..last_good(Kid(id(tag, i)), Oid(id(tag, i)), &[t])
+        })
+    }
+
+    const MAX: usize = MAX_ALERT_KEYS_PER_GROUP;
+
+    /// A thief of operator key `t` mints 4096 keys, each with one made-up
+    /// `last_good` (the last with two) and ids that sort first, and 32
+    /// operator keys whose walks break; `t`'s own honest `last_good`, an
+    /// honest key's under operator key `o`, and a key's that nobody with
+    /// standing vouches for wait too. The alert listed 4132 links; now it
+    /// lists `t`'s own key and 15 of the walk keys (walk links first, but
+    /// after `t`'s own), the honest key and the unvouched one, and counts
+    /// the other 4113 keys under `t`.
+    #[test]
+    fn minted_keys_add_at_most_a_group_of_keys_to_the_alert() {
+        let (t, o) = (Kid(id(0x80, 0)), Kid(id(0x81, 0)));
+        let (honest, lone) = (Kid(id(0xf0, 0)), Kid(id(0xf1, 0)));
+        let n = 4096u32;
+        let mut links: Vec<MissingLink> = (0..n)
+            .map(|i| last_good(Kid(id(1, i)), Oid(id(1, i)), &[t]))
+            .collect();
+        links.push(last_good(Kid(id(1, n - 1)), Oid(id(3, 0)), &[t]));
+        links.extend(walks(2, 32, t));
+        links.push(last_good(t, Oid(id(0xfe, 1)), &[t]));
+        links.push(last_good(honest, Oid(id(0xfe, 2)), &[o]));
+        links.push(last_good(lone, Oid(id(0xfe, 3)), &[NO_VOUCHER]));
+        let a = alert(links);
+        let keys: BTreeSet<Kid> = a.listed.iter().map(|m| m.key).collect();
+        assert_eq!(keys.len(), MAX + 2);
+        assert_eq!(a.listed.len(), MAX + 2);
+        assert_eq!(keys, a.counts.keys().copied().collect());
+        for k in [t, honest, lone] {
+            assert!(keys.contains(&k), "{k} hidden");
+        }
+        assert!(
+            keys.iter()
+                .filter(|k| ![t, honest, lone].contains(k))
+                .all(|k| k.0[0] == 2),
+            "{keys:?}"
+        );
+        let left = n as usize + 33 - MAX;
+        assert_eq!(
+            a.unlisted,
+            BTreeMap::from([(
+                t,
+                UnlistedKeys {
+                    keys: left,
+                    links: left + 1,
+                }
+            )])
+        );
+        assert_eq!((a.unlisted_keys, a.unlisted_links), (left, left + 1));
+        assert!(
+            a.listed
+                .iter()
+                .all(|m| m.senders.is_empty() && m.vouchers.is_empty())
+        );
+    }
+
+    /// A key that the thief also vouches for (it endorsed its NodeCert)
+    /// is listed in its honest voucher's group, though the thief's group
+    /// lists others; the keys only the thief's group holds, past its
+    /// first [`MAX_ALERT_KEYS_PER_GROUP`], are counted there, the listed
+    /// key not among them.
+    #[test]
+    fn a_key_in_two_groups_is_listed_if_either_lists_it() {
+        let (t, o) = (Kid(id(0x80, 0)), Kid(id(0x81, 0)));
+        let honest = Kid(id(0xf0, 0));
+        let mut links: Vec<MissingLink> = (0..64)
+            .map(|i| last_good(Kid(id(1, i)), Oid(id(1, i)), &[t]))
+            .collect();
+        links.extend(walks(2, MAX as u32, t));
+        links.push(last_good(honest, Oid(id(0xfe, 2)), &[o, t]));
+        let a = alert(links);
+        assert!(a.listed.iter().any(|m| m.key == honest));
+        assert_eq!(a.counts.len(), MAX + 1);
+        assert_eq!(a.unlisted[&t].keys, 64);
+        assert_eq!(a.unlisted_keys, 64);
+    }
+
+    /// An honest operator `o` with more keys missing links than a group
+    /// lists: which of them are listed is the same when a thief of `t`
+    /// endorses the last of them and mints keys of its own. Ranked by the
+    /// whole fetch order, the endorsed key took a turn in `t`'s group too,
+    /// came ahead of `o`'s other keys, and pushed the last listed one out.
+    #[test]
+    fn a_thief_moves_no_key_of_another_group() {
+        let (t, o) = (Kid(id(0x80, 0)), Kid(id(0x81, 0)));
+        let honest: Vec<Kid> = (0..MAX as u32 + 4).map(|i| Kid(id(0x40, i))).collect();
+        let links = |thief: bool| {
+            let mut out: Vec<MissingLink> = honest
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let last = i + 1 == honest.len();
+                    let v: &[Kid] = if thief && last { &[o, t] } else { &[o] };
+                    last_good(*k, Oid(id(0x40, i as u32)), v)
+                })
+                .collect();
+            if thief {
+                // Ids that sort after the endorsed key's, so it comes
+                // first of `t`'s group.
+                out.extend((0..64).map(|i| last_good(Kid(id(0x90, i)), Oid(id(0x90, i)), &[t])));
+            }
+            out
+        };
+        let first = |a: &AlertList| -> BTreeSet<Kid> {
+            a.counts
+                .keys()
+                .filter(|k| honest[..MAX].contains(k))
+                .copied()
+                .collect()
+        };
+        let (before, after) = (alert(links(false)), alert(links(true)));
+        assert_eq!(first(&before), honest[..MAX].iter().copied().collect());
+        assert_eq!(first(&after), first(&before));
+        assert_eq!(before.unlisted[&o].keys, 4);
+    }
 }
