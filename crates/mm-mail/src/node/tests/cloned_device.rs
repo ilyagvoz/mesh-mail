@@ -972,7 +972,7 @@ fn the_real_app_counts_bob_s_receipts_beside_a_copy_of_his_key() {
     let f = Fixture::with_remote();
     let rogue = copied_record(&f, "n2", "aa", Theft::DeviceKey);
     assert_eq!(
-        f.core().absorb(&[(1, rogue)]).len(),
+        f.core().absorb(&[sealed("n2", f.mesh, 1, rogue)]).len(),
         1,
         "n1 takes the copy in"
     );
