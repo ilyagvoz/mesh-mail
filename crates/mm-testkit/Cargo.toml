@@ -9,6 +9,12 @@ repository.workspace = true
 # Test targets are listed below; see tests/integration.rs.
 autotests = false
 
+[[bin]]
+name = "mm-testkit-echo"
+path = "src/bin/mm-testkit-echo.rs"
+# The binary has no unit tests of its own: no test harness to build.
+test = false
+
 [lints]
 workspace = true
 

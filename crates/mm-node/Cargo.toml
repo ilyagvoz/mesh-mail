@@ -9,6 +9,18 @@ repository.workspace = true
 # Test targets are listed below; see tests/integration.rs.
 autotests = false
 
+[lib]
+# No doc examples in this crate: skip its doc-test run, which builds
+# the crate's docs only to find none (CI time). Turn it back on with the
+# first example.
+doctest = false
+
+[[bin]]
+name = "mm-node"
+path = "src/main.rs"
+# The binary has no unit tests of its own: no test harness to build.
+test = false
+
 [dependencies]
 mm-admission.workspace = true
 mm-core.workspace = true
