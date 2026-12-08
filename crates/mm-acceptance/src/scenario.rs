@@ -138,12 +138,19 @@ pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
     }
     let _ = std::fs::remove_dir_all(&cfg.data_root);
     let mut run = Run::new(system.clone(), cfg.clone(), board);
+    tracing::info!("phase: genesis");
     run.genesis().await;
+    tracing::info!("phase: mail under faults");
     run.mail().await;
+    tracing::info!("phase: cheating cases");
     run.cheats().await;
+    tracing::info!("phase: relayed acceptance");
     run.relay().await;
+    tracing::info!("phase: joiner");
     run.joiner().await;
+    tracing::info!("phase: rogues");
     run.rogues().await;
+    tracing::info!("phase: done");
     run.mesh.shutdown().await;
     for check in CheckId::ALL {
         if run.board_open(check) {
@@ -452,6 +459,16 @@ const E2E_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// far above what five rogues and the honest nodes' retries can reach in a
 /// minute, since every peer comes through the loopback relays.
 pub(crate) const REFUSAL_HOST_LIMIT: u32 = 10_000;
+
+/// How long after a node has a rogue's whole AuthInit its refusal may take
+/// to reach the rogue: the node's longest refusal delay (§8.3), and two
+/// round trips of the slowest link for its ACK and its close to travel. A
+/// node that judges the AuthInit refuses well within it; one that never
+/// decides and leaves the rogue to its authentication timer (10 s) does
+/// not, though the timer's close carries the same code.
+pub(crate) fn refusal_promptness() -> Duration {
+    crate::mail::node_params(REFUSAL_HOST_LIMIT).refusal_delay.1 + topology::LONGEST_RTT * 2
+}
 /// N3's clock is a day ahead (§19.3 step 7).
 const N3_CLOCK_OFFSET_MS: i64 = 86_400_000;
 /// How far a node's time may be from the truth and still count as right:
@@ -2302,10 +2319,19 @@ impl Run {
             Duration::ZERO
         };
         let bound = self.bound(heal_bound(&msgs) + resend);
-        let deadline = Instant::now() + bound;
+        let start = Instant::now();
+        let deadline = start + bound;
+        tracing::info!(
+            one = ?one.id,
+            two = ?two.id,
+            bound_s = bound.as_secs(),
+            armed = armed.is_ok(),
+            "relay phase: sender online, N1-N3 cut"
+        );
         // Every relayed receipt seen while waiting, from every genesis node.
         let mut seen: Vec<(String, StoredReceipt)> = Vec::new();
         let mut last;
+        let mut said = String::new();
         loop {
             let nodes = self.inspect_nodes(&GENESIS).await;
             let sender = self.inspect_client(SENDER).await;
@@ -2352,6 +2378,15 @@ impl Run {
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
+            let now = match &last {
+                Ok(_) => "all there".to_string(),
+                Err(e) => e.clone(),
+            };
+            if now != said {
+                let at = start.elapsed().as_secs_f64();
+                tracing::info!(at_s = at, "relay phase: {now}");
+                said = now;
+            }
             if last.is_ok() || Instant::now() >= deadline {
                 break;
             }
@@ -2576,7 +2611,9 @@ impl Run {
                 Err(e) if Instant::now() >= deadline => {
                     return Err(format!("{JOINER} did not start: {e}"));
                 }
-                Err(_) => sleep(POLL).await,
+                // A node starts in well under a second: a short poll, so
+                // the rogues dial as soon as it answers.
+                Err(_) => sleep(Duration::from_millis(50)).await,
             }
         }
         let mut out = Vec::new();
@@ -2722,6 +2759,17 @@ impl Run {
                 }
                 if s.auth_accepted {
                     p.push(format!("{t} sent the rogue an AuthAccept"));
+                }
+                let prompt = refusal_promptness();
+                if let Some(after) = s.close_after_ack
+                    && after > prompt
+                {
+                    p.push(format!(
+                        "{t} closed the rogue {:.1}s after it had the rogue's AuthInit, past \
+                         {:.1}s: a timer's close, not a refusal on judgment",
+                        after.as_secs_f64(),
+                        prompt.as_secs_f64()
+                    ));
                 }
                 if s.close_reason_bytes > 0 {
                     p.push(format!(

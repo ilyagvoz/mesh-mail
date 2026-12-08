@@ -1408,9 +1408,14 @@ struct SessionInner {
     handshake: Duration,
     handshake_lost: bool,
     link: Mutex<LinkSettings>,
+    /// The keep-alive interval QUIC uses on this connection: the one in
+    /// force when it was made, which reclassifying does not change.
+    keep_alive: Duration,
     confirmed: Confirmed,
     /// The rate the peer stated in its Hello (key 2 `bw_kbps`, §8.4).
     stated_kbps: Option<u64>,
+    /// The Hello the peer sent in this session's own handshake (§8.4).
+    peer_hello: Option<Vec<u8>>,
     timing: Timing,
 }
 
@@ -1529,6 +1534,7 @@ impl Session {
             peer,
             last,
             stated_kbps,
+            peer_hello,
         } = auth;
         // Only now are the handshake's lost packets known for lost: a
         // later packet had to be acknowledged.
@@ -1542,9 +1548,11 @@ impl Session {
                 established: Instant::now(),
                 handshake,
                 handshake_lost,
+                keep_alive: link.keep_alive,
                 link: Mutex::new(link),
                 confirmed: Confirmed::new(last),
                 stated_kbps,
+                peer_hello,
                 timing: Timing {
                     sink: Mutex::new(None),
                     slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1608,6 +1616,21 @@ impl Session {
         *lock(&self.inner.link)
     }
 
+    /// The interval at which this side's QUIC sends a keep-alive when it
+    /// has nothing else to send, as set when the connection was made.
+    pub fn keep_alive(&self) -> Duration {
+        self.inner.keep_alive
+    }
+
+    /// A count that grows with every authenticated packet the peer sends
+    /// on this connection that acknowledges, pings or carries stream data:
+    /// a live peer answers each keep-alive (§14.1), so a count that stays
+    /// still for several keep-alive intervals means nothing gets through.
+    pub fn heard(&self) -> u64 {
+        let rx = self.inner.conn.stats().frame_rx;
+        rx.acks + rx.ping + rx.stream
+    }
+
     /// Reclassifies the session (design §14.1: every minute, from live
     /// measurements). QUIC transport parameters stay as negotiated.
     pub fn set_link(&self, link: LinkSettings) {
@@ -1632,6 +1655,15 @@ impl Session {
     /// receives from this side (§8.4 key 2, §14.6), if it stated one.
     pub fn stated_kbps(&self) -> Option<u64> {
         self.inner.stated_kbps
+    }
+
+    /// The Hello the peer sent in this session's own handshake (§8.4), as
+    /// the CBOR it sent, if the authenticator kept one. Read this, not a
+    /// Hello kept per peer, for what is decided on this session: when two
+    /// nodes dial each other at once, each finishes two handshakes, and
+    /// either may finish last.
+    pub fn peer_hello(&self) -> Option<&[u8]> {
+        self.inner.peer_hello.as_deref()
     }
 
     /// Times the peer's answers from now on (design §14.6): each answer
