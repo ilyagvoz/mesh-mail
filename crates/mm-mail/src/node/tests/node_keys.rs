@@ -342,3 +342,52 @@ fn floods_are_split_into_bounded_batches() {
     );
     assert!(flood_batches(Vec::new(), 100).is_empty());
 }
+
+/// A reader that finds the keys serving (the mesh's clock stepped back)
+/// while a renewal saves new keys, and then waits on the store behind it:
+/// when that save's commit reports a failure and cannot be read back, the
+/// reader sends nothing, never the old keys at the raised version. From
+/// the review of #86.
+#[test]
+fn a_reader_waiting_behind_an_in_doubt_save_sends_nothing() {
+    use std::sync::mpsc;
+    let alice = user_keys("alice").0;
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    let core = f.core().clone();
+    let (committed, on_commit) = mpsc::channel();
+    let (go, wait_go) = mpsc::channel::<()>();
+    f.clock.advance(336 * DAY_MS as i64);
+    let c = core.clone();
+    let renewer = std::thread::spawn(move || {
+        FAIL_KEY_COMMIT.with(|x| x.set(true));
+        FAIL_KEY_REREAD.with(|x| x.set(true));
+        // Paused right after the commit, the store still held.
+        AFTER_KEY_COMMIT.with(|s| {
+            *s.borrow_mut() = Some(Box::new(move || {
+                committed.send(()).unwrap();
+                wait_go.recv().unwrap();
+            }))
+        });
+        c.renew_node_keys();
+    });
+    on_commit.recv().unwrap();
+    // The mesh's clock steps back: to a reader the old keys serve again.
+    f.clock.advance(-(336 * DAY_MS as i64));
+    let c = core.clone();
+    let reader = std::thread::spawn(move || c.local_material(&alice));
+    // Time for the reader to come to the store's lock.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    go.send(()).unwrap();
+    renewer.join().unwrap();
+    let got = reader.join().unwrap();
+    let (_, raised) = kept(&f);
+    one_up(&versions, &raised);
+    if let Ok(Some((v, m))) = &got {
+        assert!(
+            !(*v == raised[0] && m.node_keys == keys),
+            "old keys went out at the raised version {v}"
+        );
+    }
+    assert!(got.is_err(), "nothing goes out while in doubt");
+}

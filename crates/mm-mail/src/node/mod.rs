@@ -667,13 +667,15 @@ impl MailCore {
 
     fn local_material(&self, mailbox: &MailboxId) -> Result<Option<(u64, Material)>, Refuse> {
         self.renew_node_keys();
+        // Under the store's lock, which a renewal holds from its save until
+        // it settled the doubt: a reader that waited on it sees the doubt.
+        let store = self.store();
         if self.keys_in_doubt.load(Ordering::SeqCst) {
             return Err(Refuse(
                 status::INTERNAL,
                 "whether new NodeKeys were saved is not known yet".into(),
             ));
         }
-        let store = self.store();
         let Some(user_cert) = store.user_cert(mailbox)? else {
             return Ok(None);
         };

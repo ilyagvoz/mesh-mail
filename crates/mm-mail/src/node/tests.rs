@@ -79,6 +79,10 @@ std::thread_local! {
     static FAIL_KEY_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The next look at what a failed save of NodeKeys left fails too.
     static FAIL_KEY_REREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs once on this thread right after the next commit of new
+    /// NodeKeys, with the store still held.
+    static AFTER_KEY_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Called by [`super::store::MailStore::node_keys_outcome`]: true once if
@@ -91,6 +95,9 @@ pub(super) fn fail_key_reread() -> bool {
 /// commit: reports a failure once if a test on this thread armed
 /// [`FAIL_KEY_COMMIT`].
 pub(super) fn after_key_commit() -> rusqlite::Result<()> {
+    if let Some(step) = AFTER_KEY_COMMIT.with(|s| s.borrow_mut().take()) {
+        step();
+    }
     if FAIL_KEY_COMMIT.with(|f| f.replace(false)) {
         return Err(rusqlite::Error::InvalidParameterName(
             "injected failure reported after the commit of new NodeKeys".into(),
