@@ -1183,6 +1183,15 @@ impl NodeHandle {
         Ok(())
     }
 
+    /// Fault hook: the armed crash point is taken back, so no later item
+    /// stops the node (feature `fault-hooks`). Whether this took it back:
+    /// `false` if the node had taken it already, so it has crashed or is
+    /// crashing now. A crash already reached stays reached.
+    #[cfg(feature = "fault-hooks")]
+    pub fn disarm_crash_after_commit(&self) -> Result<bool, NodeError> {
+        Ok(self.get()?.faults.crash_armed.swap(false, Ordering::SeqCst))
+    }
+
     /// Whether the node crashed at its armed crash point.
     #[cfg(feature = "fault-hooks")]
     pub fn crash_point_reached(&self) -> Result<bool, NodeError> {

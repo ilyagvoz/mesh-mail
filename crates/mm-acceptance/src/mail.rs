@@ -1059,6 +1059,19 @@ mod refusal_tests {
 }
 
 impl NodeImpl for MailNodes {
+    fn disarm_crash(&self, spec: &NodeSpec) -> Result<bool, Error> {
+        let r = lock(&self.state)
+            .running
+            .get(&spec.name)
+            .cloned()
+            .ok_or("the node is not running")?;
+        Ok(r.node
+            .mail
+            .handle
+            .disarm_crash_after_commit()
+            .map_err(|e| e.to_string())?)
+    }
+
     fn set_disk_full(&self, spec: &NodeSpec, full: bool) -> Result<(), Error> {
         let r = lock(&self.state)
             .running
@@ -1216,6 +1229,7 @@ impl NodeImpl for MailNodes {
                     TimeState::Loose { .. } => TimeStatus::Loose,
                     TimeState::Unsynced => TimeStatus::Unsynced,
                 },
+                time_settled: r.node.mail.time.settled(),
                 hlc_ms: core.hlc_ms(),
                 mesh_offset_ms: r.node.mail.time.offset_ms(),
             })

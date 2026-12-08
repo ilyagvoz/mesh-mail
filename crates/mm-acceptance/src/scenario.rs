@@ -429,6 +429,20 @@ fn outcome(r: Result<(), String>) -> Outcome {
     }
 }
 
+/// Restarts N2 after its crash point: the node is gone mid-step, and
+/// starts again from its data folder, not armed again. `crash_at` is
+/// cleared only with the start, with no wait between: a caller aborted in
+/// the pause leaves N2 stopped but still marked armed, so the end of the
+/// mail phase ([`Run::end_crash_point`]) restarts it.
+async fn restart_n2(mesh: &Mesh, n2: &Mutex<NodeSpec>) {
+    mesh.set_offline("N2", true);
+    mesh.stop("N2").await;
+    sleep(Duration::from_secs(1)).await;
+    lock(n2).crash_at = None;
+    let _ = mesh.start("N2");
+    mesh.set_offline("N2", false);
+}
+
 /// What the run observed of the faults it injected.
 #[derive(Default)]
 struct FaultRecord {
@@ -452,6 +466,13 @@ const CERTIFIED_ACROSS: &str = "certified, opened after A2's renewal";
 const AFTER_RENEWAL: &str = "after A2's renewal";
 
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the run waits for every genesis node's mesh time to settle
+/// before it judges the clients (design v1.4 row 48): the nodes' settle
+/// wait (`time_settle_wait`, two minutes by default), after which a node
+/// with no decision dates by its own clock, and a margin for slow
+/// inspections. The nodes started before this wait does, so a node with
+/// that wait always settles within it; the run notes how long it took.
+const TIME_SETTLE_BOUND: Duration = Duration::from_secs(150);
 /// The origin's re-send timer at its floor (design §10.5, `e2e_timeout`:
 /// at least an hour).
 const E2E_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -673,6 +694,38 @@ impl Run {
         Ok(out)
     }
 
+    /// Waits until every node in `names` reports its mesh time settled
+    /// ([`NodeView::time_settled`]), up to [`TIME_SETTLE_BOUND`].
+    async fn wait_time_settled(&self, names: &[&str]) -> Result<(), String> {
+        let bound = self.bound(TIME_SETTLE_BOUND);
+        let start = Instant::now();
+        loop {
+            let last = match self.inspect_nodes(names).await {
+                Ok(views) => {
+                    let waiting: Vec<&String> = views
+                        .iter()
+                        .filter(|(_, v)| !v.time_settled)
+                        .map(|(n, _)| n)
+                        .collect();
+                    if waiting.is_empty() {
+                        let after = start.elapsed().as_secs_f64();
+                        tracing::info!(after_s = after, "mesh time settled on {names:?}");
+                        self.mesh
+                            .net()
+                            .note(format!("mesh time settled on {names:?} after {after:.1}s"));
+                        return Ok(());
+                    }
+                    format!("mesh time not settled on {waiting:?}")
+                }
+                Err(e) => e,
+            };
+            if start.elapsed() >= bound {
+                return Err(format!("within {}s: {last}", bound.as_secs()));
+            }
+            sleep(POLL).await;
+        }
+    }
+
     fn ensure_client(&mut self, device: &str) -> Result<(), String> {
         if self.clients.contains_key(device) {
             return Ok(());
@@ -834,11 +887,52 @@ impl Run {
             .into_iter()
             .filter(|c| self.ready(*c))
             .collect();
-        if run.is_empty() {
+        if !run.is_empty()
+            && let Err(e) = self.mail_inner().await
+        {
+            self.fail_all(&run, &e);
+        }
+        self.end_crash_point().await;
+    }
+
+    /// Ends N2's crash point with the mail phase. N2 runs armed from its
+    /// start ([`NodeSpec::crash_at`]), and only that phase watches for the
+    /// crash and restarts N2 ([`Self::spawn_monitor`]). Left armed, the
+    /// first item filed on N2 in a later phase would stop it for the rest
+    /// of the run, and every later check through N2 would fail for that
+    /// alone. So when the phase ends without the crash (it failed before
+    /// its mail, or no item met the point), N2 is disarmed; one that
+    /// crashed all the same, or that cannot be disarmed, is restarted
+    /// unarmed, as the monitor restarts it.
+    async fn end_crash_point(&mut self) {
+        let (Some(node), Some(n2)) = (self.sys.node.clone(), self.nodes.get("N2").cloned()) else {
+            return;
+        };
+        if lock(&n2).crash_at.is_none() {
+            // Never armed, or crashed and restarted unarmed already.
             return;
         }
-        if let Err(e) = self.mail_inner().await {
-            self.fail_all(&run, &e);
+        let spec = lock(&n2).clone();
+        match node.disarm_crash(&spec) {
+            // Taken back before N2 met it: no crash can come now.
+            Ok(true) => {
+                lock(&n2).crash_at = None;
+                tracing::info!("mail phase ended without N2's crash: crash point disarmed");
+                self.mesh
+                    .net()
+                    .note("N2's crash point disarmed: the mail phase ended without it");
+            }
+            // N2 met it already (or is stopped mid-restart), or the hook is
+            // missing: restart it unarmed.
+            other => {
+                tracing::warn!(
+                    "N2's crash point not taken back ({other:?}): restarting N2 unarmed"
+                );
+                self.mesh
+                    .net()
+                    .note("N2 restarted unarmed at the end of the mail phase");
+                restart_n2(&self.mesh, &n2).await;
+            }
         }
     }
 
@@ -851,6 +945,15 @@ impl Run {
         for d in &devices {
             self.ensure_client(d)?;
         }
+        // A node signs nothing before its mesh time settles (design v1.4
+        // row 48), its users' UserCerts and its NodeKeys included, so no
+        // device holds its users' keys before. With N3 a day off, N1 and N2
+        // settle by a decision only once N3 has stepped and they have
+        // sampled it again, and at the latest when their settle wait runs
+        // out (in one seed-11 run N2 settled 57 s after start, too late for
+        // a minute counted from genesis). Each client's minute below starts
+        // once every node has settled.
+        self.wait_time_settled(&GENESIS).await?;
         // Every client answers before faults start.
         let start_bound = self.bound(Duration::from_secs(60));
         for d in &devices {
@@ -1558,15 +1661,8 @@ impl Run {
                     if let Ok(Ok(v)) = timeout(INSPECT_TIMEOUT, node.inspect(&spec)).await
                         && v.crash_point_reached
                     {
-                        // A crash: the node is gone mid-step; it restarts
-                        // from its data folder, not armed again.
-                        mesh.set_offline("N2", true);
-                        mesh.stop("N2").await;
-                        lock(&n2).crash_at = None;
                         mesh.net().note("N2 crashed between commit and receipt");
-                        sleep(Duration::from_secs(1)).await;
-                        let _ = mesh.start("N2");
-                        mesh.set_offline("N2", false);
+                        restart_n2(&mesh, &n2).await;
                         faults.crashed.store(true, Ordering::Relaxed);
                     }
                 }
