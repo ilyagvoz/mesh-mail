@@ -29,9 +29,9 @@ use mm_admission::NodeId;
 use mm_admission::beacon::{self, DiscKey, FLAG_JOINERS, FLAG_RENDEZVOUS, Listener};
 use mm_admission::ids::Kid;
 use mm_admission::net::Clock;
-use mm_admission::object::ObjectType;
+use mm_admission::object::{Body, ObjectType, revoke};
 use mm_admission::rng::OsRng;
-use mm_admission::trust::TrustSet;
+use mm_admission::trust::{Judge, TrustSet};
 use mm_net::rpc::{prio, status};
 use mm_net::{PeerId, Request, Response, Session, Value};
 use mm_node::Spawner;
@@ -186,8 +186,18 @@ struct State {
     /// The revocations and suspension votes acted on, by object id: one
     /// in the trust set that is not here is news (stored, §18.1). Ids are
     /// kept after the trust set prunes their objects, so an object that
-    /// comes back is not news again.
+    /// comes back is not news again. News about an operator plans a
+    /// rotation at once; news about a node does once it removes the node
+    /// (`removed`).
     revocations: BTreeSet<[u8; 32]>,
+    /// The nodes that a held Revocation or suspension vote names and that
+    /// are not allied, acted on (stored, §18.1): one that is not here plans
+    /// a rotation (§7.3), once each time the set grows, however it grew:
+    /// a new Revocation or vote, or what gives one stored earlier its power
+    /// (rule K, §6.8), arriving later. None until the first look on a
+    /// node's first start (or its first with a store kept before this
+    /// set was), which acts on nothing.
+    removed: Option<BTreeSet<NodeId>>,
     /// Last beacon address and dial time per node heard.
     beacon_dials: HashMap<NodeId, (SocketAddr, Instant)>,
     /// Nodes reached, or being tried, by a stale-key attempt.
@@ -263,13 +273,15 @@ impl Discovery {
     /// A node's discovery, kept in `discovery.db` in `data_dir` (§18.1,
     /// row 36). On a first start it begins on `key` (its kit's), as
     /// [`Self::new`]; on a later one it goes on from what it stored: its
-    /// keys, when they began, its last adoption, its planned rotation and
-    /// the revocations and suspensions it acted on, so a restart between
-    /// learning of a revocation and rotating still rotates, and a key held
-    /// above the epoch cap stays held over. `key` then replaces the stored
-    /// key only when it is greater and within the cap (an operator's newer
-    /// kit), or when none is stored. Revocations and suspensions in `trust`
-    /// that it has not acted on plan a rotation at once. Times stored by a
+    /// keys, when they began, its last adoption, its planned rotation, the
+    /// revocations and suspensions it acted on and the nodes it found
+    /// removed, so a restart between learning of a revocation and rotating
+    /// still rotates, and a key held above the epoch cap stays held over.
+    /// `key` then replaces the stored key only when it is greater and
+    /// within the cap (an operator's newer kit), or when none is stored.
+    /// Revocations and suspensions of operators in `trust` that it has not
+    /// acted on, and nodes removed that it has not acted on, plan a
+    /// rotation at once. Times stored by a
     /// clock that ran ahead are brought back to now.
     ///
     /// A database that cannot be read (damaged, or of a newer schema) is an
@@ -330,6 +342,7 @@ impl Discovery {
             None => (key.map(|k| KeyRing::new(k, now)), Rotation::default()),
         };
         let acted_on = saved.as_ref().map(|s| s.acted.clone());
+        let removed = saved.as_ref().and_then(|s| s.removed.clone());
         let d = Arc::new(Self {
             trust,
             clock,
@@ -342,6 +355,7 @@ impl Discovery {
                 allied_at: None,
                 trust_len: usize::MAX,
                 revocations: BTreeSet::new(),
+                removed,
                 beacon_dials: HashMap::new(),
                 probed: HashSet::new(),
                 live: Vec::new(),
@@ -364,24 +378,20 @@ impl Discovery {
             config,
         });
         // On a first start, what is already held is no news: only
-        // revocations learned later start a rotation. On a later one,
-        // those beyond the ones acted on are news (learned just before a
-        // crash, or while the node was down), and plan a rotation now.
+        // revocations learned later, and nodes removed later, start a
+        // rotation. On a later one, those beyond the ones acted on are news
+        // (learned just before a crash, or while the node was down), and
+        // plan a rotation now.
         let stored = {
             let (trust, mut st) = d.lock_with_trust();
-            d.refresh_allied(&trust, &mut st, true);
             let held = revocation_ids(&trust);
-            drop(trust);
-            if let Some(acted) = &acted_on
-                && !held.is_subset(acted)
-            {
-                let st = &mut *st;
-                if let Some(r) = st.ring.as_ref() {
-                    st.rotation.trigger(r, now, &mut OsRng, &d.config.params);
-                }
+            if acted_on.is_some() {
+                st.revocations = acted_on.unwrap_or_default();
+                d.note_news(&mut st, &held, now);
             }
-            st.revocations = acted_on.unwrap_or_default();
-            st.revocations.extend(held);
+            st.revocations.extend(held.into_keys());
+            d.refresh_allied(&trust, &mut st, true);
+            drop(trust);
             st.saved = saved;
             let stored = d.persist(&mut st);
             d.note_epoch(&st);
@@ -390,9 +400,11 @@ impl Discovery {
         (d, stored)
     }
 
-    /// Writes the ring, the planned rotation and the revocations acted on
-    /// when they changed since the last write (§18.1). Call under `state`
-    /// after every change to them, before a new key is handed on. Returns
+    /// Writes the ring, the planned rotation, and the revocations and
+    /// removed nodes acted on when they changed since the last write
+    /// (§18.1). Call under `state` before a new key is handed on; a plan
+    /// or removal noted on a beacon is written at the next tick, and a
+    /// crash before then finds it again at the next start. Returns
     /// false when the write failed: the caller undoes a new key rather
     /// than hand on one that is not on disk, and the write is tried again
     /// at the next change or tick.
@@ -404,6 +416,7 @@ impl Discovery {
             ring: st.ring.as_ref().map(KeyRing::parts),
             rotation: st.rotation.planned(),
             acted: st.revocations.clone(),
+            removed: st.removed.clone(),
         };
         if st.saved.as_ref() == Some(&now) {
             return true;
@@ -628,6 +641,12 @@ impl Discovery {
     /// Rebuilds the hint list when the trust set changed, or when it is
     /// older than `allied_refresh` (validity windows move with time).
     /// `trust` is the guard taken before `st` ([`Self::lock_with_trust`]).
+    ///
+    /// It also looks again at the nodes held Revocations and suspension
+    /// votes name ([`removed_nodes`]): when one more of them is not allied,
+    /// a rotation is planned (§7.3: a revoked node must stop recognising
+    /// beacons). That is how a Revocation stored before what gives it its
+    /// power (rule K, §6.8) starts a rotation when that arrives.
     fn refresh_allied(&self, trust: &TrustSet, st: &mut State, force: bool) -> bool {
         let len = trust.len();
         let stale = st
@@ -638,8 +657,17 @@ impl Discovery {
         }
         let changed = len != st.trust_len;
         let (tau, clock) = (self.clock)();
-        st.allied = trust
-            .judge(tau, clock)
+        let judge = trust.judge(tau, clock);
+        let removed = removed_nodes(trust, &judge);
+        if let Some(acted) = &st.removed
+            && !removed.is_subset(acted)
+            && let Some(r) = st.ring.as_ref()
+        {
+            tracing::info!(me = %self.config.me, "a node was removed: rotating the discovery key");
+            st.rotation.trigger(r, tau, &mut OsRng, &self.config.params);
+        }
+        st.removed = Some(removed);
+        st.allied = judge
             .allied_nodes()
             .into_iter()
             .filter(|p| p.node != self.config.me)
@@ -979,19 +1007,14 @@ impl Discovery {
         let params = &self.config.params;
         let (rotate, review) = {
             let (trust, mut st) = self.lock_with_trust();
-            self.refresh_allied(&trust, &mut st, false);
             // Every tick, by object id: a trust set that lost one and gained
-            // another has as many objects as before, so its size says nothing.
+            // another has as many objects as before, so its size says
+            // nothing. News is looked at at once.
             let held = revocation_ids(&trust);
+            let news = self.note_news(&mut st, &held, now_ms);
+            st.revocations.extend(held.into_keys());
+            self.refresh_allied(&trust, &mut st, news);
             drop(trust);
-            if !held.is_subset(&st.revocations) {
-                // §7.3: a revoked node must stop recognising beacons.
-                let st = &mut *st;
-                if let Some(r) = st.ring.as_ref() {
-                    st.rotation.trigger(r, now_ms, &mut OsRng, params);
-                }
-                st.revocations.extend(held);
-            }
             let st = &mut *st;
             let (ring_before, plan_before) = (st.ring.clone(), st.rotation.planned());
             let mut rotate = match st.ring.as_ref() {
@@ -1030,6 +1053,30 @@ impl Discovery {
         if review {
             self.review();
         }
+    }
+
+    /// Notes the revocations and suspension votes in `held` not acted on
+    /// yet. One about an operator (or anything but a node) plans a
+    /// rotation now (§7.3), as its nodes' standing can change in many ways;
+    /// one about a node waits until it removes the node, which
+    /// [`Self::refresh_allied`] sees: a Revocation that does not count yet
+    /// (rule K's power not held, §6.8) makes no rotation for a node that
+    /// is still allied. Returns whether there was news.
+    fn note_news(&self, st: &mut State, held: &HeldRevocations, now_ms: u64) -> bool {
+        let mut news = false;
+        for (oid, subject) in held {
+            if st.revocations.contains(oid) {
+                continue;
+            }
+            news = true;
+            if subject.is_none()
+                && let Some(r) = st.ring.as_ref()
+            {
+                st.rotation
+                    .trigger(r, now_ms, &mut OsRng, &self.config.params);
+            }
+        }
+        news
     }
 
     /// Reviews the active set (§7.4) and dials the chosen allied nodes it
@@ -1190,9 +1237,13 @@ fn key_tag(k: &DiscKey) -> u64 {
     u64::from_le_bytes(b)
 }
 
-/// Revocations and suspension votes held.
-/// The revocations and suspension votes the trust set holds, by object id.
-fn revocation_ids(trust: &TrustSet) -> BTreeSet<[u8; 32]> {
+/// Revocations and suspension votes held, by object id, each with the
+/// node it names, or None when it names an operator (or anything but a
+/// node).
+type HeldRevocations = std::collections::BTreeMap<[u8; 32], Option<NodeId>>;
+
+/// The revocations and suspension votes the trust set holds.
+fn revocation_ids(trust: &TrustSet) -> HeldRevocations {
     trust
         .objects()
         .iter()
@@ -1202,7 +1253,28 @@ fn revocation_ids(trust: &TrustSet) -> BTreeSet<[u8; 32]> {
                 ObjectType::Revocation | ObjectType::SuspensionVote
             )
         })
-        .map(|o| o.oid().0)
+        .map(|o| {
+            let oid = o.oid();
+            let node = match trust.get(&oid).map(|s| &s.body) {
+                Some(Body::Revocation(r)) if r.subject_kind == revoke::NODE => Some(r.subject),
+                Some(Body::SuspensionVote(v)) if v.subject_kind == revoke::NODE => Some(v.subject),
+                _ => None,
+            };
+            (oid.0, node)
+        })
+        .collect()
+}
+
+/// The nodes that a held Revocation or suspension vote names and that are
+/// not allied now (revoked, suspended, held back, struck, or out of
+/// date): those this node treats as removed. A Revocation that is stored
+/// but does not count yet leaves its node allied, and so out of this set,
+/// until what gives it its power arrives (rule K, §6.8).
+fn removed_nodes(trust: &TrustSet, judge: &Judge<'_>) -> BTreeSet<NodeId> {
+    revocation_ids(trust)
+        .into_values()
+        .flatten()
+        .filter(|n| !judge.node(n).is_allied())
         .collect()
 }
 

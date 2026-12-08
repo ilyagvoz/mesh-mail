@@ -422,3 +422,164 @@ async fn a_lost_revocation_push_on_a_slow_lossy_link_still_keeps_the_key_from_th
     };
     revocation_push_lost_or_late(805, n1, p1, secs(30)).await;
 }
+
+/// op1 revokes N3, and N1 stores the Revocation (from its operator's
+/// tools) while it does not count yet: op1's NodeCert of N3 is held, but
+/// not the endorsements that give op1 rule K's power over N3 (§6.8), so
+/// N3 stays allied by its own operator's NodeCert, and N1 has nothing to
+/// rotate for. Then N1 is cut off from N2 (`cut`), or not, and the
+/// endorsements arrive at N1: N3 is revoked there with no new
+/// Revocation. N1 must rotate then, once, and no key made or held by a
+/// node that already finds N3 revoked may reach N3.
+///
+/// Before the fix N1 rotated as the Revocation was stored, while N3 was
+/// allied and could take that key, and not again once N3 was revoked.
+/// Cut off, N1 kept a key that N3 held. (Joined, N2 rotated when the
+/// power reached it, as a peer's Revocation waits there until it counts,
+/// and N1 took N2's key.)
+async fn power_arrives_later(seed: u64, cut: bool) {
+    let _turn = TURN.lock().await;
+    let mut net = Net::new(seed, LinkProfile::perfect());
+    let power = net.late_power("N3");
+    let (n1, n2, n3) = genesis(&net).await;
+    let id = |n: &str| mm_net::PeerId(net.id(n).0);
+    for (a, b) in [("N1", "N2"), ("N2", "N1"), ("N1", "N3"), ("N3", "N1")] {
+        let h = net.running(a).unwrap().handle;
+        net.wait(secs(30), &format!("{a} Ready with {b}"), || {
+            h.trust_ready().unwrap().contains(&id(b))
+        })
+        .await;
+    }
+    let n3_id = net.id("N3");
+    // Every key N3 ever held: a revoked node may keep them all.
+    let mut n3_ever: HashSet<[u8; 32]> = HashSet::new();
+    let mut n3_look = |ever: &mut HashSet<[u8; 32]>| {
+        if let Some(k) = n3.disc.current_key() {
+            ever.insert(k.key);
+        }
+    };
+    let old = n1.disc.current_key().unwrap();
+    n1.handle.insert_trust(power.cert.clone()).unwrap();
+    n1.handle.insert_trust(power.revocation.clone()).unwrap();
+    // Stored, not counting: N3 stays allied at N1. Long enough for a
+    // rotation planned now (rotation_jitter 300 ms) to be made.
+    let t0 = Instant::now();
+    while t0.elapsed() < secs(1) {
+        assert!(n1.disc.is_allied(&n3_id), "N3 revoked before the power");
+        n3_look(&mut n3_ever);
+        tokio::time::sleep(ms(2)).await;
+    }
+    let early = n1.disc.current_key().unwrap();
+    let rotations = n1.disc.stats().rotations;
+    if cut {
+        net.mesh.net().cut("N1", "N2");
+        net.wait(secs(30), "N1 and N2 apart", || {
+            !net.connected("N1", "N2") && !net.connected("N2", "N1")
+        })
+        .await;
+    }
+
+    // Keys held before the power arrived, and every key N3 held first:
+    // none of those is a leak. A key that N1 or N2 holds while it finds
+    // N3 revoked, and that N3 then holds, is.
+    let before: HashSet<[u8; 32]> = [&n1, &n2, &n3]
+        .iter()
+        .filter_map(|n| n.disc.current_key())
+        .map(|k| k.key)
+        .collect();
+    let (mut theirs, mut n3_had) = (HashSet::new(), HashSet::new());
+    let n2_trust = n2.handle.trust().unwrap();
+    for e in &power.endorsements {
+        n1.handle.insert_trust(e.clone()).unwrap();
+    }
+    let power_oids: Vec<_> = power.endorsements.iter().map(|e| e.oid()).collect();
+    let t0 = Instant::now();
+    let (mut rotated_at, mut settled_at) = (None, None);
+    let mut healed = !cut;
+    while t0.elapsed() < secs(20) {
+        let now = t0.elapsed();
+        if rotated_at.is_none() && n1.disc.stats().rotations > rotations {
+            rotated_at = Some(now);
+        }
+        // Cut off, N1 rotates on its own; then the link comes back.
+        if !healed && rotated_at.is_some_and(|r| now > r + secs(1)) {
+            net.mesh
+                .net()
+                .set_profile_both("N1", "N2", LinkProfile::perfect());
+            healed = true;
+        }
+        for n in [&n1, &n2] {
+            if let Some(k) = n.disc.current_key()
+                && !n.disc.is_allied(&n3_id)
+                && !before.contains(&k.key)
+                && !n3_had.contains(&k.key)
+            {
+                theirs.insert(k.key);
+            }
+        }
+        // N2 finds N3 allied until it holds the power: it must not take a
+        // key made after N3 was revoked before that.
+        let k2 = n2.disc.current_key();
+        if k2.as_ref().is_some_and(|k| theirs.contains(&k.key)) {
+            assert!(
+                power_oids.iter().all(|o| n2_trust.contains(o)),
+                "N2 took a key made after N3's revocation took effect before what \
+                 revokes N3, at {now:?}"
+            );
+        }
+        n3_look(&mut n3_ever);
+        if let Some(k) = n3.disc.current_key() {
+            assert!(
+                !theirs.contains(&k.key),
+                "the revoked N3 got a key made after its revocation took effect \
+                 (epoch {}) at {now:?}; N1 rotated at {rotated_at:?}",
+                k.epoch
+            );
+            n3_had.insert(k.key);
+        }
+        let k1 = n1.disc.current_key();
+        if settled_at.is_none() && healed && rotated_at.is_some() && k1 == k2 {
+            settled_at = Some(now);
+        }
+        if settled_at.is_some_and(|s| now > s + secs(2)) {
+            break;
+        }
+        tokio::time::sleep(ms(2)).await;
+    }
+    assert!(
+        !n1.disc.is_allied(&n3_id),
+        "N3 revoked once the power is held"
+    );
+    let k1 = n1.disc.current_key().unwrap();
+    assert!(
+        !n3_ever.contains(&k1.key),
+        "the revoked N3 held N1's current key (epoch {}), so it can read N1's beacons; N1 was \
+         on epoch {} before the Revocation and {} once it was stored; it rotated after the \
+         power at {rotated_at:?}",
+        k1.epoch,
+        old.epoch,
+        early.epoch
+    );
+    assert_eq!(
+        early, old,
+        "N1 rotated for a Revocation that did not count yet"
+    );
+    assert!(rotated_at.is_some(), "N1 rotated once N3 was revoked");
+    assert_eq!(n1.disc.stats().rotations, rotations + 1, "one rotation");
+    assert!(settled_at.is_some(), "N1 and N2 on one key again");
+    net.shutdown().await;
+}
+
+/// N1 alone holds the power when it arrives: nothing but N1's own
+/// rotation moves its key away from N3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_whose_power_arrives_while_cut_off_rotates_the_key_away_from_the_revoked_node()
+{
+    power_arrives_later(806, true).await;
+}
+
+/// The same with N2 joined throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_whose_power_arrives_later_rotates_the_key_away_from_the_revoked_node() {
+    power_arrives_later(807, false).await;
+}

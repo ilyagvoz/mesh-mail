@@ -2,8 +2,9 @@
 //! the current and previous key with their epochs, when the current one
 //! began, when the previous one was replaced (it is kept until
 //! `keep_previous` after that), when a key from a peer was last adopted,
-//! the planned rotation (time and baseline), and the revocations and
-//! suspensions the node has acted on, by object id.
+//! the planned rotation (time and baseline), the revocations and
+//! suspensions the node has acted on, by object id, and the nodes they
+//! name that it treats as removed and has acted on.
 //!
 //! One SQLite file, `discovery.db`, beside the node's own (`node.db`,
 //! `trust.db`). A node loads it at start, so a restart between learning
@@ -16,7 +17,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
+use mm_admission::NodeId;
 use mm_admission::beacon::DiscKey;
+use mm_admission::ids::Kid;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::keys::RingParts;
@@ -24,7 +27,8 @@ use crate::keys::RingParts;
 /// The file discovery keeps in the node's data directory.
 pub const FILE_NAME: &str = "discovery.db";
 
-const SCHEMA_VERSION: i64 = 1;
+/// 2 added `discovery_removed`.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS discovery (
@@ -49,6 +53,12 @@ CREATE TABLE IF NOT EXISTS discovery (
 -- rotation (§7.3).
 CREATE TABLE IF NOT EXISTS discovery_acted (
     oid BLOB PRIMARY KEY
+);
+-- The nodes those name that are not allied, acted on, by node id: one
+-- that the trust store shows so and this table lacks is news, and plans a
+-- rotation (§7.3), as when a Revocation stored earlier gets its power.
+CREATE TABLE IF NOT EXISTS discovery_removed (
+    node BLOB PRIMARY KEY
 );
 ";
 
@@ -80,12 +90,19 @@ pub struct Saved {
     pub rotation: Option<(u64, u32)>,
     /// The revocations and suspension votes acted on, by object id.
     pub acted: BTreeSet<[u8; 32]>,
+    /// The nodes treated as removed and acted on; None in a store kept
+    /// before schema 2, which did not keep them (the next start takes
+    /// those removed then as no news).
+    pub removed: Option<BTreeSet<NodeId>>,
 }
 
 /// Discovery's database.
 #[derive(Debug)]
 pub struct KeyStore {
     conn: Connection,
+    /// Whether `discovery_removed` holds what was acted on: false in a
+    /// store kept by schema 1, until the first save.
+    keeps_removed: bool,
 }
 
 fn key_of(epoch: Option<u32>, key: Option<Vec<u8>>) -> Result<Option<DiscKey>> {
@@ -125,6 +142,7 @@ impl KeyStore {
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let keeps_removed = version != 1;
         if version > SCHEMA_VERSION {
             return Err(StoreError(format!(
                 "database schema {version} is newer than this node ({SCHEMA_VERSION})"
@@ -134,7 +152,10 @@ impl KeyStore {
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            keeps_removed,
+        })
     }
 
     /// What was stored, or `None` on a node's first start.
@@ -223,10 +244,25 @@ impl KeyStore {
                 StoreError(format!("a stored object id of {len} bytes where 32 belong"))
             })?);
         }
+        let removed = if self.keeps_removed {
+            let mut removed = BTreeSet::new();
+            let mut q = self.conn.prepare("SELECT node FROM discovery_removed")?;
+            for node in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+                let node = node?;
+                let len = node.len();
+                removed.insert(Kid(node.try_into().map_err(|_| {
+                    StoreError(format!("a stored node id of {len} bytes where 32 belong"))
+                })?));
+            }
+            Some(removed)
+        } else {
+            None
+        };
         Ok(Some(Saved {
             ring,
             rotation,
             acted,
+            removed,
         }))
     }
 
@@ -259,7 +295,15 @@ impl KeyStore {
                 ins.execute([oid.as_slice()])?;
             }
         }
+        tx.execute("DELETE FROM discovery_removed", [])?;
+        {
+            let mut ins = tx.prepare("INSERT INTO discovery_removed (node) VALUES (?1)")?;
+            for node in s.removed.iter().flatten() {
+                ins.execute([node.0.as_slice()])?;
+            }
+        }
         tx.commit()?;
+        self.keeps_removed = true;
         Ok(())
     }
 }
@@ -285,6 +329,7 @@ mod tests {
             }),
             rotation: Some((1_800_000_600_000, u32::MAX)),
             acted: [[1; 32], [2; 32], [3; 32]].into(),
+            removed: Some([Kid([5; 32])].into()),
         }
     }
 
@@ -313,6 +358,7 @@ mod tests {
             }),
             rotation: None,
             acted: BTreeSet::new(),
+            removed: Some(BTreeSet::new()),
         };
         s.save(&bare).unwrap();
         assert_eq!(s.load().unwrap(), Some(bare));
@@ -320,6 +366,7 @@ mod tests {
             ring: None,
             rotation: None,
             acted: [[4; 32]].into(),
+            removed: Some([Kid([6; 32]), Kid([7; 32])].into()),
         };
         s.save(&none).unwrap();
         assert_eq!(s.load().unwrap(), Some(none));
@@ -366,6 +413,11 @@ mod tests {
             .execute("INSERT INTO discovery_acted (oid) VALUES (x'01')", [])
             .unwrap();
         assert!(s.load().is_err(), "a short object id");
+        s.conn.execute("DELETE FROM discovery_acted", []).unwrap();
+        s.conn
+            .execute("INSERT INTO discovery_removed (node) VALUES (x'01')", [])
+            .unwrap();
+        assert!(s.load().is_err(), "a short node id");
     }
 
     #[test]
@@ -374,8 +426,50 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         Connection::open(&path)
             .unwrap()
-            .execute_batch("PRAGMA user_version = 2")
+            .execute_batch("PRAGMA user_version = 3")
             .unwrap();
         assert!(KeyStore::open(&path).is_err());
+    }
+
+    /// A store kept by schema 1 opens as schema 2 with everything it kept,
+    /// and no removed nodes acted on yet (None, not an empty set), until
+    /// the first save.
+    #[test]
+    fn a_schema_1_store_opens_without_removed_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE discovery (id INTEGER PRIMARY KEY CHECK (id = 1), cur_epoch INTEGER,
+                 cur_key BLOB, began_ms INTEGER, prev_epoch INTEGER, prev_key BLOB,
+                 prev_replaced_ms INTEGER, adopted_ms INTEGER, rotate_at_ms INTEGER,
+                 rotate_baseline INTEGER);
+             CREATE TABLE discovery_acted (oid BLOB PRIMARY KEY);
+             INSERT INTO discovery (id, cur_epoch, cur_key, began_ms)
+                 VALUES (1, 4, zeroblob(32), 9);
+             INSERT INTO discovery_acted (oid) VALUES (zeroblob(32));
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(c);
+        let mut s = KeyStore::open(&path).unwrap();
+        let version: i64 = s
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let mut saved = s.load().unwrap().unwrap();
+        assert_eq!(saved.ring.as_ref().unwrap().current, key(4, 0));
+        assert_eq!(saved.acted, [[0; 32]].into());
+        assert_eq!(saved.removed, None);
+        saved.removed = Some(BTreeSet::new());
+        s.save(&saved).unwrap();
+        drop(s);
+        let s = KeyStore::open(&path).unwrap();
+        assert_eq!(
+            s.load().unwrap(),
+            Some(saved),
+            "kept from the first save on"
+        );
     }
 }

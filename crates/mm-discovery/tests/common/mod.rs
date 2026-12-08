@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mm_acceptance::admission::found_at;
+use mm_acceptance::admission::{Operators, found_with_operators};
 use mm_acceptance::lan::{LanPort, LanRx, LanSegment};
 use mm_acceptance::sut::{Founding, NodePlan, Plan, RogueVariant};
 use mm_admission::auth::HandshakeKey;
@@ -215,6 +215,8 @@ pub struct Net {
     pub mesh: Mesh,
     pub lan: Arc<LanSegment>,
     pub founding: Founding,
+    /// The operators' keys and chains, to mint what they sign later.
+    pub ops: Operators,
     /// Harness name per node id, the rogues' included.
     pub names: Arc<BTreeMap<Kid, String>>,
     dir: tempfile::TempDir,
@@ -223,7 +225,7 @@ pub struct Net {
 
 impl Net {
     pub fn new(seed: u64, profile: LinkProfile) -> Self {
-        let founding = found_at(&plan(seed), now_ms()).expect("founding");
+        let (founding, ops) = found_with_operators(&plan(seed), now_ms()).expect("founding");
         let mut names = BTreeMap::new();
         for (name, bytes) in &founding.nodes {
             let boot = NodeBootstrap::decode(bytes).unwrap();
@@ -236,6 +238,7 @@ impl Net {
                 .build(),
             lan: LanSegment::new("lan1"),
             founding,
+            ops,
             names: Arc::new(names),
             dir: tempdir(),
             reg: Arc::default(),
@@ -465,4 +468,79 @@ pub fn tempdir() -> tempfile::TempDir {
         return dir;
     }
     tempfile::tempdir().unwrap()
+}
+
+/// An operator's Revocation of a node, and what gives it rule K's power
+/// (§6.8), minted apart so a test can hand them over in either order.
+pub struct LatePower {
+    /// op1's NodeCert of the node, earlier in op1's chain than
+    /// `revocation`. The node's own NodeCert is its own operator's.
+    pub cert: mm_admission::object::SignedObject,
+    /// op2's and op4's endorsements of `cert` (the plan's quorum of two),
+    /// dated before `revocation`. Until both are held, `revocation` is
+    /// stored but does not count, and the node stays allied by its own
+    /// operator's NodeCert; once they are, it is revoked.
+    pub endorsements: Vec<mm_admission::object::SignedObject>,
+    /// op1's Revocation of the node.
+    pub revocation: mm_admission::object::SignedObject,
+}
+
+impl Net {
+    /// op1 revokes `who` (a node of another operator), with the power to
+    /// that kept apart ([`LatePower`]).
+    pub fn late_power(&mut self, who: &str) -> LatePower {
+        use mm_admission::mint;
+        use mm_admission::object::{Revocation, revoke};
+        const MIN: u64 = 60_000;
+        let node = self.boot(who).identity();
+        let mesh = self.ops.mesh;
+        let now = now_ms();
+        let (op1, chain1) = self.ops.keys.get_mut("op1").unwrap();
+        let req = mint::join_request(
+            &node,
+            &mesh,
+            &op1.kid(),
+            &who.to_lowercase(),
+            &mut mm_admission::rng::SeededRng::new(9),
+        );
+        let cert = mint::node_cert(
+            &*op1,
+            chain1,
+            mesh,
+            &req,
+            "op1",
+            3,
+            (now - 60 * MIN, now + 10 * 24 * 60 * MIN),
+            None,
+            mint::hlc(now - 3 * MIN),
+        )
+        .unwrap();
+        let revocation = mint::revoke_chained(
+            &*op1,
+            chain1,
+            mesh,
+            Revocation {
+                subject: node.kid(),
+                subject_kind: revoke::NODE,
+                reason: revoke::COMPROMISE,
+                effective: now - MIN,
+                last_good: None,
+                evidence: Vec::new(),
+            },
+            mint::hlc(now - MIN),
+        )
+        .unwrap();
+        let endorsements = ["op2", "op4"]
+            .into_iter()
+            .map(|op| {
+                let (k, c) = self.ops.keys.get_mut(op).unwrap();
+                mint::endorse(&*k, c, mesh, &cert, 3, mint::hlc(now - 2 * MIN)).unwrap()
+            })
+            .collect();
+        LatePower {
+            cert,
+            endorsements,
+            revocation,
+        }
+    }
 }

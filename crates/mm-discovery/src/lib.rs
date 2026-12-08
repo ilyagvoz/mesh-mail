@@ -11,8 +11,8 @@
 //! - [`joiner`]: how a joiner finds the mesh, stale-key attempts (§7.6).
 //! - [`select`]: which neighbours to keep (§7.4).
 //! - [`wire`]: op 13 DiscoveryKey and the Hello's epoch (§7.3, §8.4).
-//! - [`store`]: the keys, the planned rotation and the revocations acted
-//!   on, kept on disk (§18.1).
+//! - [`store`]: the keys, the planned rotation, and the revocations and
+//!   removed nodes acted on, kept on disk (§18.1).
 //! - [`lan`]: where beacons travel; UDP multicast (§7.2).
 //! - [`agent`]: [`Discovery`], one node's running discovery.
 //! - [`glue`]: discovery inside an `mm-node` node.
