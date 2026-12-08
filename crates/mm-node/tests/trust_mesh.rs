@@ -1126,6 +1126,7 @@ fn directory_push() -> Request {
             Value::Array(vec![Value::map([
                 (0, Value::Uint(1)),
                 (1, Value::bytes(vec![7; 16])),
+                (2, Value::bytes(vec![9; 64])),
             ])]),
         )]),
     )

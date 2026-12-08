@@ -273,6 +273,60 @@ pub fn record_digest(material: &[u8]) -> [u8; 8] {
         .expect("8 bytes")
 }
 
+/// A directory record as one node passes it to another (STATE_DELTA, op
+/// 2): `{0: version, 1: material, 2: seal}`. A node keeps, per address,
+/// the record at the highest version, so the version is the home node's
+/// word too: `seal` is the home node's signature over [`seal_input`], and
+/// a record without one, or whose seal another key made, is refused.
+/// Neither an allied relay nor a thief of a relay's key can raise an old
+/// record's version, or give it new contents at its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirRecord {
+    pub version: u64,
+    /// The [`Material`] exactly as its home node encoded it.
+    pub material: Vec<u8>,
+    pub seal: [u8; 64],
+}
+
+impl DirRecord {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            (0, Value::Uint(self.version)),
+            (1, Value::bytes(self.material.clone())),
+            (2, Value::bytes(self.seal)),
+        ])
+    }
+
+    /// Reads one record. A record whose key 2 is missing or not 64 bytes
+    /// (one from a node that does not seal versions yet) is `None`: it is
+    /// refused, the others of its request are not.
+    pub fn from_value(v: &Value) -> Result<Option<Self>, WireError> {
+        let version = u64_at(v, 0, "version")?;
+        let material = bytes_at(v, 1, "material")?;
+        Ok(fixed_at::<64>(v, 2, "seal").ok().map(|seal| Self {
+            version,
+            material,
+            seal,
+        }))
+    }
+}
+
+/// What a home node signs for a record's version (design §12.9, v1.4 row
+/// 49): `"MM1-DIRVER" ‖ 0x00 ‖ mesh_id ‖ u64be(version) ‖
+/// SHA-256(material)`, over the material's exact bytes. The address is in
+/// the material, and the key that checks the seal is that of the node the
+/// address names, so a seal holds for one address, one version and one
+/// content in one mesh.
+pub fn seal_input(mesh: &mm_core::ids::MeshId, version: u64, material: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut m = Vec::with_capacity(11 + 32 + 8 + 32);
+    m.extend_from_slice(b"MM1-DIRVER\0");
+    m.extend_from_slice(&mesh.0);
+    m.extend_from_slice(&version.to_be_bytes());
+    m.extend_from_slice(&Sha256::digest(material));
+    m
+}
+
 /// What a node knows of one address (Lookup, op 33): the user's
 /// certificate (signed by the home node), every DeviceCert and the current
 /// KeyBundle (signed by the user's identity key), and the home node's

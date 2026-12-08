@@ -260,9 +260,17 @@ fn a_renewal_floods_the_new_records_in_one_batch() {
     let flooded = std::mem::take(&mut *super::super::lock(&f.core().faults.flooded));
     assert_eq!(flooded.len(), 1, "one batch");
     let mut sent = flooded[0].clone();
-    sent.sort_by_key(|(_, m)| Material::decode(m).unwrap().address);
+    sent.sort_by_key(|r| Material::decode(&r.material).unwrap().address);
     assert_eq!(sent.len(), 2, "alice's and bob's records");
-    for ((v, m), (_, rv, rm)) in sent.iter().zip(&renewed) {
+    let n1 = identity("n1", f.mesh).signing.public_key();
+    for r in &sent {
+        n1.verify(
+            &crate::proto::seal_input(&f.mesh, r.version, &r.material),
+            &r.seal,
+        )
+        .expect("each record goes with n1's seal of its new version");
+    }
+    for ((v, m), (_, rv, rm)) in sent.iter().map(|r| (&r.version, &r.material)).zip(&renewed) {
         assert!(new_versions.contains(v));
         assert_eq!((v, m), (rv, rm), "the records served");
         assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
@@ -356,7 +364,8 @@ fn keys_in_doubt_are_settled_though_later_saves_keep_failing() {
     let flooded = std::mem::take(&mut *super::super::lock(&f.core().faults.flooded));
     assert_eq!(flooded.len(), 1, "the settled records flooded once");
     let mut sent = flooded[0].clone();
-    sent.sort_by_key(|(_, m)| Material::decode(m).unwrap().address);
+    sent.sort_by_key(|r| Material::decode(&r.material).unwrap().address);
+    let sent: Vec<_> = sent.into_iter().map(|r| (r.version, r.material)).collect();
     let served: Vec<_> = settled.iter().map(|(_, v, m)| (*v, m.clone())).collect();
     assert_eq!(sent, served);
 }
@@ -527,25 +536,34 @@ fn keys_in_doubt_are_settled_though_the_old_keys_serve_again() {
 #[test]
 fn floods_are_split_into_bounded_batches() {
     use crate::node::flood_batches;
-    let rec = |v: u64, n: usize| (v, vec![0u8; n]);
-    let sizes = |b: &[Vec<(u64, Vec<u8>)>]| -> Vec<Vec<u64>> {
-        b.iter().map(|x| x.iter().map(|r| r.0).collect()).collect()
+    // Each record counts its 64-byte seal too.
+    let rec = |v: u64, n: usize| crate::proto::DirRecord {
+        version: v,
+        material: vec![0u8; n],
+        seal: [0; 64],
+    };
+    let sizes = |b: &[Vec<crate::proto::DirRecord>]| -> Vec<Vec<u64>> {
+        b.iter()
+            .map(|x| x.iter().map(|r| r.version).collect())
+            .collect()
     };
     let small: Vec<_> = (1..=3).map(|v| rec(v, 10)).collect();
-    assert_eq!(sizes(&flood_batches(small, 100)), vec![vec![1, 2, 3]]);
+    assert_eq!(sizes(&flood_batches(small, 222)), vec![vec![1, 2, 3]]);
+    let small: Vec<_> = (1..=3).map(|v| rec(v, 10)).collect();
+    assert_eq!(sizes(&flood_batches(small, 221)), vec![vec![1, 2], vec![3]]);
     let big = vec![
         rec(1, 40),
         rec(2, 40),
         rec(3, 40),
-        rec(4, 150),
+        rec(4, 200),
         rec(5, 60),
         rec(6, 40),
     ];
     assert_eq!(
-        sizes(&flood_batches(big, 100)),
+        sizes(&flood_batches(big, 250)),
         vec![vec![1, 2], vec![3], vec![4], vec![5, 6]]
     );
-    assert!(flood_batches(Vec::new(), 100).is_empty());
+    assert!(flood_batches(Vec::new(), 250).is_empty());
 }
 
 /// A reader that finds the keys serving (the mesh's clock stepped back)
