@@ -199,9 +199,10 @@ pub struct MailCore {
     /// retry wait runs on the monotonic clock, not mesh time: a step back
     /// of the mesh's clock would hold the retry for the whole step.
     renewing: Mutex<Renewing>,
-    /// A failed save of new NodeKeys left the store unread: they may be
-    /// kept at the raised versions, or not. No local record goes out until
-    /// what the store holds settles it. Written under the store's lock,
+    /// A save of new NodeKeys failed, and what the store holds could not
+    /// be read or may not go out: they may be kept at the raised versions,
+    /// or not. No local record goes out until what the store holds, or a
+    /// later save, settles it. Written under the store's lock,
     /// with [`Renewing::in_doubt`].
     keys_in_doubt: AtomicBool,
     /// Each node's newest release key seen in a checked record (and this
@@ -286,8 +287,8 @@ impl MailCore {
                         .map_err(|e| e.to_string())?
                         .is_some();
                 }
-                let bump: Vec<MailboxId> = if published {
-                    accounts.iter().map(|a| a.mailbox).collect()
+                let bump: Vec<(MailboxId, u64)> = if published {
+                    accounts.iter().map(|a| (a.mailbox, 0)).collect()
                 } else {
                     Vec::new()
                 };
@@ -584,6 +585,9 @@ impl MailCore {
     /// Runs before any local record is read, so a node left running never
     /// publishes keys near or past their end. After a failure it waits
     /// [`RENEW_RETRY_MS`], on the monotonic clock, before it tries again.
+    /// While a failed save is in doubt, each call first reads what the
+    /// store holds, and sends the records again if that settles it with
+    /// other keys.
     fn renew_node_keys(&self) {
         let now = self.clock.now_ms();
         let settled =
@@ -611,6 +615,7 @@ impl MailCore {
                 (Some(renewed), changed)
             }
         };
+        let settled_only = changed && !matches!(renewed, Some(Ok(())));
         match renewed {
             Some(Ok(())) => {
                 tracing::info!(node = %self.me.name, "NodeKeys renewed before their end");
@@ -618,10 +623,10 @@ impl MailCore {
             Some(Err(Refuse(_, why))) => {
                 tracing::warn!(node = %self.me.name, "cannot renew NodeKeys: {why}");
             }
-            None if changed => {
-                tracing::info!(node = %self.me.name, "NodeKeys in doubt settled from the store");
-            }
             None => {}
+        }
+        if settled_only {
+            tracing::info!(node = %self.me.name, "NodeKeys in doubt settled from the store");
         }
         if changed {
             let records: Vec<(u64, Vec<u8>)> = self
@@ -646,13 +651,16 @@ impl MailCore {
         let keys = sign_node_keys(&self.me, hlc, now).map_err(invalid)?;
         let held =
             HeldKeys::new(keys, &self.limits).ok_or_else(|| invalid("new NodeKeys unreadable"))?;
-        let bump: Vec<MailboxId> = self.accounts.keys().copied().collect();
         let mut store = self.store();
-        let versions = bump
-            .iter()
+        let versions = self
+            .accounts
+            .keys()
             .map(|m| Ok((*m, store.version(m)?)))
             .collect::<Result<Vec<(MailboxId, u64)>, rusqlite::Error>>()?;
-        if let Err(e) = store.save_node_keys(NODE_KEYS, &held.bytes, &bump) {
+        // In doubt, each version goes above the one its record may have
+        // gone out at, though a rollback took the store below it.
+        let bump = r.in_doubt.as_ref().unwrap_or(&versions);
+        if let Err(e) = store.save_node_keys(NODE_KEYS, &held.bytes, bump) {
             // A commit can report a failure though it may have landed (a
             // sync error after the write). Kept apart from what the store
             // holds, the old keys could go out at the raised versions, which
@@ -694,6 +702,7 @@ impl MailCore {
         let changed = kept != old;
         if changed {
             if !own_node_keys(&kept, &self.me, &self.limits) {
+                tracing::warn!(node = %self.me.name, "kept NodeKeys are not this node's own");
                 return false;
             }
             let Some(held) = HeldKeys::new(kept, &self.limits) else {
@@ -3614,8 +3623,6 @@ fn window_serves(now: u64, not_before: u64, not_after: u64) -> bool {
     not_before <= now && now + NODE_KEYS_MARGIN_MS < not_after
 }
 
-/// This node's signed NodeKeys as the running core holds them.
-#[derive(Debug)]
 /// NodeKeys renewal's state, held while NodeKeys are renewed.
 #[derive(Default)]
 struct Renewing {
@@ -3628,6 +3635,8 @@ struct Renewing {
     in_doubt: Option<Vec<(MailboxId, u64)>>,
 }
 
+/// This node's signed NodeKeys as the running core holds them.
+#[derive(Debug)]
 struct HeldKeys {
     bytes: Vec<u8>,
     not_before: u64,

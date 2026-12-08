@@ -80,11 +80,12 @@ std::thread_local! {
     /// The next save of new NodeKeys on this thread reports a failure
     /// after its commit went through (a sync error after the write).
     static FAIL_KEY_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// This many more looks at what a failed save of NodeKeys left fail
-    /// too.
+    /// This many more looks on this thread at what a failed save of
+    /// NodeKeys left fail too.
     static FAIL_KEY_REREAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// The next save of new NodeKeys on this thread raises no version
-    /// (a stand-in for a store that kept the keys apart from the bump).
+    /// The next save of new NodeKeys on this thread raises only the first
+    /// version (a stand-in for a store that kept the keys apart from the
+    /// other bumps).
     static SKIP_KEY_BUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The next save of new NodeKeys on this thread fails before its
     /// commit and leaves its transaction open, as when the rollback on

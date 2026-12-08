@@ -183,8 +183,15 @@ impl MailStore {
     /// kept and the versions not raised, for good: the next start reuses
     /// the kept keys and raises nothing, so the records would have changed
     /// at the same version, and peers, which take a record only at a
-    /// higher version, would never take them (design §9).
-    pub fn save_node_keys(&mut self, key: &str, keys: &[u8], bump: &[MailboxId]) -> Result<()> {
+    /// higher version, would never take them (design §9). Each version
+    /// goes above the floor given with it too: one a record may have gone
+    /// out at, though the store no longer holds it.
+    pub fn save_node_keys(
+        &mut self,
+        key: &str,
+        keys: &[u8],
+        bump: &[(MailboxId, u64)],
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -194,12 +201,14 @@ impl MailStore {
         )?;
         #[cfg(test)]
         super::tests::between_key_save_and_bump()?;
-        for mailbox in bump {
-            #[cfg(test)]
-            if super::tests::skip_key_bump() {
-                break;
-            }
-            bump_version(&tx, mailbox)?;
+        #[cfg(test)]
+        let bump = if super::tests::skip_key_bump() {
+            &bump[..bump.len().min(1)]
+        } else {
+            bump
+        };
+        for (mailbox, floor) in bump {
+            raise_version(&tx, mailbox, *floor)?;
         }
         #[cfg(test)]
         if super::tests::leave_key_tx_open() {
@@ -220,13 +229,16 @@ impl MailStore {
     /// kept keys, if no transaction is open and they may go out at the kept
     /// versions; `None` if not, or if a read fails.
     ///
-    /// They may if they are `old`, the keys local records last went out
-    /// with, or if each of `sent`'s versions, the highest a record went out
-    /// at, is raised: other keys at a version already sent would never
-    /// reach a peer that took the first copy, which takes a record only at
-    /// a higher version. A transaction left open (a failed commit whose
-    /// rollback failed too) is rolled back first: its reads show writes
-    /// that were never committed, and it would refuse every later save.
+    /// They may if no version is below `sent`'s, the highest each record
+    /// may have gone out at, and they are `old`, the keys records went out
+    /// with, or every version is above `sent`'s: other keys at a version
+    /// already sent would never reach a peer that took the first copy,
+    /// which takes a record only at a higher version. A transaction left
+    /// open (a failed commit whose rollback failed too) is rolled back
+    /// first: its reads show writes that were never committed, and it
+    /// would refuse every later save. Rolled back, a version read in it
+    /// may be lower now than one that went out: until a save raises it
+    /// above, nothing does.
     pub fn kept_node_keys(
         &self,
         key: &str,
@@ -246,15 +258,15 @@ impl MailStore {
             return None;
         }
         let saved = self.meta(key).ok()??;
-        if saved == old {
-            return Some(saved);
-        }
+        let mut raised = true;
         for (mailbox, v) in sent {
-            if self.version(mailbox).ok()? <= *v {
+            let now = self.version(mailbox).ok()?;
+            if now < *v {
                 return None;
             }
+            raised &= now > *v;
         }
-        Some(saved)
+        (saved == old || raised).then_some(saved)
     }
 
     // ----- directory -----
@@ -684,12 +696,17 @@ fn rollback(conn: &Connection) -> Result<()> {
 /// Raises a mailbox's directory record version by one (from 0 if it has
 /// none); the new version. Runs alone or inside a transaction.
 fn bump_version(conn: &Connection, mailbox: &MailboxId) -> Result<u64> {
+    raise_version(conn, mailbox, 0)
+}
+
+/// [`bump_version`], to above `floor` at least.
+fn raise_version(conn: &Connection, mailbox: &MailboxId, floor: u64) -> Result<u64> {
     // `execute`, not a `RETURNING` row: outside a transaction it reports a
     // failed commit, which a dropped row reader would not.
     conn.execute(
-        "INSERT INTO versions(mailbox, version) VALUES (?1, 1)
-         ON CONFLICT(mailbox) DO UPDATE SET version = version + 1",
-        [&mailbox.0[..]],
+        "INSERT INTO versions(mailbox, version) VALUES (?1, ?2 + 1)
+         ON CONFLICT(mailbox) DO UPDATE SET version = max(version + 1, ?2 + 1)",
+        params![&mailbox.0[..], floor],
     )?;
     conn.query_row(
         "SELECT version FROM versions WHERE mailbox = ?1",
