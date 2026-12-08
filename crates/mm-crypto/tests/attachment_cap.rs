@@ -6,7 +6,7 @@
 //! message within `max_envelope_bytes` once the body goes as
 //! `message/x-mm1-body`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::object::SignedObject;

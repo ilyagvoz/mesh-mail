@@ -12,7 +12,7 @@
 //! a file that left out the device's renewal made the honest home node
 //! look guilty (code 9 stood against it, code 4 too).
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::object::{ObjectType, SignedObject};

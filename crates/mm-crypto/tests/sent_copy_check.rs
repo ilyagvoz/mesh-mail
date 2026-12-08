@@ -5,7 +5,7 @@
 //! `seal::check_sent_dests`); any change the origin made shows as a
 //! mismatch.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::types::{AttachmentInfo, ReceiptRequest};

@@ -1,7 +1,7 @@
 //! Discovery's rules one at a time, with no network: a recording dialer
 //! stands in for the node, and beacons are built by hand.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -4,7 +4,7 @@
 //! byte; a revoked node gets its status code, also where its revocation
 //! waited for its signer (§19.3 rogue (e)); and the dialer follows §8.4.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, RwLock};
 

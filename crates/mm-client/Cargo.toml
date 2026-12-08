@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+# Test targets are listed below; see tests/integration.rs.
+autotests = false
 
 [dependencies]
 mm-core.workspace = true
@@ -31,3 +33,11 @@ slow-tests = []
 
 [lints]
 workspace = true
+
+# This crate's fast integration tests, in one binary (see the file).
+[[test]]
+name = "integration"
+
+# Its own binary: it tests the first mailbox opens of a fresh process.
+[[test]]
+name = "first_open"

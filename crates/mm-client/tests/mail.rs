@@ -1,7 +1,7 @@
 //! Mail between clients: receipts, rejections, Bcc, large bodies, key
 //! lookups and a second device.
 
-mod common;
+use crate::common;
 
 use common::{Device, T0, draft, settle};
 use mm_client::testing::{FakeNode, ManualClock, Op};

@@ -4,7 +4,7 @@
 //! simulated time and no network, so it is quick. The long runs of the
 //! same model are in `epoch_bound_mesh` (slow tests).
 
-mod epoch_sim;
+use crate::epoch_sim;
 
 use epoch_sim::{MIN, Opts, at_cap, ground, tally};
 use mm_admission::beacon::DiscKey;

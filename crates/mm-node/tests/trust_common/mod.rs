@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use crate::common::{DAY, Mesh, SYNCED, T0, hlc};
+use super::common::{DAY, Mesh, SYNCED, T0, hlc};
 use mm_admission::ids::Kid;
 use mm_admission::mint::{self, Chain};
 use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};

@@ -20,7 +20,7 @@
 //! - O: the signer refuses a falling `hlc`; a refused bundle keeps only the
 //!   certificates that resolved a waiting revocation.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::auth::Creds;

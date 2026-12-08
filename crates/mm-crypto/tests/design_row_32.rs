@@ -24,7 +24,7 @@
 //! which-2 receipts that must not count as held, and the time-independent
 //! checks under a directory that cannot tell whether an identity key counts.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::ids::{Kid, MailboxId, NodeId, Oid};

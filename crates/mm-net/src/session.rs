@@ -2615,10 +2615,15 @@ mod tests {
         use crate::SharedSecretTrust;
         let (mesh, secret) = ([1; 32], [2; 32]);
         let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        // The peer resends its lost answer one probe timeout after sending
+        // it: three initial RTTs. With the server's cautious 1 s that alone
+        // took 3 s; the dialler's 100 ms here is just as good a guess.
+        let mut settings = EndpointSettings::new(b"mm1".to_vec());
+        settings.server_link.initial_rtt = ms(100);
         let transport = |id, seed| {
             Transport::new(
                 std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
-                EndpointSettings::new(b"mm1".to_vec()),
+                settings.clone(),
                 Arc::new(SharedSecretTrust::new(id, mesh, secret)),
                 seed,
             )

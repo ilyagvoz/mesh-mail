@@ -5,9 +5,7 @@
 //! bounds them. With a node a day ahead (§19.3 step 7) nothing honest
 //! counts as junk.
 
-#[path = "../../mm-admission/tests/common/mod.rs"]
-mod common;
-mod trust_common;
+use crate::{common, trust_common};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,6 +1,6 @@
 //! Property tests over the whole mail path.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::types::{ReceiptRequest, RejectCode, Which};

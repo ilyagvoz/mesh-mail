@@ -6,7 +6,7 @@
 //! compare-only vector mode (`vectors`), and the zeroising and
 //! constant-time points (unit tests in mm-core and mm-crypto).
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::object::{Seq, SignedObject, Statement};

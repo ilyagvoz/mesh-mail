@@ -3,7 +3,7 @@
 //! limit. Each rule, (a) to (f), has its tests here; the Architect's and
 //! the Cryptographer's probes of the gaps (`reviews/intake-bounds-row35-*`)
 //! are turned round below, each asserting that its gap is closed.
-mod common;
+use crate::common;
 use common::*;
 use mm_admission::cbor::Value;
 use mm_admission::ids::{Kid, Oid};

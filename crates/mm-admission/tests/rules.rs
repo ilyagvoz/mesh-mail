@@ -2,7 +2,7 @@
 //! rotation, root forks, operator chains, revocation with `last_good`,
 //! quotas, the timing rule, and suspensions.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::cbor::Value;

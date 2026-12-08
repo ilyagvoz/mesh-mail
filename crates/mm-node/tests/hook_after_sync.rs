@@ -8,9 +8,7 @@
 //! the asking peer's trust log held when it asked: a revocation's eager
 //! push goes once, and may be lost or overtaken by the op.
 
-#[path = "../../mm-admission/tests/common/mod.rs"]
-mod common;
-mod trust_common;
+use crate::{common, trust_common};
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
