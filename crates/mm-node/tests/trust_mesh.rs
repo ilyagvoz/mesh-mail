@@ -963,6 +963,12 @@ async fn peer_records_go_on_at_the_pace() {
         n1.handle.stats().unwrap().sessions_ready == 2
     })
     .await;
+    // Counted Ready just before it is listed Ready, and pushes go only to
+    // listed sessions.
+    wait_for("both listed Ready", || {
+        n1.handle.trust_ready().unwrap().len() == 2
+    })
+    .await;
     let k3 = &m.nodes["n3"].key;
     let records: Vec<Vec<u8>> = (0..10u64)
         .map(|i| {
@@ -1333,6 +1339,12 @@ async fn revocations_go_on_at_the_pace() {
     let server3 = fake(&s3, |_| async { page(vec![], ([3; 8], 0), false) });
     wait_for("both ready", || {
         n1.handle.stats().unwrap().sessions_ready == 2
+    })
+    .await;
+    // Counted Ready just before it is listed Ready, and pushes go only to
+    // listed sessions.
+    wait_for("both listed Ready", || {
+        n1.handle.trust_ready().unwrap().len() == 2
     })
     .await;
     let k4 = SigningKey::from_seed(&m.nodes["n4"].key.to_seed());
