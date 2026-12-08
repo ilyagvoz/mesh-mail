@@ -22,8 +22,8 @@ use mm_admission::trust::{
     Sender, Source,
 };
 use mm_node::trust::{
-    CUT_OFF_MS, MAX_ALERT_LINKS_PER_KEY, NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST,
-    PEER_RECORD_SLOW_INTERVAL_MS,
+    CUT_OFF_MS, MAX_ALERT_LINKS_PER_KEY, MAX_GET_IDS, NodeTrust, PEER_JUNK_BUDGET,
+    PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS,
 };
 
 /// A clock the test moves.
@@ -1262,8 +1262,9 @@ impl tracing::Subscriber for Warnings {
 /// one log line (row 53, draft). Two honest nodes' Revocations of
 /// themselves wait too: the honest peer gives n1's `last_good` in the
 /// first round, so the fetch takes a second, which asked every peer for
-/// all 4096 again; now it asks nobody for what they were asked for
-/// already. The alert listed and logged each made-up `last_good`; now it
+/// all 4096 again; now it asks a peer again only for what came after the
+/// last object it gave in a GetObjects (an answer may be cut short by its
+/// page's bytes). The alert listed and logged each made-up `last_good`; now it
 /// lists at most [`MAX_ALERT_LINKS_PER_KEY`] of a key and counts the rest,
 /// with a line a key. n3's `last_good`, which no peer holds at first,
 /// still alerts, and reaches the honest peer late: the next fetch asks for
@@ -1312,11 +1313,19 @@ fn fake_last_goods_cost_one_ask_each_a_fetch_and_one_alert_a_key() {
     };
     let (stored, lines) = fetch(vec![g1.clone()]);
     assert!(stored.contains(&g1.oid()) && nt.contains(&r1.oid()));
-    for a in asks.lock().unwrap().iter() {
-        // Every link was asked of each peer, once: n2's answer in the
-        // first round asked for none again.
-        assert_eq!(a.len(), n + 2, "{}", a.len());
-        assert_eq!(a.values().max(), Some(&1));
+    {
+        let a = asks.lock().unwrap();
+        // Every link was asked of each peer. n4, which gave nothing, was
+        // asked for each once. n2's answer gave n1's `last_good`, and
+        // could have been cut short by its page's bytes, so only the ids
+        // of that GetObjects past it were asked of n2 again.
+        for a in a.iter() {
+            assert_eq!(a.len(), n + 2, "{}", a.len());
+        }
+        assert_eq!(a[0].values().max(), Some(&1));
+        assert!(a[1].values().all(|&c| c <= 2));
+        let again = a[1].values().filter(|&&c| c == 2).count();
+        assert!(again < MAX_GET_IDS, "{again}");
     }
     let a = nt.alerts();
     assert_eq!(
@@ -1376,6 +1385,39 @@ fn an_ask_with_no_answer_is_asked_again_in_the_next_round() {
         async move { (!lost).then(|| if give { vec![c.encode()] } else { Vec::new() }) }
     }));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(stored.contains(&g1.oid()) && stored.contains(&g3.oid()));
+    assert!(nt.contains(&r1.oid()) && nt.contains(&r3.oid()));
+    assert!(nt.alerts().missing_links.is_empty());
+}
+
+/// An answer cut short by the peer's page bytes answers only up to its
+/// last object: n2 holds both honest `last_good`s but gives one object an
+/// answer, and the fetch asks again for what came after it, so both are
+/// stored in one fetch.
+#[test]
+fn an_answer_cut_short_is_asked_again_past_its_last_object() {
+    let m = Mesh::new(35_933);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let (g1, r1) = self_revocation(&m, "n1", 7);
+    let (g3, r3) = self_revocation(&m, "n3", 9);
+    for r in [&r1, &r3] {
+        assert!(
+            nt.insert_from(r.clone(), Source::Peer(kid("n2")))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let held = [g1.clone(), g3.clone()];
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &[(kid("n2"), ())], |_, ids| {
+        // A page with room for one object: the first held, in the order asked.
+        let first = ids
+            .iter()
+            .find_map(|o| held.iter().find(|g| g.oid() == *o))
+            .map(SignedObject::encode);
+        async move { Some(first.into_iter().collect()) }
+    }));
     assert!(stored.contains(&g1.oid()) && stored.contains(&g3.oid()));
     assert!(nt.contains(&r1.oid()) && nt.contains(&r3.oid()));
     assert!(nt.alerts().missing_links.is_empty());

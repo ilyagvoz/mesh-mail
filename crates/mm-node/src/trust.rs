@@ -359,6 +359,7 @@ pub struct TrustAlerts {
 impl TrustAlerts {
     pub fn is_empty(&self) -> bool {
         self.missing_links.is_empty()
+            && self.missing_link_counts.is_empty()
             && self.chain_alerts.is_empty()
             && self.withheld.is_empty()
             && self.cut_off.is_empty()
@@ -1606,7 +1607,9 @@ impl NodeTrust {
     {
         let mut stored = Vec::new();
         // What each peer answered an ask for in this fetch: no peer that
-        // answers is asked for an object twice in one fetch, so made-up
+        // answers is asked for an object twice in one fetch (an answer cut
+        // short by its page's bytes answers only up to its last object, so
+        // a slow link's honest pages are all fetched), so made-up
         // `last_good`s that no peer holds cost one ask each a peer however
         // many rounds a fetch takes, and a later round asks for what is
         // new or not asked yet. An ask that got no answer (a timeout on a
@@ -1675,13 +1678,21 @@ impl NodeTrust {
                     let Some(objs) = get(p, ask.to_vec()).await else {
                         break;
                     };
-                    asked.extend(ask.iter().copied());
+                    // A peer answers in the order asked and stops at its
+                    // page's bytes, so what it held past the last object
+                    // it gave may be cut off: only the ids up to that
+                    // object count as answered, and the rest are asked
+                    // again next round. An empty answer answers all.
+                    let mut upto = if objs.is_empty() { ask.len() } else { 0 };
                     for b in objs {
                         let Ok(obj) = SignedObject::decode(&b, MAX_OBJECT_BYTES) else {
                             // Counts against the peer that answered (§9.4).
                             let _ = self.insert_bytes(&b, Source::Asked(*kid));
                             continue;
                         };
+                        if let Some(i) = ask.iter().position(|o| *o == obj.oid()) {
+                            upto = upto.max(i + 1);
+                        }
                         if !want.contains(&obj.oid()) {
                             continue;
                         }
@@ -1692,6 +1703,7 @@ impl NodeTrust {
                             stored.extend(new);
                         }
                     }
+                    asked.extend(ask[..upto].iter().copied());
                     want.retain(|o| !self.contains(o));
                 }
             }
