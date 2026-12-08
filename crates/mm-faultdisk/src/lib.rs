@@ -395,9 +395,11 @@ unsafe extern "C" fn io_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite
         };
         if FULL_NOW.load(Ordering::SeqCst) > 0 {
             let mut now: ffi::sqlite3_int64 = 0;
-            let grows = m
+            let known = m
                 .xFileSize
-                .is_some_and(|f| f(inner(file), &mut now) == ffi::SQLITE_OK && size > now);
+                .is_some_and(|f| f(inner(file), &mut now) == ffi::SQLITE_OK);
+            // A size it cannot read may be smaller: count that as growing.
+            let grows = !known || size > now;
             if grows && refuse(path_of(file)) {
                 return ffi::SQLITE_FULL;
             }
