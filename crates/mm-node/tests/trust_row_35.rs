@@ -7,6 +7,7 @@
 
 use crate::{common, trust_common};
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,7 +22,8 @@ use mm_admission::trust::{
     Sender, Source,
 };
 use mm_node::trust::{
-    CUT_OFF_MS, NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST, PEER_RECORD_SLOW_INTERVAL_MS,
+    CUT_OFF_MS, MAX_ALERT_LINKS_PER_KEY, NodeTrust, PEER_JUNK_BUDGET, PEER_RECORD_BURST,
+    PEER_RECORD_SLOW_INTERVAL_MS,
 };
 
 /// A clock the test moves.
@@ -756,7 +758,8 @@ fn a_chain_link_is_fetched_before_endorsement_subjects() {
 /// the same round (row 35 (a)): op1 endorses 300 NodeCerts that no peer
 /// holds and one, with the highest `oid`, that the peer holds. Asked only
 /// 256 at a time with one GetObjects a peer a round, that round would
-/// bring nothing, end the fetch, and never ask for the one held.
+/// bring nothing, end the fetch, and never ask for the one held. The 300
+/// the peer did not give are not asked of it again in the same fetch.
 #[test]
 fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
     let mut m = Mesh::new(35_914);
@@ -801,8 +804,10 @@ fn subjects_past_the_first_get_objects_are_asked_in_the_same_round() {
     assert!(stored.contains(&held.oid()), "{}", stored.len());
     assert!(nt.contains(&held.oid()));
     assert_eq!(asked.into_inner().unwrap().len(), 301);
-    // Round one: 256 and 45; round two: the 300 still missing, 256 and 44.
-    assert_eq!(gets.load(Ordering::SeqCst), 4);
+    // Round one: 256 and 45. Round two asks for nothing: the peer was
+    // asked for each of the 300 still missing in this fetch (it asked for
+    // them again, 256 and 44, before each ask was once a fetch).
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
 }
 
 /// `n`'s waiting Revocations of itself, each naming a made-up `last_good`
@@ -1157,12 +1162,19 @@ fn a_key_thiefs_fake_last_goods_do_not_hide_the_keys_own_revocation() {
     let at = order.iter().position(|o| *o == good.oid()).unwrap();
     assert!(at < 4, "{at}");
     // Asked of the thief's peers alone, nothing comes: the alert shows the
-    // links without their senders, which are no evidence.
+    // links without their senders, which are no evidence, at most
+    // MAX_ALERT_LINKS_PER_KEY of the key, the honest `last_good` among
+    // them, and counts the rest.
     let thieves = [kid("n1"), kid("n3"), kid("n4")];
     assert!(fetch_from(&nt, &thieves, kid("n2"), &good));
-    let alerts = nt.alerts().missing_links;
-    assert_eq!(alerts.len(), details.len());
-    assert!(alerts.iter().all(|a| a.senders.is_empty()));
+    let a = nt.alerts();
+    assert_eq!(a.missing_links.len(), MAX_ALERT_LINKS_PER_KEY);
+    assert_eq!(
+        a.missing_link_counts,
+        BTreeMap::from([(kid("n1"), details.len())])
+    );
+    assert!(a.missing_links.iter().any(|m| m.oid == good.oid()));
+    assert!(a.missing_links.iter().all(|m| m.senders.is_empty()));
     let peers = [kid("n1"), kid("n3"), kid("n4"), kid("n2")];
     assert!(fetch_from(&nt, &peers, kid("n2"), &good), "never asked");
     assert!(nt.contains(&good.oid()));
@@ -1170,6 +1182,203 @@ fn a_key_thiefs_fake_last_goods_do_not_hide_the_keys_own_revocation() {
         nt.contains(&rv.oid()),
         "the honest Revocation was not stored"
     );
+}
+
+/// `n`'s Revocation of itself naming one of its PeerRecords, which this
+/// node does not hold, as `last_good`: (the record, the Revocation).
+fn self_revocation(m: &Mesh, n: &str, seq: u64) -> (SignedObject, SignedObject) {
+    let k = &m.nodes[n].key;
+    let good = record(k, m, seq, false, T0);
+    let rv = mint::revoke_self(
+        k,
+        m.mesh,
+        Revocation {
+            subject: k.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(good.oid()),
+            evidence: vec![],
+        },
+        hlc(T0) + 5,
+    )
+    .unwrap();
+    (good, rv)
+}
+
+/// The messages of the warnings logged on this thread while it is set.
+#[derive(Default)]
+struct Warnings(std::sync::Mutex<Vec<String>>);
+
+impl Warnings {
+    /// The warnings about chain links that `f` logs.
+    fn of<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        // While one subscriber alone is registered, tracing takes any
+        // thread's default as everyone's when a callsite registers: a test
+        // on another thread, with none, then turns this one's events off.
+        // A second subscriber that lives for good keeps it from that.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(Self::default()));
+        let w = Arc::new(Self::default());
+        let out = tracing::subscriber::with_default(w.clone(), f);
+        let lines = w.0.lock().unwrap().clone();
+        (out, lines)
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn register_callsite(&self, _: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if f.name() == "message" {
+                    self.0 = format!("{v:?}");
+                }
+            }
+        }
+        let mut m = Message(String::new());
+        e.record(&mut m);
+        if m.0.contains("held by no Ready peer") {
+            self.0.lock().unwrap().push(m.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// One allied peer's 4096 made-up `last_good`s, which no peer holds, cost
+/// each peer one ask each a fetch and the operators one bounded alert and
+/// one log line (row 53, draft). Two honest nodes' Revocations of
+/// themselves wait too: the honest peer gives n1's `last_good` in the
+/// first round, so the fetch takes a second, which asked every peer for
+/// all 4096 again; now it asks nobody for what they were asked for
+/// already. The alert listed and logged each made-up `last_good`; now it
+/// lists at most [`MAX_ALERT_LINKS_PER_KEY`] of a key and counts the rest,
+/// with a line a key. n3's `last_good`, which no peer holds at first,
+/// still alerts, and reaches the honest peer late: the next fetch asks for
+/// it again and stores it.
+#[test]
+fn fake_last_goods_cost_one_ask_each_a_fetch_and_one_alert_a_key() {
+    let m = Mesh::new(35_931);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let (g1, r1) = self_revocation(&m, "n1", 7);
+    let (g3, r3) = self_revocation(&m, "n3", 9);
+    for r in [&r1, &r3] {
+        assert!(
+            nt.insert_from(r.clone(), Source::Peer(kid("n2")))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let n = MAX_PENDING_REVOCATIONS_PER_PEER;
+    assert_eq!(fake_last_goods(&m, &nt, "n4", 0, n), n);
+    assert_eq!(nt.read().missing_link_details(T0).len(), n + 2);
+    // n4 holds nothing; n2 holds what `gives` names.
+    let peers = [(kid("n4"), 0usize), (kid("n2"), 1)];
+    let asks = std::sync::Mutex::new([BTreeMap::<Oid, usize>::new(), BTreeMap::new()]);
+    let fetch = |gives: Vec<SignedObject>| {
+        asks.lock().unwrap().iter_mut().for_each(BTreeMap::clear);
+        Warnings::of(|| {
+            futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |p, ids| {
+                let mut a = asks.lock().unwrap();
+                for o in &ids {
+                    *a[*p].entry(*o).or_default() += 1;
+                }
+                let out: Vec<Vec<u8>> = if *p == 1 {
+                    gives
+                        .iter()
+                        .filter(|g| ids.contains(&g.oid()))
+                        .map(SignedObject::encode)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                async move { Some(out) }
+            }))
+        })
+    };
+    let (stored, lines) = fetch(vec![g1.clone()]);
+    assert!(stored.contains(&g1.oid()) && nt.contains(&r1.oid()));
+    for a in asks.lock().unwrap().iter() {
+        // Every link was asked of each peer, once: n2's answer in the
+        // first round asked for none again.
+        assert_eq!(a.len(), n + 2, "{}", a.len());
+        assert_eq!(a.values().max(), Some(&1));
+    }
+    let a = nt.alerts();
+    assert_eq!(
+        a.missing_link_counts,
+        BTreeMap::from([(kid("n3"), 1), (kid("n4"), n)])
+    );
+    assert_eq!(a.missing_links.len(), MAX_ALERT_LINKS_PER_KEY + 1);
+    assert!(a.missing_links.iter().any(|m| m.oid == g3.oid()));
+    // A line for each of the two keys, not for each link.
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    // Nothing new: asked again in the next fetch, each at most once (4096
+    // of the 4097 a round), and no new line.
+    let (stored, lines) = fetch(Vec::new());
+    assert!(stored.is_empty());
+    assert!(
+        asks.lock()
+            .unwrap()
+            .iter()
+            .all(|a| a.values().all(|&c| c == 1))
+    );
+    assert!(lines.is_empty(), "{lines:?}");
+    // n3's `last_good` reaches n2 late: the next fetch stores it, and the
+    // alert keeps n4's alone, in one line.
+    let (stored, lines) = fetch(vec![g3.clone()]);
+    assert!(stored.contains(&g3.oid()) && nt.contains(&r3.oid()));
+    let a = nt.alerts();
+    assert_eq!(a.missing_link_counts, BTreeMap::from([(kid("n4"), n)]));
+    assert_eq!(a.missing_links.len(), MAX_ALERT_LINKS_PER_KEY);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+/// An ask that gets no answer (a timeout on a slow or broken link) is
+/// asked again in the same fetch's next round: n3 holds n3's `last_good`
+/// but its first answer is lost; n2 gives n1's, so a second round runs,
+/// and asks n3 again.
+#[test]
+fn an_ask_with_no_answer_is_asked_again_in_the_next_round() {
+    let m = Mesh::new(35_932);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    let kid = |n: &str| m.nodes[n].key.kid();
+    let (g1, r1) = self_revocation(&m, "n1", 7);
+    let (g3, r3) = self_revocation(&m, "n3", 9);
+    for r in [&r1, &r3] {
+        assert!(
+            nt.insert_from(r.clone(), Source::Peer(kid("n2")))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let peers = [(kid("n3"), g3.clone()), (kid("n2"), g1.clone())];
+    let stored = futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |holds, ids| {
+        let lost = holds.oid() == g3.oid() && calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let give = ids.contains(&holds.oid());
+        let c = holds.clone();
+        async move { (!lost).then(|| if give { vec![c.encode()] } else { Vec::new() }) }
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(stored.contains(&g1.oid()) && stored.contains(&g3.oid()));
+    assert!(nt.contains(&r1.oid()) && nt.contains(&r3.oid()));
+    assert!(nt.alerts().missing_links.is_empty());
 }
 
 /// A thief that sends the key's honest Revocation of itself first, from
@@ -1895,7 +2104,8 @@ fn long_chain_and_waiting_self_revocations(
 /// links"): every link of the key shares one list of its chain. With a copy
 /// of the chain for each link, 3744 Revocations and a chain of 8194 took
 /// 1.8 GB and 68 s a round (a debug build). Every made-up `last_good` is still a link, and
-/// every alert still shows the whole chain it leaves undecided.
+/// every alert still shows the whole chain it leaves undecided; the alert
+/// lists [`MAX_ALERT_LINKS_PER_KEY`] of the key's links and counts all.
 fn a_long_chain_is_held_once_in_a_round(seed: u64, certs: usize, revs: usize) {
     let mut m = Mesh::new(seed);
     let (_d, nt) = open(&m);
@@ -1915,20 +2125,25 @@ fn a_long_chain_is_held_once_in_a_round(seed: u64, certs: usize, revs: usize) {
     }
     let bound = chain + revs;
     assert!(MissingLink::held_size(&details) <= bound);
-    // No peer holds any: the alert keeps every link with its evidence,
-    // the chain shared alike, and a second round leaves it as it was.
+    // No peer holds any: the alert keeps the key's first links with their
+    // evidence, the chain shared alike, counts every link, and a second
+    // round leaves it as it was.
     let peers = [(m.nodes["n2"].key.kid(), ())];
     for _ in 0..2 {
         futures_lite_block_on(
             nt.fetch_missing_links(T0, &peers, |_, _| async { Some(Vec::new()) }),
         );
-        let alerts = nt.alerts().missing_links;
-        assert_eq!(alerts.len(), revs);
+        let a = nt.alerts();
+        assert_eq!(a.missing_link_counts, BTreeMap::from([(op2, revs)]));
+        let alerts = a.missing_links;
+        assert_eq!(alerts.len(), MAX_ALERT_LINKS_PER_KEY);
         assert!(alerts.iter().all(|a| a.undecided.len() == chain));
         assert!(alerts.iter().all(|a| a.undecided.contains(&cert.oid())));
         assert!(MissingLink::held_size(&alerts) <= bound);
         assert!(MissingLink::same_lists(&alerts, &{
+            let listed: BTreeSet<Oid> = alerts.iter().map(|a| a.oid).collect();
             let mut d = details.clone();
+            d.retain(|x| listed.contains(&x.oid));
             // As the alert does, leave out who sent and who vouches.
             d.iter_mut().for_each(|x| {
                 x.senders.clear();
@@ -1943,7 +2158,7 @@ fn a_long_chain_is_held_once_in_a_round(seed: u64, certs: usize, revs: usize) {
     long_chain_and_waiting_self_revocations(&mut m, &nt, later, 1, 0);
     futures_lite_block_on(nt.fetch_missing_links(T0, &peers, |_, _| async { Some(Vec::new()) }));
     let after = nt.alerts().missing_links;
-    assert_eq!(after.len(), revs);
+    assert_eq!(after.len(), MAX_ALERT_LINKS_PER_KEY);
     assert!(!MissingLink::same_lists(&before, &after));
     assert!(after.iter().all(|a| a.undecided.len() == chain + 2));
 }

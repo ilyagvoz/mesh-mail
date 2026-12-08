@@ -106,6 +106,20 @@ pub const MAX_GET_IDS: usize = 256;
 /// [`MAX_GET_IDS`] each, up to 4096 oids a peer a round.
 pub const MAX_FETCH_ASKS: usize = 16;
 
+/// Most links of one key that [`TrustAlerts::missing_links`] lists: the
+/// rest are counted in [`TrustAlerts::missing_link_counts`]. Any key can
+/// sign Revocations of itself that name made-up `last_good`s, thousands a
+/// peer, so the alert is bounded by key, not by link. A key's links are
+/// listed in the turns the fetch asks for them in, one `last_good` of
+/// each sender a turn, so a key's honest `last_good` is listed unless 16
+/// links of it come first: its walk links, or `last_good`s of senders
+/// that come before its own (row 35 (e)); it is still counted.
+pub const MAX_ALERT_LINKS_PER_KEY: usize = 16;
+
+/// Most keys newly alerted on for missing links that the node logs a line
+/// each for when its alert changes; one more line counts the rest.
+pub const MAX_ALERT_WARNINGS: usize = 16;
+
 /// Most objects one PutObjects carries.
 pub const MAX_PUT_OBJECTS: usize = 64;
 
@@ -320,8 +334,14 @@ impl From<mm_admission::Error> for TrustError {
 pub struct TrustAlerts {
     /// Chain links that no Ready peer held when the node last asked, each
     /// with the revoked key, its `last_good` and the statements the gap
-    /// leaves undecided.
+    /// leaves undecided: at most [`MAX_ALERT_LINKS_PER_KEY`] of each key
+    /// (its walk links first, then in the order they are asked for),
+    /// sorted by `oid`, then key.
     pub missing_links: Vec<MissingLink>,
+    /// How many links of each key no Ready peer held when the node last
+    /// asked, those `missing_links` leaves out included: each key that
+    /// `missing_links` names, once.
+    pub missing_link_counts: BTreeMap<Kid, usize>,
     /// Held statements of a revoked key that no link the node asks for
     /// would settle (a dispute, a walk ending at a link signed by another
     /// key, a `last_good` not held where no fetch is due).
@@ -1585,6 +1605,15 @@ impl NodeTrust {
         Fut: Future<Output = Option<Vec<Vec<u8>>>>,
     {
         let mut stored = Vec::new();
+        // What each peer answered an ask for in this fetch: no peer that
+        // answers is asked for an object twice in one fetch, so made-up
+        // `last_good`s that no peer holds cost one ask each a peer however
+        // many rounds a fetch takes, and a later round asks for what is
+        // new or not asked yet. An ask that got no answer (a timeout on a
+        // slow or broken link) is asked again next round, as before. The
+        // next fetch asks afresh, so a link that reaches a peer late is
+        // still fetched.
+        let mut asked: Vec<HashSet<Oid>> = vec![HashSet::new(); peers.len()];
         // Each round stores at least one new object or stops, so this ends;
         // the bound is only a guard.
         for _ in 0..10_000 {
@@ -1626,22 +1655,27 @@ impl NodeTrust {
             order.extend(subjects.into_iter().filter(|o| !links.contains(o)));
             let mut want: BTreeSet<Oid> = order.iter().copied().collect();
             if want.is_empty() {
-                lock(&self.shared.alerts).missing_links.clear();
+                let mut a = lock(&self.shared.alerts);
+                a.missing_links.clear();
+                a.missing_link_counts.clear();
                 break;
             }
             let mut got = false;
-            for (kid, p) in peers {
-                // Each peer is asked for all that is still wanted, a
-                // GetObjects of at most MAX_GET_IDS at a time, up to
-                // MAX_FETCH_ASKS of them a round.
-                let still: Vec<Oid> = order.iter().copied().filter(|o| want.contains(o)).collect();
-                if still.is_empty() {
-                    break;
-                }
+            for ((kid, p), asked) in peers.iter().zip(&mut asked) {
+                // Each peer is asked for all that is still wanted and that
+                // it was not asked for in this fetch, a GetObjects of at
+                // most MAX_GET_IDS at a time, up to MAX_FETCH_ASKS of them
+                // a round.
+                let still: Vec<Oid> = order
+                    .iter()
+                    .copied()
+                    .filter(|o| want.contains(o) && !asked.contains(o))
+                    .collect();
                 for ask in still.chunks(MAX_GET_IDS).take(MAX_FETCH_ASKS) {
                     let Some(objs) = get(p, ask.to_vec()).await else {
                         break;
                     };
+                    asked.extend(ask.iter().copied());
                     for b in objs {
                         let Ok(obj) = SignedObject::decode(&b, MAX_OBJECT_BYTES) else {
                             // Counts against the peer that answered (§9.4).
@@ -1662,9 +1696,18 @@ impl NodeTrust {
                 }
             }
             if !got {
+                // The order the links were asked in, before who sent them
+                // and who vouches for their keys is left out: it picks the
+                // links an alert lists for each key.
+                let rank: HashMap<Oid, usize> = MissingLink::fetch_order(&details)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, o)| (o, i))
+                    .collect();
                 // Who sent a waiting Revocation, and who vouches for a
                 // key, is no evidence, and a new sender or endorser raises
-                // no new alert.
+                // no new alert: at most, through the order, it changes
+                // which of a key's links are listed, one line.
                 let unheld: Vec<MissingLink> = details
                     .into_iter()
                     .filter(|d| want.contains(&d.oid))
@@ -1674,39 +1717,68 @@ impl NodeTrust {
                         d
                     })
                     .collect();
+                let (listed, counts) = alert_links(unheld, &rank);
                 let mut a = lock(&self.shared.alerts);
                 // Compared and logged in time bounded by the links and the
-                // chains they share (thousands of links can share one): a
-                // new link is logged on its own, and the links already
-                // alerted on whose evidence changed as one line, so a thief
-                // that grows a chain each round cannot fill the log.
-                if !MissingLink::same_lists(&a.missing_links, &unheld) {
-                    let old: HashSet<(Oid, Kid, Oid, LinkKind)> = a
-                        .missing_links
+                // chains they share (thousands of links can share one): one
+                // line for each key newly alerted on, up to
+                // MAX_ALERT_WARNINGS of them, one for the rest, and one for
+                // the keys already alerted on, whose links or evidence may
+                // have changed. So a key that names thousands of made-up
+                // `last_good`s, or a thief that grows a chain each round,
+                // cannot fill the log.
+                if a.missing_link_counts != counts
+                    || !MissingLink::same_lists(&a.missing_links, &listed)
+                {
+                    let mut first: HashMap<Kid, &MissingLink> = HashMap::new();
+                    let mut undecided: HashMap<Kid, usize> = HashMap::new();
+                    for m in &listed {
+                        let u = undecided.entry(m.key).or_default();
+                        *u = (*u).max(m.undecided.len());
+                        let f = first.entry(m.key).or_insert(m);
+                        if alert_rank(m, &rank) < alert_rank(f, &rank) {
+                            *f = m;
+                        }
+                    }
+                    let fresh: Vec<(&Kid, &usize)> = counts
                         .iter()
-                        .map(|m| (m.oid, m.key, m.last_good, m.kind))
+                        .filter(|(k, _)| !a.missing_link_counts.contains_key(*k))
                         .collect();
-                    let (known, new): (Vec<&MissingLink>, Vec<&MissingLink>) = unheld
-                        .iter()
-                        .partition(|m| old.contains(&(m.oid, m.key, m.last_good, m.kind)));
-                    for m in new {
+                    for (key, links) in fresh.iter().take(MAX_ALERT_WARNINGS) {
+                        let f = first[*key];
                         tracing::warn!(
-                            key = %m.key,
-                            last_good = %m.last_good,
-                            link = %m.oid,
-                            undecided = m.undecided.len(),
-                            "operator chain link held by no Ready peer"
+                            key = %key,
+                            links = **links,
+                            link = %f.oid,
+                            last_good = %f.last_good,
+                            undecided = undecided[*key],
+                            "operator chain links held by no Ready peer"
                         );
                     }
+                    if fresh.len() > MAX_ALERT_WARNINGS {
+                        let rest = &fresh[MAX_ALERT_WARNINGS..];
+                        tracing::warn!(
+                            keys = rest.len(),
+                            links = rest.iter().map(|(_, n)| **n).sum::<usize>(),
+                            "more keys' operator chain links held by no Ready peer: \
+                             see the node's trust alerts"
+                        );
+                    }
+                    let known: Vec<&Kid> = counts
+                        .keys()
+                        .filter(|k| a.missing_link_counts.contains_key(*k))
+                        .collect();
                     if !known.is_empty() {
                         tracing::warn!(
-                            links = known.len(),
-                            undecided = known.iter().map(|m| m.undecided.len()).max(),
+                            keys = known.len(),
+                            links = known.iter().map(|k| counts[*k]).sum::<usize>(),
+                            undecided = known.iter().map(|k| undecided[*k]).max(),
                             "operator chain links held by no Ready peer, alerted on before; \
-                             their evidence may have changed"
+                             their links or evidence may have changed"
                         );
                     }
-                    a.missing_links = unheld;
+                    a.missing_links = listed;
+                    a.missing_link_counts = counts;
                 }
                 break;
             }
@@ -1749,6 +1821,48 @@ impl NodeTrust {
             })
             .collect()
     }
+}
+
+/// Where `m` comes among its key's links in an alert: walk links first
+/// (they break a deciding Revocation's walk), then in the order the links
+/// are asked for (`rank`, [`MissingLink::fetch_order`] before the window
+/// that moves each round), one `last_good` of each sender a turn, so a
+/// thief's thousands push a key's honest `last_good` back by one place
+/// for each sender of theirs that comes before its own, as in the fetch.
+fn alert_rank(m: &MissingLink, rank: &HashMap<Oid, usize>) -> (LinkKind, usize, Oid) {
+    (
+        m.kind,
+        rank.get(&m.oid).copied().unwrap_or(usize::MAX),
+        m.oid,
+    )
+}
+
+/// The links an alert lists, at most [`MAX_ALERT_LINKS_PER_KEY`] of each
+/// key, picked by [`alert_rank`] and kept in `unheld`'s order, and how
+/// many links of each key no peer held.
+fn alert_links(
+    unheld: Vec<MissingLink>,
+    rank: &HashMap<Oid, usize>,
+) -> (Vec<MissingLink>, BTreeMap<Kid, usize>) {
+    let mut by_key: HashMap<Kid, Vec<usize>> = HashMap::new();
+    for (i, m) in unheld.iter().enumerate() {
+        by_key.entry(m.key).or_default().push(i);
+    }
+    let mut keep = vec![false; unheld.len()];
+    let mut counts = BTreeMap::new();
+    for (key, mut at) in by_key {
+        counts.insert(key, at.len());
+        at.sort_by_cached_key(|&i| alert_rank(&unheld[i], rank));
+        for i in at.into_iter().take(MAX_ALERT_LINKS_PER_KEY) {
+            keep[i] = true;
+        }
+    }
+    let listed = unheld
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(m, k)| k.then_some(m))
+        .collect();
+    (listed, counts)
 }
 
 /// Appends `oids`, which `set` holds, in that order, to the end of the log,
