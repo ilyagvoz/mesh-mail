@@ -77,6 +77,23 @@ fn a_write_after_a_transaction_left_open_is_committed() {
     f.core().store().tx().unwrap().commit().unwrap();
 }
 
+/// A renewal of the NodeKeys after a transaction was left open rolls it
+/// back and goes through at once, rather than failing as a transaction
+/// inside another and waiting out the retry.
+#[test]
+fn a_key_renewal_after_a_transaction_left_open_goes_through() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    leave_open(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    let renewed = own(f.core());
+    assert_eq!(renewed.len(), 2);
+    for (old, new) in before.iter().zip(&renewed) {
+        assert_eq!(new.1, old.1 + 1, "{}: one version up", new.0);
+        assert_ne!(new.2, old.2, "{}: the new keys", new.0);
+    }
+}
+
 /// While a transaction left open cannot be rolled back, every write
 /// reports a failure, and nothing read inside it goes out. Once it is
 /// rolled back, writes are committed again.
@@ -92,6 +109,8 @@ fn a_write_while_the_transaction_cannot_be_rolled_back_fails() {
         store.set_user_cert(&alice, b"a new cert").unwrap_err();
         store.bump_version(&alice).unwrap_err();
         store.tx().unwrap_err();
+        store.devices_of(&alice).unwrap_err();
+        store.remotes().unwrap_err();
     }
     assert!(own(f.core()).is_empty(), "nothing read inside it goes out");
     assert_eq!(committed(&f, "alice"), before, "nothing reported saved");
