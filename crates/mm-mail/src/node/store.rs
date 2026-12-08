@@ -195,7 +195,19 @@ impl MailStore {
         #[cfg(test)]
         super::tests::between_key_save_and_bump()?;
         for mailbox in bump {
+            #[cfg(test)]
+            if super::tests::skip_key_bump() {
+                break;
+            }
             bump_version(&tx, mailbox)?;
+        }
+        #[cfg(test)]
+        if super::tests::leave_key_tx_open() {
+            // A failed commit whose rollback on drop failed too.
+            std::mem::forget(tx);
+            return Err(rusqlite::Error::InvalidParameterName(
+                "injected failed commit, its transaction left open".into(),
+            ));
         }
         tx.commit()?;
         #[cfg(test)]
@@ -203,40 +215,46 @@ impl MailStore {
         Ok(())
     }
 
-    /// After a save of new NodeKeys reported a failure: `Some(true)` if
-    /// the store holds `keys` with each of `bump`'s versions one above
-    /// `versions` and no transaction open (the commit landed), `Some(false)`
-    /// if it holds `old` at `versions` (it did not), `None` if neither, or
-    /// a read fails.
-    pub fn node_keys_outcome(
+    /// What the store holds of this node's NodeKeys under `key`, after a
+    /// save of new ones reported a failure, or while that is in doubt: the
+    /// kept keys, if no transaction is open and they may go out at the kept
+    /// versions; `None` if not, or if a read fails.
+    ///
+    /// They may if they are `old`, the keys local records last went out
+    /// with, or if each of `sent`'s versions, the highest a record went out
+    /// at, is raised: other keys at a version already sent would never
+    /// reach a peer that took the first copy, which takes a record only at
+    /// a higher version. A transaction left open (a failed commit whose
+    /// rollback failed too) is rolled back first: its reads show writes
+    /// that were never committed, and it would refuse every later save.
+    pub fn kept_node_keys(
         &self,
         key: &str,
-        keys: &[u8],
         old: &[u8],
-        bump: &[MailboxId],
-        versions: &[u64],
-    ) -> Option<bool> {
+        sent: &[(MailboxId, u64)],
+    ) -> Option<Vec<u8>> {
         #[cfg(test)]
         if super::tests::fail_key_reread() {
             return None;
+        }
+        if !self.conn.is_autocommit()
+            && let Err(e) = rollback(&self.conn)
+        {
+            tracing::warn!("cannot roll back a transaction left open: {e}");
         }
         if !self.conn.is_autocommit() {
             return None;
         }
         let saved = self.meta(key).ok()??;
-        let now: Vec<u64> = bump
-            .iter()
-            .map(|m| self.version(m))
-            .collect::<Result<_>>()
-            .ok()?;
-        let raised = now.iter().zip(versions).all(|(n, v)| *n == v + 1);
-        if saved == keys && raised {
-            Some(true)
-        } else if saved == old && now == versions {
-            Some(false)
-        } else {
-            None
+        if saved == old {
+            return Some(saved);
         }
+        for (mailbox, v) in sent {
+            if self.version(mailbox).ok()? <= *v {
+                return None;
+            }
+        }
+        Some(saved)
     }
 
     // ----- directory -----
@@ -654,6 +672,13 @@ impl MailStore {
         })?;
         rows.collect()
     }
+}
+
+/// Ends a transaction left open on `conn`, dropping its writes.
+fn rollback(conn: &Connection) -> Result<()> {
+    #[cfg(test)]
+    super::tests::fail_rollback()?;
+    conn.execute_batch("ROLLBACK")
 }
 
 /// Raises a mailbox's directory record version by one (from 0 if it has
