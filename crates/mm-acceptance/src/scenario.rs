@@ -138,12 +138,19 @@ pub async fn run(system: &System, cfg: &RunConfig) -> Scoreboard {
     }
     let _ = std::fs::remove_dir_all(&cfg.data_root);
     let mut run = Run::new(system.clone(), cfg.clone(), board);
+    tracing::info!("phase: genesis");
     run.genesis().await;
+    tracing::info!("phase: mail under faults");
     run.mail().await;
+    tracing::info!("phase: cheating cases");
     run.cheats().await;
+    tracing::info!("phase: relayed acceptance");
     run.relay().await;
+    tracing::info!("phase: joiner");
     run.joiner().await;
+    tracing::info!("phase: rogues");
     run.rogues().await;
+    tracing::info!("phase: done");
     run.mesh.shutdown().await;
     for check in CheckId::ALL {
         if run.board_open(check) {
@@ -2237,10 +2244,19 @@ impl Run {
             Duration::ZERO
         };
         let bound = self.bound(heal_bound(&msgs) + resend);
-        let deadline = Instant::now() + bound;
+        let start = Instant::now();
+        let deadline = start + bound;
+        tracing::info!(
+            one = ?one.id,
+            two = ?two.id,
+            bound_s = bound.as_secs(),
+            armed = armed.is_ok(),
+            "relay phase: sender online, N1-N3 cut"
+        );
         // Every relayed receipt seen while waiting, from every genesis node.
         let mut seen: Vec<(String, StoredReceipt)> = Vec::new();
         let mut last;
+        let mut said = String::new();
         loop {
             let nodes = self.inspect_nodes(&GENESIS).await;
             let sender = self.inspect_client(SENDER).await;
@@ -2287,6 +2303,15 @@ impl Run {
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
+            let now = match &last {
+                Ok(_) => "all there".to_string(),
+                Err(e) => e.clone(),
+            };
+            if now != said {
+                let at = start.elapsed().as_secs_f64();
+                tracing::info!(at_s = at, "relay phase: {now}");
+                said = now;
+            }
             if last.is_ok() || Instant::now() >= deadline {
                 break;
             }

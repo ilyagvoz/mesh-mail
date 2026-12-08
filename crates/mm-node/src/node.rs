@@ -1897,7 +1897,7 @@ impl Inner {
         } else {
             let deadline = (meta.kind == ItemKind::Mail)
                 .then(|| now + self.params.e2e_timeout.as_millis() as u64);
-            self.store().insert_origin(
+            let new = self.store().insert_origin(
                 &eid,
                 bytes,
                 &meta,
@@ -1905,6 +1905,9 @@ impl Inner {
                 deadline,
                 now,
             )?;
+            if new {
+                tracing::debug!(node = %self.name, item = %eid, kind = ?meta.kind, dest = %meta.dest, "queued as origin");
+            }
             self.queue_changed.notify_waiters();
         }
         Ok(eid)
@@ -1919,6 +1922,9 @@ impl Inner {
             add(&self.stats.items_filed, 1);
         }
         add(&self.stats.accepted, filing.accepted as u64);
+        if filing.accepted > 0 {
+            tracing::debug!(node = %self.name, item = %eid, accepts = ?meta.accepts, "acceptance filed: origin copy ended");
+        }
         let Some(back) = self.codec.filed(eid, bytes, meta, self.id, filing.newly) else {
             self.acceptance_queued(&eid);
             return;
@@ -2114,6 +2120,7 @@ impl Inner {
         {
             Ok(r) => r,
             Err(e) => {
+                tracing::debug!(node = %self.name, %peer, items = ?all, "offer got no answer: {e}");
                 let _ = self.store().release(&all, peer, 0);
                 return Err(e);
             }
@@ -2137,6 +2144,7 @@ impl Inner {
         let want = ids_of(0);
         let have = ids_of(1);
         let refused = refusals(b);
+        tracing::debug!(node = %self.name, %peer, items = ?all, want = want.len(), have = have.len(), refused = refused.len(), "offer answered");
         if let Some(c) = b.get(3).and_then(Value::as_u64)
             && let Some(p) = lock(&self.peers).get_mut(&peer)
         {
@@ -2482,7 +2490,7 @@ impl Inner {
         }
         *armed = None;
         lock(&self.faults.acceptances_dropped).extend(meta.accepts.iter().copied());
-        tracing::warn!(node = %self.name, "fault: losing an acceptance after signing custody");
+        tracing::warn!(node = %self.name, accepts = ?meta.accepts, "fault: losing an acceptance after signing custody");
         true
     }
 
@@ -2607,6 +2615,7 @@ impl Inner {
                                 )?;
                                 match requeue {
                                     Some(new) => {
+                                        tracing::debug!(node = %self.name, %peer, item = %eid, acceptance = %r_id, new, "re-offered item delivered: kept acceptance sent back");
                                         requeued |= new;
                                         self.note_resent(eid);
                                     }
@@ -2729,6 +2738,7 @@ impl Inner {
                 // Relaying an acceptance: remember the delivery and drop
                 // stray copies (design §10.7).
                 self.store().accepted(bytes, &meta)?;
+                tracing::debug!(node = %self.name, %peer, item = %eid, accepts = ?meta.accepts, "relaying an acceptance: delivery noted");
             }
             #[cfg(feature = "fault-hooks")]
             if meta.kind == ItemKind::Receipt && meta.dest == self.id && self.lose_this(&meta) {
@@ -2826,6 +2836,9 @@ impl Inner {
             &self.stats.custody_received,
             (out.dropped + out.awaiting) as u64,
         );
+        if out.awaiting > 0 {
+            tracing::debug!(node = %self.name, %peer, items = ?eids, awaiting = out.awaiting, "custody received: origin copies await acceptance");
+        }
         self.queue_changed.notify_waiters();
         Ok(Response::ok(Value::map([])))
     }
@@ -4107,6 +4120,9 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
                 inner.params.spray_budget,
             ) {
                 add(&inner.stats.resends, resent.len() as u64);
+                if !resent.is_empty() {
+                    tracing::debug!(node = %inner.name, items = ?resent, "re-sending origin copies past their deadline");
+                }
                 changed |= !resent.is_empty();
             }
             let stale = now.saturating_sub(inner.params.custody_wait.as_millis() as u64);
