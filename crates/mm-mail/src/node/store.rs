@@ -10,7 +10,7 @@ use std::path::Path;
 
 use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Statement, Transaction, params};
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
@@ -117,7 +117,67 @@ pub struct NewEntry {
 
 #[derive(Debug)]
 pub struct MailStore {
-    conn: Connection,
+    conn: Conn,
+}
+
+/// The store's connection. Each use first ends a transaction left open
+/// (a failed commit whose rollback on drop failed too), and fails if it
+/// cannot: a write would join it, reported saved though it is never
+/// committed, and a read would see its writes, which never will be. A
+/// version read there could go out, and the same version go out again
+/// with other content once the transaction is gone, which peers, taking a
+/// record only at a higher version, would never take (design §9).
+///
+/// So nothing is reported saved, or read, inside such a transaction: no
+/// version read there goes out, and none needs raising above it. Its own
+/// writes were reported failed; rolled back, none of them is lost.
+#[derive(Debug)]
+struct Conn(Connection);
+
+impl Conn {
+    /// The connection, with no transaction left open on it.
+    fn ready(&self) -> Result<&Connection> {
+        if !self.0.is_autocommit() {
+            if let Err(e) = rollback(&self.0) {
+                tracing::warn!("cannot roll back a transaction left open: {e}");
+                return Err(e);
+            }
+            tracing::warn!("rolled back a transaction left open");
+        }
+        Ok(&self.0)
+    }
+
+    fn ready_mut(&mut self) -> Result<&mut Connection> {
+        self.ready()?;
+        Ok(&mut self.0)
+    }
+
+    fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
+        self.ready()?.execute(sql, params)
+    }
+
+    fn query_row<T, P, F>(&self, sql: &str, params: P, f: F) -> Result<T>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> Result<T>,
+    {
+        self.ready()?.query_row(sql, params, f)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
+        self.ready()?.prepare(sql)
+    }
+
+    fn transaction(&mut self) -> Result<Transaction<'_>> {
+        self.ready_mut()?.transaction()
+    }
+
+    fn transaction_with_behavior(
+        &mut self,
+        behavior: rusqlite::TransactionBehavior,
+    ) -> Result<Transaction<'_>> {
+        self.ready_mut()?.transaction_with_behavior(behavior)
+    }
 }
 
 impl MailStore {
@@ -154,7 +214,7 @@ impl MailStore {
             )?;
         }
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self { conn: Conn(conn) })
     }
 
     pub fn tx(&mut self) -> Result<Transaction<'_>> {
@@ -235,10 +295,9 @@ impl MailStore {
     /// already sent would never reach a peer that took the first copy,
     /// which takes a record only at a higher version. A transaction left
     /// open (a failed commit whose rollback failed too) is rolled back
-    /// first: its reads show writes that were never committed, and it
-    /// would refuse every later save. Rolled back, a version read in it
-    /// may be lower now than one that went out: until a save raises it
-    /// above, nothing does.
+    /// first, as at every use of the store ([`Conn`]); `None` while it
+    /// cannot be. A version lower than one that went out (a store put back
+    /// from a copy, say) holds the keys back until a save raises it above.
     pub fn kept_node_keys(
         &self,
         key: &str,
@@ -247,14 +306,6 @@ impl MailStore {
     ) -> Option<Vec<u8>> {
         #[cfg(test)]
         if super::tests::fail_key_reread() {
-            return None;
-        }
-        if !self.conn.is_autocommit()
-            && let Err(e) = rollback(&self.conn)
-        {
-            tracing::warn!("cannot roll back a transaction left open: {e}");
-        }
-        if !self.conn.is_autocommit() {
             return None;
         }
         let saved = self.meta(key).ok()??;
@@ -322,7 +373,7 @@ impl MailStore {
     /// Every DeviceCert held for a device (design v1.4 row 30: a device may
     /// hold several), as stored, in no particular order.
     pub fn device_certs(&self, kid: &Kid) -> Result<Vec<Vec<u8>>> {
-        device_certs(&self.conn, kid)
+        device_certs(self.conn.ready()?, kid)
     }
 
     /// Stores one of a device's DeviceCerts; true if it was new.
@@ -391,7 +442,7 @@ impl MailStore {
     }
 
     pub fn bump_version(&self, mailbox: &MailboxId) -> Result<u64> {
-        bump_version(&self.conn, mailbox)
+        bump_version(self.conn.ready()?, mailbox)
     }
 
     pub fn remote(&self, address: &str) -> Result<Option<(u64, Vec<u8>)>> {
@@ -495,11 +546,11 @@ impl MailStore {
     }
 
     pub fn submission(&self, submit: &Oid) -> Result<Option<StoredSubmission>> {
-        submission(&self.conn, submit)
+        submission(self.conn.ready()?, submit)
     }
 
     pub fn origin_of(&self, msg_id: &MessageId) -> Result<Option<(MailboxId, Kid)>> {
-        origin_of(&self.conn, msg_id)
+        origin_of(self.conn.ready()?, msg_id)
     }
 
     /// The TTL Bounce this node signed for its own Envelope `eid`, kept
@@ -528,7 +579,7 @@ impl MailStore {
     }
 
     pub fn filed_envelope(&self, eid: &Oid) -> Result<Option<Vec<u8>>> {
-        filed_envelope(&self.conn, eid)
+        filed_envelope(self.conn.ready()?, eid)
     }
 
     // ----- destination -----
@@ -564,11 +615,11 @@ impl MailStore {
         device: &Kid,
         which: u8,
     ) -> Result<Option<StoredRelease>> {
-        release(&self.conn, msg_id, mailbox, device, which)
+        release(self.conn.ready()?, msg_id, mailbox, device, which)
     }
 
     pub fn stamp(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-        stamp(&self.conn, digest)
+        stamp(self.conn.ready()?, digest)
     }
 
     /// The releases whose receipts still wait to be sent, oldest first,
@@ -596,7 +647,7 @@ impl MailStore {
 
     /// Marks a release's receipts as waiting to be sent (again).
     pub fn hold_release_send(&self, key: &ReleaseKey) -> Result<()> {
-        put_release_send(&self.conn, key)
+        put_release_send(self.conn.ready()?, key)
     }
 
     /// A release's receipts are queued for the origin: nothing waits.
