@@ -3,6 +3,10 @@
 //! carries the KeyBundle the wrap was sealed to, which the sealing device
 //! kept with the variant, not the one its directory holds now. An honest
 //! sender's file then still shows the recipient could open the message.
+//!
+//! The same message also shows the sealing device's refusal to export a
+//! file when its node signed for other Envelopes ("your server changed this
+//! message").
 
 use std::net::UdpSocket;
 use std::path::Path;
@@ -409,4 +413,54 @@ fn evidence_after_the_recipients_key_rotation_names_the_sealed_bundle() {
     let (bundle, r) = check(&alice_b_dir, &b_file);
     assert!(bundle.wraps.is_empty());
     assert!(!r.reseal.failed(), "{r:?}");
+
+    // A node that signed for Envelopes other than those the Submission
+    // gives (design §11.3): the sealing device rebuilds none, and refuses
+    // to export a file that would carry none, rather than one that proves
+    // nothing. Here the node's key re-signs its SubmissionReceipt with one
+    // Envelope id changed.
+    let changed: Vec<_> = receipts
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            if r.kind == StatementKind::Submission {
+                let obj = mm_core::object::SignedObject::decode(&r.statement, &limits).unwrap();
+                let h = obj.header(&limits).unwrap();
+                let mut body = obj
+                    .parse::<mm_core::types::SubmissionReceipt>(&limits)
+                    .unwrap()
+                    .body;
+                body.eids[0].0[0] ^= 1;
+                let resigned = sig::sign(
+                    &node_key(),
+                    &Statement::new(h.mesh, h.signer, h.hlc, h.seq, body),
+                )
+                .unwrap();
+                r.oid = mm_client::Oid(resigned.oid().0);
+                r.statement = resigned.to_bytes();
+            }
+            r
+        })
+        .collect();
+    assert_ne!(changed, receipts);
+    let rebuilt = evidence::rebuild(&mesh, &limits, &msg_id, &submission, &changed)
+        .unwrap()
+        .unwrap();
+    assert!(rebuilt.changed && rebuilt.bodies.is_empty(), "{rebuilt:?}");
+    let refused = match evidence::export(
+        &alice_secrets,
+        &alice_dir,
+        &msg_id,
+        &submission,
+        &sent.sealed_to,
+        &changed,
+        &zed_mailbox,
+    ) {
+        Ok(file) => panic!("exported a {}-byte file with no Envelope", file.len()),
+        Err(e) => e,
+    };
+    assert!(
+        refused.starts_with("your server changed this message"),
+        "{refused}"
+    );
 }

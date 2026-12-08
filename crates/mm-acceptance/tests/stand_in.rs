@@ -184,6 +184,13 @@ struct Flaws {
     /// the mail phase fails at its start. Only its own checks may fail
     /// with it.
     keys_late: bool,
+    /// Honest but slow, for the joiner alone: N4's mesh time settles
+    /// [`SETTLE_LATE`] after N4 starts, and its user's device D1 can send,
+    /// and be sent to, only [`KEYS_AFTER_SETTLE`] after that, as N4 signs
+    /// d1's records only once its time has settled. N4 is allied at once,
+    /// so the run must wait for N4's settle, not only for its joining,
+    /// before it gives D1 its minute.
+    joiner_settles_late: bool,
 }
 
 /// [`Flaws::settle_late`]: when the nodes' time settles, after the first
@@ -299,12 +306,26 @@ struct World {
     born: Option<Instant>,
     /// When the first device started.
     first_device: Option<Instant>,
+    /// When N4 started.
+    joiner_born: Option<Instant>,
 }
 
 impl World {
-    /// Whether the nodes' mesh time has settled ([`Flaws::settle_late`]).
-    fn settled(&self) -> bool {
-        !self.flaws.settle_late || self.born.is_some_and(|b| b.elapsed() >= SETTLE_LATE)
+    /// Whether node `name`'s mesh time has settled ([`Flaws::settle_late`],
+    /// [`Flaws::joiner_settles_late`]).
+    fn settled(&self, name: &str) -> bool {
+        let late_joiner = self.flaws.joiner_settles_late && name == "N4";
+        (!self.flaws.settle_late || self.born.is_some_and(|b| b.elapsed() >= SETTLE_LATE))
+            && (!late_joiner || self.joiner_born.is_some_and(|b| b.elapsed() >= SETTLE_LATE))
+    }
+
+    /// Whether N4 has signed d1's records yet, so that D1 can send and be
+    /// sent to ([`Flaws::joiner_settles_late`]).
+    fn joiner_keys_held(&self) -> bool {
+        !self.flaws.joiner_settles_late
+            || self
+                .joiner_born
+                .is_some_and(|b| b.elapsed() >= SETTLE_LATE + KEYS_AFTER_SETTLE)
     }
 
     /// Whether the devices hold their contacts' keys yet
@@ -1303,6 +1324,9 @@ impl NodeImpl for StandIn {
                 let mut w = me.w();
                 let dup = w.flaws.crash_duplicates;
                 w.born.get_or_insert_with(Instant::now);
+                if spec.name == "N4" {
+                    w.joiner_born.get_or_insert_with(Instant::now);
+                }
                 let n = w.nodes.entry(spec.name.clone()).or_default();
                 n.ctx = Some(ctx.clone());
                 n.spec = Some(spec.clone());
@@ -1379,7 +1403,7 @@ impl NodeImpl for StandIn {
                 origin_copies: n.origin.len() + kept,
                 filed: n.filed.clone(),
                 time,
-                time_settled: w.settled(),
+                time_settled: w.settled(&name),
                 hlc_ms: Some(hlc as u64),
                 mesh_offset_ms: mesh_offset,
                 refusals: n.refusals.clone(),
@@ -1471,6 +1495,15 @@ impl ClientImpl for StandIn {
         let device = spec.name.clone();
         Box::pin(async move {
             let mut w = self.w();
+            // D1's records, and so its keys, wait on N4's settle.
+            let to_d1 = w
+                .founding
+                .addresses
+                .get("d1")
+                .is_some_and(|a| draft.to.contains(a));
+            if (device == "D1" || to_d1) && !w.joiner_keys_held() {
+                return Err("no keys yet for d1".into());
+            }
             w.next_id += 1;
             let id = MsgId(w.next_id.to_be_bytes().to_vec());
             w.drafts.insert(id.clone(), (device.clone(), draft));
@@ -1609,6 +1642,9 @@ impl ClientImpl for StandIn {
             let c = w.clients.get(&device).ok_or("not started")?;
             if !w.keys_held() {
                 return Err("no keys yet for its contacts".into());
+            }
+            if device == "D1" && !w.joiner_keys_held() {
+                return Err("not enrolled yet".into());
             }
             // Its own outbox records, and the Sent copies its user's other
             // devices' mail left in the mailbox log.
@@ -2034,6 +2070,21 @@ async fn a_mesh_slow_to_settle_is_waited_for() {
         ..Flaws::default()
     };
     let board = score("settle-late", slow, &Part::ALL).await;
+    assert_eq!(board.passed(), CheckId::ALL.len(), "{}", board.report());
+}
+
+/// The joiner too signs nothing before its mesh time settles, so its
+/// user's device holds no keys, and nobody holds the device's, until some
+/// time after that settle. N4 is allied before it settles, so the run
+/// waits for N4's settle, not only for its joining, before it gives D1 its
+/// minute, and an honest joiner that is slow to settle passes every check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joiner_slow_to_settle_is_waited_for() {
+    let slow = Flaws {
+        joiner_settles_late: true,
+        ..Flaws::default()
+    };
+    let board = score("joiner-settles-late", slow, &Part::ALL).await;
     assert_eq!(board.passed(), CheckId::ALL.len(), "{}", board.report());
 }
 

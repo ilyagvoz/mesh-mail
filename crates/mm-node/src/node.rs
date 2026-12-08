@@ -5709,3 +5709,108 @@ mod refusal_log_tests {
         assert_eq!((lost, new.len()), (2, REFUSAL_LOG));
     }
 }
+
+/// Steps of the node's start-up and its housekeeping loop that no other
+/// fast test takes.
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use crate::item::{TestCodec, TestItem};
+
+    /// A node `b` on loopback with `params`, and its inner state.
+    fn node_b(dir: &std::path::Path, params: NodeParams) -> (NodeHandle, Arc<Inner>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut config = NodeConfig::new("b", PeerId::for_test_name("b"), dir);
+        config.params = params;
+        let auth = mm_net::SharedSecretTrust::new(PeerId::for_test_name("b"), [1; 32], [2; 32]);
+        let node = Node::start(
+            config,
+            socket,
+            Arc::new(auth),
+            Arc::new(TestCodec),
+            Arc::new(SystemClock),
+            tokio_spawner(),
+        )
+        .unwrap();
+        let inner = node.inner.upgrade().unwrap();
+        (node, inner)
+    }
+
+    /// Design §8.3: the refusal bounds the operator sets reach the network
+    /// layer that counts refusals and blocks a rogue's address or host.
+    /// Each is set apart from the endpoint's own default, so one left
+    /// behind shows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_refusal_bounds_reach_the_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = EndpointSettings::new(mm_net::ALPN);
+        let mut params = NodeParams::for_tests();
+        params.refusals_per_minute = default.refusals_per_minute + 7;
+        params.refusals_per_minute_per_host = default.refusals_per_minute_per_host + 11;
+        params.refusal_block = default.refusal_block + Duration::from_secs(13);
+        params.refusal_delay = (
+            default.refusal_delay.0 + Duration::from_millis(17),
+            default.refusal_delay.1 + Duration::from_millis(19),
+        );
+        let (node, inner) = node_b(dir.path(), params.clone());
+        let set = inner.transport.settings();
+        assert_eq!(set.refusals_per_minute, params.refusals_per_minute);
+        assert_eq!(
+            set.refusals_per_minute_per_host,
+            params.refusals_per_minute_per_host
+        );
+        assert_eq!(set.refusal_block, params.refusal_block);
+        assert_eq!(set.refusal_delay, params.refusal_delay);
+        node.shutdown();
+    }
+
+    /// Design §18.1: what was committed and not sent is sent from the
+    /// database. Mail filed here before a crash, whose acceptance was
+    /// noted unsent and never queued, gets its acceptance queued toward
+    /// its origin by housekeeping after the restart, with no peer to
+    /// re-offer it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn housekeeping_queues_an_acceptance_a_crash_left_unsent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let now = SystemClock.now_ms();
+        let item = TestItem::mail(a, b, [1; 16], now + 3_600_000, "filed, then a crash");
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        {
+            // The filing committed a minute ago; the node stopped before
+            // queuing the acceptance.
+            let mut store = Store::open(&dir.path().join("node.db")).unwrap();
+            let filing = store.file(&eid, &bytes, &item.meta, Some(a), now - 60_000);
+            assert!(filing.unwrap().newly);
+            assert_eq!(store.unsent_acceptances(now).unwrap(), vec![eid]);
+        }
+        let (node, inner) = node_b(dir.path(), NodeParams::for_tests());
+        let back = TestCodec.accept_receipt(eid, &item.meta, b).unwrap();
+        let back = TestCodec.id(&back);
+        let start = Instant::now();
+        while !inner
+            .store()
+            .unsent_acceptances(i64::MAX as u64)
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "housekeeping never queued the unsent acceptance"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            matches!(
+                node.lookup(&back).unwrap(),
+                Held::Item {
+                    is_origin: true,
+                    ..
+                }
+            ),
+            "the acceptance is queued here as its origin"
+        );
+        node.shutdown();
+    }
+}
