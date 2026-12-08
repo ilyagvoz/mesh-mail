@@ -13,26 +13,38 @@ use std::time::{Duration, Instant};
 use mm_net::PeerId;
 use mm_node::PeerAddr;
 
+use super::sealed_versions::carol_host;
 use super::*;
 use crate::node::{
     DELTA_MAX_ROUNDS, DELTA_READ_LIMIT, FLOOD_MAX_FRAME, Neighbour, Outbox, RecordKey, delta_frame,
     delta_frame_len, delta_timeout, flood_batches, lock,
 };
+use crate::proto::DirRecord;
 
 /// A Severe link's frame (`mm_net::LinkClass::Severe`).
 const SEVERE_FRAME: usize = 16 * 1024;
 
+/// A record of `material` at `version`, its seal blank: a peer refuses
+/// it, but it goes all the same.
+fn rec(version: u64, material: Vec<u8>) -> DirRecord {
+    DirRecord {
+        version,
+        material,
+        seal: [0; 64],
+    }
+}
+
 /// Records of the given material sizes, versions 1, 2, ...
-fn records(sizes: &[usize]) -> Vec<(u64, Vec<u8>)> {
+fn records(sizes: &[usize]) -> Vec<DirRecord> {
     sizes
         .iter()
         .enumerate()
-        .map(|(i, n)| (i as u64 + 1, vec![i as u8; *n]))
+        .map(|(i, n)| rec(i as u64 + 1, vec![i as u8; *n]))
         .collect()
 }
 
 /// The encoded frame of a STATE_DELTA of `batch`.
-fn frame_of(batch: &[(u64, Vec<u8>)]) -> usize {
+fn frame_of(batch: &[DirRecord]) -> usize {
     mm_net::frame::encode(&MailCore::delta_request(batch).to_value()).len()
 }
 
@@ -61,9 +73,9 @@ fn delta_batches_fill_the_link_frame_and_no_more() {
                 more.push(next[0].clone());
                 assert!(delta_frame_len(&more) > frame, "batch {i} could take more");
             }
-            seen.extend(b.iter().map(|r| r.0));
+            seen.extend(b.iter().map(|r| r.version));
         }
-        let want: Vec<u64> = all.iter().map(|r| r.0).collect();
+        let want: Vec<u64> = all.iter().map(|r| r.version).collect();
         assert_eq!(seen, want, "every record once, in order");
     }
     // A record over the frame goes alone; nothing gives no batch.
@@ -78,35 +90,59 @@ fn delta_batches_fill_the_link_frame_and_no_more() {
 /// queue again and a newer one does, unless the batch is taken back.
 #[test]
 fn an_outbox_keeps_the_newest_record_per_address() {
-    let key = |a: &str| RecordKey::Address(a.into());
-    let plain = |b: Vec<(RecordKey, u64, Vec<u8>)>| -> Vec<(u64, Vec<u8>)> {
-        b.into_iter().map(|(_, v, m)| (v, m)).collect()
+    let home = Kid([1; 32]);
+    let key = |a: &str| RecordKey::Address(a.into(), home);
+    let plain = |b: Vec<(RecordKey, DirRecord)>| -> Vec<(u64, Vec<u8>)> {
+        b.into_iter()
+            .map(|(_, r)| (r.version, r.material))
+            .collect()
     };
     let mut o = Outbox::default();
-    o.put(&key("a"), 1, b"a1");
-    o.put(&key("b"), 5, b"b5");
-    o.put(&key("a"), 3, b"a3");
-    o.put(&key("a"), 2, b"a2");
-    o.put(&key("b"), 5, b"b5 again");
+    o.put(&key("a"), &rec(1, b"a1".to_vec()));
+    o.put(&key("b"), &rec(5, b"b5".to_vec()));
+    o.put(&key("a"), &rec(3, b"a3".to_vec()));
+    o.put(&key("a"), &rec(2, b"a2".to_vec()));
+    o.put(&key("b"), &rec(5, b"b5 again".to_vec()));
     assert_eq!(
         plain(o.take(FLOOD_MAX_FRAME)),
         vec![(3, b"a3".to_vec()), (5, b"b5".to_vec())]
     );
     assert!(o.take(FLOOD_MAX_FRAME).is_empty());
     for (k, v) in [("a", 3), ("a", 1), ("b", 5), ("b", 2)] {
-        o.put(&key(k), v, b"given");
+        o.put(&key(k), &rec(v, b"given".to_vec()));
     }
     assert!(o.take(FLOOD_MAX_FRAME).is_empty(), "given already");
-    o.put(&key("a"), 4, b"a4");
+    o.put(&key("a"), &rec(4, b"a4".to_vec()));
     let batch = o.take(FLOOD_MAX_FRAME);
     assert_eq!(plain(batch.clone()), vec![(4, b"a4".to_vec())]);
     // Not answered: taken back, it queues again, behind a newer b.
-    o.put(&key("b"), 6, b"b6");
+    o.put(&key("b"), &rec(6, b"b6".to_vec()));
     o.retake(batch);
     assert_eq!(
         plain(o.take(FLOOD_MAX_FRAME)),
         vec![(6, b"b6".to_vec()), (4, b"a4".to_vec())]
     );
+}
+
+/// An outbox keys a record by its address and its home node: versions of
+/// two homes do not compare, so once an address's name passes to another
+/// node, that node's record goes at a version below the one given.
+#[test]
+fn an_outbox_keeps_two_homes_of_an_address_apart() {
+    let (old, new) = (Kid([1; 32]), Kid([2; 32]));
+    let mut o = Outbox::default();
+    o.put(
+        &RecordKey::Address("c@n".into(), old),
+        &rec(100, b"old".to_vec()),
+    );
+    assert_eq!(o.take(FLOOD_MAX_FRAME).len(), 1);
+    o.put(
+        &RecordKey::Address("c@n".into(), new),
+        &rec(3, b"new".to_vec()),
+    );
+    let sent = o.take(FLOOD_MAX_FRAME);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1.version, 3);
 }
 
 /// Records the neighbour already got from this session, at those versions,
@@ -118,9 +154,9 @@ fn records_a_neighbour_holds_are_not_sent_again() {
     let held = m.held();
     m.wait_sent(&slow, 0, held.len());
     m.n1.core.flood(held.clone());
-    m.n1.core.flood(vec![(held[0].0 + 1, held[0].1.clone())]);
+    m.n1.core.flood(m.raised(&held[..1], 1));
     let got = m.wait_sent(&slow, held.len(), 1);
-    assert_eq!(got, vec![held[0].0 + 1]);
+    assert_eq!(got, vec![held[0].version + 1]);
 }
 
 /// A delta's frame is the link's, at most 256 KiB, and no more than the
@@ -196,7 +232,8 @@ fn a_delta_gets_time_for_its_size_at_the_link_rate() {
 /// 9 kbit/s (a Severe link, 16 KiB frames), n3 on loopback (a LAN link).
 /// Only n1 dials.
 struct Mesh {
-    _rt: tokio::runtime::Runtime,
+    rt: tokio::runtime::Runtime,
+    mesh: MeshId,
     _tmp: tempfile::TempDir,
     n1: MailNode,
     n2: MailNode,
@@ -261,7 +298,8 @@ impl Mesh {
                 .unwrap();
         }
         Self {
-            _rt: rt,
+            rt,
+            mesh,
             _tmp: tmp,
             n1,
             n2,
@@ -287,12 +325,15 @@ impl Mesh {
     }
 
     /// n1's own records, as it holds them now.
-    fn held(&self) -> Vec<(u64, Vec<u8>)> {
-        self.n1
-            .core
-            .records()
-            .into_iter()
-            .map(|(_, v, m)| (v, m))
+    fn held(&self) -> Vec<DirRecord> {
+        self.n1.core.local_records()
+    }
+
+    /// n1's `records` at versions raised by `by`, sealed anew by n1.
+    fn raised(&self, records: &[DirRecord], by: u64) -> Vec<DirRecord> {
+        records
+            .iter()
+            .map(|r| sealed("n1", self.mesh, r.version + by, r.material.clone()))
             .collect()
     }
 
@@ -384,11 +425,6 @@ impl Mesh {
     }
 }
 
-/// `records` at versions raised by `by`.
-fn raised(records: &[(u64, Vec<u8>)], by: u64) -> Vec<(u64, Vec<u8>)> {
-    records.iter().map(|(v, m)| (v + by, m.clone())).collect()
-}
-
 /// The records a session's start sends, and a flood, go to a neighbour on
 /// a Severe link in 16 KiB frames with time for 9 kbit/s, and to one on a
 /// LAN link in larger frames: one at a time on each, and all of them, in
@@ -397,12 +433,12 @@ fn raised(records: &[(u64, Vec<u8>)], by: u64) -> Vec<(u64, Vec<u8>)> {
 fn records_go_to_each_neighbour_in_frames_of_its_link_one_at_a_time() {
     let m = Mesh::new(40);
     let held = m.held();
-    let total: usize = held.iter().map(|r| r.1.len()).sum();
+    let total: usize = held.iter().map(|r| r.material.len()).sum();
     assert!(
         total > 2 * SEVERE_FRAME,
         "{total} bytes of records span frames"
     );
-    let versions: Vec<u64> = held.iter().map(|r| r.0).collect();
+    let versions: Vec<u64> = held.iter().map(|r| r.version).collect();
     let slow = m.neighbour(&m.n2);
     let fast = m.neighbour(&m.n3);
     assert_eq!(slow.session.link().max_frame, SEVERE_FRAME);
@@ -423,8 +459,8 @@ fn records_go_to_each_neighbour_in_frames_of_its_link_one_at_a_time() {
     }
 
     // A flood of every record at a raised version.
-    let flood = raised(&held, 1000);
-    let flooded: Vec<u64> = flood.iter().map(|r| r.0).collect();
+    let flood = m.raised(&held, 1000);
+    let flooded: Vec<u64> = flood.iter().map(|r| r.version).collect();
     m.n1.core.flood(flood);
     let n = versions.len();
     assert_eq!(m.wait_sent(&slow, n, flooded.len()), flooded);
@@ -455,7 +491,7 @@ fn a_neighbour_whose_sender_is_busy_holds_back_no_other() {
         let skip = start + i;
         let version = 1000 + i as u64;
         lock(&busy.outbox).draining = true;
-        m.n1.core.flood(vec![(version, vec![7u8; 100])]);
+        m.n1.core.flood(vec![rec(version, vec![7u8; 100])]);
         assert_eq!(m.wait_sent(free, skip, 1), vec![version]);
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
@@ -481,13 +517,13 @@ fn a_record_superseded_while_it_waits_never_goes() {
     m.wait_sent(&slow, 0, start);
     lock(&slow.outbox).draining = true;
     for by in [1, 3, 2, 3] {
-        m.n1.core.flood(raised(&held, by));
+        m.n1.core.flood(m.raised(&held, by));
     }
-    m.n1.core.flood(vec![(9, vec![7u8; 100])]);
+    m.n1.core.flood(vec![rec(9, vec![7u8; 100])]);
     assert_eq!(lock(&slow.outbox).order.len(), start + 1, "one per address");
     lock(&slow.outbox).draining = false;
     m.n1.core.drain(&slow);
-    let mut want: Vec<u64> = held.iter().map(|r| r.0 + 3).collect();
+    let mut want: Vec<u64> = held.iter().map(|r| r.version + 3).collect();
     want.push(9);
     assert_eq!(m.wait_sent(&slow, start, want.len()), want);
     std::thread::sleep(Duration::from_millis(50));
@@ -508,13 +544,13 @@ fn a_failed_delta_is_sent_once_more() {
     // n2's sender is held, so the failures fall on n3's deltas.
     lock(&a.outbox).draining = true;
     m.sent().fail = 1;
-    m.n1.core.flood(vec![(500, vec![7u8; 100])]);
+    m.n1.core.flood(vec![rec(500, vec![7u8; 100])]);
     assert_eq!(m.wait_sent(&b, start, 2), vec![500, 500]);
     // Two failures: back in the outbox, and the next batch goes first. A
     // 300 KB record fills any frame alone.
     m.sent().fail = 2;
     m.n1.core
-        .flood(vec![(501, vec![7u8; 300_000]), (502, vec![8u8; 100])]);
+        .flood(vec![rec(501, vec![7u8; 300_000]), rec(502, vec![8u8; 100])]);
     assert_eq!(m.wait_sent(&b, start + 2, 4), vec![501, 501, 502, 501]);
     lock(&a.outbox).draining = false;
     m.n1.core.drain(&a);
@@ -530,7 +566,7 @@ fn a_flood_during_the_session_start_joins_its_outbox() {
     let m = Mesh::build(40, 0, Duration::from_millis(40));
     let slow = m.neighbour(&m.n2);
     let held = m.held();
-    m.n1.core.flood(raised(&held, 1000));
+    m.n1.core.flood(m.raised(&held, 1000));
     let until = Instant::now() + Duration::from_secs(20);
     while !(m.idle(&slow) && !m.deltas(slow.session.id()).is_empty()) {
         assert!(Instant::now() < until, "waiting on the Severe session");
@@ -560,8 +596,8 @@ fn a_flood_skips_the_neighbour_it_came_from() {
     m.wait_sent(&from, 0, 1);
     m.wait_sent(&other, 0, 1);
     // n2's own record, at a version n1 has not seen, as n2 sends it.
-    let (_, v, w0) = m.n2.core.records().pop().expect("n2's record");
-    let fresh = (v + 1000, w0);
+    let w0 = m.n2.core.local_records().pop().expect("n2's record");
+    let fresh = sealed("n2", m.mesh, w0.version + 1000, w0.material);
     m.n1.core
         .node_request(
             PeerId(m.n2.core.id().0),
@@ -569,13 +605,13 @@ fn a_flood_skips_the_neighbour_it_came_from() {
         )
         .unwrap();
     let until = Instant::now() + Duration::from_secs(20);
-    while !m.versions(other.session.id()).contains(&fresh.0) {
+    while !m.versions(other.session.id()).contains(&fresh.version) {
         assert!(Instant::now() < until, "n2's record reaches n3");
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(50));
     assert!(
-        !m.versions(from.session.id()).contains(&fresh.0),
+        !m.versions(from.session.id()).contains(&fresh.version),
         "n2's record went back to n2"
     );
 }
@@ -594,7 +630,7 @@ fn a_refused_delta_is_not_delivered() {
     lock(&a.outbox).draining = true;
     m.sent().refuse = 2;
     m.n1.core
-        .flood(vec![(600, vec![7u8; 300_000]), (601, vec![8u8; 100])]);
+        .flood(vec![rec(600, vec![7u8; 300_000]), rec(601, vec![8u8; 100])]);
     assert_eq!(m.wait_sent(&b, start, 4), vec![600, 600, 601, 600]);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(m.versions(b.session.id()).len(), start + 4);
@@ -614,14 +650,14 @@ fn a_record_that_keeps_failing_is_dropped_for_the_session() {
     m.wait_sent(&b, 0, start);
     lock(&a.outbox).draining = true;
     m.sent().fail = u32::MAX;
-    m.n1.core.flood(vec![(700, vec![7u8; 100])]);
+    m.n1.core.flood(vec![rec(700, vec![7u8; 100])]);
     let tries = 2 * DELTA_MAX_ROUNDS as usize;
     assert_eq!(m.wait_sent(&b, start, tries), vec![700; tries]);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(m.versions(b.session.id()).len(), start + tries, "no more");
     assert!(lock(&b.outbox).records.is_empty());
     m.sent().fail = 0;
-    m.n1.core.flood(vec![(701, vec![7u8; 100])]);
+    m.n1.core.flood(vec![rec(701, vec![7u8; 100])]);
     assert_eq!(m.wait_sent(&b, start + tries, 1), vec![701]);
 }
 
@@ -639,7 +675,7 @@ fn a_closed_session_ends_the_pause_after_a_failed_delta() {
     lock(&a.outbox).draining = true;
     m.sent().requeue_wait = Some(Duration::from_secs(60));
     m.sent().fail = 2;
-    m.n1.core.flood(vec![(800, vec![7u8; 100])]);
+    m.n1.core.flood(vec![rec(800, vec![7u8; 100])]);
     let until = Instant::now() + Duration::from_secs(20);
     while !(m.versions(b.session.id()).len() == start + 2
         && lock(&b.outbox).records.len() == 1
@@ -662,4 +698,70 @@ fn a_closed_session_ends_the_pause_after_a_failed_delta() {
         assert!(Instant::now() < until, "the pause held the outbox");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// On one live session, a neighbour that was given an address's record
+/// from its old home node at a high version still gets the record of the
+/// node the address's name passed to, at a lower version.
+#[test]
+fn a_record_of_a_new_home_goes_at_a_lower_version() {
+    let m = Mesh::new(1);
+    let b = m.neighbour(&m.n3);
+    let start = m.held().len();
+    m.wait_sent(&b, 0, start);
+    let dir = tempfile::tempdir().unwrap();
+    let (e4, e5) = (node_entry("n4"), node_entry("n5"));
+    // Carol at n4, after a few changes; then n5, renamed n4, hosts her.
+    let n4 = carol_host(&m.rt, m.mesh, ("n4", "n4"), vec![e4], dir.path());
+    let (carol, _) = user_keys("carol");
+    for _ in 0..4 {
+        n4.core.store().bump_version(&carol).unwrap();
+    }
+    let old = n4.core.local_records().pop().unwrap();
+    let e5 = NodeEntry {
+        name: "n4".into(),
+        ..e5
+    };
+    let n5 = carol_host(&m.rt, m.mesh, ("n5", "n4"), vec![e5], dir.path());
+    let new = n5.core.local_records().pop().unwrap();
+    assert!(new.version < old.version);
+    let address = |r: &DirRecord| crate::proto::Material::decode(&r.material).unwrap().address;
+    assert_eq!(address(&old), address(&new));
+    m.n1.core.flood(vec![old.clone()]);
+    assert_eq!(m.wait_sent(&b, start, 1), vec![old.version]);
+    m.n1.core.flood(vec![new.clone()]);
+    assert_eq!(m.wait_sent(&b, start + 1, 1), vec![new.version]);
+}
+
+/// A session's start sends the records learned from other nodes too,
+/// with their seals, not only the node's own.
+#[test]
+fn a_session_start_sends_the_records_learned_from_others() {
+    let m = Mesh::build(1, 1, Duration::ZERO);
+    let w0 = m.n2.core.local_records().pop().expect("n2's record");
+    let w0_at = crate::proto::Material::decode(&w0.material)
+        .unwrap()
+        .address;
+    let until = Instant::now() + Duration::from_secs(20);
+    while m.n1.core.store().remote(&w0_at).unwrap().is_none() {
+        assert!(Instant::now() < until, "n1 learns n2's record");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let old = m.neighbour(&m.n3);
+    old.session.close(0, b"again");
+    let until = Instant::now() + Duration::from_secs(30);
+    let new = loop {
+        let n = m.neighbour(&m.n3);
+        if n.session.id() != old.session.id() {
+            break n;
+        }
+        assert!(Instant::now() < until, "n1 dials n3 again");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    m.wait_sent(&new, 0, m.held().len() + 1);
+    let has_w0 = |d: &Delta| d.addresses.iter().flatten().any(|a| *a == w0_at);
+    assert!(
+        m.deltas(new.session.id()).iter().any(has_w0),
+        "n2's record in the start"
+    );
 }

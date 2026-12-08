@@ -12,6 +12,7 @@ mod node_keys;
 mod open_tx;
 mod renewal;
 mod row_34;
+mod sealed_versions;
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -119,7 +120,7 @@ impl Sending {
     pub(super) fn start(
         sent: &Arc<Mutex<SentDeltas>>,
         session: u64,
-        batch: &[(u64, Vec<u8>)],
+        batch: &[proto::DirRecord],
         limit: usize,
         kbps: Option<f64>,
         timeout: std::time::Duration,
@@ -142,10 +143,14 @@ impl Sending {
         s.deltas.push(Delta {
             session,
             frame,
-            versions: batch.iter().map(|r| r.0).collect(),
+            versions: batch.iter().map(|r| r.version).collect(),
             addresses: batch
                 .iter()
-                .map(|r| crate::proto::Material::decode(&r.1).ok().map(|m| m.address))
+                .map(|r| {
+                    crate::proto::Material::decode(&r.material)
+                        .ok()
+                        .map(|m| m.address)
+                })
                 .collect(),
             limit,
             kbps,
@@ -174,8 +179,8 @@ impl Drop for Sending {
     }
 }
 
-/// Records as one flood sends them: (version, material).
-pub(super) type Batch = Vec<(u64, Vec<u8>)>;
+/// Records as one flood sends them.
+pub(super) type Batch = Vec<proto::DirRecord>;
 
 std::thread_local! {
     /// The next save of new NodeKeys on this thread fails after it wrote
@@ -364,6 +369,19 @@ fn identity(name: &str, mesh: MeshId) -> NodeIdentity {
         signing: SigningKey::from_seed(&seed(&format!("node {name}"))),
         release: KemSecretKey::from_bytes(seed(&format!("release {name}"))),
         release_epoch: 1,
+    }
+}
+
+/// `material` at `version` with node `node`'s seal (design v1.4 row 49),
+/// as that node would send it.
+fn sealed(node: &str, mesh: MeshId, version: u64, material: Vec<u8>) -> proto::DirRecord {
+    let seal = identity(node, mesh)
+        .signing
+        .sign_bytes(&proto::seal_input(&mesh, version, &material));
+    proto::DirRecord {
+        version,
+        material,
+        seal,
     }
 }
 
@@ -1928,7 +1946,12 @@ fn a_repeat_on_a_row_from_before_sends_the_answered_delivery_receipt() {
 fn held_release_receipts_go_once_the_origin_key_arrives() {
     let f = Fixture::with_remote();
     let n2: NodeId = Kid(node_entry("n2").id);
-    let records = vec![(1, f.remote.as_ref().unwrap().carol.2.clone())];
+    let records = vec![sealed(
+        "n2",
+        f.mesh,
+        1,
+        f.remote.as_ref().unwrap().carol.2.clone(),
+    )];
 
     // Bob's mail, as if it had come from n2.
     let msg_id = f.send();

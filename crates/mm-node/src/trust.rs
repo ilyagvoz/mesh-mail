@@ -998,6 +998,28 @@ impl NodeTrust {
         out
     }
 
+    /// Forgets that `oids`, open Revocations of their groups (row 40 (d)),
+    /// went to `peer`: a push that carried them got no answer, so the
+    /// group's next turn sends them again ([`Self::group_turn`]). Any
+    /// other oid is passed over.
+    pub fn unsend_open(&self, peer: Kid, oids: &[(RevocationGroup, Oid)]) {
+        let mut junk = lock(&self.shared.junk);
+        for (group, o) in oids {
+            if let Some(sent) = junk
+                .revocations_open_sent
+                .get_mut(&(peer, group.0, group.1))
+            {
+                sent.remove(o);
+            }
+        }
+    }
+
+    /// The (signer, subject) of held Revocation `oid` when the node paces
+    /// it toward each peer (row 40 (a)): see [`Self::paced_revocations`].
+    pub fn paced_revocation(&self, oid: &Oid) -> Option<RevocationGroup> {
+        self.read().paced_revocation(oid)
+    }
+
     /// The signer of a stored object.
     pub fn signer_of(&self, oid: &Oid) -> Option<Kid> {
         self.read().get(oid).map(|s| s.header.signer)
@@ -1318,6 +1340,15 @@ impl NodeTrust {
         oids.iter()
             .filter_map(|o| set.get(o))
             .map(|s| s.obj.encode())
+            .collect()
+    }
+
+    /// [`Self::encoded`], each beside its oid, so a send knows what each
+    /// page carried.
+    pub fn encoded_with_oids(&self, oids: &[Oid]) -> Vec<(Oid, Vec<u8>)> {
+        let set = self.read();
+        oids.iter()
+            .filter_map(|o| set.get(o).map(|s| (*o, s.obj.encode())))
             .collect()
     }
 

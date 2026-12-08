@@ -12,6 +12,8 @@ use mm_core::MessageId;
 use mm_core::ids::{Kid, MailboxId, NodeId, Oid};
 use rusqlite::{Connection, OptionalExtension, Params, Row, Statement, Transaction, params};
 
+use crate::proto::DirRecord;
+
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
 const SCHEMA: &str = "
@@ -23,7 +25,7 @@ CREATE TABLE IF NOT EXISTS bundles(mailbox BLOB PRIMARY KEY, epoch INTEGER NOT N
     bundle BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS versions(mailbox BLOB PRIMARY KEY, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS remote(address TEXT PRIMARY KEY, version INTEGER NOT NULL,
-    material BLOB NOT NULL);
+    material BLOB NOT NULL, seal BLOB, home BLOB);
 CREATE TABLE IF NOT EXISTS logs(mailbox BLOB NOT NULL, seq INTEGER NOT NULL,
     kind INTEGER NOT NULL, filed_hlc INTEGER NOT NULL, body BLOB NOT NULL,
     dedup BLOB NOT NULL, PRIMARY KEY(mailbox, seq), UNIQUE(mailbox, dedup));
@@ -63,6 +65,34 @@ fn arr<const N: usize>(v: Vec<u8>) -> Result<[u8; N]> {
             format!("a stored value of {len} bytes where {N} belong").into(),
         )
     })
+}
+
+/// A directory record stored from another node. `sealed` holds its seal
+/// and home node; `None` for one stored before versions were sealed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRow {
+    pub version: u64,
+    pub material: Vec<u8>,
+    pub sealed: Option<([u8; 64], NodeId)>,
+}
+
+/// A stored record's seal and home node, if both are there and whole. A
+/// row stored before versions were sealed has neither; one with a part
+/// missing or of another length counts as unsealed too, so a sealed record
+/// replaces it, rather than failing every read of its address.
+fn sealed_parts(seal: Option<Vec<u8>>, home: Option<Vec<u8>>) -> Option<([u8; 64], NodeId)> {
+    Some((seal?.try_into().ok()?, Kid(home?.try_into().ok()?)))
+}
+
+/// What [`MailStore::put_remote`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PutRemote {
+    Stored,
+    /// The same home node's record at this version or a higher one is
+    /// stored.
+    NotNewer,
+    /// A record that another home node sealed is stored: its material.
+    OtherHome(Vec<u8>),
 }
 
 /// A log entry as stored: (seq, kind, filed hlc, body).
@@ -203,6 +233,20 @@ impl MailStore {
         )?;
         if !has_delivery {
             tx.execute_batch("ALTER TABLE releases ADD COLUMN delivery BLOB")?;
+        }
+        let has_seal: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote') WHERE name = 'seal')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_seal {
+            // Records stored before versions were sealed keep serving
+            // devices, but none goes to a peer, and any sealed record of
+            // the same address replaces it (design v1.4 row 49).
+            tx.execute_batch(
+                "ALTER TABLE remote ADD COLUMN seal BLOB;
+                 ALTER TABLE remote ADD COLUMN home BLOB;",
+            )?;
         }
         if !had_release_sends {
             // A store from before held sends were kept: its releases' sends
@@ -445,36 +489,121 @@ impl MailStore {
         bump_version(self.conn.ready()?, mailbox)
     }
 
-    pub fn remote(&self, address: &str) -> Result<Option<(u64, Vec<u8>)>> {
+    /// The record stored for `address`: its version and material, and
+    /// its seal and home node unless it was stored before versions were
+    /// sealed.
+    pub fn remote(&self, address: &str) -> Result<Option<RemoteRow>> {
         self.conn
             .query_row(
-                "SELECT version, material FROM remote WHERE address = ?1",
+                "SELECT version, material, seal, home FROM remote WHERE address = ?1",
                 [address],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(RemoteRow {
+                        version: r.get(0)?,
+                        material: r.get(1)?,
+                        sealed: sealed_parts(r.get(2)?, r.get(3)?),
+                    })
+                },
             )
             .optional()
     }
 
-    /// Stores a record learned from another node if newer; true if stored.
-    pub fn put_remote(&self, address: &str, version: u64, material: &[u8]) -> Result<bool> {
-        if let Some((old, _)) = self.remote(address)?
-            && old >= version
-        {
-            return Ok(false);
+    /// Stores a record that home node `home` sealed, learned from another
+    /// node, if it is new for its address: none is stored, the stored one
+    /// was stored before versions were sealed, or it is the same home
+    /// node's at a lower version. A stored record of another home node
+    /// stays: versions of two nodes do not compare, and the caller decides
+    /// with [`MailStore::replace_remote`].
+    pub fn put_remote(&self, address: &str, home: &NodeId, rec: &DirRecord) -> Result<PutRemote> {
+        match self.remote(address)? {
+            Some(RemoteRow {
+                sealed: Some((_, stored_home)),
+                material,
+                ..
+            }) if stored_home != *home => return Ok(PutRemote::OtherHome(material)),
+            Some(RemoteRow {
+                sealed: Some(_),
+                version,
+                ..
+            }) if version >= rec.version => return Ok(PutRemote::NotNewer),
+            _ => {}
         }
-        self.conn.execute(
-            "INSERT OR REPLACE INTO remote(address, version, material) VALUES (?1, ?2, ?3)",
-            params![address, version, material],
-        )?;
-        Ok(true)
+        self.write_remote(address, home, rec)?;
+        Ok(PutRemote::Stored)
     }
 
+    /// Replaces the record stored for `address` with `rec`, if the stored
+    /// one is still `old` (its material); true if stored. If another write
+    /// came first, `rec` is put as [`MailStore::put_remote`] puts it: a
+    /// concurrent record of the same home, say, is then ordered by version,
+    /// so the newer of the two stays whichever was written first.
+    pub fn replace_remote(
+        &self,
+        address: &str,
+        home: &NodeId,
+        rec: &DirRecord,
+        old: &[u8],
+    ) -> Result<bool> {
+        match self.remote(address)? {
+            Some(row) if row.material == old => {
+                self.write_remote(address, home, rec)?;
+                Ok(true)
+            }
+            _ => Ok(self.put_remote(address, home, rec)? == PutRemote::Stored),
+        }
+    }
+
+    fn write_remote(&self, address: &str, home: &NodeId, rec: &DirRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO remote(address, version, material, seal, home)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                address,
+                rec.version,
+                rec.material,
+                &rec.seal[..],
+                &home.0[..]
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every record stored from other nodes, sealed or not:
+    /// (address, version, material).
     pub fn remotes(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
         let mut st = self
             .conn
             .prepare("SELECT address, version, material FROM remote ORDER BY address")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect()
+    }
+
+    /// The records stored from other nodes with their seals, as they go to
+    /// a peer; those stored before versions were sealed are left out, and
+    /// so is a row whose seal or home is not whole (one no write of this
+    /// store makes): it counts as unsealed, as in [`MailStore::remote`].
+    pub fn sealed_remotes(&self) -> Result<Vec<DirRecord>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT version, material, seal, home FROM remote ORDER BY address")?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                sealed_parts(r.get(2)?, r.get(3)?),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let (version, material, Some((seal, _))) = row? {
+                out.push(DirRecord {
+                    version,
+                    material,
+                    seal,
+                });
+            }
+        }
+        Ok(out)
     }
 
     // ----- mailbox logs -----

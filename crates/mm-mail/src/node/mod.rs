@@ -46,9 +46,9 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::devauth::DeviceGate;
-use crate::proto::{self, Material, NodeEntry, WireEntry, kind, op, status};
+use crate::proto::{self, DirRecord, Material, NodeEntry, WireEntry, kind, op, status};
 use hlc::Hlc;
-use store::{DeviceRow, EscrowRow, MailStore, NewEntry};
+use store::{DeviceRow, EscrowRow, MailStore, NewEntry, PutRemote};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -630,13 +630,7 @@ impl MailCore {
             tracing::info!(node = %self.me.name, "NodeKeys in doubt settled from the store");
         }
         if changed {
-            let records: Vec<(u64, Vec<u8>)> = self
-                .accounts
-                .keys()
-                .filter_map(|mb| self.local_material(mb).ok().flatten())
-                .map(|(v, m)| (v, m.encode()))
-                .collect();
-            self.flood(records);
+            self.flood(self.local_records());
         }
     }
 
@@ -785,6 +779,65 @@ impl MailCore {
         out
     }
 
+    /// `material` at `version` with this node's seal (design v1.4 row 49).
+    fn seal(&self, version: u64, material: Vec<u8>) -> DirRecord {
+        let seal =
+            self.me
+                .signing
+                .sign_bytes(&proto::seal_input(&self.me.mesh, version, &material));
+        DirRecord {
+            version,
+            material,
+            seal,
+        }
+    }
+
+    /// This node's own users' records, sealed, as they go to a peer.
+    fn local_records(&self) -> Vec<DirRecord> {
+        self.accounts
+            .keys()
+            .filter_map(|mb| self.local_material(mb).ok().flatten())
+            .map(|(v, m)| self.seal(v, m.encode()))
+            .collect()
+    }
+
+    /// Every record that may go to a peer: this node's own, sealed, and
+    /// those learned with their seals. One stored before versions were
+    /// sealed stays here, for devices: a peer would refuse it.
+    fn sealed_records(&self) -> Vec<DirRecord> {
+        let mut out = self.local_records();
+        match self.store().sealed_remotes() {
+            Ok(remotes) => out.extend(remotes),
+            Err(e) => tracing::warn!(
+                node = %self.me.name,
+                "cannot read the directory records to send on: {e}"
+            ),
+        }
+        out
+    }
+
+    /// A record's key in an outbox ([`RecordKey`]). The home is the
+    /// UserCert's signer, unchecked here: a record is checked before it
+    /// is stored, and so before it is sent on.
+    fn record_key(&self, rec: &DirRecord) -> RecordKey {
+        Material::decode(&rec.material)
+            .ok()
+            .and_then(|m| {
+                let uc = SignedObject::decode(&m.user_cert, &self.limits).ok()?;
+                let home = uc.header(&self.limits).ok()?.signer;
+                Some(RecordKey::Address(m.address, home))
+            })
+            .unwrap_or_else(|| RecordKey::Raw(rec.material.clone()))
+    }
+
+    /// Records with their keys, decoded once for every outbox they go to.
+    fn keyed(&self, records: Vec<DirRecord>) -> Vec<(RecordKey, DirRecord)> {
+        records
+            .into_iter()
+            .map(|r| (self.record_key(&r), r))
+            .collect()
+    }
+
     /// Lookup (op 33) as a LAN or WAN device asks it.
     #[cfg(test)]
     fn lookup(&self, addresses: &[String]) -> Vec<Vec<u8>> {
@@ -816,10 +869,10 @@ impl MailCore {
             .collect()
     }
 
-    /// Checks a record learned from another node: its UserCert is signed
-    /// by the allied node its address names, its DeviceCerts and KeyBundle
-    /// by the user's identity key, its NodeKeys by the same node.
-    fn check_material(&self, m: &Material) -> Result<(), String> {
+    /// The node whose address a record's UserCert binds: the UserCert
+    /// is signed by an allied node, and the address is its local part at
+    /// that node's name now, for its mailbox. That node's id and key.
+    fn record_home(&self, m: &Material) -> Result<(NodeId, PublicKey, Verified<UserCert>), String> {
         let uc = SignedObject::decode(&m.user_cert, &self.limits).map_err(|e| e.to_string())?;
         let signer = uc.header(&self.limits).map_err(|e| e.to_string())?.signer;
         let node_key = self
@@ -840,6 +893,44 @@ impl MailCore {
         {
             return Err("address does not match its certificate".into());
         }
+        Ok((signer, node_key, uc))
+    }
+
+    /// Checks a record learned from another node: its UserCert is signed
+    /// by the allied node its address names, its DeviceCerts and KeyBundle
+    /// by the user's identity key, its NodeKeys by the same node. What
+    /// [`MailCore::check_record`] checks besides the seal.
+    #[cfg(test)]
+    fn check_material(&self, m: &Material) -> Result<(), String> {
+        let (signer, node_key, uc) = self.record_home(m)?;
+        self.check_parts(m, signer, &node_key, &uc)
+    }
+
+    /// [`MailCore::check_material`], and first the record's seal: its
+    /// version and exact material are signed by the same node, the one its
+    /// address names (design v1.4 row 49). No other node, allied or not,
+    /// can raise a record's version. The home node, on success.
+    fn check_record(&self, rec: &DirRecord, m: &Material) -> Result<NodeId, String> {
+        let (signer, node_key, uc) = self.record_home(m)?;
+        node_key
+            .verify(
+                &proto::seal_input(&self.me.mesh, rec.version, &rec.material),
+                &rec.seal,
+            )
+            .map_err(|_| "the record's version is not sealed by its home node")?;
+        self.check_parts(m, signer, &node_key, &uc)?;
+        Ok(signer)
+    }
+
+    /// The rest of [`MailCore::check_material`], once the UserCert of
+    /// `signer` (whose key is `node_key`) has checked.
+    fn check_parts(
+        &self,
+        m: &Material,
+        signer: NodeId,
+        node_key: &PublicKey,
+        uc: &Verified<UserCert>,
+    ) -> Result<(), String> {
         let uik = PublicKey::from_bytes(&uc.body().uik_pk).map_err(|e| e.to_string())?;
         // A KEM key that may not be published refuses the record, as a
         // device would (design v1.4 row 34 (c)).
@@ -857,7 +948,7 @@ impl MailCore {
         // A release key that may not be published (of small order, or a
         // suite-2 key no sender can seal to) refuses the record (design
         // v1.4 row 34 (c)).
-        let nk = mm_crypto::trust::verify_node_keys(&nk, &node_key, &self.me.mesh, &self.limits)
+        let nk = mm_crypto::trust::verify_node_keys(&nk, node_key, &self.me.mesh, &self.limits)
             .map_err(|e| e.to_string())?;
         if let Some(pk) = suite_1_release_key(nk.body()) {
             let learned = keep_newest(
@@ -875,40 +966,69 @@ impl MailCore {
     }
 
     /// Takes in directory records from a neighbour; returns those that were
-    /// new here, to pass on.
-    fn absorb(&self, records: &[(u64, Vec<u8>)]) -> Vec<(u64, Vec<u8>)> {
+    /// new here, to pass on. Per address, a record replaces the one stored
+    /// only at a higher version that its home node sealed. A record of
+    /// another home node (the address's node name moved to another node)
+    /// replaces it only once the stored one's node no longer holds that
+    /// address: versions of two nodes do not compare. No record of an
+    /// address at this node's own name is taken from another node: this
+    /// node is that name's home, whoever else claims it.
+    fn absorb(&self, records: &[DirRecord]) -> Vec<DirRecord> {
+        let own_name = format!("@{}", self.me.name);
         let mut fresh = Vec::new();
-        for (version, bytes) in records {
-            let Ok(m) = Material::decode(bytes) else {
+        for rec in records {
+            let Ok(m) = Material::decode(&rec.material) else {
                 continue;
             };
-            if self.accounts.contains_key(&m.mailbox) {
+            if self.accounts.contains_key(&m.mailbox) || m.address.ends_with(&own_name) {
                 continue;
             }
-            if let Err(why) = self.check_material(&m) {
-                tracing::debug!(node = %self.me.name, "directory record refused: {why}");
+            // A record held already, sealed, at this version or a higher
+            // one (every session's first sync sends them all again): the
+            // same material names the same home, so nothing would change.
+            if let Ok(Some(held)) = self.store().remote(&m.address)
+                && held.sealed.is_some()
+                && held.material == rec.material
+                && held.version >= rec.version
+            {
                 continue;
             }
-            if let Ok(true) = self.store().put_remote(&m.address, *version, bytes) {
-                fresh.push((*version, bytes.clone()));
+            let home = match self.check_record(rec, &m) {
+                Ok(home) => home,
+                Err(why) => {
+                    tracing::debug!(node = %self.me.name, "directory record refused: {why}");
+                    continue;
+                }
+            };
+            let put = self.store().put_remote(&m.address, &home, rec);
+            let stored = match put {
+                Ok(PutRemote::Stored) => true,
+                Ok(PutRemote::OtherHome(old)) => {
+                    // Checked without the store's lock, then replaced only
+                    // if the stored record is still the one checked.
+                    let stays = Material::decode(&old)
+                        .is_ok_and(|o| o.address == m.address && self.record_home(&o).is_ok());
+                    !stays
+                        && self
+                            .store()
+                            .replace_remote(&m.address, &home, rec, &old)
+                            .unwrap_or(false)
+                }
+                Ok(PutRemote::NotNewer) | Err(_) => false,
+            };
+            if stored {
+                fresh.push(rec.clone());
             }
         }
         fresh
     }
 
-    fn delta_request(records: &[(u64, Vec<u8>)]) -> Request {
+    fn delta_request(records: &[DirRecord]) -> Request {
         Request::new(
             op::STATE_DELTA,
             Value::map([(
                 0,
-                Value::Array(
-                    records
-                        .iter()
-                        .map(|(v, m)| {
-                            Value::map([(0, Value::Uint(*v)), (1, Value::bytes(m.clone()))])
-                        })
-                        .collect(),
-                ),
+                Value::Array(records.iter().map(DirRecord::to_value).collect()),
             )]),
         )
     }
@@ -916,13 +1036,13 @@ impl MailCore {
     /// Sends records to every live neighbour, each through its own outbox:
     /// see [`MailCore::send_records`]. A slow neighbour holds back only
     /// its own.
-    fn flood(&self, records: Vec<(u64, Vec<u8>)>) {
+    fn flood(&self, records: Vec<DirRecord>) {
         self.flood_from(records, None);
     }
 
     /// As [`MailCore::flood`], to every neighbour but `source`, the one the
     /// records came from: it holds them at these versions already.
-    fn flood_from(&self, records: Vec<(u64, Vec<u8>)>, source: Option<PeerId>) {
+    fn flood_from(&self, records: Vec<DirRecord>, source: Option<PeerId>) {
         if records.is_empty() {
             return;
         }
@@ -933,7 +1053,7 @@ impl MailCore {
             s.retain(|x| !x.session.is_closed());
             s.clone()
         };
-        let records = keyed(records);
+        let records = self.keyed(records);
         for n in neighbours {
             if Some(n.session.peer()) != source {
                 self.send_records(&n, &records);
@@ -947,11 +1067,11 @@ impl MailCore {
     /// however many floods come meanwhile, and a record superseded while it
     /// waited never goes. Nor does one already sent to the neighbour on
     /// this session, at that version or newer.
-    fn send_records(&self, n: &Neighbour, records: &[(RecordKey, u64, Vec<u8>)]) {
+    fn send_records(&self, n: &Neighbour, records: &[(RecordKey, DirRecord)]) {
         {
             let mut o = lock(&n.outbox);
-            for (k, v, m) in records {
-                o.put(k, *v, m);
+            for (k, r) in records {
+                o.put(k, r);
             }
         }
         self.drain(n);
@@ -1014,10 +1134,7 @@ impl MailCore {
                     }
                     batch
                 };
-                let batch: Vec<(u64, Vec<u8>)> = keyed_batch
-                    .iter()
-                    .map(|(_, v, m)| (*v, m.clone()))
-                    .collect();
+                let batch: Vec<DirRecord> = keyed_batch.iter().map(|(_, r)| r.clone()).collect();
                 let req = Self::delta_request(&batch);
                 let timeout = delta_timeout(delta_frame_len(&batch), kbps, read_limit);
                 let mut answered = false;
@@ -1100,7 +1217,7 @@ impl MailCore {
 
     fn publish_local(&self, mailbox: &MailboxId) {
         if let Ok(Some((v, m))) = self.local_material(mailbox) {
-            self.flood(vec![(v, m.encode())]);
+            self.flood(vec![self.seal(v, m.encode())]);
         }
     }
 
@@ -3540,11 +3657,21 @@ impl MailCore {
         match req.op {
             op::STATE_DELTA => {
                 let mut records = Vec::new();
+                let mut unsealed = 0usize;
                 for r in proto::array_at(&req.body, 0, "records")? {
-                    records.push((
-                        proto::u64_at(r, 0, "version")?,
-                        proto::bytes_at(r, 1, "material")?,
-                    ));
+                    // A record without a seal (from a node that does not
+                    // seal versions yet) is refused alone (row 49).
+                    match DirRecord::from_value(r)? {
+                        Some(rec) => records.push(rec),
+                        None => unsealed += 1,
+                    }
+                }
+                if unsealed > 0 {
+                    tracing::info!(
+                        node = %self.me.name,
+                        "{unsealed} directory records refused: their versions are not sealed \
+                         (a neighbour that does not seal record versions yet)"
+                    );
                 }
                 let fresh = self.absorb(&records);
                 if self
@@ -3758,26 +3885,15 @@ struct Neighbour {
     outbox: Arc<Mutex<Outbox>>,
 }
 
-/// What a directory record is the newest of: its address, or, for bytes
-/// that do not decode as a record, the bytes themselves.
+/// What a directory record is the newest of: its address and its home
+/// node, the one whose UserCert binds the address (versions of two home
+/// nodes do not compare: once an address's name passes to another node,
+/// that node's record may come at a lower version), or, for bytes that do
+/// not decode as a record, the bytes themselves.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RecordKey {
-    Address(String),
+    Address(String, NodeId),
     Raw(Vec<u8>),
-}
-
-/// Records with their keys, decoded once for every outbox they go to.
-fn keyed(records: Vec<(u64, Vec<u8>)>) -> Vec<(RecordKey, u64, Vec<u8>)> {
-    records
-        .into_iter()
-        .map(|(v, m)| {
-            let key = Material::decode(&m).map_or_else(
-                |_| RecordKey::Raw(m.clone()),
-                |x| RecordKey::Address(x.address),
-            );
-            (key, v, m)
-        })
-        .collect()
 }
 
 /// Records waiting to go to one neighbour: one per key, its newest
@@ -3785,7 +3901,7 @@ fn keyed(records: Vec<(u64, Vec<u8>)>) -> Vec<(RecordKey, u64, Vec<u8>)> {
 #[derive(Debug, Default)]
 struct Outbox {
     order: std::collections::VecDeque<RecordKey>,
-    records: HashMap<RecordKey, (u64, Vec<u8>)>,
+    records: HashMap<RecordKey, DirRecord>,
     /// The newest version per key taken for the neighbour on this session,
     /// sent or in flight: it holds that one, or soon will, so an older or
     /// equal one is not sent again. A batch that fails is taken back.
@@ -3800,17 +3916,16 @@ impl Outbox {
     /// Queues a record, unless one as new or newer for its key waits, or
     /// went to the neighbour: a newer one takes the older one's place in
     /// the queue.
-    fn put(&mut self, key: &RecordKey, version: u64, material: &[u8]) {
-        if self.given.get(key).is_some_and(|v| *v >= version) {
+    fn put(&mut self, key: &RecordKey, record: &DirRecord) {
+        if self.given.get(key).is_some_and(|v| *v >= record.version) {
             return;
         }
         match self.records.get_mut(key) {
-            Some(held) if held.0 >= version => {}
-            Some(held) => *held = (version, material.to_vec()),
+            Some(held) if held.version >= record.version => {}
+            Some(held) => *held = record.clone(),
             None => {
                 self.order.push_back(key.clone());
-                self.records
-                    .insert(key.clone(), (version, material.to_vec()));
+                self.records.insert(key.clone(), record.clone());
             }
         }
     }
@@ -3819,27 +3934,27 @@ impl Outbox {
     /// stays within `frame` bytes ([`delta_frame_len`]): at least one, as a
     /// record too large for the frame goes alone (a receiver reads frames
     /// up to 1 MiB whatever the link). Empty when nothing waits.
-    fn take(&mut self, frame: usize) -> Vec<(RecordKey, u64, Vec<u8>)> {
+    fn take(&mut self, frame: usize) -> Vec<(RecordKey, DirRecord)> {
         let mut out = Vec::new();
         let mut size = DELTA_FRAME_OVERHEAD;
         while let Some(key) = self.order.front() {
-            let add = self.records[key].1.len() + DELTA_RECORD_OVERHEAD;
+            let add = self.records[key].material.len() + DELTA_RECORD_OVERHEAD;
             if !out.is_empty() && size + add > frame {
                 break;
             }
             size += add;
             let key = self.order.pop_front().expect("a key is queued");
-            let (v, m) = self.records.remove(&key).expect("each key queued is held");
-            let given = self.given.entry(key.clone()).or_insert(v);
-            *given = (*given).max(v);
-            out.push((key, v, m));
+            let r = self.records.remove(&key).expect("each key queued is held");
+            let given = self.given.entry(key.clone()).or_insert(r.version);
+            *given = (*given).max(r.version);
+            out.push((key, r));
         }
         out
     }
 
     /// Notes a batch the neighbour took: its failures are forgotten.
-    fn delivered(&mut self, batch: &[(RecordKey, u64, Vec<u8>)]) {
-        for (k, _, _) in batch {
+    fn delivered(&mut self, batch: &[(RecordKey, DirRecord)]) {
+        for (k, _) in batch {
             self.failed.remove(k);
         }
     }
@@ -3851,9 +3966,10 @@ impl Outbox {
     /// cannot carry it in time, would have it sent for as long as the
     /// session lasts); a newer version, or the next session's start, still
     /// sends it. Returns how many were dropped.
-    fn retake(&mut self, batch: Vec<(RecordKey, u64, Vec<u8>)>) -> usize {
+    fn retake(&mut self, batch: Vec<(RecordKey, DirRecord)>) -> usize {
         let mut dropped = 0;
-        for (k, v, m) in batch {
+        for (k, r) in batch {
+            let v = r.version;
             if self.given.get(&k) == Some(&v) {
                 self.given.remove(&k);
             }
@@ -3870,7 +3986,7 @@ impl Outbox {
             if rounds >= DELTA_MAX_ROUNDS {
                 dropped += 1;
             } else {
-                self.put(&k, v, &m);
+                self.put(&k, &r);
             }
         }
         dropped
@@ -3900,28 +4016,29 @@ const FLOOD_MAX_FRAME: usize = 256 * 1024;
 const DELTA_FRAME_OVERHEAD: usize = 32;
 
 /// Bytes each record adds to a STATE_DELTA besides its material, at most:
-/// its map (1), two keys (2), the version (9) and the material's head (9).
-const DELTA_RECORD_OVERHEAD: usize = 24;
+/// its map (1), three keys (3), the version (9), the material's head (9),
+/// and the seal (64) with its head (2).
+const DELTA_RECORD_OVERHEAD: usize = 88;
 
 /// The frame bytes a STATE_DELTA of `batch` takes, at most.
-fn delta_frame_len(batch: &[(u64, Vec<u8>)]) -> usize {
+fn delta_frame_len(batch: &[DirRecord]) -> usize {
     DELTA_FRAME_OVERHEAD
         + batch
             .iter()
-            .map(|r| r.1.len() + DELTA_RECORD_OVERHEAD)
+            .map(|r| r.material.len() + DELTA_RECORD_OVERHEAD)
             .sum::<usize>()
 }
 
 /// Splits records, in order, into the STATE_DELTA batches an outbox gives
 /// for a link frame of `frame` bytes (each record under its own key).
 #[cfg(test)]
-fn flood_batches(records: Vec<(u64, Vec<u8>)>, frame: usize) -> Vec<Vec<(u64, Vec<u8>)>> {
+fn flood_batches(records: Vec<DirRecord>, frame: usize) -> Vec<Vec<DirRecord>> {
     let mut o = Outbox::default();
-    for (i, (v, m)) in records.into_iter().enumerate() {
-        o.put(&RecordKey::Raw(i.to_be_bytes().to_vec()), v, &m);
+    for (i, r) in records.into_iter().enumerate() {
+        o.put(&RecordKey::Raw(i.to_be_bytes().to_vec()), &r);
     }
     std::iter::from_fn(|| Some(o.take(frame)).filter(|b| !b.is_empty()))
-        .map(|b| b.into_iter().map(|(_, v, m)| (v, m)).collect())
+        .map(|b| b.into_iter().map(|(_, r)| r).collect())
         .collect()
 }
 
@@ -4149,10 +4266,11 @@ impl Service for MailCore {
             s.retain(|x| !x.session.is_closed());
             s.push(n.clone());
         }
-        let records: Vec<(u64, Vec<u8>)> =
-            self.records().into_iter().map(|(_, v, m)| (v, m)).collect();
-        // Every record held can outgrow one frame: in batches, as a flood.
-        self.send_records(&n, &keyed(records));
+        // Every record that may go to a peer, sealed (one stored before
+        // versions were sealed stays here). It can outgrow one frame: in
+        // batches, as a flood.
+        let records = self.keyed(self.sealed_records());
+        self.send_records(&n, &records);
     }
 }
 
