@@ -1017,7 +1017,8 @@ impl Transport {
             Err(e) => {
                 let (lo, hi) = self.settings.refusal_delay;
                 let delay = lock(&self.rng).duration_between(lo, hi);
-                if matches!(e, AuthError::Timeout) && conn.stats().frame_rx.stream == 0 {
+                let silent = || conn.stats().frame_rx.stream == 0;
+                if matches!(e, AuthError::Timeout) && silent() {
                     // Nothing of a sign-in came. A dialler waits a round
                     // trip past this limit (see [`Transport::dial_with`]),
                     // and one whose sign-in is stuck then closes with
@@ -1030,7 +1031,10 @@ impl Transport {
                     // settled.
                     let trip = conn.rtt().max(took).min(limit);
                     let _ = tokio::time::timeout(delay + trip, conn.closed()).await;
-                    if given_up_by_peer(&conn) {
+                    // Still nothing of a sign-in? One begun during this
+                    // wait timed out part sent, a refusal as before: its
+                    // 0x18 does not make it given up.
+                    if given_up_by_peer(&conn) && silent() {
                         self.record(Strike::GivenUp, addr);
                         return Err(AdmitError::GivenUp);
                     }
@@ -2628,9 +2632,10 @@ mod tests {
     }
 
     /// A dialler that never finishes signing in: it sends nothing, or,
-    /// with `.1`, the first bytes of its frame, and then waits.
+    /// with `.1`, the first bytes of its frame that long after its
+    /// handshake, and then waits.
     #[derive(Debug)]
-    struct Stalled(crate::SharedSecretTrust, bool);
+    struct Stalled(crate::SharedSecretTrust, Option<Duration>);
 
     impl Authenticator for Stalled {
         fn local_id(&self) -> PeerId {
@@ -2643,7 +2648,8 @@ mod tests {
             _expected: PeerId,
         ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
             Box::pin(async move {
-                if self.1 {
+                if let Some(after) = self.1 {
+                    tokio::time::sleep(after).await;
                     let (mut send, _recv) = conn
                         .open_bi()
                         .await
@@ -2777,20 +2783,23 @@ mod tests {
     /// [`slow_sign_in`]'s relay holding 600 ms each way, its limit runs
     /// out 3.0 s in, the 0x18 arrives at 3.6 s, and it waits for one
     /// until 4.4 s (the refusal's delay and its round trip of about
-    /// 1.2 s). Where part of a sign-in came, it is a refusal, as before.
+    /// 1.2 s). Where part of a sign-in came, it is a refusal, as before:
+    /// also where it came only after the limit, within that wait, and
+    /// before the 0x18 (sent 2.1 s after the dialler's handshake at about
+    /// 0.6 s, it arrives at about 3.3 s).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_silent_sign_in_given_up_past_the_peers_limit_is_no_refusal() {
         let b = PeerId::for_test_name("b");
         let (mesh, secret) = ([1; 32], [2; 32]);
-        let stalled = |partly| {
+        let stalled = |part_after| {
             Some(Stalled(
                 crate::SharedSecretTrust::new(PeerId::for_test_name("a"), mesh, secret),
-                partly,
+                part_after,
             ))
         };
-        let run = |partly: bool| async move {
+        let run = |part_after: Option<Duration>| async move {
             let (dialler, via, admitted) =
-                slow_sign_in(ms(600), stalled(partly), Duration::from_secs(30)).await;
+                slow_sign_in(ms(600), stalled(part_after), Duration::from_secs(30)).await;
             let dialled = tokio::time::timeout(
                 Duration::from_secs(10),
                 dialler.dial(via, b, LinkClass::Lan.settings()),
@@ -2803,12 +2812,15 @@ mod tests {
                 .expect("admit returns")
                 .unwrap()
         };
-        let (silent, partly) = tokio::join!(run(false), run(true));
+        let (silent, partly, late) =
+            tokio::join!(run(None), run(Some(Duration::ZERO)), run(Some(ms(2100))));
         assert!(matches!(silent, Err(AdmitError::GivenUp)), "{silent:?}");
-        assert!(
-            matches!(partly, Err(AdmitError::Auth(AuthError::Timeout))),
-            "{partly:?}"
-        );
+        for refused in [partly, late] {
+            assert!(
+                matches!(refused, Err(AdmitError::Auth(AuthError::Timeout))),
+                "{refused:?}"
+            );
+        }
     }
 
     /// Both ends measure the handshake: the peer that was dialled, from
