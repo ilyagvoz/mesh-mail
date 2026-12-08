@@ -72,6 +72,7 @@ async fn connect(
         let r = server.respond(&conn).await.map(|r| Authenticated {
             peer: r.peer,
             stated_kbps: r.stated_kbps,
+            peer_hello: r.peer_hello,
         });
         if r.is_err() {
             conn.close(0x10u32.into(), b"");

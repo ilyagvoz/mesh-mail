@@ -3940,13 +3940,15 @@ async fn sync_then_flow(inner: Arc<Inner>, s: Session) {
         s.close(code, b"");
         return;
     }
+    // Ready from here (§8.6). Counted before anything hears of it, so a
+    // hook or a waiter that sees the session also sees it counted.
+    add(&inner.stats.sessions_ready, 1);
     // The hooks hear of the session before the requests held for Ready
     // (op 13 among them) are let through.
     inner.hooks_up(&s);
     inner.time_up(&s);
     lock(&inner.trust_ready).insert(s.id(), s.clone());
     inner.trust_ready_changed.notify_waiters();
-    add(&inner.stats.sessions_ready, 1);
     match nt.end_hold_after_sync(&served) {
         Ok(true) => {
             tracing::info!(node = %inner.name, %peer, "kit key 9 hold ended for the subjects this sync brought");

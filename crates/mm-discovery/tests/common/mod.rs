@@ -415,7 +415,7 @@ async fn run_node(
     config.mesh_id = *trust.read().unwrap().mesh_id().as_bytes();
     config.params = opts.node.clone();
     config.seed = ctx.seed();
-    config.hooks = vec![NodeHook::new(disc.clone(), auth.clone())];
+    config.hooks = vec![NodeHook::new(disc.clone())];
     config.trust = store;
     let spawn_ctx = ctx.clone();
     let spawner: Spawner = Arc::new(move |f| spawn_ctx.spawn(f));

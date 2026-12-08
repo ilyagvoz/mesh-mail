@@ -16,6 +16,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mm_testkit::NodeCtx;
 
@@ -1047,6 +1048,13 @@ pub struct RogueSession {
     pub stream_frames: u64,
     /// The peer sent it an AuthAccept (design §8.3).
     pub auth_accepted: bool,
+    /// How long after the peer had the rogue's whole AuthInit (its ACK of
+    /// the auth stream reached the rogue) the peer's close reached it. A
+    /// node that judges the AuthInit refuses within its refusal delay
+    /// (§8.3); one that leaves the rogue to its authentication timer
+    /// takes that timer's whole length. `None` when no close came, or the
+    /// close came before that ACK.
+    pub close_after_ack: Option<Duration>,
 }
 
 /// What a rogue saw.

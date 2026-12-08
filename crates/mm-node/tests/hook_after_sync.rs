@@ -110,6 +110,16 @@ fn ready(h: &NodeHandle) -> u64 {
     h.stats().unwrap().sessions_ready
 }
 
+/// Waits until `h` lists its session with `peer` as Ready, as its trust
+/// pushes need. A hook hears of a session just before that (so an op 13
+/// held for Ready finds the hook told), so the hook alone is not enough.
+async fn listed_ready(h: &NodeHandle, peer: PeerId) {
+    until("the session to be listed Ready", || {
+        h.trust_ready().unwrap().contains(&peer).then_some(())
+    })
+    .await;
+}
+
 /// B is Ready at once; A's trust sync is held back 3 s, and its op 13
 /// waits 0.5 s for it. B asks A for op 13 while A is still Syncing: BUSY,
 /// and A's hook neither served it nor heard of the session. Once A is
@@ -196,6 +206,7 @@ async fn revocation_then_op13(n1_params: NodeParams) {
     .unwrap();
     let s = until("n1's session with n2 to be Ready", || n1_hook.first()).await;
     until("n2 Ready too", || n2_hook.first()).await;
+    listed_ready(&n1, n2_id).await;
     let n2_trust = n2.trust().unwrap();
     *n2_hook.watch.lock().unwrap() = Some((n2_trust.clone(), oid));
 
@@ -580,6 +591,7 @@ async fn a_trust_push_that_got_no_answer_is_sent_again() {
     .unwrap();
     until("n1's session with n2 to be Ready", || n1_hook.first()).await;
     until("n2 Ready too", || n2_hook.first()).await;
+    listed_ready(&n1, n2_id).await;
     let n2_trust = n2.trust().unwrap();
     n1.insert_trust(rev).unwrap();
     until("n2 to get the revocation", || {
