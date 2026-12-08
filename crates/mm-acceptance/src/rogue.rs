@@ -49,7 +49,8 @@ const FIRST_BEACON: Duration = Duration::from_secs(15);
 /// After the first beacon, how much longer it listens for more.
 const MORE_BEACONS: Duration = Duration::from_secs(2);
 /// How long a dial may take: its QUIC handshake, then at most
-/// [`auth_patience`] for the node's answer.
+/// [`auth_patience`] and a round trip for the node's answer (see
+/// [`mm_net::Transport::dial_with`]).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How long a rogue waits for a node to answer its AuthInit once its own
@@ -63,14 +64,16 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 /// it still waits for the Finished (quinn does not buffer them), and the
 /// AuthInit is sent again only on a later probe timeout. On P2 (1.2 s
 /// round trip) that put the AuthInit at the node 11.5 s after the rogue's
-/// handshake (seed 77, rogue (c) at N3): past the 10 s a dialler waits by
-/// default, so the rogue gave the dial up as stuck (0x18), which a node
-/// rightly does not count as a refusal, and it had moved on before the
-/// node's refusal could come. The node itself was within its window.
+/// handshake (seed 77, rogue (c) at N3): past the 10 s a dialler then
+/// waited by default, so the rogue gave the dial up as stuck (0x18), which
+/// a node rightly does not count as a refusal, and it had moved on before
+/// the node's refusal could come. The node itself was within its window.
 ///
 /// So: the node's window (its auth timeout and its longest refusal delay),
 /// once more for a handshake that finished late at the node, and a few
-/// round trips of the slowest link for the close to travel. Waiting this
+/// round trips of the slowest link: one that a node whose authentication
+/// timed out waits for a dialler's 0x18 (see
+/// [`mm_net::Transport::admit`]), and the close's travel. Waiting this
 /// long lets a node that never decides on the AuthInit be closed by its own
 /// authentication timer, with the refusal's code: so the rogue times the
 /// close from the node's ACK of its AuthInit, and the run fails a close
@@ -444,12 +447,13 @@ mod tests {
             + node.refusal_delay.1;
         let patience = auth_patience();
         assert!(patience >= window * 2, "{patience:?} vs {window:?}");
-        // A dial is its QUIC handshake, then the wait for the answer; the
-        // Constrained settings the rogue dials with ask no more of it.
+        // A dial is its QUIC handshake, then the wait for the answer and a
+        // round trip on top; the Constrained settings the rogue dials with
+        // ask no more of it.
         let constrained = LinkClass::Constrained.settings();
         let limit = mm_net::auth::auth_timeout(patience, constrained.initial_rtt);
         assert_eq!(limit, patience);
-        assert!(DIAL_TIMEOUT >= limit + crate::topology::LONGEST_RTT * 3);
+        assert!(DIAL_TIMEOUT >= limit + crate::topology::LONGEST_RTT * 4);
     }
 
     #[test]
