@@ -70,6 +70,13 @@ struct Flaws {
     clock_dragged: bool,
     /// N3 claims synced time though its clock is a day off.
     clock_claims_synced: bool,
+    /// The nodes date the AcceptReceipts they sign a day ahead, as N3 did
+    /// with its own clock before its mesh time settled (design v1.4 row
+    /// 48).
+    receipts_dated_ahead: bool,
+    /// N3's mail clock took its own clock's time before mesh time settled,
+    /// and so reads a day ahead for good (design v1.4 row 48).
+    mail_clock_ahead: bool,
     /// Nodes write every body zstd-compressed but unencrypted, as a client
     /// that compressed and never encrypted would leave them.
     leak_compressed: bool,
@@ -364,7 +371,10 @@ impl World {
         self.drafts[msg].0.clone()
     }
 
-    fn receipt_to_sender(&mut self, msg: &MsgId, r: Receipt) {
+    fn receipt_to_sender(&mut self, msg: &MsgId, mut r: Receipt) {
+        if self.flaws.receipts_dated_ahead && r.kind == ReceiptKind::AcceptReceipt {
+            r.signed_ms = r.signed_ms.map(|t| t + 86_400_000);
+        }
         let dev = self.sender_device_of(msg);
         self.relay_device_receipt(msg, &dev, &r);
         if let Some(c) = self.clients.get_mut(&dev) {
@@ -388,15 +398,24 @@ fn receipt(kind: ReceiptKind, rcpt: Option<&str>, device: Option<&str>) -> Recei
         verified: true,
         linked: true,
         stamped: false,
+        // Dated as signed, by the true time.
+        signed_ms: Some(wall_ms() as u64),
+        stamp_ms: None,
         status: None,
         code: None,
     }
 }
 
+/// Puts a Stamp, dated now, on `r`.
+fn stamp(r: &mut Receipt) {
+    r.stamped = true;
+    r.stamp_ms = Some(wall_ms() as u64);
+}
+
 /// A stamped status-3 ReadReceipt with reason `code`.
 fn rejection(rcpt: &str, device: &str, code: u8, flaws: Flaws) -> Receipt {
     let mut r = receipt(ReceiptKind::ReadReceipt, Some(rcpt), Some(device));
-    r.stamped = true;
+    stamp(&mut r);
     r.status = Some(3);
     r.code = Some(if flaws.wrong_reason_codes { 3 } else { code });
     r
@@ -1289,7 +1308,7 @@ impl NodeImpl for StandIn {
             let mesh_offset =
                 (!flaws.clock_never_syncs && !n.allied.is_empty()).then_some(-own_offset);
             let mut hlc = wall_ms() + own_offset + mesh_offset.unwrap_or(0);
-            if flaws.clock_dragged && !skewed {
+            if (flaws.clock_dragged && !skewed) || (flaws.mail_clock_ahead && skewed) {
                 hlc += 86_400_000;
             }
             let time = if flaws.clock_never_syncs {
@@ -1437,7 +1456,7 @@ impl ClientImpl for StandIn {
             }
             if !flaws.no_read_receipts {
                 let mut r = receipt(ReceiptKind::ReadReceipt, Some(&addr), Some(&device));
-                r.stamped = true;
+                stamp(&mut r);
                 r.status = Some(1);
                 w.receipt_to_sender(&msg, r);
             }
@@ -2091,6 +2110,22 @@ fn cases() -> Vec<Case> {
             name: "clock-claims-synced",
             flaws: Flaws {
                 clock_claims_synced: true,
+                ..f()
+            },
+            fails: &[ClockSkew],
+        },
+        Case {
+            name: "mail-clock-ahead",
+            flaws: Flaws {
+                mail_clock_ahead: true,
+                ..f()
+            },
+            fails: &[ClockSkew],
+        },
+        Case {
+            name: "receipts-dated-ahead",
+            flaws: Flaws {
+                receipts_dated_ahead: true,
                 ..f()
             },
             fails: &[ClockSkew],

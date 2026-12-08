@@ -13,6 +13,16 @@
 //! offset (§13.1): [`MeshTime`] is a [`Clock`] that gives exactly that, so
 //! the node and its mail service date everything by it.
 //!
+//! A node is *settled* (design v1.4 row 48) once a decision finds it
+//! synced or loose, or moves it, the decisions that spend its one step at
+//! start; or once [`crate::NodeParams::time_settle_wait`] has passed since
+//! start with no such decision. A stay under rule (b) does not settle it:
+//! the one neighbour that agrees may share its fault. Until then
+//! [`Clock::settled`] is false, and nothing of the node's is dated by this
+//! time: the node's own clock may be far off, and an HLC that took that
+//! time could never move back (§13.1). The offset adopted is kept in a
+//! file ([`MeshTime::keep_in`]), and a restart starts from it.
+//!
 //! A node whose clock runs off is caught three ways: it finds its own
 //! offset (and steps to it once at start, slewing after), its neighbours
 //! list it among the sources that disagree with the time they agreed on
@@ -43,6 +53,10 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::io::{self, Write as _};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -84,6 +98,11 @@ pub const MAX_LYING: usize = 32;
 pub const MAX_OFFSET_MS: i64 = 1_000 * 366 * 86_400_000;
 /// Bytes of a TimeSample nonce.
 pub const NONCE_LEN: usize = 16;
+/// While a decision keeps confirming the same offset, the offset file's
+/// system-clock reading is written again at most this often (design v1.4
+/// row 48), so a start can still tell the clock was set back since,
+/// whenever the offset last changed.
+pub const KEEP_REFRESH_MS: u64 = 10 * 60 * 1000;
 
 const DOMAIN: &[u8] = b"MM1-TIME\x00";
 
@@ -520,6 +539,12 @@ struct State {
     refused: u64,
     /// When the sources were last looked at; `None` before the first.
     decided_at: Option<Instant>,
+    /// A decision found the node synced or loose, or moved it (row 48).
+    settled: bool,
+    /// An offset adopted or confirmed by a decision, for the offset file:
+    /// written if it changed or the file's reading is due again
+    /// ([`KEEP_REFRESH_MS`]).
+    unsaved: Option<i64>,
 }
 
 impl State {
@@ -658,6 +683,9 @@ impl State {
         } else {
             agreed.centre()
         };
+        // Kept even when unchanged: the file's system-clock reading must
+        // stay recent for the set-back check at the next start.
+        self.unsaved = Some(target);
         self.offset = Some(target);
         if !self.stepped && was == TimeState::Unsynced && target != applied {
             tracing::info!(%node, from = applied, to = target, "stepping to mesh time");
@@ -671,6 +699,14 @@ impl State {
         // still step when the mesh is found far off.
         if target != applied || d.state != TimeState::Unsynced {
             self.stepped = true;
+            // Row 48: settled with it. Not by a stay under (b): one source
+            // agreeing with a wrong clock (a liar, or a node with the same
+            // fault) would settle it there, and the step a later decision
+            // takes back could not bring its HLC with it.
+            if !self.settled {
+                tracing::info!(%node, state = ?self.time, "mesh time settled");
+                self.settled = true;
+            }
         }
     }
 }
@@ -688,6 +724,52 @@ pub struct MeshTime {
     signer: OnceLock<(SigningKey, [u8; 32])>,
     keys: OnceLock<([u8; 32], KeyLookup)>,
     state: Mutex<State>,
+    /// When this time began: the start of the node (row 48).
+    started: Instant,
+    /// `time_settle_wait`, in milliseconds.
+    settle_wait_ms: AtomicU64,
+    /// The wait ran out before a decision; logged once.
+    waited_out: AtomicBool,
+    /// Settled, by a decision or the wait: it stays so, and is read
+    /// without the lock.
+    done: AtomicBool,
+    /// Where the adopted offset is kept ([`Self::keep_in`]).
+    offset_file: OnceLock<PathBuf>,
+    /// Held while the offset file is written, so writes do not interleave;
+    /// with what the file holds: the offset and the system clock's reading
+    /// it was written with (or found with, by [`Self::keep_in`]).
+    saving: Mutex<Option<(i64, u64)>>,
+}
+
+/// The state, locked. An offset adopted while it is held is written to
+/// the offset file once the lock is let go, so no read of the clock waits
+/// on the disk.
+struct Locked<'a> {
+    st: Option<MutexGuard<'a, State>>,
+    owner: &'a MeshTime,
+}
+
+impl Deref for Locked<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.st.as_ref().expect("held until dropped")
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.st.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let unsaved = self.st.as_mut().and_then(|s| s.unsaved.take());
+        drop(self.st.take());
+        if unsaved.is_some() {
+            self.owner.save_offset(false);
+        }
+    }
 }
 
 impl fmt::Debug for MeshTime {
@@ -699,15 +781,181 @@ impl fmt::Debug for MeshTime {
 }
 
 impl MeshTime {
-    /// Mesh time over the system clock `base`, offset 0 and unsynced.
+    /// Mesh time over the system clock `base`, offset 0 and unsynced,
+    /// not settled; it settles by itself after
+    /// [`crate::NodeParams::time_settle_wait`]'s default unless
+    /// [`Self::set_settle_wait`] says otherwise.
     pub fn new(base: Arc<dyn Clock>) -> Self {
+        let wait = crate::NodeParams::default().time_settle_wait;
         Self {
             base,
             name: OnceLock::new(),
             signer: OnceLock::new(),
             keys: OnceLock::new(),
             state: Mutex::new(State::default()),
+            started: Instant::now(),
+            settle_wait_ms: AtomicU64::new(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
+            waited_out: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            offset_file: OnceLock::new(),
+            saving: Mutex::new(None),
         }
+    }
+
+    /// How long after its start this time settles with no decision
+    /// ([`crate::NodeParams::time_settle_wait`]).
+    pub fn set_settle_wait(&self, wait: Duration) {
+        self.settle_wait_ms.store(
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Keeps the offset this time adopts in `path`, and starts from the one
+    /// kept there, if any (design v1.4 row 48): still unsynced and not
+    /// settled, its one step at start unspent, but dating by the mesh time
+    /// it last had rather than by a system clock it knew to be off. Call
+    /// once, before anything is dated by this time. A file that cannot be
+    /// read is left aside: it is a starting point, not a floor (the HLC's
+    /// own file is that, §13.1). So is an offset kept when the system clock
+    /// read later than it does now: the clock was set back since, most
+    /// likely put right, and the offset that made up for it would now put
+    /// the node off by as much. That reading is the system clock's when
+    /// the node last ran with the offset (written again while decisions
+    /// confirm it, and at a clean stop, [`Self::keep_now`]), not when the
+    /// offset was first adopted.
+    pub fn keep_in(&self, path: &Path) {
+        if self.offset_file.set(path.to_path_buf()).is_err() {
+            return;
+        }
+        let kept = match std::fs::read(path) {
+            Ok(b) => <[u8; 16]>::try_from(b.as_slice()).ok().and_then(|b| {
+                let (o, at) = b.split_at(8);
+                let offset = i64::from_be_bytes(o.try_into().ok()?);
+                let at = u64::from_be_bytes(at.try_into().ok()?);
+                (offset.unsigned_abs() <= MAX_OFFSET_MS.unsigned_abs()).then_some((offset, at))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(node = %self.name(), "kept mesh offset unreadable: {e}");
+                return;
+            }
+        };
+        let Some((offset, at)) = kept else {
+            tracing::warn!(node = %self.name(), "kept mesh offset damaged; starting from 0");
+            return;
+        };
+        if self.base.now_ms() < at {
+            tracing::warn!(
+                node = %self.name(),
+                "the system clock was set back since the mesh offset was kept; starting from 0"
+            );
+            return;
+        }
+        let taken = {
+            let mut st = self.lock();
+            let first = st.decided_at.is_none();
+            if first {
+                st.applied = offset;
+            }
+            first
+        };
+        if taken {
+            // What the file holds, for the writes to come; taken after the
+            // state's lock is let go (the order is `saving`, then `state`).
+            self.saving
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert((offset, at));
+        }
+    }
+
+    /// Writes the offset in force to the offset file with the system
+    /// clock's reading now, so the next start can tell whether the clock
+    /// was set back while the node was stopped (row 48). Call at a clean
+    /// stop; [`crate::NodeHandle::shutdown`] does. Writes nothing when no
+    /// offset was adopted or kept.
+    pub fn keep_now(&self) {
+        self.save_offset(true);
+    }
+
+    /// Writes the offset adopted now to the offset file so that a crash
+    /// leaves the old value or the new one: unless `always`, only if it
+    /// changed or the file's reading is [`KEEP_REFRESH_MS`] old. Called
+    /// with the state's lock released; writes take turns, and each writes
+    /// the latest offset, so an older one never lands last.
+    fn save_offset(&self, always: bool) {
+        let Some(path) = self.offset_file.get() else {
+            return;
+        };
+        let mut saved = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let adopted = self.state.lock().unwrap_or_else(|e| e.into_inner()).offset;
+        // Before any decision, the offset kept from the last run, if one
+        // was taken up.
+        let Some(offset) = adopted.or(saved.map(|(o, _)| o)) else {
+            return;
+        };
+        // With the system clock's reading, so a start can tell the clock
+        // was set back since.
+        let at = self.base.now_ms();
+        if !always && saved.is_some_and(|(o, a)| o == offset && at.abs_diff(a) < KEEP_REFRESH_MS) {
+            return;
+        }
+        let write = || -> io::Result<()> {
+            let tmp = path.with_extension("tmp");
+            {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(&offset.to_be_bytes())?;
+                f.write_all(&at.to_be_bytes())?;
+                f.sync_all()?;
+            }
+            std::fs::rename(&tmp, path)?;
+            // The rename itself, past a power loss, where the platform
+            // lets a directory be synced (not every one does, Windows
+            // among them); the rename is still atomic without it.
+            if let Some(dir) = path.parent()
+                && let Ok(d) = std::fs::File::open(dir)
+            {
+                let _ = d.sync_all();
+            }
+            Ok(())
+        };
+        match write() {
+            Ok(()) => *saved = Some((offset, at)),
+            Err(e) => tracing::warn!(node = %self.name(), "cannot keep the mesh offset: {e}"),
+        }
+    }
+
+    /// Whether this time may date what the node signs, sends or files
+    /// (design v1.4 row 48): a decision has let it keep or move its offset,
+    /// or the settle wait has passed since start.
+    pub fn settled(&self) -> bool {
+        self.settled_at(Instant::now())
+    }
+
+    fn settled_at(&self, now: Instant) -> bool {
+        if self.done.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut st = self.lock();
+        st.fresh(now, self.name());
+        if st.settled {
+            self.done.store(true, Ordering::SeqCst);
+            return true;
+        }
+        drop(st);
+        let wait = Duration::from_millis(self.settle_wait_ms.load(Ordering::SeqCst));
+        let out = now.saturating_duration_since(self.started) >= wait;
+        if out {
+            self.done.store(true, Ordering::SeqCst);
+            if !self.waited_out.swap(true, Ordering::SeqCst) && !wait.is_zero() {
+                tracing::warn!(
+                    node = %self.name(),
+                    "mesh time not settled after {wait:?}: dating by this node's own clock"
+                );
+            }
+        }
+        out
     }
 
     /// Signs answers with the node's identity key for `mesh_id`. Set once;
@@ -732,8 +980,11 @@ impl MeshTime {
         self.name.get().map_or("", String::as_str)
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> Locked<'_> {
+        Locked {
+            st: Some(self.state.lock().unwrap_or_else(|e| e.into_inner())),
+            owner: self,
+        }
     }
 
     /// The system clock, without the offset: samples are measured on it.
@@ -936,6 +1187,10 @@ impl Clock for MeshTime {
     /// `pt` (§13.1): the system clock plus the mesh offset in force.
     fn now_ms(&self) -> u64 {
         self.now_at(Instant::now())
+    }
+
+    fn settled(&self) -> bool {
+        MeshTime::settled(self)
     }
 }
 
@@ -1168,6 +1423,291 @@ mod tests {
         assert_eq!(n3.lock().applied_at(later), off + 500);
         let much_later = t + Duration::from_secs(60 * 60);
         assert_eq!(n3.lock().applied_at(much_later), off + 10_000);
+    }
+
+    /// Design v1.4 row 48: a node a day ahead is not settled by one
+    /// neighbour that disagrees with it, nor by time short of the wait;
+    /// the second neighbour's agreement settles it, already stepped, so
+    /// the first time it dates anything by is the mesh's.
+    #[test]
+    fn a_node_a_day_ahead_settles_only_on_a_decision() {
+        let t = Instant::now();
+        let n3 = MeshTime::new(clock(T0 + DAY as u64));
+        let peers: Vec<MeshTime> = (0..2).map(|_| MeshTime::new(clock(T0))).collect();
+        assert!(!n3.settled_at(t), "settled before any sample");
+        let rtt = Duration::from_millis(80);
+        let sample = |i: usize| {
+            let nonce = [i as u8; NONCE_LEN];
+            n3.add_sample_at(
+                node(i as u8),
+                &nonce,
+                signed(&peers[i], nonce),
+                T0 + DAY as u64,
+                rtt,
+                t,
+            )
+            .unwrap()
+        };
+        sample(0);
+        assert!(!n3.settled_at(t), "one neighbour a day off settled it");
+        assert!(n3.now_at(t).abs_diff(T0 + DAY as u64) <= 100, "moved");
+        sample(1);
+        assert!(n3.settled_at(t));
+        assert!(n3.now_at(t).abs_diff(T0) <= 100, "settled before stepping");
+        // One neighbour that agrees is no settling: rule (b) keeps the
+        // node where it is, but that neighbour may share its fault. Here a
+        // liar a day ahead answers first; the node stays put, unsettled,
+        // with its step unspent, and the two honest answers step it back.
+        let n3 = MeshTime::new(clock(T0 + DAY as u64));
+        let liar = MeshTime::new(clock(T0 + DAY as u64));
+        let ask = |i: u8, from: &MeshTime| {
+            let nonce = [i; NONCE_LEN];
+            n3.add_sample_at(
+                node(i),
+                &nonce,
+                signed(from, nonce),
+                T0 + DAY as u64,
+                rtt,
+                t,
+            )
+            .unwrap()
+        };
+        ask(5, &liar);
+        assert!(!n3.settled_at(t), "one agreeing liar settled it");
+        assert_eq!(n3.now_at(t), T0 + DAY as u64);
+        ask(0, &peers[0]);
+        assert!(!n3.settled_at(t), "a liar and an honest node, at odds");
+        ask(1, &peers[1]);
+        assert!(n3.settled_at(t));
+        assert!(n3.now_at(t).abs_diff(T0) <= 100, "not stepped back");
+        // So an honest node with one agreeing neighbour waits for a second,
+        // or for the wait.
+        let n1 = MeshTime::new(clock(T0));
+        let nonce = [9; NONCE_LEN];
+        n1.add_sample_at(node(2), &nonce, signed(&peers[0], nonce), T0, rtt, t)
+            .unwrap();
+        assert!(!n1.settled_at(t));
+        let nonce = [10; NONCE_LEN];
+        n1.add_sample_at(node(3), &nonce, signed(&peers[1], nonce), T0, rtt, t)
+            .unwrap();
+        assert!(n1.settled_at(t));
+        assert_eq!(n1.now_at(t), T0);
+    }
+
+    /// With no decision, the wait settles it: on its own a node can only go
+    /// by its own clock. A zero wait is settled from the start.
+    #[test]
+    fn the_wait_settles_a_node_nobody_answers() {
+        let n = MeshTime::new(clock(T0));
+        n.set_settle_wait(Duration::from_secs(120));
+        let start = n.started;
+        assert!(!n.settled_at(start + Duration::from_secs(119)));
+        assert!(n.settled_at(start + Duration::from_secs(120)));
+        let z = MeshTime::new(clock(T0));
+        z.set_settle_wait(Duration::ZERO);
+        assert!(z.settled_at(z.started));
+        assert!(Clock::settled(&z));
+    }
+
+    /// The adopted offset is kept, and a restart starts from it: unsynced,
+    /// not settled, its one step unspent. A damaged file is left aside.
+    #[test]
+    fn a_restart_starts_from_the_kept_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.offset");
+        let t = Instant::now();
+        let n3 = MeshTime::new(clock(T0 + DAY as u64));
+        n3.keep_in(&path);
+        let peers: Vec<MeshTime> = (0..2).map(|_| MeshTime::new(clock(T0))).collect();
+        for (i, p) in peers.iter().enumerate() {
+            let nonce = [i as u8; NONCE_LEN];
+            n3.add_sample_at(
+                node(i as u8),
+                &nonce,
+                signed(p, nonce),
+                T0 + DAY as u64,
+                Duration::from_millis(80),
+                t,
+            )
+            .unwrap();
+        }
+        let off = n3.offset_ms().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert_eq!(file.len(), 16);
+        let kept = i64::from_be_bytes(file[..8].try_into().unwrap());
+        assert_eq!(kept, off);
+        let at = u64::from_be_bytes(file[8..].try_into().unwrap());
+        assert_eq!(at, T0 + DAY as u64, "kept with the system clock's reading");
+        // The restart: the same clock, a day ahead.
+        let again = MeshTime::new(clock(T0 + DAY as u64));
+        again.keep_in(&path);
+        assert!(
+            again.now_at(t).abs_diff(T0) <= 100,
+            "not started from the kept offset"
+        );
+        assert_eq!(again.offset_ms(), None, "a kept offset is no decision");
+        assert_eq!(again.time_state(), TimeState::Unsynced);
+        assert!(!again.settled_at(t));
+        // One neighbour agrees with where it starts: rule (b) keeps it,
+        // unsettled, its step unspent, so a mesh found far off could still
+        // move it at once. The second neighbour's agreement settles it.
+        for i in 0..2u8 {
+            let nonce = [7 + i; NONCE_LEN];
+            again
+                .add_sample_at(
+                    node(i),
+                    &nonce,
+                    signed(&peers[usize::from(i)], nonce),
+                    T0 + DAY as u64,
+                    Duration::from_millis(80),
+                    t,
+                )
+                .unwrap();
+            assert_eq!(again.settled_at(t), i == 1);
+            assert_eq!(again.lock().stepped, i == 1);
+        }
+        assert!(again.now_at(t).abs_diff(T0) <= 100);
+        // An offset kept when the system clock read later than it does now
+        // is left aside: the clock was set back (put right) since.
+        let mut file = std::fs::read(&path).unwrap();
+        file[8..].copy_from_slice(&(T0 + DAY as u64 + 1).to_be_bytes());
+        std::fs::write(&path, &file).unwrap();
+        let set_back = MeshTime::new(clock(T0 + DAY as u64));
+        set_back.keep_in(&path);
+        assert_eq!(set_back.now_at(t), T0 + DAY as u64);
+        // A damaged file is left aside.
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let fresh = MeshTime::new(clock(T0 + DAY as u64));
+        fresh.keep_in(&path);
+        assert_eq!(fresh.now_at(t), T0 + DAY as u64);
+    }
+
+    fn kept_reading(path: &Path) -> (i64, u64) {
+        let file = std::fs::read(path).unwrap();
+        (
+            i64::from_be_bytes(file[..8].try_into().unwrap()),
+            u64::from_be_bytes(file[8..].try_into().unwrap()),
+        )
+    }
+
+    /// Row 48's set-back check stays sharp while an offset holds for
+    /// long: a node a day fast keeps -1 d for a week, its offset never
+    /// changing; stopped, its clock is put right; at the restart the kept
+    /// offset is left aside, not taken up to put the node a day slow.
+    #[test]
+    fn a_long_held_offset_still_shows_a_clock_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.offset");
+        let t = Instant::now();
+        let day = DAY as u64;
+        let base = clock(T0 + day);
+        let n3 = MeshTime::new(base.clone());
+        n3.keep_in(&path);
+        let pc = clock(T0);
+        let peers: Vec<MeshTime> = (0..2).map(|_| MeshTime::new(pc.clone())).collect();
+        let sample = |round: u8, sys: u64| {
+            for (i, p) in peers.iter().enumerate() {
+                let nonce = [round * 2 + i as u8; NONCE_LEN];
+                n3.add_sample_at(
+                    node(i as u8),
+                    &nonce,
+                    signed(p, nonce),
+                    sys,
+                    Duration::from_millis(80),
+                    t,
+                )
+                .unwrap();
+            }
+        };
+        sample(0, T0 + day);
+        assert!(n3.settled_at(t));
+        let off = n3.offset_ms().unwrap();
+        assert_eq!(kept_reading(&path), (off, T0 + day));
+        // Confirmed a few minutes later: not written again so soon.
+        let soon = 5 * 60 * 1000;
+        base.0.store(T0 + day + soon, Ordering::SeqCst);
+        pc.0.store(T0 + soon, Ordering::SeqCst);
+        sample(1, T0 + day + soon);
+        assert_eq!(n3.offset_ms(), Some(off));
+        assert_eq!(kept_reading(&path), (off, T0 + day));
+        // A week on, still confirmed: the reading is written again.
+        let week = 7 * day;
+        base.0.store(T0 + day + week, Ordering::SeqCst);
+        pc.0.store(T0 + week, Ordering::SeqCst);
+        sample(2, T0 + day + week);
+        assert_eq!(n3.offset_ms(), Some(off), "the offset moved");
+        assert_eq!(kept_reading(&path), (off, T0 + day + week));
+        // Stopped; the clock is put right; restarted an hour later.
+        let fixed = MeshTime::new(clock(T0 + week + 3_600_000));
+        fixed.keep_in(&path);
+        let reads =
+            i64::try_from(fixed.now_at(t)).unwrap() - i64::try_from(T0 + week + 3_600_000).unwrap();
+        assert!(
+            reads.abs() <= 1_000,
+            "restart reads {reads} ms off true time"
+        );
+        // Not put right: the same restart takes the kept offset up.
+        let still = MeshTime::new(clock(T0 + day + week + 3_600_000));
+        still.keep_in(&path);
+        assert!(still.now_at(t).abs_diff(T0 + week + 3_600_000) <= 1_000);
+    }
+
+    /// A clean stop writes the offset in force with the stop's reading,
+    /// though no decision confirmed it for long (a node cut off from its
+    /// neighbours), and before any decision, the one kept from the last
+    /// run; a node with nothing adopted or kept writes nothing.
+    #[test]
+    fn a_clean_stop_keeps_the_reading_of_its_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh.offset");
+        let t = Instant::now();
+        let day = DAY as u64;
+        let base = clock(T0 + day);
+        let n3 = MeshTime::new(base.clone());
+        n3.keep_in(&path);
+        let peers: Vec<MeshTime> = (0..2).map(|_| MeshTime::new(clock(T0))).collect();
+        for (i, p) in peers.iter().enumerate() {
+            let nonce = [i as u8; NONCE_LEN];
+            n3.add_sample_at(
+                node(i as u8),
+                &nonce,
+                signed(p, nonce),
+                T0 + day,
+                Duration::from_millis(80),
+                t,
+            )
+            .unwrap();
+        }
+        let off = n3.offset_ms().unwrap();
+        // Two days with no decision, then a clean stop.
+        base.0.store(T0 + 3 * day, Ordering::SeqCst);
+        let before = std::fs::read(&path).unwrap();
+        n3.keep_now();
+        assert_eq!(kept_reading(&path), (off, T0 + 3 * day));
+        // Put right while stopped, restarted an hour later: left aside.
+        let true_now = T0 + 2 * day + 3_600_000;
+        let fixed = MeshTime::new(clock(true_now));
+        fixed.keep_in(&path);
+        assert_eq!(fixed.now_at(t), true_now);
+        // Without the stop's reading, the same restart would have taken
+        // the kept offset up and read a day slow.
+        let stale = dir.path().join("stale.offset");
+        std::fs::write(&stale, &before).unwrap();
+        let fooled = MeshTime::new(clock(true_now));
+        fooled.keep_in(&stale);
+        assert!(fooled.now_at(t).abs_diff(true_now - day) <= 1_000);
+        // Restarted unchanged and stopped before any decision: the kept
+        // offset is written back with the new reading.
+        let again = MeshTime::new(clock(T0 + 3 * day + 60_000));
+        again.keep_in(&path);
+        again.keep_now();
+        assert_eq!(kept_reading(&path), (off, T0 + 3 * day + 60_000));
+        // Nothing adopted or kept: nothing written.
+        let none = dir.path().join("none.offset");
+        let fresh = MeshTime::new(clock(T0));
+        fresh.keep_in(&none);
+        fresh.keep_now();
+        assert!(!none.exists());
     }
 
     /// The good nodes are not dragged: N1 sees N2 near and N3 a day

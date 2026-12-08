@@ -87,7 +87,12 @@ fn start_with(
             mesh.0,
             [0x42; 32],
         )),
-        params,
+        // One node has no neighbour to settle its time (design v1.4 row
+        // 48): these tests date by its own clock from the start.
+        params: NodeParams {
+            time_settle_wait: Duration::ZERO,
+            ..params
+        },
         seed: 1,
         hooks: Vec::new(),
         trust_store: None,
