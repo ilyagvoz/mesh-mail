@@ -10,26 +10,31 @@
 //! recipient's wrap secret from its self copy, each read capsule's key
 //! (key 8), the list hashes (key 9) and the committed wrap hashes (key 10).
 //!
-//! The sender's other devices hold the Sent copy, whose key 9 is a chunked
-//! blob they cannot fetch yet; they export nothing here.
+//! The sender's other devices hold the Sent copy, and the key-9 list its
+//! node sends with it. Neither is signed, so they check both against the
+//! Submit the sealing device signed as they rebuild the Envelopes from them
+//! ([`seal::rebuild_from_sent_copy`], [`seal::check_sent_dests`]). A
+//! mismatch shows as "your server changed this message", and their evidence then carries every rebuilt
+//! Envelope and no key 9, from which the verifier names the server
+//! (design v1.4 §11.3, §11.7, rows 5 and 21).
 
 use std::collections::HashSet;
 
 use mm_client::{StatementKind, StoredReceipt};
 use mm_core::MessageId;
-use mm_core::ids::{MailboxId, MeshId, Oid};
+use mm_core::ids::{MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
 use mm_core::types::{
-    CommittedWraps, DisclosedCapsule, DisclosedWrap, EvidenceBundle, Submission, SubmissionDest,
-    SubmissionDests, SubmissionReceipt, Submit,
+    CommittedWraps, DisclosedCapsule, DisclosedWrap, EvidenceBundle, Sealed, SentCopy, Submission,
+    SubmissionDest, SubmissionDests, SubmissionReceipt, Submit,
 };
 use mm_crypto::kem::KemPublic as _;
-use mm_crypto::{receipt, seal, wrap};
+use mm_crypto::{receipt, seal, sig, wrap};
 
 use super::crypto::DeviceSecrets;
 use super::directory::ClientDirectory;
-use crate::proto::Material;
+use crate::proto::{self, Material};
 
 /// The largest Submission a device keeps (the node's own bound).
 const MAX_SUBMISSION: usize = 256 * 1024;
@@ -142,6 +147,230 @@ pub fn rebuild(
     held(msg_id, submission, receipts, limits)?.rebuild(mesh, limits)
 }
 
+/// A Sent copy as one of the sender's other devices holds it, with the
+/// statements it rests on.
+struct HeldCopy {
+    copy: SentCopy,
+    submit_obj: SignedObject,
+    submit: Submit,
+    receipt: (SignedObject, SubmissionReceipt),
+    /// Key 9 as the node sent it, parsed. `None` when the node withheld a
+    /// list it should have sent, or sent one that does not parse: both the
+    /// server's doing.
+    dests: Option<Vec<SubmissionDest>>,
+}
+
+/// Reads a Sent copy and its key-9 list on another of the sender's devices,
+/// once it holds the SubmissionReceipt the copy names and the Submit that
+/// receipt names, signed by the sealing device: one of the devices of the
+/// user (`home`, `own`), this device's own home node and mailbox, as `dir`
+/// holds it. `None` until then, or while the list is too large to come
+/// inline and must be fetched.
+fn held_copy(
+    dir: &ClientDirectory,
+    home: &NodeId,
+    own: &MailboxId,
+    msg_id: &MessageId,
+    copy: &mm_client::SentCopy,
+    receipts: &[StoredReceipt],
+) -> Result<Option<HeldCopy>, String> {
+    let limits = *dir.limits();
+    let v = mm_core::cbor::decode(&copy.entry, limits.max_envelope_bytes)
+        .map_err(|e| format!("the Sent copy: {e}"))?;
+    let sc = SentCopy::from_value(&v, &limits).map_err(|e| format!("the Sent copy: {e}"))?;
+    if sc.msg_id != *msg_id {
+        return Err("the Sent copy is for another message".into());
+    }
+    let statements = |kind: StatementKind| {
+        receipts
+            .iter()
+            .filter(move |r| r.kind == kind)
+            .filter_map(|r| SignedObject::decode(&r.statement, &limits).ok())
+    };
+    let Some(receipt) = statements(StatementKind::Submission).find_map(|obj| {
+        let body = obj.parse::<SubmissionReceipt>(&limits).ok()?.body;
+        (obj.oid() == sc.submission_receipt
+            && body.msg_id == *msg_id
+            && body.sender_mailbox == *own)
+            .then_some((obj, body))
+    }) else {
+        return Ok(None);
+    };
+    // The receipt is this device's own home node's, signed by it, as the
+    // client takes a SubmissionReceipt (it names the origin the Envelopes
+    // are rebuilt for).
+    let signed_by_home = receipt.0.header(&limits).is_ok_and(|h| h.signer == *home)
+        && dir.node_key(home).is_some_and(|key| {
+            sig::verify::<SubmissionReceipt>(&receipt.0, &key, &dir.mesh(), &limits).is_ok()
+        });
+    if !signed_by_home {
+        return Ok(None);
+    }
+    // The Submit, signed by the device the receipt names, which must be one
+    // of this user's own: the one thing here the server cannot write. The
+    // key counts only if the record of this user (`home`, `own`) lists it
+    // (design v1.4 row 38: another node's record may carry the same key and
+    // mailbox id).
+    let Ok((_, device)) = dir.user_device(home, own, &receipt.1.device) else {
+        return Ok(None);
+    };
+    let Some((submit_obj, submit)) = statements(StatementKind::Submit).find_map(|obj| {
+        if obj.oid() != receipt.1.submit {
+            return None;
+        }
+        let v = sig::verify::<Submit>(&obj, &device.key, &dir.mesh(), &limits).ok()?;
+        let body = v.body().clone();
+        (body.msg_id == *msg_id).then_some((obj, body))
+    }) else {
+        return Ok(None);
+    };
+    let dests = match &copy.dests {
+        Some(list) => mm_core::cbor::decode(list, MAX_SUBMISSION)
+            .ok()
+            .and_then(|v| SubmissionDest::list_from(&v, 9, &limits).ok()),
+        // The origin stores the list before it files the Sent copy, so a
+        // list small enough to come inline that did not was withheld.
+        None if sc.dests.total <= proto::MAX_INLINE_DESTS => None,
+        // A larger one is fetched by its chunks, which is not built here.
+        None => return Ok(None),
+    };
+    Ok(Some(HeldCopy {
+        copy: sc,
+        submit_obj,
+        submit,
+        receipt,
+        dests,
+    }))
+}
+
+/// What a device makes of a held Sent copy.
+struct CopyRebuild {
+    rebuild: Rebuild,
+    /// Key 9's list hashes, when the copy and its list agree with the
+    /// Submit.
+    list_hashes: Option<Vec<[u8; 32]>>,
+}
+
+impl HeldCopy {
+    /// The Envelopes rebuilt from the Sent copy and its key 9, as the
+    /// receipt lists them (empty when they cannot be rebuilt), and whether
+    /// the copy and the list agree with the Submit (design v1.4 rows 5 and
+    /// 21).
+    fn rebuild(&self, mesh: &MeshId, limits: &Limits) -> CopyRebuild {
+        let failed = CopyRebuild {
+            rebuild: Rebuild {
+                bodies: Vec::new(),
+                changed: true,
+            },
+            list_hashes: None,
+        };
+        let (Some(dests), Ok(h)) = (&self.dests, self.receipt.0.header(limits)) else {
+            return failed;
+        };
+        let c = &self.copy;
+        let Ok(r) = seal::rebuild_from_sent_copy(
+            mesh,
+            &self.submit,
+            &h.signer,
+            self.receipt.1.envelope_hlc,
+            &c.body_salt,
+            &c.key_commit,
+            &c.sealed_body,
+            dests,
+            &c.attachments,
+            &self.receipt.1.eids,
+        ) else {
+            return failed;
+        };
+        let list_hashes = seal::check_sent_dests(&self.submit, dests)
+            .ok()
+            .filter(|_| r.changed.is_none());
+        CopyRebuild {
+            rebuild: Rebuild {
+                bodies: r.bodies,
+                changed: list_hashes.is_none(),
+            },
+            list_hashes,
+        }
+    }
+}
+
+/// Design §11.3, "Rebuilding the Envelopes", on one of the sender's other
+/// devices, whose own home node and mailbox are `home` and `own`: checks the Sent copy of variant
+/// `msg_id` and its key-9 list against the Submit, and rebuilds the
+/// Envelopes from them. `changed` is "your server changed this message":
+/// the copy or the list does not agree with the Submit, the node withheld
+/// the list, or the Envelopes they give are not those the server signed
+/// for. `None` until the device holds the SubmissionReceipt and the Submit.
+pub fn rebuild_sent_copy(
+    dir: &ClientDirectory,
+    home: &NodeId,
+    own: &MailboxId,
+    msg_id: &MessageId,
+    copy: &mm_client::SentCopy,
+    receipts: &[StoredReceipt],
+) -> Result<Option<Rebuild>, String> {
+    let limits = *dir.limits();
+    Ok(held_copy(dir, home, own, msg_id, copy, receipts)?
+        .map(|h| h.rebuild(&dir.mesh(), &limits).rebuild))
+}
+
+/// The evidence file of one sent variant for one recipient mailbox, as one
+/// of the sender's other devices exports it from the Sent copy (design
+/// §11.7). Like [`export`], but when the Sent copy or its key 9 does not
+/// agree with the Submit it carries no key 9: only every Envelope rebuilt,
+/// from which the verifier's origin check names the server. The committed
+/// wrap hashes (key 10) come from the list the rebuilt Envelopes carry, so
+/// they go in whenever the Envelopes rebuild.
+pub fn export_sent_copy(
+    secrets: &DeviceSecrets,
+    dir: &ClientDirectory,
+    msg_id: &MessageId,
+    copy: &mm_client::SentCopy,
+    receipts: &[StoredReceipt],
+    recipient: &MailboxId,
+) -> Result<Vec<u8>, String> {
+    let limits = *dir.limits();
+    let h = held_copy(dir, &secrets.home, &secrets.mailbox, msg_id, copy, receipts)?
+        .ok_or("this device does not hold the Sent copy's statements and lists yet")?;
+    let rebuilt = h.rebuild(&dir.mesh(), &limits);
+    let Some(dests) = h
+        .dests
+        .as_deref()
+        .filter(|_| !rebuilt.rebuild.bodies.is_empty())
+    else {
+        return Err(
+            "your server changed this message: its Envelopes cannot be rebuilt from the Sent copy"
+                .into(),
+        );
+    };
+    bundle(
+        secrets,
+        dir,
+        msg_id,
+        &h.submit_obj,
+        (&h.copy.mek, &h.copy.sealed),
+        receipts,
+        recipient,
+        rebuilt.rebuild.bodies,
+        rebuilt.list_hashes,
+        committed(&h.receipt.1, dests),
+    )
+}
+
+/// The committed wrap hashes (evidence key 10): for each Envelope the
+/// receipt lists, the sorted wrap hashes of its list.
+fn committed(rcpt: &SubmissionReceipt, dests: &[SubmissionDest]) -> Vec<CommittedWraps> {
+    rcpt.eids
+        .iter()
+        .zip(dests)
+        .map(|(eid, d)| CommittedWraps {
+            eid: *eid,
+            wrap_hashes: d.wrap_hashes.clone(),
+        })
+        .collect()
+}
+
 /// The certificates a directory record carries: UserCert, DeviceCerts and
 /// KeyBundle. Also the KeyBundle's oid.
 fn certificates(material: &[u8], limits: &Limits) -> Result<(Vec<SignedObject>, Oid), String> {
@@ -182,15 +411,57 @@ pub fn export(
         return Err("your server changed this message: its Envelopes cannot be rebuilt".into());
     }
     let (_, rcpt) = h.receipt.as_ref().ok_or("no SubmissionReceipt")?;
+    let sc = &h.submission.self_copy;
+    bundle(
+        secrets,
+        dir,
+        msg_id,
+        &h.submission.submit,
+        (&sc.mek, &sc.sealed),
+        receipts,
+        recipient,
+        rebuilt.bodies,
+        Some(
+            h.dests
+                .iter()
+                .map(wrap::dest_list_hash)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?,
+        ),
+        committed(rcpt, &h.dests),
+    )
+}
+
+/// The evidence file itself: the Submit and the statements held about the
+/// whole message or `recipient`, the certificates, the rebuilt Envelopes,
+/// the content key and the recipient's wrap secret from the self copy
+/// (`self_copy`: the MEK it is sealed to and the sealed secrets), each read
+/// capsule's key, the list hashes (key 9) when the device checked them
+/// against the Submit, and the committed wrap hashes (key 10).
+#[allow(clippy::too_many_arguments)]
+fn bundle(
+    secrets: &DeviceSecrets,
+    dir: &ClientDirectory,
+    msg_id: &MessageId,
+    submit: &SignedObject,
+    self_copy: (&mm_core::ids::Kid, &Sealed),
+    receipts: &[StoredReceipt],
+    recipient: &MailboxId,
+    envelopes: Vec<Vec<u8>>,
+    list_hashes: Option<Vec<[u8; 32]>>,
+    committed: Vec<CommittedWraps>,
+) -> Result<Vec<u8>, String> {
+    let limits = *dir.limits();
+    let mesh = dir.mesh();
 
     // The content key and the wrap seed, from the self copy.
-    let sc = &h.submission.self_copy;
+    let (sc_mek, sc_sealed) = self_copy;
     let sender_secrets = secrets
         .meks
         .iter()
-        .filter(|m| m.kid() == sc.mek)
+        .filter(|m| m.kid() == *sc_mek)
         .find_map(|m| {
-            seal::open_self_copy(&m.secret, &mesh, &secrets.mailbox, msg_id, &sc.sealed).ok()
+            seal::open_self_copy(&m.secret, &mesh, &secrets.mailbox, msg_id, sc_sealed).ok()
         })
         .ok_or("the self copy does not open with this device's mailbox keys")?;
 
@@ -209,7 +480,7 @@ pub fn export(
 
     // Statements: the Submit, then what the device holds about the whole
     // message or this recipient, each with its Stamp.
-    let mut statements = vec![h.submission.submit.clone()];
+    let mut statements = vec![submit.clone()];
     let mut capsules = Vec::new();
     for r in receipts {
         if r.mailbox.is_some_and(|m| m.0 != recipient.0) {
@@ -249,26 +520,11 @@ pub fn export(
     let mut seen = HashSet::new();
     statements.retain(|s| seen.insert(s.oid()));
 
-    let list_hashes = h
-        .dests
-        .iter()
-        .map(wrap::dest_list_hash)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    let committed = rcpt
-        .eids
-        .iter()
-        .zip(&h.dests)
-        .map(|(eid, d)| CommittedWraps {
-            eid: *eid,
-            wrap_hashes: d.wrap_hashes.clone(),
-        })
-        .collect();
     let bundle = EvidenceBundle {
         statements,
         certificates: certs,
         revocations: Vec::new(),
-        envelopes: rebuilt.bodies,
+        envelopes,
         sealed_body: Vec::new(),
         cek: Some(*sender_secrets.cek),
         wraps: vec![DisclosedWrap {
@@ -277,7 +533,7 @@ pub fn export(
             key_bundle,
         }],
         capsules,
-        list_hashes: Some(list_hashes),
+        list_hashes,
         committed,
     };
     Ok(bundle.to_bytes())

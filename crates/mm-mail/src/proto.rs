@@ -104,7 +104,8 @@ pub mod kind {
     pub const SENT_COPY: u8 = 6;
 }
 
-/// One mailbox log entry: `{0: seq, 1: kind, 2: filed_hlc, 3: body}`.
+/// One mailbox log entry: `{0: seq, 1: kind, 2: filed_hlc, 3: body}`,
+/// and for a Sent copy `4: dests`.
 ///
 /// Bodies by kind: 1 the `mm-core` IncomingMail bytes; 2
 /// `{0: statement, 1: stamp/null}`; 3 `{0: msg_id, 1: capsule, 2: stamp}`;
@@ -115,16 +116,28 @@ pub struct WireEntry {
     pub kind: u8,
     pub filed_hlc: u64,
     pub body: Vec<u8>,
+    /// Kind 6 only: the bytes of the chunked blob the Sent copy's key 9
+    /// names (the Submission's key-4 list), when the node holds it whole
+    /// and it is at most [`MAX_INLINE_DESTS`] bytes. Nobody signs it: a
+    /// device checks it against the Submit before using it (§11.3).
+    pub dests: Option<Vec<u8>>,
 }
+
+/// The largest key-9 list a Pull carries inline with its Sent copy.
+pub const MAX_INLINE_DESTS: u64 = 64 * 1024;
 
 impl WireEntry {
     pub fn to_value(&self) -> Value {
-        Value::map([
+        let mut fields = vec![
             (0, Value::Uint(self.seq)),
             (1, Value::Uint(u64::from(self.kind))),
             (2, Value::Uint(self.filed_hlc)),
             (3, Value::bytes(self.body.clone())),
-        ])
+        ];
+        if let Some(d) = &self.dests {
+            fields.push((4, Value::bytes(d.clone())));
+        }
+        Value::map(fields)
     }
 
     pub fn from_value(v: &Value) -> Result<Self, WireError> {
@@ -133,8 +146,26 @@ impl WireEntry {
             kind: u8::try_from(u64_at(v, 1, "entry kind")?).map_err(|_| WireError("kind"))?,
             filed_hlc: u64_at(v, 2, "entry hlc")?,
             body: bytes_at(v, 3, "entry body")?,
+            dests: opt_bytes_at(v, 4),
         })
     }
+}
+
+/// The entries of a Pull page, cut to `max_bytes`: each entry counts its
+/// body and its inline key-9 list, and the page ends before the first that
+/// would pass the bound, keeping at least one. Also whether it cut any.
+pub fn within_page(mut entries: Vec<WireEntry>, max_bytes: u32) -> (Vec<WireEntry>, bool) {
+    let mut bytes = 0u64;
+    let keep = entries
+        .iter()
+        .position(|e| {
+            bytes += (e.body.len() + e.dests.as_ref().map_or(0, Vec::len)) as u64;
+            bytes > u64::from(max_bytes)
+        })
+        .map_or(entries.len(), |i| i.max(1));
+    let cut = keep < entries.len();
+    entries.truncate(keep);
+    (entries, cut)
 }
 
 /// A kind-2 body.
@@ -338,5 +369,40 @@ impl NodeEntry {
                 .ok_or(WireError("node name"))?
                 .to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn entry(seq: u64, body: usize, dests: Option<usize>) -> WireEntry {
+        WireEntry {
+            seq,
+            kind: kind::SENT_COPY,
+            filed_hlc: 0,
+            body: vec![0; body],
+            dests: dests.map(|n| vec![0; n]),
+        }
+    }
+
+    #[test]
+    fn an_inline_list_counts_against_the_page() {
+        let es = vec![
+            entry(1, 10, Some(50)),
+            entry(2, 10, Some(50)),
+            entry(3, 10, None),
+        ];
+        let (page, cut) = within_page(es.clone(), 100);
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), [1]);
+        assert!(cut);
+        let (page, cut) = within_page(es.clone(), 130);
+        assert_eq!(page.len(), 3);
+        assert!(!cut);
+        // One entry larger than the bound still goes, alone.
+        let (page, cut) = within_page(es, 5);
+        assert_eq!(page.len(), 1);
+        assert!(cut);
+        assert_eq!(within_page(vec![], 5), (vec![], false));
     }
 }

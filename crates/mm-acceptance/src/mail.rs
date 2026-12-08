@@ -51,10 +51,18 @@
 //! reports the state, the mail service's HLC and the offset Marzullo's
 //! algorithm gave.
 //!
-//! Not built yet, so declared nowhere: another device fetching the
-//! server's list hashes (list swap) and a relay's report of the
-//! AcceptReceipts it resent (lost acceptance). The rogues are in
-//! [`crate::rogue`].
+//! The lost acceptance: N1's `mm-node` fault loses the armed acceptance
+//! after signing custody; the relay's own report
+//! ([`NodeHandle::acceptances_resent`]) gives [`NodeView::acceptances_resent`].
+//! The origin's re-send timer (`e2e_timeout`, 1 h) is shortened by the run's
+//! time scale, as the Charter may shorten its timers (see [`Plan`]).
+//!
+//! The list swap: the origin's `mm-mail` hook swaps the list; the sender's
+//! other device checks the Sent copy and the key-9 list its node sends with
+//! it against the Submit, and exports its evidence from them
+//! (`client::evidence::rebuild_sent_copy`, `export_sent_copy`).
+//!
+//! The rogues are in [`crate::rogue`].
 //!
 //! Device renewal: [`ClientImpl::renew_device`] and
 //! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
@@ -91,7 +99,7 @@ use mm_discovery::{DiscoveryParams, Lan, Resolver};
 use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node_with_time};
 use mm_mail::cheats;
 use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, evidence};
-use mm_mail::node::{Account, MeshTrust, NodeIdentity};
+use mm_mail::node::{Account, MailCore, MeshTrust, NodeIdentity};
 use mm_mail::wiring;
 use mm_net::PeerId;
 use mm_net::cbor::Value;
@@ -644,7 +652,12 @@ async fn run_node(
         sctx.spawn(f);
     });
     let socket = ctx.bind_udp_std().map_err(|e| format!("bind: {e}"))?;
-    let params = node_params(spec.refusal_host_limit);
+    let params = NodeParams {
+        // The run compresses time; the Charter may shorten its timers by
+        // the same factor (see Plan::time_scale).
+        e2e_timeout: scaled(NodeParams::default().e2e_timeout, spec.time_scale),
+        ..node_params(spec.refusal_host_limit)
+    };
     // Every peer sits behind a relay whose address differs per viewer, so
     // no PeerRecord can carry a dialable address (see the note on
     // `NodeImpl`): kit contacts and allied nodes are dialled by node id at
@@ -759,7 +772,23 @@ async fn run_node(
     }
 }
 
+/// `d` shortened by the run's time scale (at most 1), never below a second.
+fn scaled(d: Duration, time_scale: f64) -> Duration {
+    if !(time_scale > 0.0 && time_scale < 1.0) {
+        return d;
+    }
+    d.mul_f64(time_scale).max(Duration::from_secs(1))
+}
+
 impl MailNodes {
+    fn running(&self, spec: &NodeSpec) -> Result<Running, Error> {
+        Ok(lock(&self.state)
+            .running
+            .get(&spec.name)
+            .cloned()
+            .ok_or("the node is not running")?)
+    }
+
     /// The node id, message and mailbox a node hook is scoped to.
     fn scope(
         &self,
@@ -920,6 +949,31 @@ impl NodeImpl for MailNodes {
         Ok(())
     }
 
+    fn arm_swap_list(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let (node, m, mb) = self.scope(spec, msg, mailbox)?;
+        cheats::arm_swap_list(&node, &m, &mb);
+        Ok(())
+    }
+
+    fn arm_lose_acceptance(&self, spec: &NodeSpec, msg: &MsgId) -> Result<(), Error> {
+        let r = self.running(spec)?;
+        let (core, shared, msg) = (r.node.mail.core.clone(), self.shared.clone(), msg.clone());
+        // The acceptance of an Envelope of `msg` that passed this node (as
+        // origin, it signed it).
+        let pick: mm_node::LoseFilter = Arc::new(move |meta: &mm_node::ItemMeta| {
+            meta.accepts.iter().any(|e| {
+                core.message_of_envelope(e)
+                    .is_some_and(|m| shared.message_of(&m.0) == msg)
+            })
+        });
+        r.node
+            .mail
+            .handle
+            .arm_lose_acceptance(pick)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn run(&self, ctx: NodeCtx, spec: NodeSpec) -> BoxFut<'static, ()> {
         let state = self.state.clone();
         Box::pin(async move {
@@ -995,6 +1049,16 @@ impl NodeImpl for MailNodes {
                         bytes,
                     })
                     .collect(),
+                acceptances_dropped: messages_of(
+                    core,
+                    &shared,
+                    handle.acceptances_dropped().map_err(|e| e.to_string())?,
+                ),
+                acceptances_resent: messages_of(
+                    core,
+                    &shared,
+                    handle.acceptances_resent().map_err(|e| e.to_string())?,
+                ),
                 busy_answers: handle.busy_answers().map_err(|e| e.to_string())?,
                 crash_point_reached: handle.crash_point_reached().map_err(|e| e.to_string())?,
                 time: match r.node.mail.time.time_state() {
@@ -1004,7 +1068,6 @@ impl NodeImpl for MailNodes {
                 },
                 hlc_ms: Some(core.hlc_ms()),
                 mesh_offset_ms: r.node.mail.time.offset_ms(),
-                ..NodeView::default()
             })
         })
     }
@@ -1028,6 +1091,15 @@ impl NodeImpl for MailNodes {
             }))
         })
     }
+}
+
+/// The run's messages of Envelopes that passed a node, in order; an
+/// Envelope the node never saw is left out.
+fn messages_of(core: &MailCore, shared: &Shared, eids: Vec<mm_node::ItemId>) -> Vec<MsgId> {
+    eids.iter()
+        .filter_map(|e| core.message_of_envelope(e))
+        .map(|m| shared.message_of(&m.0))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1671,10 +1743,10 @@ impl DeviceLoop {
         Ok(view)
     }
 
-    /// Design §11.3, "Rebuilding the Envelopes", on the device that sealed
-    /// variant `v`, once its node has signed for it. The sender's other
-    /// devices hold no Submission (the Sent copy's lists are a chunked blob
-    /// they cannot fetch yet), so they rebuild nothing.
+    /// Design §11.3, "Rebuilding the Envelopes", once the node has signed
+    /// for variant `v`: on the device that sealed it from its Submission,
+    /// on the sender's other devices from the Sent copy and its key-9 list,
+    /// checked against the Submit first.
     fn rebuild(
         &mut self,
         v: &mm_core::MessageId,
@@ -1683,8 +1755,20 @@ impl DeviceLoop {
         if let Some(r) = self.rebuilt.get(&v.0) {
             return Some(r.clone());
         }
-        let sub = self.client.sent_variant(v).ok()??.submission?;
-        match evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held) {
+        let sv = self.client.sent_variant(v).ok()??;
+        let rebuilt = match (sv.submission, sv.sent_copy) {
+            (Some(sub), _) => evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held),
+            (None, Some(copy)) => evidence::rebuild_sent_copy(
+                &self.dir,
+                &self.secrets.home,
+                &self.secrets.mailbox,
+                v,
+                &copy,
+                held,
+            ),
+            (None, None) => Ok(None),
+        };
+        match rebuilt {
             Ok(Some(r)) => {
                 self.rebuilt.insert(v.0, r.clone());
                 Some(r)
@@ -1721,18 +1805,24 @@ impl DeviceLoop {
                 else {
                     continue;
                 };
-                let sub = sv.submission.ok_or(
-                    "this device holds only the Sent copy, whose lists it cannot fetch yet",
-                )?;
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
-                return evidence::export(
-                    &self.secrets,
-                    &self.dir,
-                    &v,
-                    &sub,
-                    &held,
-                    &MailboxId(mailbox.0),
-                );
+                let mailbox = MailboxId(mailbox.0);
+                return match (&sv.submission, &sv.sent_copy) {
+                    (Some(sub), _) => {
+                        evidence::export(&self.secrets, &self.dir, &v, sub, &held, &mailbox)
+                    }
+                    (None, Some(copy)) => evidence::export_sent_copy(
+                        &self.secrets,
+                        &self.dir,
+                        &v,
+                        copy,
+                        &held,
+                        &mailbox,
+                    ),
+                    (None, None) => {
+                        Err("this device holds neither the Submission nor the Sent copy".into())
+                    }
+                };
             }
         }
         Err(format!("no sent message to {recipient} with that id"))

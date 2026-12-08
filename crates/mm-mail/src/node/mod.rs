@@ -541,6 +541,12 @@ impl MailCore {
             .collect()
     }
 
+    /// The message of Envelope `eid`, if it passed this node (and its
+    /// `ttl` has not been swept).
+    pub fn message_of_envelope(&self, eid: &ItemId) -> Option<MessageId> {
+        lock(&self.envelope_msgs).get(eid).map(|(m, _)| *m)
+    }
+
     /// Notes the message of an Envelope that passed this node, and drops
     /// notes past their `ttl`.
     fn note_envelope(&self, eid: ItemId, msg: MessageId, ttl: u64) {
@@ -939,6 +945,12 @@ impl MailCore {
         // anything is stored: a submission is never kept whose files may
         // be collected.
         self.claim_attachments(&submission.attachments, &dev.mailbox)?;
+        // The acceptance run's swapping origin (design §19.3 step 7, v1.4):
+        // from here on it builds, signs for and files a list of its own.
+        #[cfg(feature = "fault-hooks")]
+        let swapped = self.swap_list_cheat(&s.msg_id, dests)?;
+        #[cfg(feature = "fault-hooks")]
+        let dests: &[SubmissionDest] = swapped.as_deref().unwrap_or(dests);
         // The device rebuilds these bodies from its sent copy (§11.3
         // "Rebuilding the Envelopes"): every Envelope at one hlc, the
         // SubmissionReceipt's envelope_hlc.
@@ -1039,6 +1051,77 @@ impl MailCore {
         }
         self.file_here(&env_bytes)?;
         Ok(Value::map([(0, Value::bytes(receipt_bytes))]))
+    }
+
+    /// The swap-list cheat armed for `msg_id`, if any: `dests` with the
+    /// armed mailbox's list replaced by one of this node's own making
+    /// ([`crate::cheats::swapped_list`]), from the recipient's record and
+    /// its home node's release key as this node holds them.
+    #[cfg(feature = "fault-hooks")]
+    fn swap_list_cheat(
+        &self,
+        msg_id: &MessageId,
+        dests: &[SubmissionDest],
+    ) -> Result<Option<Vec<SubmissionDest>>, Refuse> {
+        let Some(mailbox) = crate::cheats::take_swap_list(&self.me.id(), msg_id) else {
+            return Ok(None);
+        };
+        let fail = |why: String| Refuse(status::INTERNAL, format!("swap-list hook: {why}"));
+        let m = self
+            .records()
+            .into_iter()
+            .find_map(|(_, _, m)| Material::decode(&m).ok().filter(|x| x.mailbox == mailbox))
+            .ok_or_else(|| fail("no record for the mailbox".into()))?;
+        let uc =
+            SignedObject::decode(&m.user_cert, &self.limits).map_err(|e| fail(e.to_string()))?;
+        let home = uc
+            .header(&self.limits)
+            .map_err(|e| fail(e.to_string()))?
+            .signer;
+        let uik_pk = uc
+            .parse::<UserCert>(&self.limits)
+            .map_err(|e| fail(e.to_string()))?
+            .body
+            .uik_pk;
+        let uik = PublicKey::from_bytes(&uik_pk)
+            .map_err(|e| fail(e.to_string()))?
+            .kid();
+        let kb = SignedObject::decode(&m.key_bundle, &self.limits)
+            .and_then(|o| o.parse::<KeyBundle>(&self.limits))
+            .map_err(|e| fail(e.to_string()))?
+            .body;
+        let mek = KemPublicKey::from_slice(&kb.mek_pk).map_err(|e| fail(e.to_string()))?;
+        let (release_epoch, release_pk) = self
+            .release_keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&home)
+            .cloned()
+            .ok_or_else(|| fail("no release key for the mailbox's home".into()))?;
+        let list = crate::cheats::swapped_list(
+            &self.me.mesh,
+            &mm_crypto::seal::Destination {
+                node: home,
+                release_epoch,
+                release_pk,
+            },
+            msg_id,
+            &mm_crypto::seal::Recipient {
+                mailbox,
+                uik,
+                home,
+                mek,
+            },
+            &self.limits,
+        )
+        .map_err(|e| fail(e.to_string()))?;
+        let mut out = dests.to_vec();
+        let at = out
+            .iter()
+            .position(|d| d.node == home)
+            .ok_or_else(|| fail("the message has no list for the mailbox's home".into()))?;
+        out[at] = list;
+        Ok(Some(out))
     }
 
     /// Files each live Envelope among `envelopes` that is addressed here
@@ -3043,8 +3126,7 @@ impl MailCore {
         };
         let max_bytes = u32::try_from(proto::u64_at(body, 2, "max_bytes")?).unwrap_or(u32::MAX);
         let max_items = u32::try_from(proto::u64_at(body, 3, "max_items")?).unwrap_or(u32::MAX);
-        let (rows, more) = store.entries(&dev.mailbox, after, max_items, max_bytes)?;
-        let last = rows.last().map_or(after, |r| r.0);
+        let (rows, mut more) = store.entries(&dev.mailbox, after, max_items, max_bytes)?;
         // A device that pulls on from a state it holds and asks for it
         // (key 4) gets the Sent copies of its own submissions in brief,
         // their msg_id alone: it sealed them, and holds the rest (design
@@ -3079,25 +3161,47 @@ impl MailCore {
                     .collect::<Result<_, _>>()?
             }
         };
-        let entries = rows
+        // Each row's body as it goes out, and whether it is a whole Sent
+        // copy (one sent in brief needs no list: its device sealed it).
+        let rows: Vec<_> = rows
             .into_iter()
             .map(|(seq, kind, filed_hlc, body)| {
-                let body = if brief && kind == kind::SENT_COPY {
-                    own_copy_in_brief(&store, device, &body).unwrap_or(body)
+                let (body, whole_copy) = if brief && kind == kind::SENT_COPY {
+                    match own_copy_in_brief(&store, device, &body) {
+                        Some(b) => (b, false),
+                        None => (body, true),
+                    }
                 } else if !own.is_empty() && kind == kind::STATEMENT {
-                    own_statement_in_brief(&body, &own, device, &self.limits).unwrap_or(body)
+                    let b =
+                        own_statement_in_brief(&body, &own, device, &self.limits).unwrap_or(body);
+                    (b, false)
                 } else {
-                    body
+                    (body, kind == kind::SENT_COPY)
                 };
+                (seq, kind, filed_hlc, body, whole_copy)
+            })
+            .collect();
+        // The node's own store is taken below (lock order: node store, then
+        // this one).
+        drop(store);
+        let entries: Vec<WireEntry> = rows
+            .into_iter()
+            .map(|(seq, kind, filed_hlc, body, whole_copy)| {
+                let dests = whole_copy.then(|| self.sent_copy_dests(&body)).flatten();
                 WireEntry {
                     seq,
                     kind,
                     filed_hlc,
                     body,
+                    dests,
                 }
-                .to_value()
             })
             .collect();
+        // A Sent copy's inline key-9 list counts against `max_bytes` too.
+        let (entries, cut) = proto::within_page(entries, max_bytes);
+        more |= cut;
+        let last = entries.last().map_or(after, |e| e.seq);
+        let entries = entries.iter().map(WireEntry::to_value).collect();
         Ok(Value::map([
             (0, Value::Array(entries)),
             (1, Value::bytes(epoch)),
@@ -3105,6 +3209,22 @@ impl MailCore {
             (3, Value::Bool(more)),
             (4, Value::Array(vec![])),
         ]))
+    }
+
+    /// The key-9 list a Sent copy names (the Submission's key-4 list, kept
+    /// as a chunked blob, §11.3 step 7), when this node holds it whole and
+    /// it is at most [`proto::MAX_INLINE_DESTS`] bytes: a Pull carries it
+    /// with the entry, so the sender's other devices can check it against
+    /// the Submit and rebuild the Envelopes (§11.3 "Rebuilding the
+    /// Envelopes") without fetching its chunks.
+    fn sent_copy_dests(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let v = mm_core::cbor::decode(body, self.limits.max_envelope_bytes).ok()?;
+        let copy = SentCopy::from_value(&v, &self.limits).ok()?;
+        if copy.dests.total > proto::MAX_INLINE_DESTS {
+            return None;
+        }
+        let bytes = self.node.get()?.blob(&copy.dests.root).ok()??;
+        (bytes.len() as u64 == copy.dests.total).then_some(bytes)
     }
 
     fn device_request(&self, device: Kid, req: &Request) -> Result<Value, Refuse> {

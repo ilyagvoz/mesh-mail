@@ -43,6 +43,8 @@ pub fn current() -> System {
             Part::CrashPoint,
             Part::DiskFull,
             Part::ClockSkew,
+            Part::LoseAcceptance,
+            Part::SwapList,
         ]
         .into(),
     }
