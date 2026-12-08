@@ -87,6 +87,8 @@ struct Hooks {
     release: HashMap<(NodeId, MessageId, MailboxId), ReleaseCheat>,
     /// Per (node, message, mailbox): swap the escrowed K2 at filing.
     swap_k2: HashMap<(NodeId, MessageId, MailboxId), ()>,
+    /// Per (origin node, message): the mailbox whose sealed list it swaps.
+    swap_list: HashMap<(NodeId, MessageId), MailboxId>,
     /// Per (device, message): the lie its next read receipt tells.
     lies: HashMap<(Kid, MessageId), Lie>,
     /// The devices whose ReleaseReceipts are kept, for a lie to embed.
@@ -142,6 +144,39 @@ pub fn arm_swap_k2(node: &NodeId, msg: &MessageId, mailbox: &MailboxId) {
 
 pub(crate) fn take_swap_k2(node: &NodeId, msg: &MessageId, mailbox: &MailboxId) -> bool {
     hooks().swap_k2.remove(&(*node, *msg, *mailbox)).is_some()
+}
+
+/// Arms node `node`, as origin of `msg`, to put a sealed list of its own
+/// in place of the one the sender's device sealed for `mailbox`'s
+/// destination (design §19.3 step 7, v1.4): one entry for `mailbox`, made
+/// from secrets of its own with a junk `kw` (its device rejects it with
+/// code 5), and `wraps` recomputed to match. It builds and signs for its
+/// Envelopes, and files a Sent copy whose key 9 matches them.
+pub fn arm_swap_list(node: &NodeId, msg: &MessageId, mailbox: &MailboxId) {
+    hooks().swap_list.insert((*node, *msg), *mailbox);
+}
+
+pub(crate) fn take_swap_list(node: &NodeId, msg: &MessageId) -> Option<MailboxId> {
+    hooks().swap_list.remove(&(*node, *msg))
+}
+
+/// The list a swapping origin seals for `recipient` at `dest`: an entry
+/// made from a wrap seed and content key of its own (K1 opens, K2 matches
+/// its `h2`), with a junk `kw`, sealed to the destination's release key
+/// with its commitment recomputed, so the destination files it.
+pub(crate) fn swapped_list(
+    mesh: &mm_core::ids::MeshId,
+    dest: &Destination<KemPublicKey>,
+    msg_id: &MessageId,
+    recipient: &Recipient<KemPublicKey>,
+    limits: &Limits,
+) -> Result<mm_core::types::SubmissionDest, CryptoError> {
+    use mm_crypto::SecureRng as _;
+    let wrap_seed: [u8; 32] = OsRng.bytes();
+    let cek: [u8; 32] = OsRng.bytes();
+    let mut entry = seal::recipient_entry(&wrap_seed, &cek, false, mesh, msg_id, recipient)?;
+    entry.kw[0] ^= 1;
+    seal::submission_dest(&mut OsRng, mesh, dest, msg_id, &[entry], limits)
 }
 
 /// Keeps the ReleaseReceipt of each grant `device` opens from now on, so a

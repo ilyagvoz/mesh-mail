@@ -592,6 +592,8 @@ async fn an_acceptance_lost_beyond_a_relay_comes_back_from_it() {
     net.restart("s4").await;
     assert_eq!(net.node("s4").lookup(&r_id).unwrap(), Held::Unknown);
 
+    // Nothing was re-sent yet: the relay's report is empty.
+    assert!(net.node("s2").acceptances_resent().unwrap().is_empty());
     // s1 returns and re-sends; s2 answers "have" and sends the acceptance
     // again, which ends s1's copy.
     net.mesh.set_offline("s1", false);
@@ -602,6 +604,11 @@ async fn an_acceptance_lost_beyond_a_relay_comes_back_from_it() {
     })
     .await;
     assert_eq!(net.node("s3").filed_count(&m_id).unwrap(), 1);
+    // The relay reports the re-send: the item it answered "have" for.
+    let resent = net.node("s2").acceptances_resent().unwrap();
+    assert!(resent.contains(&m_id), "s2 reports no re-send: {resent:?}");
+    assert!(net.node("s2").stats().unwrap().acceptances_resent >= 1);
+    assert!(net.node("s4").acceptances_resent().unwrap().is_empty());
     for n in ["s1", "s2", "s3", "s4"] {
         wait_empty(&net, n, secs(90)).await;
     }

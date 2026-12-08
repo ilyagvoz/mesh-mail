@@ -361,6 +361,11 @@ struct Index {
     /// signs is checked under it, and parsing a key costs a point
     /// decompression. NodeCerts never leave an index.
     node_pks: HashMap<Oid, PublicKey>,
+    /// Each Charter's root key and each OperatorCert's operator key, parsed
+    /// once when it is added, by its oid, for the same reason: every
+    /// statement's signer is looked up under them. Neither kind leaves an
+    /// index.
+    named_pks: HashMap<Oid, PublicKey>,
     /// Kit key 9 (design v1.4 row 33 (c)): subjects whose Revocations the
     /// kit left out, held back until the first trust sync.
     withheld: BTreeSet<Kid>,
@@ -415,12 +420,21 @@ impl Index {
             self.chains.entry(h.signer).or_default().push(oid);
         }
         match &s.body {
-            Body::Charter(_) => self.charters.push(oid),
-            Body::OperatorCert(o) => self
-                .op_certs
-                .entry(crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk))
-                .or_default()
-                .push(oid),
+            Body::Charter(c) => {
+                if let Ok(pk) = PublicKey::from_bytes(&c.root_pk) {
+                    self.named_pks.insert(oid, pk);
+                }
+                self.charters.push(oid)
+            }
+            Body::OperatorCert(o) => {
+                if let Ok(pk) = PublicKey::from_bytes(&o.op_pk) {
+                    self.named_pks.insert(oid, pk);
+                }
+                self.op_certs
+                    .entry(crate::ids::kid(crate::ids::KeyAlg::Ed25519, &o.op_pk))
+                    .or_default()
+                    .push(oid)
+            }
             Body::NodeCert(n) => {
                 if let Ok(pk) = PublicKey::from_bytes(&n.node_pk) {
                     self.node_pks.insert(oid, pk);
@@ -516,15 +530,28 @@ impl<'a> View<'a> {
     }
 
     fn list(&self, pick: impl Fn(&'a Index) -> Option<&'a Vec<Oid>>) -> Vec<&'a Statement> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for l in self.layers() {
-            if let Some(v) = pick(l) {
-                for oid in v {
-                    if seen.insert(*oid)
-                        && let Some(s) = self.get(oid)
-                    {
-                        out.push(s);
+        // One index lists an oid once: every caller of `Index::add` (intake,
+        // the genesis Charter, an overlay's bundle) first checks that the
+        // index does not hold it, and a list keeps an oid only while its
+        // statement is held or replaced for good. A new caller must check
+        // too. So only a second layer can repeat
+        // what the first lists, and only then is a seen-set needed (it is
+        // the hot path of every judgement: no hashing on a lone index).
+        let picks: Vec<&'a Vec<Oid>> = self.layers().filter_map(&pick).collect();
+        let mut out = Vec::with_capacity(picks.iter().map(|v| v.len()).sum());
+        match picks.as_slice() {
+            [] => {}
+            [only] => out.extend(only.iter().filter_map(|oid| self.get(oid))),
+            [first, rest @ ..] => {
+                let mut seen: HashSet<Oid> = first.iter().copied().collect();
+                out.extend(first.iter().filter_map(|oid| self.get(oid)));
+                for v in rest {
+                    for oid in v.iter() {
+                        if seen.insert(*oid)
+                            && let Some(s) = self.get(oid)
+                        {
+                            out.push(s);
+                        }
                     }
                 }
             }
@@ -676,16 +703,23 @@ impl<'a> View<'a> {
             Body::Charter(ch)
                 if crate::ids::kid(crate::ids::KeyAlg::Ed25519, &ch.root_pk) == *kid =>
             {
-                PublicKey::from_bytes(&ch.root_pk).ok()
+                self.named_pk(c)
             }
             _ => None,
         })
     }
 
+    /// The key a Charter or OperatorCert names, as parsed when it was
+    /// added ([`Index::named_pks`]); `None` if it did not parse.
+    fn named_pk(&self, s: &Statement) -> Option<PublicKey> {
+        let oid = s.oid();
+        self.layers().find_map(|l| l.named_pks.get(&oid).copied())
+    }
+
     /// An operator key known from an OperatorCert.
     fn certified_operator_key(&self, kid: &Kid) -> Option<PublicKey> {
         self.op_certs(kid).into_iter().find_map(|s| match &s.body {
-            Body::OperatorCert(o) => PublicKey::from_bytes(&o.op_pk).ok(),
+            Body::OperatorCert(_) => self.named_pk(s),
             _ => None,
         })
     }
@@ -738,7 +772,7 @@ impl<'a> View<'a> {
         self.charters()
             .into_iter()
             .filter_map(|c| match &c.body {
-                Body::Charter(ch) => PublicKey::from_bytes(&ch.root_pk).ok().map(|pk| pk.kid()),
+                Body::Charter(_) => self.named_pk(c).map(|pk| pk.kid()),
                 _ => None,
             })
             .collect()
@@ -748,6 +782,52 @@ impl<'a> View<'a> {
     /// an OperatorCert (§6.5), as [`Self::signer_key`] requires.
     fn can_endorse(&self, kid: &Kid) -> bool {
         self.root_key(kid).is_some() || self.certified_operator_key(kid).is_some()
+    }
+
+    /// The keys with standing that vouch for `key` (design v1.4 row 35
+    /// (e)), `roots` being [`Self::root_kids`]: `key` itself when it is a
+    /// root key or holds an OperatorCert; otherwise, of each anchored
+    /// NodeCert of `key`, its signer when that is such a key and the
+    /// signers of its stored Endorsements, and of each anchored NodeCert
+    /// that `key` signed (an operator key known from one), the signers of
+    /// its stored Endorsements. Only root keys and keys with an
+    /// OperatorCert have their Endorsements stored, and only the root signs
+    /// OperatorCerts, so whatever a thief of one operator key mints, node
+    /// keys or operator keys, is vouched for by that key alone. Sorted,
+    /// without repeats; [`NO_VOUCHER`] if none is held, so keys that nobody
+    /// with standing vouches for share one group.
+    fn vouchers(&self, key: &Kid, roots: &[Kid]) -> Vec<Kid> {
+        let standing = |k: &Kid| roots.contains(k) || !self.op_certs(k).is_empty();
+        if standing(key) {
+            return vec![*key];
+        }
+        let mut out = Vec::new();
+        let mut vouch = |cert: &Statement, its_signer: bool| {
+            if its_signer && standing(&cert.header.signer) {
+                out.push(cert.header.signer);
+            }
+            out.extend(
+                self.endorsements(&cert.oid())
+                    .into_iter()
+                    .map(|e| e.header.signer),
+            );
+        };
+        for c in self.node_certs(key) {
+            if self.anchored(&c.oid()) {
+                vouch(c, true);
+            }
+        }
+        for c in self.chain(key) {
+            if matches!(c.body, Body::NodeCert(_)) && c.header.signer == *key {
+                vouch(c, false);
+            }
+        }
+        out.sort();
+        out.dedup();
+        if out.is_empty() {
+            out.push(NO_VOUCHER);
+        }
+        out
     }
 
     /// Whether `kid` is a key this set knows, from anything but a pending
@@ -1111,13 +1191,20 @@ impl TrustSet {
     /// ([`branch_of`]); whether any was new.
     fn note_branches(&mut self, key: &Kid) -> bool {
         let view = self.view();
-        let new: Vec<(Oid, Branch)> = view
-            .revocations(key)
+        // The set's own index alone, as `view.revocations(key)` lists it,
+        // skipping those already recorded before fetching each: this runs
+        // on every chained statement a key signs.
+        let new: Vec<(Oid, Branch)> = self
+            .index
+            .revocations
+            .get(key)
             .into_iter()
+            .flatten()
+            .filter(|oid| !self.index.branch.contains_key(oid))
+            .filter_map(|oid| view.get(oid))
             .filter(|r| {
                 r.header.signer == *key
                     && r.header.chain.is_some()
-                    && !self.index.branch.contains_key(&r.oid())
                     && matches!(&r.body, Body::Revocation(rv) if rv.subject_kind == revoke::OPERATOR)
             })
             .filter_map(|r| branch_of(&view, r).map(|b| (r.oid(), b)))
@@ -1598,14 +1685,28 @@ impl TrustSet {
         // Row 35 (f): per sending peer, its own oldest first; what came
         // from no peer is bounded as one.
         let peer = from.peer();
+        let (mut count, mut total, mut oldest) = self.pending_of(peer);
         loop {
-            let (count, total, oldest) = self.pending_of(peer);
             let over = match peer {
                 Some(_) => count > MAX_PENDING_PER_PEER || total > MAX_PENDING_BYTES_PER_PEER,
                 None => count > MAX_PENDING,
             };
             match oldest {
-                Some(i) if over => self.drop_pending(i),
+                Some(i) if over => {
+                    // `drop_pending` removes entry `i`, the sender's oldest,
+                    // and nothing else of `pending`: the sender's next one
+                    // is the first of its entries from `i` on.
+                    let bytes = self.pending[i].bytes;
+                    self.drop_pending(i);
+                    count -= 1;
+                    total -= bytes;
+                    oldest = self
+                        .pending
+                        .iter()
+                        .skip(i)
+                        .position(|h| h.from.peer() == peer)
+                        .map(|p| p + i);
+                }
                 _ => break,
             }
         }
@@ -2131,6 +2232,120 @@ impl TrustSet {
         (each, open)
     }
 
+    /// Row 40 (e): whether held Revocation `oid`, by `signer` of `subject`,
+    /// decides now and is placed (kept, not open, row 40 (d)).
+    pub fn decides_placed(&self, signer: &Kid, subject: &Kid, oid: &Oid) -> bool {
+        self.deciding_and_open(signer, subject).0.contains(oid)
+    }
+
+    /// Whether `rev` is an operator key's Revocation of itself, by a key
+    /// other than a root key: the kind a node keeps aside when its own
+    /// operator's tool signed it (row 40 (e)), so it is never lost.
+    pub fn is_own_revocation_kind(&self, rev: &SignedObject) -> bool {
+        let Ok(s) = Statement::parse(rev.clone(), Some(&self.mesh)) else {
+            return false;
+        };
+        matches!(&s.body, Body::Revocation(r)
+            if r.subject_kind == revoke::OPERATOR && r.subject == s.header.signer)
+            && self.view().root_key(&s.header.signer).is_none()
+    }
+
+    /// Row 40 (e): whether `rev`, an operator key's Revocation of itself
+    /// that its own tool signed and that this set does not hold now (a
+    /// sweep deleted it, row 40 (c); one that waits counts as not held),
+    /// would be stored from a peer and decide now, placed: its signature
+    /// verifies, its `last_good` is held and is no key's Revocation of
+    /// itself, it lies above no other of the key's on its branch (b), row
+    /// 35 (d) keeps it among the key's Revocations of itself and it is not
+    /// open (d), and it sits below the highest `last_good` of the root's
+    /// Revocations of the key. `last_good`, the tool's own statement that
+    /// `rev` names, is taken as held when this set no longer holds it (the
+    /// tool stores it again with `rev`). False while the root's
+    /// Revocations of the key decide which of its statements count (row
+    /// 33): the key's own then play no part, and need not go again.
+    ///
+    /// One that would be kept only as open is not: it is open when its own
+    /// walk, or the lowest one's, stops at a link this set does not hold,
+    /// which a prune that dropped those links makes so (they come back as
+    /// links it fetches, and cut it again), not a later Revocation. It
+    /// reads only what this set holds, as a peer's intake does, so what it
+    /// says matches what a sweep makes of `rev` once stored: one placed
+    /// here is not freed by the next sweep unless a later Revocation
+    /// changes what is kept.
+    pub fn would_decide_again(&self, rev: &SignedObject, last_good: Option<&SignedObject>) -> bool {
+        let oid = rev.oid();
+        if self.contains(&oid) {
+            return false;
+        }
+        if rev.body().len() > self.params_now().max_object_bytes as usize {
+            return false;
+        }
+        let Ok(s) = Statement::parse(rev.clone(), Some(&self.mesh)) else {
+            return false;
+        };
+        let Body::Revocation(r) = &s.body else {
+            return false;
+        };
+        let key = s.header.signer;
+        if r.subject_kind != revoke::OPERATOR || r.subject != key {
+            return false;
+        }
+        let base = self.view();
+        if base.root_key(&key).is_some() {
+            return false;
+        }
+        // The tool's own statement that `rev` names, when this set no
+        // longer holds it: verified under the key, as intake would.
+        let mut extra = Index::default();
+        if let (Some(lg), Some(g)) = (r.last_good, last_good)
+            && g.oid() == lg
+            && !self.contains(&lg)
+            && let Ok(gs) = Statement::parse(g.clone(), Some(&self.mesh))
+            && gs.header.signer == key
+            && let Ok(Some(k)) = base.signer_key(&gs, &self.mesh)
+            && gs.obj.verify(&k).is_ok()
+        {
+            extra.add(gs);
+        }
+        let view = View {
+            layers: [Some(&self.index), Some(&extra)],
+        };
+        match view.signer_key(&s, &self.mesh) {
+            Ok(Some(k)) if s.obj.verify(&k).is_ok() => {}
+            _ => return false,
+        }
+        if let Some(lg) = r.last_good {
+            match view.get(&lg) {
+                // A peer would hold it waiting for its `last_good`.
+                None => return false,
+                Some(g)
+                    if matches!(&g.body, Body::Revocation(gr)
+                        if gr.subject_kind == revoke::OPERATOR && gr.subject == g.header.signer) =>
+                {
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
+        if lies_above_another(&view, &s) || !revocation_placed(&view, &s) {
+            return false;
+        }
+        if self.above_root_last_good(&s) {
+            return false;
+        }
+        if view
+            .revocations(&key)
+            .iter()
+            .any(|x| view.root_key(&x.header.signer).is_some())
+        {
+            let j = Judge::new(view, self.mesh, u64::MAX, ClockState::Synced);
+            if j.deciding(&key).1 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The `oid` of the newest PeerRecord of `node`.
     pub fn peer_record_oid(&self, node: &NodeId) -> Option<Oid> {
         self.index.peer_records.get(node).copied()
@@ -2276,6 +2491,9 @@ impl TrustSet {
         let mut items: Vec<(Kid, Item<'_>)> = Vec::new();
         // Each run: the revoked key and its `last_good`.
         let mut runs: Vec<(Kid, Oid)> = Vec::new();
+        // What the kit carries of each operator key, worked out once per
+        // key: each of its Revocations asks.
+        let mut carried_of: HashMap<Kid, HashSet<Oid>> = HashMap::new();
         for oid in &self.index.order {
             let Some(s) = self.index.stmts.get(oid) else {
                 continue;
@@ -2285,7 +2503,12 @@ impl TrustSet {
             let subject = match &s.body {
                 Body::Revocation(r) => {
                     if r.subject_kind == revoke::OPERATOR
-                        && !j.carried(&r.subject).iter().any(|d| d.oid() == s.oid())
+                        && !carried_of
+                            .entry(r.subject)
+                            .or_insert_with(|| {
+                                j.carried(&r.subject).iter().map(|d| d.oid()).collect()
+                            })
+                            .contains(oid)
                     {
                         continue;
                     }
@@ -2536,12 +2759,21 @@ impl TrustSet {
     /// evidence (§6.8 "Chain links"): for each link, the revoked key, the
     /// `last_good` whose walk breaks there, and the key's held statements
     /// the gap leaves undecided. One entry per (key, `last_good`).
+    ///
+    /// A key's held chain is listed once, and its links share it
+    /// ([`Undecided`]): what this takes is bounded by what the node holds
+    /// plus what waits, not by the two multiplied. A thief of an operator
+    /// key can grow its chain and send thousands of Revocations of the key
+    /// that wait for made-up `last_good`s; with a copy of the chain for
+    /// each, 3744 of them and a chain of 8194 statements took 1.8 GB and
+    /// 68 s a fetch round (a debug build).
     pub fn missing_link_details(&self, tau_ms: u64) -> Vec<MissingLink> {
         let view = self.view();
         let j = self.judge(tau_ms, ClockState::Synced);
         let plan = self.plan_with(&j, tau_ms);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
+        let mut chains = HeldChains::default();
         for key in revoked_operator_keys(&view) {
             let (revs, _) = j.deciding(&key);
             for r in revs {
@@ -2564,7 +2796,7 @@ impl TrustSet {
                     WalkEnd::NoHead(oid) if plan.fetches_head(&key, r) => (oid, u64::MAX),
                     _ => continue,
                 };
-                let undecided = held_at_or_below(&view, &key, below);
+                let undecided = chains.at_or_below(&view, &key, below);
                 if !undecided.is_empty() {
                     out.push(MissingLink {
                         oid,
@@ -2573,6 +2805,7 @@ impl TrustSet {
                         undecided,
                         kind: LinkKind::Walk,
                         senders: Vec::new(),
+                        vouchers: Vec::new(),
                     });
                 }
             }
@@ -2594,9 +2827,10 @@ impl TrustSet {
                     oid: lg,
                     key: signer,
                     last_good: lg,
-                    undecided: held_at_or_below(&view, &signer, u64::MAX),
+                    undecided: chains.at_or_below(&view, &signer, u64::MAX),
                     kind: LinkKind::LastGood,
                     senders: Vec::new(),
+                    vouchers: Vec::new(),
                 });
                 at.insert((signer, lg), out.len() - 1);
                 out.len() - 1
@@ -2607,9 +2841,17 @@ impl TrustSet {
                 .senders
                 .extend(w.senders.iter().map(|s| Sender::of(&view, &signer, s)));
         }
+        // Row 35 (e): the turns go by the keys with standing that vouch
+        // for each link's key.
+        let roots = view.root_kids();
+        let mut vouchers: HashMap<Kid, Vec<Kid>> = HashMap::new();
         for m in &mut out {
             m.senders.sort();
             m.senders.dedup();
+            m.vouchers = vouchers
+                .entry(m.key)
+                .or_insert_with(|| view.vouchers(&m.key, &roots))
+                .clone();
         }
         out.sort_by_key(|m| (m.oid, m.key, m.last_good, m.kind));
         out
@@ -3531,6 +3773,26 @@ fn revocation_decides(view: &View<'_>, s: &Statement) -> bool {
     deciding_of_group(view, &group).contains(&s.oid())
 }
 
+/// Row 40 (e): as [`revocation_decides`], and not open (row 40 (d)).
+fn revocation_placed(view: &View<'_>, s: &Statement) -> bool {
+    let Body::Revocation(r) = &s.body else {
+        return false;
+    };
+    let signer = s.header.signer;
+    let mut group: Vec<&Statement> = view
+        .revocations(&r.subject)
+        .into_iter()
+        .filter(|x| {
+            x.header.signer == signer
+                && x.oid() != s.oid()
+                && matches!(&x.body, Body::Revocation(xr) if xr.subject_kind == r.subject_kind)
+        })
+        .collect();
+    group.push(s);
+    let (keep, open) = deciding_and_open(view, &group);
+    keep.contains(&s.oid()) && !open.contains(&s.oid())
+}
+
 /// Row 35 (d): of one key's Revocations of one subject (`group`, that key
 /// not a root key), those a node keeps, chosen by content, never by
 /// arrival, so whoever sends first crowds out nothing:
@@ -4085,16 +4347,113 @@ fn revoked_operator_keys(view: &View<'_>) -> Vec<Kid> {
     keys
 }
 
-/// The held chain statements of `key` at or below `cseq`, sorted.
-fn held_at_or_below(view: &View<'_>, key: &Kid, cseq: u64) -> Vec<Oid> {
-    let mut v: Vec<Oid> = view
-        .chain(key)
-        .into_iter()
-        .filter(|s| s.header.signer == *key && s.header.chain.is_some_and(|p| p.cseq <= cseq))
-        .map(Statement::oid)
-        .collect();
-    v.sort();
-    v
+/// Each key's held chain statements, listed once and shared by every
+/// [`Undecided`] of the key.
+#[derive(Default)]
+struct HeldChains(HashMap<Kid, Arc<[(u64, Oid)]>>);
+
+impl HeldChains {
+    /// The held chain statements of `key` at or below `cseq`.
+    fn at_or_below(&mut self, view: &View<'_>, key: &Kid, cseq: u64) -> Undecided {
+        let chain = self
+            .0
+            .entry(*key)
+            .or_insert_with(|| {
+                let mut v: Vec<(u64, Oid)> = view
+                    .chain(key)
+                    .into_iter()
+                    .filter(|s| s.header.signer == *key)
+                    .filter_map(|s| s.header.chain.map(|p| (p.cseq, s.oid())))
+                    .collect();
+                v.sort();
+                v.dedup();
+                v.into()
+            })
+            .clone();
+        let len = chain.partition_point(|(c, _)| *c <= cseq);
+        Undecided { chain, len }
+    }
+}
+
+/// A revoked key's held statements that a missing link leaves undecided
+/// (§6.8 "Chain links"): those of its chain at or below a position, in
+/// chain order (`cseq`, then `oid`). Every link of one key shares one list
+/// of the key's chain, so thousands of links of a long chain take the
+/// chain once, not once each.
+#[derive(Clone, Default)]
+pub struct Undecided {
+    /// The key's held chain statements, by `cseq` then `oid`.
+    chain: Arc<[(u64, Oid)]>,
+    /// How many of them, from the lowest, are undecided.
+    len: usize,
+}
+
+impl Undecided {
+    /// How many statements are undecided.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The undecided statements, in chain order.
+    pub fn iter(&self) -> impl Iterator<Item = &Oid> {
+        self.chain[..self.len].iter().map(|(_, o)| o)
+    }
+
+    /// Whether `oid` is among them.
+    pub fn contains(&self, oid: &Oid) -> bool {
+        self.iter().any(|o| o == oid)
+    }
+
+    /// The undecided statements, sorted by `oid`.
+    pub fn to_sorted_vec(&self) -> Vec<Oid> {
+        let mut v: Vec<Oid> = self.iter().copied().collect();
+        v.sort();
+        v
+    }
+
+    /// Whether both list the same statements. Each pair of shared chains
+    /// is compared once, however many links share them: `common` keeps,
+    /// for each pair already compared, how many statements they agree on
+    /// from the lowest.
+    fn same_as(&self, other: &Self, common: &mut HashMap<(usize, usize), usize>) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if Arc::ptr_eq(&self.chain, &other.chain) {
+            return true;
+        }
+        let pair = (
+            Arc::as_ptr(&self.chain).cast::<()>() as usize,
+            Arc::as_ptr(&other.chain).cast::<()>() as usize,
+        );
+        let agree = *common.entry(pair).or_insert_with(|| {
+            self.chain
+                .iter()
+                .zip(other.chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        self.len <= agree
+    }
+}
+
+impl PartialEq for Undecided {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_as(other, &mut HashMap::new())
+    }
+}
+
+impl Eq for Undecided {}
+
+impl std::fmt::Debug for Undecided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
 }
 
 /// What a walk's unknown part asks of the node (§6.8, design v1.4 rows 27
@@ -4165,8 +4524,9 @@ pub struct MissingLink {
     pub key: Kid,
     /// The `last_good` whose walk down breaks at it.
     pub last_good: Oid,
-    /// The key's held statements left undecided until it arrives.
-    pub undecided: Vec<Oid>,
+    /// The key's held statements left undecided until it arrives, shared
+    /// with the key's other links.
+    pub undecided: Undecided,
     /// What names it: a walk down a revoked key's chain, or a key's
     /// Revocation of itself that waits for it.
     pub kind: LinkKind,
@@ -4175,7 +4535,23 @@ pub struct MissingLink {
     /// none. Sets the order within the key ([`MissingLink::fetch_order`]),
     /// and is no evidence: an alert leaves it out.
     pub senders: Vec<Sender>,
+    /// The keys with standing that vouch for `key`: `key` itself when it
+    /// is a root key or holds an OperatorCert, otherwise the operators and
+    /// endorsers of the anchored NodeCerts that make it known (design v1.4
+    /// row 35 (e)); sorted, without repeats; [`NO_VOUCHER`] when none is
+    /// held. Sets the groups that take turns ([`MissingLink::fetch_order`]);
+    /// empty, as in a link built by hand, counts as `key` itself. No
+    /// evidence: an alert leaves it out.
+    pub vouchers: Vec<Kid>,
 }
+
+/// The group, in [`MissingLink::vouchers`], of the keys that no key with
+/// standing vouches for (design v1.4 row 35 (e)), such as an operator key
+/// known only from a root key's Revocation of it, or a key whose anchors
+/// are gone. They share its turns, so such keys take one place of each
+/// kind a turn between them, after every other group. No key's id is all
+/// ones but by a hash preimage.
+pub const NO_VOUCHER: Kid = Kid([0xff; 32]);
 
 /// What names a [`MissingLink`], which sets the order it is asked for in
 /// ([`MissingLink::fetch_order`]).
@@ -4191,45 +4567,111 @@ pub enum LinkKind {
 }
 
 impl MissingLink {
+    /// How many statement ids `links` keep in memory as evidence: each
+    /// chain that links share once, and one place a link. Bounded by the
+    /// chains the node holds plus the links, however many links share a
+    /// chain.
+    pub fn held_size(links: &[MissingLink]) -> usize {
+        let mut chains = HashSet::new();
+        links.len()
+            + links
+                .iter()
+                .filter(|m| chains.insert(Arc::as_ptr(&m.undecided.chain).cast::<()>() as usize))
+                .map(|m| m.undecided.chain.len())
+                .sum::<usize>()
+    }
+
+    /// Whether `a` and `b` are equal, as `a == b` is, in time bounded by
+    /// their lengths plus the chains they share, however many links share
+    /// each chain: a node compares its alert with the new one each round
+    /// with this. `a == b` compares each link's statements afresh, so on
+    /// lists built in different rounds it takes links times chain.
+    pub fn same_lists(a: &[MissingLink], b: &[MissingLink]) -> bool {
+        let mut common = HashMap::new();
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.oid == y.oid
+                    && x.key == y.key
+                    && x.last_good == y.last_good
+                    && x.kind == y.kind
+                    && x.senders == y.senders
+                    && x.vouchers == y.vouchers
+                    && x.undecided.same_as(&y.undecided, &mut common)
+            })
+    }
+
     /// The order to ask for `links` in, without repeats (design v1.4 row
-    /// 35 (e)): in turns, each turn the next walk link of each key, then
-    /// the next `last_good` of each key that a Revocation of the key by
-    /// itself waits for (keys in id order, a key's walk links in `oid`
+    /// 35 (e)): in turns by the keys with standing that vouch for each
+    /// link's key (its [`MissingLink::vouchers`]), each turn the next walk
+    /// link of each such key's group, then the next `last_good` of each
+    /// such key's group that a Revocation of a key by itself waits for
+    /// (groups in id order, so [`NO_VOUCHER`] last). A link is in the group
+    /// of each key that
+    /// vouches for its key, and each turn of a list takes its next `oid`
+    /// not already taken, so each `oid` comes once, at its first place.
+    /// Within a group the group's own key's links take every other place,
+    /// its first place first, and the other keys' links go in turns by key,
+    /// in id order, in the places between (a key's walk links in `oid`
     /// order). A key's `last_good`s go in turns of their own, by the
     /// [`Sender`]s of the Revocations that wait for them: each of the key's
     /// turns takes the next of each sender's (senders in [`Sender`] order,
-    /// a sender's own in `oid` order). Each turn of a list takes its next
-    /// `oid` not already taken, so each `oid` comes once, at its first
-    /// place.
+    /// a sender's own in `oid` order).
     ///
-    /// So a key takes at most one place of each kind in a turn, however
-    /// many links it names and wherever their `oid`s sort: one key's
-    /// thousands of made-up `last_good`s, or of walk links it breaks on
-    /// purpose, push no other key's first link of either kind past the
-    /// first turn. Within the key, a sender's thousands push no other
-    /// sender's first `last_good` past the key's first turn of senders:
-    /// a thief of the key who signs Revocations of it, each naming a
-    /// made-up `last_good`, fills only the turns of the peers it sends
-    /// from, so the `last_good` of the key's honest Revocation of itself
-    /// is asked for once each sender ahead of an honest one has had a
-    /// place. A peer is one sender however many objects it sends, and a
-    /// node the key certified (which a thief of an operator key can mint)
-    /// comes after every other.
+    /// So a group takes at most one place of each kind in a turn, however
+    /// many keys vouched for by it name links and wherever their `oid`s
+    /// sort: a thief of one operator key who mints thousands of node keys
+    /// or operator keys, each naming made-up `last_good`s or breaking its
+    /// own chain on purpose, fills only that key's group, and pushes no
+    /// other group's first link of either kind past the first turn. A key
+    /// it adds itself to as a voucher, by endorsing it, gains a place and
+    /// loses none. Within a key, a sender's thousands push no other
+    /// sender's first `last_good` past the key's first turn of senders: a
+    /// thief of the key who signs Revocations of it, each naming a made-up
+    /// `last_good`, fills only the turns of the peers it sends from, so the
+    /// `last_good` of the key's honest Revocation of itself is asked for
+    /// once each sender ahead of an honest one has had a place. A peer is
+    /// one sender however many objects it sends, and a node the key
+    /// certified (which a thief of an operator key can mint) comes after
+    /// every other.
+    ///
+    /// The keys a thief mints under a stolen operator key share that key's
+    /// group, and so does the key's own honest Revocation of itself. So
+    /// that they cannot push it back, the group's own key has every other
+    /// place of its group: the thief's thousands of keys take one place
+    /// between two of its own, and its honest `last_good` is asked for by
+    /// the group's place 2p - 1, where p is its place in the key's own
+    /// turns of senders (both counted from 1). The group's other keys come at most about twice
+    /// as late as they would without it, and only while its own key has
+    /// links waiting.
     pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {
-        let mut walks: BTreeMap<Kid, Vec<Oid>> = BTreeMap::new();
-        let mut last_goods: BTreeMap<Kid, BTreeMap<Sender, Vec<Oid>>> = BTreeMap::new();
+        type Keys<T> = BTreeMap<Kid, BTreeMap<Kid, T>>;
+        let mut walks: Keys<Vec<Oid>> = BTreeMap::new();
+        let mut last_goods: Keys<BTreeMap<Sender, Vec<Oid>>> = BTreeMap::new();
         for m in links {
-            match m.kind {
-                LinkKind::Walk => walks.entry(m.key).or_default().push(m.oid),
-                LinkKind::LastGood => {
-                    let by = last_goods.entry(m.key).or_default();
-                    // Every waiting Revocation has a sender; one built
-                    // without counts as the node's own.
-                    if m.senders.is_empty() {
-                        by.entry(Sender::Own).or_default().push(m.oid);
-                    }
-                    for s in &m.senders {
-                        by.entry(*s).or_default().push(m.oid);
+            // A link built without vouchers counts as its key's own.
+            let vouchers = if m.vouchers.is_empty() {
+                std::slice::from_ref(&m.key)
+            } else {
+                &m.vouchers[..]
+            };
+            for v in vouchers {
+                match m.kind {
+                    LinkKind::Walk => walks
+                        .entry(*v)
+                        .or_default()
+                        .entry(m.key)
+                        .or_default()
+                        .push(m.oid),
+                    LinkKind::LastGood => {
+                        let by = last_goods.entry(*v).or_default().entry(m.key).or_default();
+                        // Every waiting Revocation has a sender; one built
+                        // without counts as the node's own.
+                        if m.senders.is_empty() {
+                            by.entry(Sender::Own).or_default().push(m.oid);
+                        }
+                        for s in &m.senders {
+                            by.entry(*s).or_default().push(m.oid);
+                        }
                     }
                 }
             }
@@ -4238,10 +4680,29 @@ impl MissingLink {
             v.sort();
             v
         };
-        let walks: Vec<Vec<Oid>> = walks.into_values().map(sorted).collect();
+        // A group's own key in every other place, the group's other keys
+        // in turns in the places between.
+        let group = |v: Kid, mut keys: BTreeMap<Kid, Vec<Oid>>| {
+            let own = keys.remove(&v);
+            let others = in_turns(vec![keys.into_values().collect()]);
+            in_turns(vec![own.into_iter().chain([others]).collect()])
+        };
+        let walks: Vec<Vec<Oid>> = walks
+            .into_iter()
+            .map(|(v, keys)| {
+                let keys = keys.into_iter().map(|(k, l)| (k, sorted(l))).collect();
+                group(v, keys)
+            })
+            .collect();
         let last_goods: Vec<Vec<Oid>> = last_goods
-            .into_values()
-            .map(|by| in_turns(vec![by.into_values().map(sorted).collect()]))
+            .into_iter()
+            .map(|(v, keys)| {
+                let keys = keys
+                    .into_iter()
+                    .map(|(k, by)| (k, in_turns(vec![by.into_values().map(sorted).collect()])))
+                    .collect();
+                group(v, keys)
+            })
             .collect();
         in_turns(vec![walks, last_goods])
     }
@@ -6317,10 +6778,74 @@ impl<'a> Judge<'a> {
 mod tests {
     use super::*;
     use crate::mint::{self, Chain};
+
     use crate::object::SuspensionVote;
     use crate::rng::SeededRng;
     use crate::sig::{Signer, SigningKey};
 
+    /// [`Undecided`] lists compare by what they list, whichever chains
+    /// they share, and two lists of one chain compare as their prefixes
+    /// do.
+    #[test]
+    fn undecided_lists_compare_by_their_statements() {
+        let o = |i: u8| Oid([i; 32]);
+        let chain =
+            |v: &[(u64, u8)]| -> Arc<[(u64, Oid)]> { v.iter().map(|(c, i)| (*c, o(*i))).collect() };
+        let at = |chain: &Arc<[(u64, Oid)]>, len: usize| Undecided {
+            chain: chain.clone(),
+            len,
+        };
+        let a = chain(&[(1, 1), (2, 2), (3, 3)]);
+        // Agrees with `a` on its two lowest, then differs.
+        let b = chain(&[(1, 1), (2, 2), (3, 9), (4, 4)]);
+        let c = chain(&[(1, 1), (2, 2), (3, 3)]);
+        let mut common = HashMap::new();
+        assert!(at(&a, 2).same_as(&at(&b, 2), &mut common));
+        // The same pair, now past where they agree: not equal.
+        assert!(!at(&a, 3).same_as(&at(&b, 3), &mut common));
+        assert!(!at(&a, 2).same_as(&at(&a, 3), &mut common));
+        assert_eq!(at(&a, 3), at(&c, 3));
+        assert_ne!(at(&a, 3), at(&b, 3));
+        assert_eq!(at(&b, 3).to_sorted_vec(), vec![o(1), o(2), o(9)]);
+        assert_eq!(at(&a, 2).iter().copied().collect::<Vec<_>>(), [o(1), o(2)]);
+        assert!(at(&b, 4).contains(&o(4)) && !at(&b, 3).contains(&o(4)));
+        let link = |u: Undecided| MissingLink {
+            oid: o(7),
+            key: Kid([7; 32]),
+            last_good: o(7),
+            undecided: u,
+            kind: LinkKind::LastGood,
+            senders: Vec::new(),
+            vouchers: Vec::new(),
+        };
+        let x: Vec<_> = (0..3).map(|_| link(at(&a, 3))).collect();
+        let y: Vec<_> = (0..3).map(|_| link(at(&c, 3))).collect();
+        let z: Vec<_> = (0..3).map(|_| link(at(&b, 3))).collect();
+        assert!(MissingLink::same_lists(&x, &y));
+        assert!(!MissingLink::same_lists(&x, &z));
+        assert!(!MissingLink::same_lists(&x, &y[..2]));
+        // Three links of one chain keep it once.
+        assert_eq!(MissingLink::held_size(&x), 3 + 3);
+        // Links that differ in one field alone, even one that an alert
+        // leaves out (senders, vouchers), compare as `==` does: unequal.
+        type Change = fn(&mut MissingLink);
+        let differ_in: [(&str, Change); 6] = [
+            ("oid", |m| m.oid = Oid([8; 32])),
+            ("key", |m| m.key = Kid([8; 32])),
+            ("last_good", |m| m.last_good = Oid([8; 32])),
+            ("kind", |m| m.kind = LinkKind::Walk),
+            ("senders", |m| m.senders = vec![Sender::Own]),
+            ("vouchers", |m| m.vouchers = vec![NO_VOUCHER]),
+        ];
+        for (field, change) in differ_in {
+            let mut w = y.clone();
+            // The middle link, so a later equal link can't hide it.
+            change(&mut w[1]);
+            assert_eq!(x == w, MissingLink::same_lists(&x, &w), "{field}");
+            assert!(!MissingLink::same_lists(&x, &w), "{field}");
+            assert!(!MissingLink::same_lists(&w, &x), "{field}");
+        }
+    }
     /// Finding M3 of the review of pull request #13: a waiting vote waits
     /// for its signer's OperatorCert only, so a NodeCert that the same key
     /// signs never retries it; an operator's own revocation still waits for

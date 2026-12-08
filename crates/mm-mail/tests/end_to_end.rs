@@ -259,10 +259,22 @@ fn one_message_with_every_receipt() {
         n2.handle.local_addr().unwrap(),
         tmp.path(),
     );
+    // Alice's second device, which did not seal the message: it holds the
+    // Sent copy.
+    let (mut alice_b, alice_b_dir, alice_b_secrets) = device(
+        &rt,
+        mesh,
+        &kits,
+        &users[0],
+        "A1b",
+        n1.handle.local_addr().unwrap(),
+        tmp.path(),
+    );
 
     // Enrolment rides on the first session; each node then floods its
     // users' records to the other.
     alice.sync_now().unwrap();
+    alice_b.sync_now().unwrap();
     bob.sync_now().unwrap();
     wait_for("the directory to converge", Duration::from_secs(20), || {
         n1.core.fingerprint() == n2.core.fingerprint() && n1.core.records().len() == 2
@@ -368,6 +380,182 @@ fn one_message_with_every_receipt() {
     assert_eq!(report.envelopes.len(), 1);
     let r = report.recipient(&users[1].mailbox).unwrap();
     assert!(r.origin.passed() && r.commitment.passed() && r.reseal.passed());
+
+    // Alice's other device: its node sends the Sent copy's key-9 list with
+    // it; the copy and the list agree with the Submit, so it rebuilds the
+    // same Envelope and shows no change, and its own evidence file (key 9
+    // included) checks out too (design §11.3, v1.4 rows 5 and 21).
+    let mut copy = None;
+    wait_for(
+        "the Sent copy and its statements at A1b",
+        Duration::from_secs(30),
+        || {
+            alice_b.sync_now().unwrap();
+            let held = alice_b.receipts(&msg_id).unwrap();
+            copy = alice_b
+                .sent_variant(&msg_id)
+                .unwrap()
+                .and_then(|v| v.sent_copy)
+                .filter(|_| {
+                    [StatementKind::Submit, StatementKind::Submission]
+                        .iter()
+                        .all(|k| held.iter().any(|r| r.kind == *k))
+                });
+            copy.is_some()
+        },
+    );
+    let copy = copy.unwrap();
+    assert!(
+        copy.dests.is_some(),
+        "the node sends key 9 with the Sent copy"
+    );
+    let b_receipts = alice_b.receipts(&msg_id).unwrap();
+    let b_rebuilt = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &copy,
+        &b_receipts,
+    )
+    .unwrap()
+    .expect("the Sent copy's statements are held");
+    assert!(!b_rebuilt.changed, "an honest server changed nothing");
+    assert_eq!(b_rebuilt.bodies, rebuilt.bodies);
+    // It looks up Bob's records, whose certificates its file carries.
+    alice_b_dir.want("b1@n2");
+    wait_for("Bob's records at A1b", Duration::from_secs(20), || {
+        alice_b.sync_now().unwrap();
+        alice_b_dir.record("b1@n2").is_some()
+    });
+    let file = evidence::export_sent_copy(
+        &alice_b_secrets,
+        &alice_b_dir,
+        &msg_id,
+        &copy,
+        &b_receipts,
+        &users[1].mailbox,
+    )
+    .unwrap();
+    let bundle = EvidenceBundle::decode(&file, 1 << 24, &limits).unwrap();
+    assert!(bundle.list_hashes.is_some(), "key 9 checked, so carried");
+    let report =
+        mm_crypto::evidence::verify(&bundle, &mesh, &alice_b_dir.crypto_directory(), &limits)
+            .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let rb = report.recipient(&users[1].mailbox).unwrap();
+    assert!(rb.origin.passed() && rb.commitment.passed() && rb.reseal.passed());
+    // A key 9 the server altered no longer agrees with the Submit: the
+    // device shows the change, and still rebuilds the Envelopes the server
+    // signed for (here none, so its evidence names no Envelope).
+    let mut forged = copy.clone();
+    let mut list = forged.dests.take().unwrap();
+    let last = list.len() - 1;
+    list[last] ^= 1;
+    forged.dests = Some(list);
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &forged,
+        &b_receipts,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(changed.changed, "an altered key 9 shows as a change");
+    // A copy that comes without a key 9 small enough to come inline, as
+    // from a node that could not read the list from its own store, is
+    // unchecked: shown, but not blamed on the server, and no evidence file
+    // is made from it.
+    let mut withheld = copy.clone();
+    withheld.dests = None;
+    let unchecked = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &withheld,
+        &b_receipts,
+    )
+    .unwrap()
+    .expect("a copy without its list is not left silent");
+    assert_eq!(
+        unchecked,
+        evidence::Rebuild {
+            bodies: Vec::new(),
+            changed: false,
+            unchecked: Some(evidence::Unchecked::NotSent),
+        },
+        "a missing key 9 is unchecked, not a change"
+    );
+    // Leaving the list out hides no change the copy shows without it: a
+    // body that does not give the Submit's msg_id is still a change.
+    let mut body_changed = withheld.clone();
+    let v = mm_core::cbor::decode(&body_changed.entry, limits.max_envelope_bytes).unwrap();
+    let mut sc = mm_core::types::SentCopy::from_value(&v, &limits).unwrap();
+    sc.sealed_body[0] ^= 1;
+    body_changed.entry = mm_core::cbor::encode(&sc.to_value());
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &body_changed,
+        &b_receipts,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        changed.changed && changed.unchecked.is_none(),
+        "a changed body shows without the list: {changed:?}"
+    );
+    let why = evidence::export_sent_copy(
+        &alice_b_secrets,
+        &alice_b_dir,
+        &msg_id,
+        &withheld,
+        &b_receipts,
+        &users[1].mailbox,
+    )
+    .unwrap_err();
+    assert!(why.contains("cannot check"), "{why}");
+    // A server that claims the list is too large to come inline (key 9's
+    // size, which nobody signs) and leaves it out: no list that agrees with
+    // this one-destination Submit is that large, so the device shows the
+    // change rather than waiting for a fetch.
+    let mut inflated = withheld.clone();
+    let v = mm_core::cbor::decode(&inflated.entry, limits.max_envelope_bytes).unwrap();
+    let mut sc = mm_core::types::SentCopy::from_value(&v, &limits).unwrap();
+    sc.dests.total = mm_mail::proto::MAX_INLINE_DESTS + 1;
+    inflated.entry = mm_core::cbor::encode(&sc.to_value());
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &inflated,
+        &b_receipts,
+    )
+    .unwrap()
+    .expect("an inflated, withheld key 9 is not left silent");
+    assert!(
+        changed.changed && changed.unchecked.is_none(),
+        "an impossible key-9 size shows as a change: {changed:?}"
+    );
+    // Another user's device does not take Alice's Submit for its own.
+    assert_eq!(
+        evidence::rebuild_sent_copy(
+            &alice_b_dir,
+            &alice_b_secrets.home,
+            &users[1].mailbox,
+            &msg_id,
+            &copy,
+            &b_receipts
+        ),
+        Ok(None),
+        "a Sent copy is checked against its own user's Submit only"
+    );
     let d = &r.devices[0];
     assert!(d.could_open && d.delivered_at.is_some());
     assert!(matches!(
@@ -886,6 +1074,157 @@ fn attachment_and_long_body_over_poor_links() {
         }
     }
     drop(relays);
+    for n in &nodes {
+        n.handle.shutdown();
+    }
+}
+
+/// A Bcc recipient on a third node gets its own variant (design §11.2):
+/// sealed only to it, sent in a Submission of its own, filed by its home
+/// node under that variant's `msg_id`, and opened with a verified
+/// signature. The To recipient's node never files it, and the To copy
+/// names no Bcc recipient.
+#[test]
+fn bcc_reaches_a_mailbox_on_another_node() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh bcc"));
+    let kits = [NodeKit::new("n1"), NodeKit::new("n2"), NodeKit::new("n3")];
+    let users = [
+        UserKit::new("a1", 0),
+        UserKit::new("b1", 1),
+        UserKit::new("c1", 2),
+    ];
+    let nodes: Vec<MailNode> = (0..3)
+        .map(|i| start(&rt, mesh, &kits, &users, i, tmp.path()))
+        .collect();
+    for a in 0..3 {
+        for b in 0..3 {
+            if a != b {
+                nodes[a]
+                    .handle
+                    .add_peer(PeerAddr {
+                        id: PeerId(nodes[b].core.id().0),
+                        name: nodes[b].core.name().to_owned(),
+                        addr: nodes[b].handle.local_addr().unwrap(),
+                        link_rate_kbps: None,
+                    })
+                    .unwrap();
+            }
+        }
+    }
+    let mut devices: Vec<Client> = ["A1", "B1", "C1"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            device(
+                &rt,
+                mesh,
+                &kits,
+                &users[i],
+                name,
+                nodes[i].handle.local_addr().unwrap(),
+                tmp.path(),
+            )
+            .0
+        })
+        .collect();
+    for d in &mut devices {
+        d.sync_now().unwrap();
+    }
+    wait_for("the directory to converge", Duration::from_secs(30), || {
+        nodes.iter().all(|n| n.core.records().len() == 3)
+            && nodes[0].core.fingerprint() == nodes[1].core.fingerprint()
+            && nodes[0].core.fingerprint() == nodes[2].core.fingerprint()
+    });
+    let sent_id = devices[0]
+        .send(&Draft {
+            to: "b1@n2".into(),
+            bcc: "c1@n3".into(),
+            subject: "bcc".into(),
+            body: "seen by two".into(),
+            read_receipt: true,
+            ..Draft::default()
+        })
+        .unwrap();
+    let mut variants = Vec::new();
+    wait_for("A1 to seal it", Duration::from_secs(30), || {
+        devices[0].sync_now().unwrap();
+        variants = devices[0].variants(sent_id).unwrap();
+        !variants.is_empty()
+    });
+    assert_eq!(variants.len(), 2, "the visible variant and one Bcc variant");
+    let main = devices[0].message(sent_id).unwrap().msg_id.unwrap();
+    assert_eq!(main, variants[0], "the message's id is its visible variant");
+    let bcc_variant = variants[1];
+
+    // Both recipients open their copy.
+    let mut opened = [None, None];
+    wait_for("B1 and C1 to open it", Duration::from_secs(60), || {
+        for d in &mut devices {
+            d.sync_now().unwrap();
+        }
+        for (k, d) in devices[1..].iter().enumerate() {
+            opened[k] = d
+                .list(Folder::Inbox)
+                .unwrap()
+                .into_iter()
+                .find(|m| !m.locked)
+                .map(|m| (m.id, m.msg_id));
+        }
+        opened.iter().all(Option::is_some)
+    });
+    let (b_local, b_msg) = opened[0].unwrap();
+    let (c_local, c_msg) = opened[1].unwrap();
+    assert_eq!(b_msg, Some(main));
+    assert_eq!(c_msg, Some(bcc_variant), "C1 holds the Bcc variant");
+    let b = devices[1].open_message(b_local).unwrap();
+    let c = devices[2].open_message(c_local).unwrap();
+    for d in [&b, &c] {
+        assert_eq!(d.from, "a1@n1");
+        assert_eq!(d.body, "seen by two");
+        assert_eq!(d.signature, SignatureState::Verified);
+        assert_eq!(d.to, ["b1@n2"]);
+        assert!(d.read_receipt_sent);
+    }
+
+    // Each home node filed its own variant once; n2 never saw c1.
+    assert_eq!(nodes[2].core.filings(), [(bcc_variant, "c1@n3".to_owned())]);
+    assert_eq!(nodes[1].core.filings(), [(main, "b1@n2".to_owned())]);
+
+    // The acceptance run's adapter names every variant by the id it gave
+    // the message at send: c2's filing and C1's copy count for it.
+    let aliases = mm_acceptance::mail::MsgAliases::default();
+    let run_id = aliases
+        .record_sent(&devices[0], "A1", sent_id)
+        .unwrap()
+        .expect("sealed");
+    assert_eq!(run_id.0, main.0);
+    let filed = aliases.filings(nodes[2].core.filings());
+    assert_eq!(filed.len(), 1);
+    assert_eq!(
+        (&filed[0].msg, filed[0].mailbox.as_str()),
+        (&run_id, "c1@n3")
+    );
+    assert_eq!(aliases.message_of(&c_msg.unwrap().0), run_id);
+
+    // The Bcc variant's receipts come back to A1 under its own id.
+    wait_for("C1's read receipt at A1", Duration::from_secs(30), || {
+        devices[2].sync_now().unwrap();
+        devices[0].sync_now().unwrap();
+        let got = devices[0].receipts(&bcc_variant).unwrap();
+        [
+            StatementKind::Accept,
+            StatementKind::Delivery,
+            StatementKind::Read,
+        ]
+        .iter()
+        .all(|k| got.iter().any(|r| r.kind == *k))
+    });
     for n in &nodes {
         n.handle.shutdown();
     }

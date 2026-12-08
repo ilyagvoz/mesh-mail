@@ -423,6 +423,9 @@ const CERTIFIED_ACROSS: &str = "certified, opened after A2's renewal";
 const AFTER_RENEWAL: &str = "after A2's renewal";
 
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The origin's re-send timer at its floor (design §10.5, `e2e_timeout`:
+/// at least an hour).
+const E2E_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// The per-host refusal bound every node gets (design v1.4 §19.3 step 6):
 /// far above what five rogues and the honest nodes' retries can reach in a
 /// minute, since every peer comes through the loopback relays.
@@ -868,7 +871,13 @@ impl Run {
         let monitor = self.spawn_monitor(faults.clone());
 
         // A full disk on N1 from a third of the window, for at least a third
-        // and until N1 has answered busy (up to 90% of the window).
+        // and until N1 has answered busy (the task polls N1's count of busy
+        // answers). Under the link outages, N1's neighbours may get no offer
+        // through to it for the rest of the window, so the disk stays full
+        // past the heal, until N1 has answered busy or the arrivals wait
+        // ends: the check then rests on N1's answer to an offer, not on
+        // whether a short up spell happened to carry one while the disk was
+        // full.
         let disk_task = if self.sys.has(Part::DiskFull) {
             let node = self.sys.node.clone().ok_or("no node")?;
             let spec = self.nodes["N1"].clone();
@@ -880,7 +889,6 @@ impl Run {
                 .unwrap_or(0);
             faults.busy_before.store(before, Ordering::Relaxed);
             Some(tokio::spawn(async move {
-                let t0 = Instant::now();
                 sleep(window / 3).await;
                 let s = lock(&spec).clone();
                 if let Err(e) = node.set_disk_full(&s, true) {
@@ -888,7 +896,7 @@ impl Run {
                     return;
                 }
                 sleep(window / 3).await;
-                while t0.elapsed() < window.mul_f64(0.9) {
+                loop {
                     let s = lock(&spec).clone();
                     let busy = timeout(INSPECT_TIMEOUT, node.inspect(&s))
                         .await
@@ -944,17 +952,11 @@ impl Run {
             tokio::time::sleep_until(started + window).await;
         }
 
-        // Heal, on every path: every link up, everyone online, disk free, no
-        // fault task left running into later phases.
+        // Heal, on every path: every link up, everyone online, no fault task
+        // left running into later phases. N1's disk stays full until it has
+        // answered busy or the arrivals wait below ends.
         for t in &offline_tasks {
             t.abort();
-        }
-        if let Some(t) = disk_task {
-            t.abort();
-            if let Some(node) = self.sys.node.clone() {
-                let s = lock(&self.nodes["N1"]).clone();
-                let _ = node.set_disk_full(&s, false);
-            }
         }
         for (a, b) in &links {
             self.mesh.net().stop_schedule(a, b);
@@ -963,6 +965,7 @@ impl Run {
             self.mesh.set_offline(name, false);
         }
         if let Some(e) = send_error {
+            self.free_disk(disk_task);
             monitor.abort();
             return Err(e);
         }
@@ -975,12 +978,31 @@ impl Run {
 
         // Wait for every copy to show, display each once per recipient, then
         // wait for every receipt.
-        let deadline = healed + bound;
+        let mut deadline = healed + bound;
         let _ = self
             .wait_settled(deadline, "arrivals", |_, clients| {
                 check_arrived(&msgs, clients)
             })
             .await;
+        let never_busy = disk_task.as_ref().is_some_and(|t| !t.is_finished());
+        self.free_disk(disk_task);
+        if never_busy {
+            // N1 held mail back without answering busy: the full-disk check
+            // fails on that alone. Mail it held gets the same time again to
+            // arrive, so the checks after this one judge delivery, not the
+            // disk.
+            self.mesh
+                .net()
+                .note("N1 never answered busy by the end of the arrivals wait");
+            deadline = Instant::now() + bound;
+            let _ = self
+                .wait_settled(
+                    deadline,
+                    "arrivals after freeing N1's disk",
+                    |_, clients| check_arrived(&msgs, clients),
+                )
+                .await;
+        }
         let mut display_errors = Problems::default();
         for m in &msgs {
             for r in m.normal_rcpts() {
@@ -1402,6 +1424,19 @@ impl Run {
                 }
             }
             sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Ends the full-disk fault: stops `task`, if any, and frees N1's
+    /// disk. Freeing a disk that is already free does nothing.
+    fn free_disk(&self, task: Option<JoinHandle<()>>) {
+        let Some(t) = task else {
+            return;
+        };
+        t.abort();
+        if let Some(node) = self.sys.node.clone() {
+            let s = lock(&self.nodes["N1"]).clone();
+            let _ = node.set_disk_full(&s, false);
         }
     }
 
@@ -2193,7 +2228,15 @@ impl Run {
         self.mesh.set_offline(SENDER, false);
         let (one, two) = (one?, two?);
         let msgs = [one.clone(), two.clone()];
-        let bound = self.bound(heal_bound(&msgs));
+        // A lost acceptance comes back only once the origin re-sends, after
+        // its `e2e_timeout` (design §10.5), which the run's time scale may
+        // shorten as it does the Charter's timers: allow two of them.
+        let resend = if lose {
+            E2E_TIMEOUT.mul_f64(self.time_scale().min(1.0)) * 2
+        } else {
+            Duration::ZERO
+        };
+        let bound = self.bound(heal_bound(&msgs) + resend);
         let deadline = Instant::now() + bound;
         // Every relayed receipt seen while waiting, from every genesis node.
         let mut seen: Vec<(String, StoredReceipt)> = Vec::new();
@@ -3495,6 +3538,80 @@ mod tests {
         // N3 thinks it is right.
         let wrong = clock_view(Some((now + day) as u64), Some(0));
         assert!(check_clocks(&views(good_n1, wrong), now).is_err());
+    }
+
+    /// The scenario's Bcc message: B2 sends to a2 on N1 with c2 on N3 in
+    /// Bcc. N3 files, and C2 shows, c2's own variant under its own
+    /// `msg_id` (design §11.2); the views name it by the message's id, as
+    /// the adapter's shared aliases give it, and the check counts it once.
+    #[test]
+    fn a_bcc_variant_on_another_node_counts_for_its_message() {
+        let main = MsgId(vec![1; 32]);
+        let variant = vec![2; 32];
+        let rcpt = |user: &str, home: &str, device: &str| ExpRcpt {
+            user: user.into(),
+            addr: format!("{user}@{}", home.to_lowercase()),
+            home: home.into(),
+            devices: vec![device.into()],
+            junk: false,
+        };
+        let msg = ExpMsg {
+            label: "bcc".into(),
+            id: main.clone(),
+            sender_device: "B2".into(),
+            sender_addr: "b2@n2".into(),
+            draft: Draft {
+                to: vec!["a2@n1".into()],
+                bcc: vec!["c2@n3".into()],
+                ..Draft::default()
+            },
+            want_subject: String::new(),
+            markers: vec![],
+            rcpts: vec![rcpt("a2", "N1", "A2"), rcpt("c2", "N3", "C2")],
+        };
+        let views = |aliases: &crate::mail::MsgAliases| {
+            let node = |filed| NodeView {
+                filed: aliases.filings(filed),
+                ..NodeView::default()
+            };
+            let client = |id: &[u8], to: &str| ClientView {
+                inbox: vec![Received {
+                    msg: aliases.message_of(id),
+                    visible_recipients: vec![to.into()],
+                    ..Received::default()
+                }],
+                ..ClientView::default()
+            };
+            let nodes = BTreeMap::from([
+                (
+                    "N1".to_string(),
+                    node(vec![(mm_core::MessageId([1; 32]), "a2@n1".into())]),
+                ),
+                (
+                    "N3".to_string(),
+                    node(vec![(mm_core::MessageId([2; 32]), "c2@n3".into())]),
+                ),
+            ]);
+            let clients = BTreeMap::from([
+                ("A2".to_string(), client(&main.0, "a2@n1")),
+                ("C2".to_string(), client(&variant, "a2@n1")),
+            ]);
+            (nodes, clients)
+        };
+        // Without the sender's record of its variants, c2's copy is lost.
+        let (nodes, clients) = views(&crate::mail::MsgAliases::default());
+        let err = check_delivered(std::slice::from_ref(&msg), &nodes, &clients, None).unwrap_err();
+        assert!(err.contains("filed 0 times for c2"), "{err}");
+        assert!(err.contains("shown 0 times on C2"), "{err}");
+        // With it, both copies count once each.
+        let aliases = crate::mail::MsgAliases::default();
+        aliases.record("B2", 1, &main.0, [main.0.clone(), variant.clone()]);
+        let (nodes, clients) = views(&aliases);
+        assert_eq!(
+            check_delivered(std::slice::from_ref(&msg), &nodes, &clients, None),
+            Ok(())
+        );
+        assert!(first_copy(&clients, "C2", &main).is_some());
     }
 
     #[test]

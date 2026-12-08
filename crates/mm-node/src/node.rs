@@ -291,6 +291,10 @@ pub struct NodeStats {
     /// Times the per-host refusal bound blocked a whole host
     /// ([`NodeParams::refusals_per_minute_per_host`]).
     pub hosts_blocked: u64,
+    /// Times this node answered `have` to an Offer from its delivered set
+    /// and sent the acceptance it kept back toward the item's origin
+    /// (design v1.4 §10.7). See [`NodeHandle::acceptances_resent`].
+    pub acceptances_resent: u64,
 }
 
 #[derive(Default)]
@@ -317,6 +321,7 @@ struct Stats {
     chunks_served_bytes: AtomicU64,
     sessions_ready: AtomicU64,
     trust_pushes: AtomicU64,
+    acceptances_resent: AtomicU64,
 }
 
 fn add(c: &AtomicU64, n: u64) {
@@ -350,6 +355,7 @@ impl Stats {
             sessions_ready: g(&self.sessions_ready),
             trust_pushes: g(&self.trust_pushes),
             hosts_blocked: 0,
+            acceptances_resent: g(&self.acceptances_resent),
         }
     }
 }
@@ -518,6 +524,11 @@ struct Inner {
     /// PeerRecords held back by `peer_record_pace` (§7.1, row 35 (c)):
     /// per Ready peer, the origins whose newest record it is still owed.
     record_backlog: Mutex<HashMap<NodeId, BTreeSet<Kid>>>,
+    /// The relay's report (design v1.4 §10.7): the offered items it
+    /// answered `have` for from its delivered set, sending the kept
+    /// acceptance back toward their origin, newest last, at most
+    /// [`RESENT_LOG`].
+    acceptances_resent: Mutex<VecDeque<ItemId>>,
     /// Revocations by keys other than root keys held back by their pace
     /// (row 40 (a)): per Ready peer, the (signer, subject) groups whose
     /// deciding Revocations it is still owed.
@@ -602,6 +613,14 @@ struct CatchUp {
     again: bool,
 }
 
+/// How many re-sent acceptances a node remembers for its report.
+const RESENT_LOG: usize = 1024;
+
+/// Picks the acceptance a [`NodeHandle::arm_lose_acceptance`] fault drops:
+/// given a ReceiptEnvelope addressed to this node, whether it is the one.
+#[cfg(feature = "fault-hooks")]
+pub type LoseFilter = Arc<dyn Fn(&ItemMeta) -> bool + Send + Sync>;
+
 /// The acceptance run's fault hooks (feature `fault-hooks`): a crash
 /// between commit and receipt, and a full disk.
 #[cfg(feature = "fault-hooks")]
@@ -615,6 +634,12 @@ struct Faults {
     /// full: it cannot take anything in, and loses nothing.
     disk_full: AtomicBool,
     busy_answers: AtomicU64,
+    /// Lose the first acceptance addressed here that this picks, after
+    /// signing custody for it, as a node whose disk was restored from an
+    /// older copy would.
+    lose_acceptance: Mutex<Option<LoseFilter>>,
+    /// The items whose acceptance it lost (each one's `accepts`).
+    acceptances_dropped: Mutex<Vec<ItemId>>,
 }
 
 /// How long one connection attempt keeps a link of `rate_kbps` busy: a
@@ -737,6 +762,7 @@ impl Node {
         endpoint.refusals_per_minute = p.refusals_per_minute;
         endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
         endpoint.refusal_block = p.refusal_block;
+        endpoint.refusal_delay = p.refusal_delay;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
@@ -780,6 +806,7 @@ impl Node {
             trust_ready_changed: Notify::new(),
             refusal_log: Mutex::new(RefusalLog::default()),
             record_backlog: Mutex::new(HashMap::new()),
+            acceptances_resent: Mutex::new(VecDeque::new()),
             revocation_backlog: Mutex::new(HashMap::new()),
             time: config.mesh_time.clone(),
             catch_ups: Mutex::new(HashMap::new()),
@@ -1146,6 +1173,35 @@ impl NodeHandle {
         Ok(self.get()?.faults.busy_answers.load(Ordering::SeqCst))
     }
 
+    /// Fault hook: the first acceptance (a ReceiptEnvelope addressed to
+    /// this node) that `pick` chooses is lost on arrival: the node owes,
+    /// and so signs, custody for it, and keeps nothing of it, as a node
+    /// whose disk was restored from an older copy would (feature
+    /// `fault-hooks`). The node otherwise stays honest: as origin it
+    /// re-sends the Envelope whose acceptance it lost (design §10.5).
+    #[cfg(feature = "fault-hooks")]
+    pub fn arm_lose_acceptance(&self, pick: LoseFilter) -> Result<(), NodeError> {
+        *lock(&self.get()?.faults.lose_acceptance) = Some(pick);
+        Ok(())
+    }
+
+    /// The items whose acceptance the armed fault lost here.
+    #[cfg(feature = "fault-hooks")]
+    pub fn acceptances_dropped(&self) -> Result<Vec<ItemId>, NodeError> {
+        Ok(lock(&self.get()?.faults.acceptances_dropped).clone())
+    }
+
+    /// The relay's report (design v1.4 §10.7): each offered item this node
+    /// answered `have` for from its delivered set, sending the acceptance
+    /// it kept back toward the item's origin, once per such answer, newest
+    /// last (the latest 1024).
+    pub fn acceptances_resent(&self) -> Result<Vec<ItemId>, NodeError> {
+        Ok(lock(&self.get()?.acceptances_resent)
+            .iter()
+            .copied()
+            .collect())
+    }
+
     pub fn stats(&self) -> Result<NodeStats, NodeError> {
         let inner = self.get()?;
         let mut stats = inner.stats.snapshot();
@@ -1226,11 +1282,14 @@ impl NodeHandle {
     /// Stores one of the operator's own statements (a Revocation, say):
     /// kept on disk, pushed to every Ready peer (design §9.4 "Eager
     /// push"), and acted on like one that arrived by sync. Returns the oids
-    /// newly stored.
+    /// newly stored. An operator key's Revocation of itself is also kept
+    /// aside for good, and stored and sent again whenever it would decide
+    /// again after a sweep deleted it (design v1.4 row 40 (e),
+    /// [`NodeTrust::insert_own`]).
     pub fn insert_trust(&self, obj: SignedObject) -> Result<Vec<Oid>, NodeError> {
         let inner = self.get()?;
         let nt = inner.trust.clone().ok_or(NodeError::NoTrust)?;
-        let stored = nt.insert(obj)?;
+        let stored = nt.insert_own(obj)?;
         inner.after_trust_store(stored.clone(), None);
         Ok(stored)
     }
@@ -2388,6 +2447,31 @@ impl Inner {
         self.queue_changed.notify_waiters();
     }
 
+    /// Notes an acceptance sent back from the delivered set, for the
+    /// relay's report.
+    fn note_resent(&self, eid: ItemId) {
+        add(&self.stats.acceptances_resent, 1);
+        let mut log = lock(&self.acceptances_resent);
+        if log.len() >= RESENT_LOG {
+            log.pop_front();
+        }
+        log.push_back(eid);
+    }
+
+    /// The lose-acceptance fault: whether to lose this acceptance, which
+    /// is addressed here. Fires once.
+    #[cfg(feature = "fault-hooks")]
+    fn lose_this(&self, meta: &ItemMeta) -> bool {
+        let mut armed = lock(&self.faults.lose_acceptance);
+        if !armed.as_ref().is_some_and(|pick| pick(meta)) {
+            return false;
+        }
+        *armed = None;
+        lock(&self.faults.acceptances_dropped).extend(meta.accepts.iter().copied());
+        tracing::warn!(node = %self.name, "fault: losing an acceptance after signing custody");
+        true
+    }
+
     // ----- serving a neighbour's requests -----
 
     fn dispatch(&self, peer: NodeId, s: &Session, req: &Request) -> Response {
@@ -2508,7 +2592,10 @@ impl Inner {
                                     self.params.room_limit(Some(ItemKind::Receipt)),
                                 )?;
                                 match requeue {
-                                    Some(new) => requeued |= new,
+                                    Some(new) => {
+                                        requeued |= new;
+                                        self.note_resent(eid);
+                                    }
                                     None => {
                                         refuse.push((eid, status::QUOTA_EXCEEDED));
                                         continue;
@@ -2628,6 +2715,13 @@ impl Inner {
                 // Relaying an acceptance: remember the delivery and drop
                 // stray copies (design §10.7).
                 self.store().accepted(bytes, &meta)?;
+            }
+            #[cfg(feature = "fault-hooks")]
+            if meta.kind == ItemKind::Receipt && meta.dest == self.id && self.lose_this(&meta) {
+                // Custody is owed, so signed, and nothing else is kept.
+                self.store().owe_custody(peer, &[eid], now)?;
+                accepted.push(eid);
+                continue;
             }
             if meta.dest == self.id && missing.is_empty() {
                 // An error here fails the whole transfer: the sender keeps
@@ -3210,7 +3304,8 @@ impl Inner {
                 nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
             }
         }
-        if standing {
+        // An own Revocation that decides again waits to go (row 40 (e)).
+        if standing || nt.has_unannounced() {
             self.trust_wake.notify_one();
         }
     }

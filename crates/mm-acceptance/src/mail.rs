@@ -41,13 +41,28 @@
 //! rotation), seals to it, and names the published one: the mislabelled
 //! MEK.
 //!
-//! Each Bcc variant has its own `msg_id` (§11.2): the adapters report every
-//! variant under the id of the message's first, which the run knows it by.
+//! Each Bcc variant has its own `msg_id` (§11.2): nodes and clients share a
+//! [`MsgAliases`], so the run sees each message under the one id that `send`
+//! returned.
 //!
-//! Not built yet, so declared nowhere: mesh-time sampling (clock skew),
-//! another device fetching the server's list hashes (list swap) and a
-//! relay's report of the AcceptReceipts it resent (lost acceptance). The
-//! rogues are in [`crate::rogue`].
+//! Each node keeps mesh time over its own clock, set off by
+//! [`NodeSpec::clock_offset_ms`] (design §13.2): admission, its trust
+//! store and discovery judge by that time and its state, and its view
+//! reports the state, the mail service's HLC and the offset Marzullo's
+//! algorithm gave.
+//!
+//! The lost acceptance: N1's `mm-node` fault loses the armed acceptance
+//! after signing custody; the relay's own report
+//! ([`NodeHandle::acceptances_resent`]) gives [`NodeView::acceptances_resent`].
+//! The origin's re-send timer (`e2e_timeout`, 1 h) is shortened by the run's
+//! time scale, as the Charter may shorten its timers (see [`Plan`]).
+//!
+//! The list swap: the origin's `mm-mail` hook swaps the list; the sender's
+//! other device checks the Sent copy and the key-9 list its node sends with
+//! it against the Submit, and exports its evidence from them
+//! (`client::evidence::rebuild_sent_copy`, `export_sent_copy`).
+//!
+//! The rogues are in [`crate::rogue`].
 //!
 //! Device renewal ([`crate::sut::Part::DeviceRenewal`], design §11.4, v1.4
 //! rows 30 and 31): [`ClientImpl::renew_device`] returns once the home node
@@ -67,9 +82,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mm_admission::DialTarget;
 use mm_admission::kit::NodeBootstrap;
 use mm_admission::net::Clock as AdmissionClock;
-use mm_admission::{ClockState, DialTarget};
 use mm_client::{Client, DirectoryRecord, FileVault, Folder, SignatureState, StatementKind};
 use mm_core::ids::{Kid, MailboxId, MeshId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
@@ -85,15 +100,15 @@ use mm_crypto::evidence::{
 use mm_crypto::keys::MailboxKey;
 use mm_crypto::{KemSecretKey, Signer as _, SigningKey, StaticDirectory, receipt};
 use mm_discovery::{DiscoveryParams, Lan, Resolver};
-use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node};
+use mm_mail::allied::{AlliedNode, AlliedSetup, start_allied_node_with_time};
 use mm_mail::cheats;
 use mm_mail::client::{ClientDirectory, DeviceSecrets, LinkConfig, evidence};
-use mm_mail::node::{Account, MeshTrust, NodeIdentity};
+use mm_mail::node::{Account, MailCore, MeshTrust, NodeIdentity};
 use mm_mail::wiring;
 use mm_net::PeerId;
 use mm_net::cbor::Value;
 use mm_net::link::LinkClass;
-use mm_node::{NodeHandle, NodeParams, Spawner};
+use mm_node::{MeshTime, NodeHandle, NodeParams, Spawner, TimeState};
 use mm_testkit::{NodeCtx, Proto};
 use sha2::{Digest, Sha256};
 
@@ -103,7 +118,7 @@ use crate::sut::{
     Admin, Backlog, BoxFut, CheckResult, ClientImpl, ClientSpec, ClientView, Contact,
     ContactSource, CrashPoint, Draft, Error, EvidenceVerifier, Filing, Founding, GrantCert, MsgId,
     NodeImpl, NodeSpec, NodeView, Party, Plan, Receipt, ReceiptKind, Received, Refusal, Sent,
-    StoredReceipt, Verdict,
+    StoredReceipt, TimeStatus, Verdict,
 };
 
 fn now_ms() -> u64 {
@@ -117,6 +132,117 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One id per message for the run, across its Bcc variants.
+///
+/// A message with Bcc recipients goes out as several variants, each with
+/// its own `msg_id` (design §11.2): the visible one, and one per Bcc
+/// recipient, sealed and filed only for that recipient. The run knows a
+/// message by the one id [`ClientImpl::send`] returns, the message's own
+/// (its first variant's). The sender's device records here every variant
+/// it sealed, and the views report a filing or a received copy of any
+/// variant under that id, as they report the sender's receipts for all
+/// variants under it. Nothing crosses the mesh: only the sender knows
+/// which variants belong together.
+#[derive(Clone, Default)]
+pub struct MsgAliases(Arc<Mutex<Aliases>>);
+
+#[derive(Default)]
+struct Aliases {
+    /// Variant `msg_id` → the run's id for its message. Set once: a later
+    /// reading never moves a variant to another message.
+    variants: HashMap<Vec<u8>, MsgId>,
+    /// (device, its local id of a sent message) → the run's id for it,
+    /// kept across the device's restarts.
+    sent: HashMap<(String, i64), MsgId>,
+}
+
+impl std::fmt::Debug for MsgAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MsgAliases")
+            .field(&lock(&self.0).variants.len())
+            .finish()
+    }
+}
+
+impl MsgAliases {
+    /// Records the variants of the message `id` that `device`'s `client`
+    /// holds as sent, once sealed, and returns the run's id for it: the
+    /// message's own `msg_id` when first read. `None` while it waits to be
+    /// sealed.
+    ///
+    /// The variants are stored in the same transaction as that id. A
+    /// variant sealed again after a status-9 refusal gets a new id (and so
+    /// may the message, if none had gone out), so this is read again each
+    /// time the sender's view is. A Sent copy synced from another of the
+    /// sender's devices lists the variants it applied, under the id of the
+    /// first to arrive: those the sealing device recorded keep its id.
+    pub fn record_sent(
+        &self,
+        client: &Client,
+        device: &str,
+        id: mm_client::LocalId,
+    ) -> Result<Option<MsgId>, String> {
+        let Some(current) = client.message(id).map_err(|e| e.to_string())?.msg_id else {
+            return Ok(None);
+        };
+        let variants = client.variants(id).map_err(|e| e.to_string())?;
+        Ok(Some(self.record(
+            device,
+            id.0,
+            &current.0,
+            variants.into_iter().map(|v| v.0.to_vec()),
+        )))
+    }
+
+    /// [`Self::record_sent`] over what the client reported: `current`, the
+    /// message's `msg_id` now, and its `variants`.
+    pub(crate) fn record(
+        &self,
+        device: &str,
+        local: i64,
+        current: &[u8],
+        variants: impl IntoIterator<Item = Vec<u8>>,
+    ) -> MsgId {
+        let mut a = lock(&self.0);
+        let key = (device.to_owned(), local);
+        let msg = match a.sent.get(&key) {
+            Some(m) => m.clone(),
+            None => a
+                .variants
+                .get(current)
+                .cloned()
+                .unwrap_or_else(|| MsgId(current.to_vec())),
+        };
+        a.sent.insert(key, msg.clone());
+        a.variants
+            .entry(current.to_vec())
+            .or_insert_with(|| msg.clone());
+        for v in variants {
+            a.variants.entry(v).or_insert_with(|| msg.clone());
+        }
+        msg
+    }
+
+    /// The run's id for a variant's `msg_id`: its message's, else itself.
+    pub fn message_of(&self, variant: &[u8]) -> MsgId {
+        lock(&self.0)
+            .variants
+            .get(variant)
+            .cloned()
+            .unwrap_or_else(|| MsgId(variant.to_vec()))
+    }
+
+    /// A node's filings, each under its message's id.
+    pub fn filings(&self, filed: Vec<(mm_core::MessageId, String)>) -> Vec<Filing> {
+        filed
+            .into_iter()
+            .map(|(msg, mailbox)| Filing {
+                msg: self.message_of(&msg.0),
+                mailbox,
+            })
+            .collect()
+    }
+}
 fn derive(label: &[u8], seed: &[u8; 32]) -> [u8; 32] {
     Sha256::new()
         .chain_update(label)
@@ -214,12 +340,9 @@ impl NodeKit {
 pub struct Shared {
     /// What the founding fixed, for the evidence verifier.
     facts: Mutex<Option<Facts>>,
-    /// Each sealed variant's `msg_id` → the id the run knows its message by:
-    /// the first variant's, which [`ClientImpl::send`] returns. Each Bcc
-    /// recipient's variant has its own `msg_id` (design §11.2), while the
-    /// run counts one message; the views report every variant under the
-    /// message's id.
-    aliases: Mutex<HashMap<[u8; 32], [u8; 32]>>,
+    /// One id per message for the run, across its Bcc variants: see
+    /// [`MsgAliases`].
+    aliases: MsgAliases,
     /// Each account's address → its mailbox id, for the node hooks.
     mailboxes: Mutex<HashMap<String, [u8; 16]>>,
     /// Each account's address → the public keys of its MEKs, as its
@@ -235,8 +358,8 @@ impl std::fmt::Debug for Shared {
 
 impl Shared {
     /// The id the run knows the message of variant `id` by.
-    fn message_of(&self, id: &[u8; 32]) -> MsgId {
-        MsgId(lock(&self.aliases).get(id).unwrap_or(id).to_vec())
+    fn message_of(&self, id: &[u8]) -> MsgId {
+        self.aliases.message_of(id)
     }
 
     fn mailbox(&self, address: &str) -> Result<MailboxId, Error> {
@@ -478,9 +601,11 @@ async fn run_node(
 ) -> Result<(), Error> {
     let kit = NodeKit::decode(&spec.kit)?;
     let boot = NodeBootstrap::decode(&kit.boot).map_err(|e| format!("bootstrap: {e}"))?;
-    let offset = spec.clock_offset_ms;
-    let clock: AdmissionClock =
-        Arc::new(move || (now_ms().saturating_add_signed(offset), ClockState::Synced));
+    // The node keeps mesh time over its own system clock, which the run
+    // may set off (N3, a day ahead); certificates are judged by mesh time
+    // and its state (design §13.3).
+    let time = Arc::new(MeshTime::new(Arc::new(OffsetClock(spec.clock_offset_ms))));
+    let clock: AdmissionClock = time.admission_clock();
     let mesh = MeshId(
         boot.kit
             .charter_chain
@@ -531,7 +656,12 @@ async fn run_node(
         sctx.spawn(f);
     });
     let socket = ctx.bind_udp_std().map_err(|e| format!("bind: {e}"))?;
-    let params = node_params(spec.refusal_host_limit);
+    let params = NodeParams {
+        // The run compresses time; the Charter may shorten its timers by
+        // the same factor (see Plan::time_scale).
+        e2e_timeout: scaled(NodeParams::default().e2e_timeout, spec.time_scale),
+        ..node_params(spec.refusal_host_limit)
+    };
     // Every peer sits behind a relay whose address differs per viewer, so
     // no PeerRecord can carry a dialable address (see the note on
     // `NodeImpl`): kit contacts and allied nodes are dialled by node id at
@@ -563,7 +693,7 @@ async fn run_node(
         let l: Arc<dyn Lan> = PortLan::attach(port, &ctx);
         l
     });
-    let node = start_allied_node(
+    let node = start_allied_node_with_time(
         &boot,
         me,
         AlliedSetup {
@@ -579,7 +709,7 @@ async fn run_node(
         },
         &spec.data_dir,
         socket,
-        Arc::new(OffsetClock(offset)),
+        time,
         spawn,
     )?;
     if spec.crash_at == Some(CrashPoint::AfterCommitBeforeReceipt) {
@@ -646,7 +776,23 @@ async fn run_node(
     }
 }
 
+/// `d` shortened by the run's time scale (at most 1), never below a second.
+fn scaled(d: Duration, time_scale: f64) -> Duration {
+    if !(time_scale > 0.0 && time_scale < 1.0) {
+        return d;
+    }
+    d.mul_f64(time_scale).max(Duration::from_secs(1))
+}
+
 impl MailNodes {
+    fn running(&self, spec: &NodeSpec) -> Result<Running, Error> {
+        Ok(lock(&self.state)
+            .running
+            .get(&spec.name)
+            .cloned()
+            .ok_or("the node is not running")?)
+    }
+
     /// The node id, message and mailbox a node hook is scoped to.
     fn scope(
         &self,
@@ -691,6 +837,42 @@ fn read_refusals(seen: &mut (Vec<u64>, u64), log: &mm_node::RefusalLog) {
     seen.1 = log.total();
 }
 
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    fn id(b: u8) -> Vec<u8> {
+        vec![b; 32]
+    }
+
+    /// The sealing device names the message by the id `send` returned;
+    /// nothing read later moves a variant to another id.
+    #[test]
+    fn a_messages_variants_keep_the_id_send_returned() {
+        let a = MsgAliases::default();
+        let (main, bcc) = (id(1), id(2));
+        let run = a.record("B2", 7, &main, [main.clone(), bcc.clone()]);
+        assert_eq!(run, MsgId(main.clone()));
+        assert_eq!(a.message_of(&bcc), run);
+        // Not a variant of any message sent: itself.
+        assert_eq!(a.message_of(&id(9)), MsgId(id(9)));
+
+        // Another device of the sender holds the Sent copies under the
+        // Bcc variant's id, which arrived there first.
+        let other = a.record("B2b", 3, &bcc, [bcc.clone(), main.clone()]);
+        assert_eq!(other, run);
+        assert_eq!(a.message_of(&main), run);
+        assert_eq!(a.message_of(&bcc), run);
+
+        // Status 9 before anything went out: every variant is sealed
+        // again, and the message's own id changes with them.
+        let (main2, bcc2) = (id(3), id(4));
+        let again = a.record("B2", 7, &main2, [main2.clone(), bcc2.clone()]);
+        assert_eq!(again, run);
+        assert_eq!(a.message_of(&main2), run);
+        assert_eq!(a.message_of(&bcc2), run);
+    }
+}
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -771,6 +953,31 @@ impl NodeImpl for MailNodes {
         Ok(())
     }
 
+    fn arm_swap_list(&self, spec: &NodeSpec, msg: &MsgId, mailbox: &str) -> Result<(), Error> {
+        let (node, m, mb) = self.scope(spec, msg, mailbox)?;
+        cheats::arm_swap_list(&node, &m, &mb);
+        Ok(())
+    }
+
+    fn arm_lose_acceptance(&self, spec: &NodeSpec, msg: &MsgId) -> Result<(), Error> {
+        let r = self.running(spec)?;
+        let (core, shared, msg) = (r.node.mail.core.clone(), self.shared.clone(), msg.clone());
+        // The acceptance of an Envelope of `msg` that passed this node (as
+        // origin, it signed it).
+        let pick: mm_node::LoseFilter = Arc::new(move |meta: &mm_node::ItemMeta| {
+            meta.accepts.iter().any(|e| {
+                core.message_of_envelope(e)
+                    .is_some_and(|m| shared.message_of(&m.0) == msg)
+            })
+        });
+        r.node
+            .mail
+            .handle
+            .arm_lose_acceptance(pick)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn run(&self, ctx: NodeCtx, spec: NodeSpec) -> BoxFut<'static, ()> {
         let state = self.state.clone();
         Box::pin(async move {
@@ -831,14 +1038,7 @@ impl NodeImpl for MailNodes {
                     .map_err(|e| e.to_string())?
                     .try_into()
                     .unwrap_or(usize::MAX),
-                filed: core
-                    .filings()
-                    .into_iter()
-                    .map(|(msg, mailbox)| Filing {
-                        msg: shared.message_of(&msg.0),
-                        mailbox,
-                    })
-                    .collect(),
+                filed: shared.aliases.filings(core.filings()),
                 refusals: refusals(&state, &name, r.run, handle)?
                     .into_iter()
                     .map(|code| Refusal { code })
@@ -853,9 +1053,25 @@ impl NodeImpl for MailNodes {
                         bytes,
                     })
                     .collect(),
+                acceptances_dropped: messages_of(
+                    core,
+                    &shared,
+                    handle.acceptances_dropped().map_err(|e| e.to_string())?,
+                ),
+                acceptances_resent: messages_of(
+                    core,
+                    &shared,
+                    handle.acceptances_resent().map_err(|e| e.to_string())?,
+                ),
                 busy_answers: handle.busy_answers().map_err(|e| e.to_string())?,
                 crash_point_reached: handle.crash_point_reached().map_err(|e| e.to_string())?,
-                ..NodeView::default()
+                time: match r.node.mail.time.time_state() {
+                    TimeState::Synced { .. } => TimeStatus::Synced,
+                    TimeState::Loose { .. } => TimeStatus::Loose,
+                    TimeState::Unsynced => TimeStatus::Unsynced,
+                },
+                hlc_ms: Some(core.hlc_ms()),
+                mesh_offset_ms: r.node.mail.time.offset_ms(),
             })
         })
     }
@@ -879,6 +1095,15 @@ impl NodeImpl for MailNodes {
             }))
         })
     }
+}
+
+/// The run's messages of Envelopes that passed a node, in order; an
+/// Envelope the node never saw is left out.
+fn messages_of(core: &MailCore, shared: &Shared, eids: Vec<mm_node::ItemId>) -> Vec<MsgId> {
+    eids.iter()
+        .filter_map(|e| core.message_of_envelope(e))
+        .map(|m| shared.message_of(&m.0))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1397,17 +1622,16 @@ impl DeviceLoop {
         // give the link a few seconds to fetch them.
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
-            let detail = self.client.message(id).map_err(|e| e.to_string())?;
-            if let Some(m) = detail.msg_id {
-                // Every variant, Bcc ones included, under the message's id.
-                let variants = self.client.variants(id).map_err(|e| e.to_string())?;
-                let mut aliases = lock(&self.shared.aliases);
-                for v in variants {
-                    aliases.insert(v.0, m.0);
-                }
-                return Ok(MsgId(m.0.to_vec()));
+            // Every variant, Bcc ones included, under the message's id.
+            if let Some(msg) =
+                self.shared
+                    .aliases
+                    .record_sent(&self.client, &self.secrets.device_name, id)?
+            {
+                return Ok(msg);
             }
             if Instant::now() > deadline {
+                let detail = self.client.message(id).map_err(|e| e.to_string())?;
                 return Err(format!(
                     "not sealed: {}",
                     detail.outbox.map(|o| format!("{o:?}")).unwrap_or_default()
@@ -1493,18 +1717,24 @@ impl DeviceLoop {
                 .map_err(|e| e.to_string())?,
         );
         for s in sent {
-            let Some(msg) = s.msg_id else {
+            // Read again each time: a re-seal after a status-9 refusal
+            // gives a variant a new id, which keeps its message's.
+            let Some(msg) =
+                self.shared
+                    .aliases
+                    .record_sent(&self.client, &self.secrets.device_name, s.id)?
+            else {
                 continue;
             };
-            let msg = self.shared.message_of(&msg.0);
             let mut receipts = Vec::new();
-            let (mut rebuilt, mut changed) = (0, false);
+            let (mut rebuilt, mut changed, mut unchecked) = (0, false, false);
             for v in self.client.variants(s.id).map_err(|e| e.to_string())? {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 receipts.extend(self.receipts(&v, &held));
                 if let Some(r) = self.rebuild(&v, &held) {
                     rebuilt += r.bodies.len() as u32;
                     changed |= r.changed;
+                    unchecked |= r.unchecked.is_some();
                 }
             }
             // A Sent copy per variant on another device: one message.
@@ -1513,22 +1743,24 @@ impl DeviceLoop {
                     x.receipts.extend(receipts);
                     x.rebuilt_envelopes += rebuilt;
                     x.server_changed |= changed;
+                    x.unchecked |= unchecked;
                 }
                 None => view.sent.push(Sent {
                     msg,
                     receipts,
                     rebuilt_envelopes: rebuilt,
                     server_changed: changed,
+                    unchecked,
                 }),
             }
         }
         Ok(view)
     }
 
-    /// Design §11.3, "Rebuilding the Envelopes", on the device that sealed
-    /// variant `v`, once its node has signed for it. The sender's other
-    /// devices hold no Submission (the Sent copy's lists are a chunked blob
-    /// they cannot fetch yet), so they rebuild nothing.
+    /// Design §11.3, "Rebuilding the Envelopes", once the node has signed
+    /// for variant `v`: on the device that sealed it from its Submission,
+    /// on the sender's other devices from the Sent copy and its key-9 list,
+    /// checked against the Submit first.
     fn rebuild(
         &mut self,
         v: &mm_core::MessageId,
@@ -1537,8 +1769,24 @@ impl DeviceLoop {
         if let Some(r) = self.rebuilt.get(&v.0) {
             return Some(r.clone());
         }
-        let sub = self.client.sent_variant(v).ok()??.submission?;
-        match evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held) {
+        let sv = self.client.sent_variant(v).ok()??;
+        let rebuilt = match (sv.submission, sv.sent_copy) {
+            (Some(sub), _) => evidence::rebuild(&self.dir.mesh(), self.dir.limits(), v, &sub, held),
+            (None, Some(copy)) => evidence::rebuild_sent_copy(
+                &self.dir,
+                &self.secrets.home,
+                &self.secrets.mailbox,
+                v,
+                &copy,
+                held,
+            ),
+            (None, None) => Ok(None),
+        };
+        match rebuilt {
+            // A copy its node sent without the list stays unchecked and is
+            // not kept: once the device can fetch the list's chunks (not
+            // built), a later look may settle it.
+            Ok(Some(r)) if r.unchecked.is_some() => Some(r),
             Ok(Some(r)) => {
                 self.rebuilt.insert(v.0, r.clone());
                 Some(r)
@@ -1575,18 +1823,24 @@ impl DeviceLoop {
                 else {
                     continue;
                 };
-                let sub = sv.submission.ok_or(
-                    "this device holds only the Sent copy, whose lists it cannot fetch yet",
-                )?;
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
-                return evidence::export(
-                    &self.secrets,
-                    &self.dir,
-                    &v,
-                    &sub,
-                    &held,
-                    &MailboxId(mailbox.0),
-                );
+                let mailbox = MailboxId(mailbox.0);
+                return match (&sv.submission, &sv.sent_copy) {
+                    (Some(sub), _) => {
+                        evidence::export(&self.secrets, &self.dir, &v, sub, &held, &mailbox)
+                    }
+                    (None, Some(copy)) => evidence::export_sent_copy(
+                        &self.secrets,
+                        &self.dir,
+                        &v,
+                        copy,
+                        &held,
+                        &mailbox,
+                    ),
+                    (None, None) => {
+                        Err("this device holds neither the Submission nor the Sent copy".into())
+                    }
+                };
             }
         }
         Err(format!("no sent message to {recipient} with that id"))

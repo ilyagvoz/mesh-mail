@@ -7,11 +7,12 @@
 //! From the review of #26 (findings 1–5).
 
 mod certified;
+mod node_keys;
 mod renewal;
 mod row_34;
 
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mm_client::{Composed, DeviceCounter, DirectoryRecord, MailCrypto, NoStatements};
@@ -54,12 +55,70 @@ pub(super) struct Faults {
     pub(super) receipt_entries: AtomicU32,
     /// Queuing a non-empty list of items fails this many more times.
     pub(super) queue: AtomicU32,
+    /// Reading a Sent copy's key-9 list from the node's store fails this
+    /// many more times.
+    pub(super) dests_read: AtomicU32,
     /// Sending receipts to an origin fails this many more times, as it
     /// does when the origin's release key is not known here (status 5).
     pub(super) send_receipts: AtomicU32,
     /// A Release stops right after it stores its grant, before it sends
     /// the receipts (a stand-in for a crash there) this many more times.
     pub(super) stop_after_release: AtomicU32,
+    /// How far the core's monotonic clock runs ahead of the real one.
+    pub(super) mono_ahead_ms: AtomicU64,
+    /// Every batch of records flooded to the neighbours, in order.
+    pub(super) flooded: Mutex<Vec<Batch>>,
+}
+
+/// Records as one flood sends them: (version, material).
+pub(super) type Batch = Vec<(u64, Vec<u8>)>;
+
+std::thread_local! {
+    /// The next save of new NodeKeys on this thread fails after it wrote
+    /// the keys and before it raised the versions.
+    static FAIL_KEY_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next save of new NodeKeys on this thread reports a failure
+    /// after its commit went through (a sync error after the write).
+    static FAIL_KEY_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The next look at what a failed save of NodeKeys left fails too.
+    static FAIL_KEY_REREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs once on this thread right after the next commit of new
+    /// NodeKeys, with the store still held.
+    static AFTER_KEY_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called by [`super::store::MailStore::node_keys_outcome`]: true once if
+/// a test on this thread armed [`FAIL_KEY_REREAD`].
+pub(super) fn fail_key_reread() -> bool {
+    FAIL_KEY_REREAD.with(|f| f.replace(false))
+}
+
+/// Called by [`super::store::MailStore::save_node_keys`] right after its
+/// commit: reports a failure once if a test on this thread armed
+/// [`FAIL_KEY_COMMIT`].
+pub(super) fn after_key_commit() -> rusqlite::Result<()> {
+    if let Some(step) = AFTER_KEY_COMMIT.with(|s| s.borrow_mut().take()) {
+        step();
+    }
+    if FAIL_KEY_COMMIT.with(|f| f.replace(false)) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "injected failure reported after the commit of new NodeKeys".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Called by [`super::store::MailStore::save_node_keys`] between its two
+/// writes: fails once if a test on this thread armed [`FAIL_KEY_SAVE`] (a
+/// stand-in for a crash there).
+pub(super) fn between_key_save_and_bump() -> rusqlite::Result<()> {
+    if FAIL_KEY_SAVE.with(|f| f.replace(false)) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "injected failure between saving NodeKeys and raising versions".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Uses up one injected failure, if any is left.
@@ -1864,6 +1923,11 @@ fn mail_for_another_node_is_kept_until_queued() {
 /// The core over this fixture's store again, as a restart opens it, with
 /// release key `release` at `epoch`.
 fn reopen(f: &Fixture, release: &str, epoch: u64) -> Arc<MailCore> {
+    try_reopen(f, release, epoch).unwrap()
+}
+
+/// [`reopen`], or the error that stopped the start.
+fn try_reopen(f: &Fixture, release: &str, epoch: u64) -> Result<Arc<MailCore>, String> {
     let mut me = identity("n1", f.mesh);
     me.release = KemSecretKey::from_bytes(seed(release));
     me.release_epoch = epoch;
@@ -1888,7 +1952,6 @@ fn reopen(f: &Fixture, release: &str, epoch: u64) -> Arc<MailCore> {
             h.spawn(fut);
         }),
     )
-    .unwrap()
 }
 
 /// A restart keeps the node's records byte for byte at the same version:
@@ -1950,6 +2013,40 @@ fn pull_on(f: &Fixture, device: &Kid, extra: Vec<(u64, Value)>) -> Vec<(u8, Vec<
             (w.kind, w.body)
         })
         .collect()
+}
+
+/// The Sent copy's entries from a whole Pull, with their key-9 lists.
+fn sent_copies(f: &Fixture, device: &Kid) -> Vec<proto::WireEntry> {
+    let r = ask(
+        f,
+        device,
+        proto::op::PULL,
+        Value::map([(2, Value::Uint(1 << 20)), (3, Value::Uint(100))]),
+    )
+    .unwrap();
+    proto::array_at(&r, 0, "entries")
+        .unwrap()
+        .iter()
+        .map(|e| proto::WireEntry::from_value(e).unwrap())
+        .filter(|w| w.kind == kind::SENT_COPY)
+        .collect()
+}
+
+/// A node that cannot read a Sent copy's key-9 list from its own store
+/// still sends the copy, without the list (the device then shows it as
+/// unchecked, not as changed: `client::evidence::Unchecked::NotSent`), and
+/// sends the list again once it reads.
+#[test]
+fn a_sent_copy_goes_out_without_a_list_the_node_cannot_read() {
+    let f = Fixture::new();
+    f.send();
+    let alice = f.alice.kid();
+    f.core().faults.dests_read.store(1, Ordering::SeqCst);
+    let copies = sent_copies(&f, &alice);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].dests, None, "no list the node could not read");
+    let copies = sent_copies(&f, &alice);
+    assert!(copies[0].dests.is_some(), "the list, once read");
 }
 
 /// Design §12.1 (row 45): the device that submitted a message, pulling on

@@ -573,6 +573,7 @@ impl QuicHomeNode {
                 EntryBody::SentCopy(SentCopy {
                     msg_id,
                     entry: w.body,
+                    dests: None,
                 })
             }
             kind::SENT_COPY => {
@@ -582,6 +583,7 @@ impl QuicHomeNode {
                 EntryBody::SentCopy(SentCopy {
                     msg_id: copy.msg_id,
                     entry: w.body,
+                    dests: w.dests,
                 })
             }
             k => EntryBody::Other {

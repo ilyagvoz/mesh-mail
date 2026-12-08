@@ -34,6 +34,8 @@ pub mod trust;
 pub use hook::SessionHook;
 pub use item::{ItemCodec, ItemId, ItemKind, ItemMeta, MailboxId, TestCodec, TestItem};
 pub use meshtime::{MeshTime, TimeReport, TimeState};
+#[cfg(feature = "fault-hooks")]
+pub use node::LoseFilter;
 pub use node::{
     BlobState, BoxFuture, Clock, Node, NodeConfig, NodeError, NodeHandle, NodeStats, PeerAddr,
     REFUSAL_LOG, RefusalLog, Service, Spawner, SystemClock, tokio_spawner,
