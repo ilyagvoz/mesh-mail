@@ -399,7 +399,7 @@ impl TrustSet {
 /// forked and revoked operator chains.
 #[cfg(test)]
 #[path = "../../tests/common/mod.rs"]
-mod common;
+pub(super) mod common;
 
 #[cfg(test)]
 mod tests {
@@ -667,11 +667,36 @@ mod tests {
     /// the chains to years after.
     #[test]
     fn the_bounded_keep_plan_matches_its_reference() {
-        let mut tally = Tally::default();
-        for seed in 0..40 {
-            let t = scenario(seed);
-            compare(&t, &mut tally);
-        }
+        // The meshes are independent of each other, and the reference's
+        // cost (the square of a chain) makes them the crate's longest
+        // test: they are spread over the machine's cores, each seed
+        // built and compared as it would be one after another.
+        const SEEDS: u64 = 40;
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as u64;
+        let tally = std::thread::scope(|s| {
+            let parts: Vec<_> = (0..workers)
+                .map(|w| {
+                    s.spawn(move || {
+                        let mut tally = Tally::default();
+                        for seed in (w..SEEDS).step_by(workers as usize) {
+                            let t = scenario(seed);
+                            compare(&t, &mut tally);
+                        }
+                        tally
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .fold(Tally::default(), |mut all, t| {
+                    all.held += t.held;
+                    all.live += t.live;
+                    all.runs += t.runs;
+                    all.caps += t.caps;
+                    all
+                })
+        });
         // The scenarios reach what they are for: stored chains, live
         // runs, and revoked keys with caps.
         assert!(tally.held > 40 * 50, "{tally:?}");

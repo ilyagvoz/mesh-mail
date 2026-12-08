@@ -5,7 +5,9 @@
 //!
 //! Run it alone, with its report: `cargo test -p mm-acceptance --test
 //! acceptance -- --nocapture`. `MM_TEST_SEED` picks the seed and
-//! `MM_ACCEPT_MODE=full` the longer run.
+//! `MM_ACCEPT_MODE=full` the longer run. `RUST_LOG` (for example
+//! `mm_node=debug,mm_acceptance=info`) logs what the nodes and the run did,
+//! to stderr.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -24,6 +26,8 @@ fn score_path() -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acceptance_scoreboard() {
+    // With RUST_LOG set, the nodes' and the run's events go to stderr.
+    mm_acceptance::trace_log::init_from_env();
     let cfg = RunConfig {
         seed: Seed::from_env_or(19),
         mode: Mode::from_env(),

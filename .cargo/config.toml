@@ -1,0 +1,15 @@
+# Settings for every cargo command run in this repository, CI's included.
+
+[env]
+# How many tests each test binary runs at once. Left alone, a binary runs
+# as many as the machine has cores, which leaves cores idle: most of this
+# workspace's network and timer tests spend their time waiting (handshake
+# delays, refusal delays, ticks), and `cargo test` runs one binary after
+# another, so a binary lasts as long as its slowest batch of waits. Twelve
+# at a time lets those waits overlap on a 4-core CI runner and on a laptop
+# alike; a machine with more cores than this can raise it.
+#
+# An explicit `RUST_TEST_THREADS` in the environment, or `-- --test-threads
+# N` on the command line, overrides this, for example `RUST_TEST_THREADS=1`
+# to run one test at a time while debugging.
+RUST_TEST_THREADS = "12"

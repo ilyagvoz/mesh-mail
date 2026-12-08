@@ -37,7 +37,7 @@ use quinn::Connection;
 use crate::admission::RogueCreds;
 use crate::mail::{MailNodes, NodesState, node_params};
 use crate::scenario::REFUSAL_HOST_LIMIT;
-use crate::sut::{BoxFut, RogueImpl, RogueReport, RogueSession, RogueSpec};
+use crate::sut::{BoxFut, RogueImpl, RogueReport, RogueSession, RogueSpec, RogueVariant};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -322,6 +322,10 @@ async fn run_rogue(
     publish(&report);
 
     // Listen: every discovery key it holds, its stolen kit's included.
+    // Rogues (a) to (d) listen (design v1.4 §19.3 step 6); rogue (e) is
+    // judged on its sessions alone, so it goes straight to its dials
+    // rather than spend a few beacon intervals on what nobody reads.
+    let listen = spec.variant != RogueVariant::RevokedViaJoiner;
     let keys: Vec<DiscKey> = creds
         .disc_key
         .iter()
@@ -330,22 +334,24 @@ async fn run_rogue(
         .collect();
     let mut rx = spec.lan.attach(&ctx);
     let start = tokio::time::Instant::now();
-    loop {
-        let until = if report.beacons_seen == 0 {
-            start + FIRST_BEACON
-        } else {
-            tokio::time::Instant::now() + MORE_BEACONS
-        };
-        let Ok(Some((from, datagram))) = tokio::time::timeout_at(until, rx.recv()).await else {
-            break;
-        };
-        report.beacons_seen += 1;
-        if beacon::tag_verifies(&datagram, from.ip(), &keys).is_some() {
-            report.beacons_verified += 1;
-        }
-        publish(&report);
-        if report.beacons_seen >= 3 {
-            break;
+    if listen {
+        loop {
+            let until = if report.beacons_seen == 0 {
+                start + FIRST_BEACON
+            } else {
+                tokio::time::Instant::now() + MORE_BEACONS
+            };
+            let Ok(Some((from, datagram))) = tokio::time::timeout_at(until, rx.recv()).await else {
+                break;
+            };
+            report.beacons_seen += 1;
+            if beacon::tag_verifies(&datagram, from.ip(), &keys).is_some() {
+                report.beacons_verified += 1;
+            }
+            publish(&report);
+            if report.beacons_seen >= 3 {
+                break;
+            }
         }
     }
 
