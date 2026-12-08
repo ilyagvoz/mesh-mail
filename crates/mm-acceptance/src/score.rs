@@ -194,7 +194,11 @@ impl CheckId {
                  its mesh-time offset is about minus one day; N1's and N2's clocks are \
                  not dragged forward; and N3's users' mail still flows."
             }
-            Self::DiskFull => "A node whose disk fills answers busy and loses nothing.",
+            Self::DiskFull => {
+                "A node whose disk fills, so that its stores' real writes fail, answers \
+                 busy, loses nothing, corrupts no store, and takes mail again once space \
+                 returns."
+            }
             Self::JunkWrapRefused => {
                 "A sender's junk wrap, covered by its wrap commitment so the Envelope is \
                  filed, draws a stamped status-3 receipt with code 2 from the recipient \

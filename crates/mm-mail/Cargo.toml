@@ -23,7 +23,7 @@ workspace = true
 #   cargo test --workspace --locked --features slow-tests
 slow-tests = []
 # The acceptance run's cheating hooks (`cheats`), for its fault cases only.
-fault-hooks = ["mm-client/fault-hooks"]
+fault-hooks = ["mm-client/fault-hooks", "dep:mm-faultdisk"]
 # Suite 2 (post-quantum), off by default as in mm-crypto. CI builds default
 # features only; run the suite-2 tests locally:
 #   cargo test -p mm-mail --locked --features suite2
@@ -41,6 +41,7 @@ mm-discovery.workspace = true
 mm-net.workspace = true
 mm-node.workspace = true
 mm-client.workspace = true
+mm-faultdisk = { workspace = true, optional = true }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rusqlite.workspace = true
 sha2.workspace = true

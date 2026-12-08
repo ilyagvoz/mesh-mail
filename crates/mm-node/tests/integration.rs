@@ -25,7 +25,12 @@
 #[path = "../../mm-admission/tests/common/mod.rs"]
 mod common;
 mod trust_common;
+// The slow suites' node harness, here for the fast tests that need it.
+#[path = "common/mod.rs"]
+mod node_common;
 
+#[path = "disk_full.rs"]
+mod disk_full;
 #[path = "hook_after_sync.rs"]
 mod hook_after_sync;
 #[path = "hook_with_service.rs"]

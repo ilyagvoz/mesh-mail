@@ -678,6 +678,12 @@ impl MailStore {
         submission(self.conn.ready()?, submit)
     }
 
+    /// SQLite's integrity check, as mm-node's store runs it.
+    pub fn integrity_check(&self) -> std::result::Result<(), String> {
+        let conn = self.conn.ready().map_err(|e| e.to_string())?;
+        mm_node::store::integrity_check(conn).map_err(|e| e.to_string())
+    }
+
     pub fn origin_of(&self, msg_id: &MessageId) -> Result<Option<(MailboxId, Kid)>> {
         origin_of(self.conn.ready()?, msg_id)
     }

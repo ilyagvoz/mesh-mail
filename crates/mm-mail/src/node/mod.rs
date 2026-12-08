@@ -143,7 +143,14 @@ struct Refuse(u64, String);
 
 impl From<rusqlite::Error> for Refuse {
     fn from(e: rusqlite::Error) -> Self {
-        Refuse(status::INTERNAL, format!("store: {e}"))
+        // A full disk kept nothing of the write: the device or node asking
+        // is told to come back, as for any busy node.
+        let code = if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            status::BUSY
+        } else {
+            status::INTERNAL
+        };
+        Refuse(code, format!("store: {e}"))
     }
 }
 
@@ -272,6 +279,10 @@ impl MailCore {
         spawn: Spawner,
     ) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        // The acceptance run's full disk wraps SQLite's file layer: in
+        // place before the store opens its files.
+        #[cfg(feature = "fault-hooks")]
+        mm_faultdisk::install()?;
         let mut store = MailStore::open(&data_dir.join("mail.db")).map_err(|e| e.to_string())?;
         let limits = Limits::default();
         let now = clock.now_ms();
@@ -515,6 +526,11 @@ impl MailCore {
 
     fn store(&self) -> MutexGuard<'_, MailStore> {
         lock(&self.store)
+    }
+
+    /// Runs SQLite's integrity check on the mail store: `Ok` if sound.
+    pub fn check_store(&self) -> Result<(), String> {
+        self.store().integrity_check()
     }
 
     /// The next HLC, persisted first when the design asks (§13.1). BUSY
@@ -1840,7 +1856,9 @@ impl MailCore {
         };
         let refused = |e: mm_node::NodeError| match e {
             mm_node::NodeError::Item(e) => invalid(e),
-            mm_node::NodeError::Store(e) if e.0.contains("does not match its root") => invalid(e),
+            mm_node::NodeError::Store(e) if e.message().contains("does not match its root") => {
+                invalid(e)
+            }
             e => Refuse(status::INTERNAL, e.to_string()),
         };
         let page = match body.get(1).filter(|v| !matches!(v, Value::Null)) {
@@ -1913,7 +1931,7 @@ impl MailCore {
                 let rest = ids.get(info.have as usize..).unwrap_or_default();
                 info = match node.put_manifest_page(&object, info.have, rest) {
                     Err(mm_node::NodeError::Store(e))
-                        if e.0.contains("does not match its root") =>
+                        if e.message().contains("does not match its root") =>
                     {
                         node.put_manifest_page(&object, 0, &ids).map_err(refused)?
                     }

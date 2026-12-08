@@ -25,6 +25,7 @@ test = false
 mm-admission.workspace = true
 mm-core.workspace = true
 mm-net.workspace = true
+mm-faultdisk = { workspace = true, optional = true }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 sha2 = "0.11.3"
@@ -39,7 +40,7 @@ workspace = true
 #   cargo test --workspace --locked --features slow-tests
 slow-tests = []
 # The acceptance run's fault hooks (a crash point, a full disk), only for it.
-fault-hooks = []
+fault-hooks = ["dep:mm-faultdisk"]
 
 [[test]]
 name = "auth"

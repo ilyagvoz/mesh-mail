@@ -32,11 +32,35 @@ pub mod state {
 pub const NODE_MAILBOX: MailboxId = [0; 16];
 
 #[derive(Debug)]
-pub struct StoreError(pub String);
+pub struct StoreError {
+    what: String,
+    full: bool,
+}
+
+impl StoreError {
+    pub fn new(what: impl Into<String>) -> Self {
+        Self {
+            what: what.into(),
+            full: false,
+        }
+    }
+
+    /// What went wrong.
+    pub fn message(&self) -> &str {
+        &self.what
+    }
+
+    /// The disk (or the database's size limit) was full: nothing of the
+    /// failed write was kept, and the same write may succeed once space
+    /// returns. A node answers busy for it, not "internal error".
+    pub fn disk_full(&self) -> bool {
+        self.full
+    }
+}
 
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "store: {}", self.0)
+        write!(f, "store: {}", self.what)
     }
 }
 
@@ -44,11 +68,30 @@ impl std::error::Error for StoreError {}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
-        Self(e.to_string())
+        Self {
+            full: e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            what: e.to_string(),
+        }
     }
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Runs `PRAGMA integrity_check` on `conn`: `Ok` if it finds nothing.
+pub fn integrity_check(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let found: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    if found == ["ok"] {
+        Ok(())
+    } else {
+        Err(StoreError::new(format!(
+            "integrity check: {}",
+            found.join("; ")
+        )))
+    }
+}
 
 /// What the node knows of an item id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,13 +460,18 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// SQLite's integrity check: `Ok` if the database is sound.
+    pub fn integrity_check(&self) -> Result<()> {
+        integrity_check(&self.conn)
+    }
+
     fn init(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION {
-            return Err(StoreError(format!(
+            return Err(StoreError::new(format!(
                 "database schema {version} is newer than this node ({SCHEMA_VERSION})"
             )));
         }
@@ -1370,7 +1418,7 @@ impl Store {
                 self.widen_chunk_size(object)?;
                 return self
                     .manifest(root)?
-                    .ok_or_else(|| StoreError("manifest vanished".into()));
+                    .ok_or_else(|| StoreError::new("manifest vanished"));
             }
             Some((cs, t, false)) if t == total => {
                 let cs = cs.max(object.chunk_size);
@@ -1426,7 +1474,7 @@ impl Store {
                 tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
                 tx.execute("DELETE FROM manifests WHERE root = ?1", [&root[..]])?;
                 tx.commit()?;
-                return Err(StoreError("manifest does not match its root".into()));
+                return Err(StoreError::new("manifest does not match its root"));
             }
             tx.execute(
                 "UPDATE manifests SET complete = 1 WHERE root = ?1",
@@ -1517,7 +1565,7 @@ impl Store {
         };
         if merkle_root(&all) != *root {
             Self::drop_parked_count(tx, root, total)?;
-            return Err(StoreError("manifest does not match its root".into()));
+            return Err(StoreError::new("manifest does not match its root"));
         }
         tx.execute("DELETE FROM manifest_chunks WHERE root = ?1", [&root[..]])?;
         tx.execute("DELETE FROM chunk_parts WHERE root = ?1", [&root[..]])?;
