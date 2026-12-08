@@ -3,7 +3,7 @@
 //! is sent and sent again byte for byte; the open finishes whatever the
 //! link does meanwhile; grants that do not match are refused.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};

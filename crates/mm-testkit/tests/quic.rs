@@ -2,7 +2,7 @@
 //! jittery, reordering, duplicating link that also goes down mid-transfer.
 //! The nodes will speak QUIC, so this is the relay's most important client.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

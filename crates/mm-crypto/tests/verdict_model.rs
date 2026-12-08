@@ -5,7 +5,7 @@
 //! under the old rules, have no counterpart here, and its fault 2 (the
 //! delivered set re-queueing an acceptance) is the node's routing.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::cbor::{MapBuilder, Value};

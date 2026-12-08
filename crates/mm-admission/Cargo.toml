@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+# Test targets are listed below; see tests/integration.rs.
+autotests = false
 
 [lints]
 workspace = true
@@ -42,3 +44,7 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["ring", "crypto"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+
+# This crate's fast integration tests, in one binary (see the file).
+[[test]]
+name = "integration"

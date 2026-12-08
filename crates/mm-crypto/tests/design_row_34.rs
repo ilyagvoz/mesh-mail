@@ -8,7 +8,7 @@
 //! Row 34 (b), that a suite-2 MEK is never sealed to a suite-1 device key,
 //! needs the `suite2` feature: see `suite2_pipeline.rs`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::types::{DeviceCert, KeyBundle, NodeKeys};

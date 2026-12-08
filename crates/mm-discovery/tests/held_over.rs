@@ -7,7 +7,7 @@
 //! node's key for a day after its clock was put right. Quick: simulated
 //! time, no network.
 
-mod epoch_sim;
+use crate::epoch_sim;
 
 use epoch_sim::{MIN, Opts, at_cap, ground, tally};
 use mm_admission::beacon::DiscKey;

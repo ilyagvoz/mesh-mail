@@ -24,7 +24,7 @@
 //! look at pull request #34 found: each of their tests fails with its rule
 //! reverted.
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::cbor::{self, Value};

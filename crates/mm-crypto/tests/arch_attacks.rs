@@ -8,7 +8,7 @@
 //! delivery embeds the ReleaseReceipts the device was given (ReadReceipt
 //! key 22).
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_core::types::mail::MIME_TEXT_PLAIN;

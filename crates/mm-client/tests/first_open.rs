@@ -8,7 +8,7 @@
 //! and runs in a fresh process: keep other tests out of it. To stress it,
 //! run the test binary in a loop, several loops at once.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Barrier};
 

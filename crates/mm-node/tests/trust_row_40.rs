@@ -6,8 +6,7 @@
 //! each subject, so it goes at once, or with its group's next turn when a
 //! thief of the key spent the turns.
 
-#[path = "../../mm-admission/tests/common/mod.rs"]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

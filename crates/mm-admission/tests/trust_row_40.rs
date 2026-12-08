@@ -11,7 +11,7 @@
 //! key undecided, and every head whose walk does not show it yet, open.
 //! How many such Revocations a node sends on is the node's pace (mm-node).
 
-mod common;
+use crate::common;
 
 use common::*;
 use mm_admission::cbor::Value;
