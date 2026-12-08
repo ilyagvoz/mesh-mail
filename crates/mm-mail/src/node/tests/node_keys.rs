@@ -269,51 +269,248 @@ fn a_renewal_floods_the_new_records_in_one_batch() {
     }
 }
 
+/// Looks at what the store holds fail until [`reads_work`].
+fn reads_fail() {
+    FAIL_KEY_REREAD.with(|x| x.set(u32::MAX));
+}
+
+fn reads_work() {
+    FAIL_KEY_REREAD.with(|x| x.set(0));
+}
+
+/// Leaves the node in doubt: a renewal whose commit went through reported
+/// a failure, and the store cannot be read back. The keys and versions
+/// that landed.
+fn in_doubt(f: &Fixture) -> (Vec<u8>, Vec<u64>) {
+    let (keys, versions) = kept(f);
+    f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_COMMIT.with(|x| x.set(true));
+    reads_fail();
+    assert!(own(f.core()).is_empty(), "no local record while in doubt");
+    let (landed, raised) = kept(f);
+    assert_ne!(landed, keys, "the commit went through");
+    one_up(&versions, &raised);
+    (landed, raised)
+}
+
+/// Every record is served with `keys`, at the version `versions` holds
+/// for its account (alice's, then bob's).
+fn served_with(records: &[(String, u64, Vec<u8>)], keys: &[u8], versions: &[u64]) {
+    assert_eq!(records.len(), 2, "alice's and bob's records");
+    for ((a, v, m), want) in records.iter().zip(versions) {
+        assert_eq!(v, want, "{a}: the kept version");
+        assert_eq!(
+            Material::decode(m).unwrap().node_keys,
+            keys,
+            "{a}: the kept keys"
+        );
+    }
+}
+
 /// A renewal whose commit reported a failure, when the store cannot be
-/// read back either, sends no local record until a later renewal settles
-/// what is kept: never the old keys at a raised version.
+/// read back either, sends no local record while that lasts: never the
+/// old keys at a raised version. Once the store can be read, what it holds
+/// settles it, with no new write: the landed keys at the raised versions,
+/// flooded, and not renewed again.
 #[test]
-fn keys_in_doubt_after_a_failed_commit_are_not_served() {
+fn keys_in_doubt_are_settled_from_the_store_without_a_write() {
+    let f = Fixture::new();
+    let (landed, raised) = in_doubt(&f);
+    assert!(own(f.core()).is_empty(), "still in doubt");
+    reads_work();
+    super::super::lock(&f.core().faults.flooded).clear();
+    let settled = own(f.core());
+    served_with(&settled, &landed, &raised);
+    assert_eq!(kept(&f), (landed.clone(), raised.clone()), "no new write");
+    let flooded = std::mem::take(&mut *super::super::lock(&f.core().faults.flooded));
+    assert_eq!(flooded.len(), 1, "the settled records flooded once");
+    assert_eq!(flooded[0].len(), 2);
+    mono_advance(&f, RENEW_RETRY_MS);
+    assert_eq!(own(f.core()), settled, "not renewed again");
+    assert_eq!(kept(&f), (landed, raised));
+}
+
+/// In doubt with the new keys landed, a later save that fails too still
+/// settles it from what the store holds: the landed keys at the raised
+/// versions go out, though they are neither the old keys nor the ones that
+/// save tried. From the review of #86 (finding 4).
+#[test]
+fn keys_in_doubt_are_settled_though_later_saves_keep_failing() {
+    let f = Fixture::new();
+    let (landed, raised) = in_doubt(&f);
+    for _ in 0..2 {
+        mono_advance(&f, RENEW_RETRY_MS);
+        FAIL_KEY_SAVE.with(|x| x.set(true));
+        assert!(own(f.core()).is_empty(), "the store still cannot be read");
+    }
+    assert_eq!(kept(&f), (landed.clone(), raised.clone()));
+    // The look before the save fails, the save fails, the look after it
+    // works.
+    mono_advance(&f, RENEW_RETRY_MS);
+    FAIL_KEY_REREAD.with(|x| x.set(1));
+    FAIL_KEY_SAVE.with(|x| x.set(true));
+    super::super::lock(&f.core().faults.flooded).clear();
+    let settled = own(f.core());
+    served_with(&settled, &landed, &raised);
+    assert_eq!(kept(&f), (landed, raised), "the failed save left nothing");
+    let flooded = std::mem::take(&mut *super::super::lock(&f.core().faults.flooded));
+    assert_eq!(flooded.len(), 1, "the settled records flooded once");
+    let mut sent = flooded[0].clone();
+    sent.sort_by_key(|(_, m)| Material::decode(m).unwrap().address);
+    let served: Vec<_> = settled.iter().map(|(_, v, m)| (*v, m.clone())).collect();
+    assert_eq!(sent, served);
+}
+
+/// A version raised by another change while in doubt (a published object,
+/// a device enrolled) does not keep the landed keys held back.
+#[test]
+fn a_version_raised_in_doubt_does_not_hold_the_keys_back() {
+    let f = Fixture::new();
+    let (landed, raised) = in_doubt(&f);
+    let alice = user_keys("alice").0;
+    f.core().store().bump_version(&alice).unwrap();
+    reads_work();
+    served_with(&own(f.core()), &landed, &[raised[0] + 1, raised[1]]);
+}
+
+/// New keys the store holds with a version not raised (bob's, kept apart
+/// from the bump) never go out: peers already hold other keys at that
+/// version. The node stays in doubt until a save goes through.
+#[test]
+fn kept_keys_at_versions_not_raised_stay_in_doubt() {
     let f = Fixture::new();
     let (keys, versions) = kept(&f);
     f.clock.advance(336 * DAY_MS as i64);
+    SKIP_KEY_BUMP.with(|x| x.set(true));
     FAIL_KEY_COMMIT.with(|x| x.set(true));
-    FAIL_KEY_REREAD.with(|x| x.set(true));
     assert!(own(f.core()).is_empty(), "no local record while in doubt");
-    let (landed, raised) = kept(&f);
-    assert_ne!(landed, keys, "the commit went through");
-    one_up(&versions, &raised);
-    assert!(own(f.core()).is_empty(), "still in doubt during the wait");
+    let (other, partly) = kept(&f);
+    assert_ne!(other, keys);
+    assert_eq!(partly, [versions[0] + 1, versions[1]], "bob's not raised");
+    assert!(own(f.core()).is_empty(), "still in doubt");
     mono_advance(&f, RENEW_RETRY_MS);
     let renewed = own(f.core());
     let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, other);
+    one_up(&partly, &new_versions);
+    served_with(&renewed, &new_keys, &new_versions);
+}
+
+/// Keys the store holds that this node did not sign never go out, though
+/// their versions are raised.
+#[test]
+fn kept_keys_another_node_signed_stay_in_doubt() {
+    let f = Fixture::new();
+    let (_, raised) = in_doubt(&f);
+    let other = identity("n9", f.mesh);
+    let foreign = crate::node::sign_node_keys(&other, 1, f.clock.now()).unwrap();
+    MailStore::open(&f.tmp.path().join("n1").join("mail.db"))
+        .unwrap()
+        .set_meta(NODE_KEYS, &foreign)
+        .unwrap();
+    reads_work();
+    assert!(own(f.core()).is_empty(), "foreign keys are not held");
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, foreign, "a good save settles it");
     one_up(&raised, &new_versions);
-    assert_eq!(renewed.len(), 2);
-    for (_, v, m) in &renewed {
-        assert!(new_versions.contains(v));
-        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
+    served_with(&renewed, &new_keys, &new_versions);
+}
+
+/// A failed save whose transaction was left open (its rollback on drop
+/// failed too) is rolled back at the look that follows: the old keys at
+/// the old versions go out, and the next renewal is not refused.
+#[test]
+fn a_transaction_left_open_by_a_failed_save_is_rolled_back() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    LEAVE_KEY_TX_OPEN.with(|x| x.set(true));
+    assert_eq!(own(f.core()), before, "failed: the old records");
+    assert_eq!(kept(&f), (keys.clone(), versions.clone()));
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys, "the next save goes through");
+    one_up(&versions, &new_versions);
+    served_with(&renewed, &new_keys, &new_versions);
+}
+
+/// While a transaction left open cannot be rolled back, what it wrote is
+/// not committed and never goes out: the node stays in doubt. Once it is
+/// rolled back, the old keys at the old versions go out, and the next
+/// renewal goes through.
+#[test]
+fn a_transaction_that_cannot_be_rolled_back_holds_records_back() {
+    let f = Fixture::new();
+    let before = own(f.core());
+    let (keys, versions) = kept(&f);
+    f.clock.advance(336 * DAY_MS as i64);
+    LEAVE_KEY_TX_OPEN.with(|x| x.set(true));
+    FAIL_ROLLBACK.with(|x| x.set(u32::MAX));
+    assert!(own(f.core()).is_empty(), "uncommitted keys never go out");
+    assert!(own(f.core()).is_empty(), "still open");
+    FAIL_ROLLBACK.with(|x| x.set(0));
+    assert_eq!(own(f.core()), before, "rolled back: the old records");
+    assert_eq!(kept(&f), (keys.clone(), versions.clone()));
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys);
+    one_up(&versions, &new_versions);
+    served_with(&renewed, &new_keys, &new_versions);
+}
+
+/// A record that went out at a version read inside a transaction left
+/// open (another path's failed commit) never has other keys at that
+/// version: once the save in doubt rolls the transaction back, the version
+/// is lower than the one sent, so nothing goes out until a save raises it
+/// above the one sent.
+#[test]
+fn a_version_rolled_back_below_one_sent_is_raised_above_it() {
+    let alice = user_keys("alice").0;
+    let f = Fixture::new();
+    let (keys, versions) = kept(&f);
+    {
+        let mut store = f.core().store();
+        std::mem::forget(store.tx().unwrap());
+        store.bump_version(&alice).unwrap();
     }
+    let early = own(f.core());
+    assert_eq!(early[0].1, versions[0] + 1, "alice's went out uncommitted");
+    f.clock.advance(336 * DAY_MS as i64);
+    assert!(own(f.core()).is_empty(), "the save fails: in doubt");
+    assert_eq!(kept(&f), (keys.clone(), versions.clone()), "rolled back");
+    assert!(
+        own(f.core()).is_empty(),
+        "alice's version is below the one sent"
+    );
+    mono_advance(&f, RENEW_RETRY_MS);
+    let renewed = own(f.core());
+    let (new_keys, new_versions) = kept(&f);
+    assert_ne!(new_keys, keys);
+    assert_eq!(new_versions, [versions[0] + 2, versions[1] + 1]);
+    served_with(&renewed, &new_keys, &new_versions);
 }
 
 /// Keys in doubt that come to serve again (the mesh's clock stepped back
 /// past their start, then forward) are still settled by a renewal once
-/// the wait is over, so local records do not stay held back.
+/// the wait is over, so local records do not stay held back, though the
+/// store cannot be read.
 #[test]
 fn keys_in_doubt_are_settled_though_the_old_keys_serve_again() {
     let f = Fixture::new();
     f.clock.advance(-2 * DAY_MS as i64);
     FAIL_KEY_COMMIT.with(|x| x.set(true));
-    FAIL_KEY_REREAD.with(|x| x.set(true));
+    reads_fail();
     assert!(own(f.core()).is_empty(), "no local record while in doubt");
     f.clock.advance(2 * DAY_MS as i64);
     mono_advance(&f, RENEW_RETRY_MS);
     let renewed = own(f.core());
     let (new_keys, new_versions) = kept(&f);
-    assert_eq!(renewed.len(), 2, "settled");
-    for (_, v, m) in &renewed {
-        assert!(new_versions.contains(v));
-        assert_eq!(Material::decode(m).unwrap().node_keys, new_keys);
-    }
+    served_with(&renewed, &new_keys, &new_versions);
 }
 
 /// Flooded records go in batches whose STATE_DELTA frame is bounded, in
@@ -363,7 +560,7 @@ fn a_reader_waiting_behind_an_in_doubt_save_sends_nothing() {
     let c = core.clone();
     let renewer = std::thread::spawn(move || {
         FAIL_KEY_COMMIT.with(|x| x.set(true));
-        FAIL_KEY_REREAD.with(|x| x.set(true));
+        FAIL_KEY_REREAD.with(|x| x.set(1));
         // Paused right after the commit, the store still held.
         AFTER_KEY_COMMIT.with(|s| {
             *s.borrow_mut() = Some(Box::new(move || {

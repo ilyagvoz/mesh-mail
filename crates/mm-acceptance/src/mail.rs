@@ -64,12 +64,16 @@
 //!
 //! The rogues are in [`crate::rogue`].
 //!
-//! Device renewal: [`ClientImpl::renew_device`] and
-//! [`ClientView::device_cert`] are built (design §11.4, v1.4 rows 30 and
-//! 31), and so is certified read (a draft's `certified_read`, and the
-//! certified open at display, design §11.5), but
-//! [`crate::sut::Part::DeviceRenewal`] is not declared: its check also
-//! needs the verifier's `grant_certs`.
+//! Device renewal ([`crate::sut::Part::DeviceRenewal`], design §11.4, v1.4
+//! rows 30 and 31): [`ClientImpl::renew_device`] returns once the home node
+//! has accepted the new DeviceCert (op 28), and [`ClientView::device_cert`]
+//! names the device's newest certificate by `oid`. Which certificate each
+//! grant used comes only from the verifier's report on the exported file:
+//! `DeviceReport::grant_certs` names, for each grant that recomputed, the
+//! certificate its signed ReleaseReceipts carry (key 23), and
+//! [`MailEvidence`] passes those on as [`Verdict::grant_certs`] unchanged.
+//! Nothing the device or the run believes about its certificates enters
+//! that list.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -1674,6 +1678,13 @@ impl DeviceLoop {
                 continue;
             };
             let d = self.client.message(s.id).map_err(|e| e.to_string())?;
+            // A certified message the user has not opened yet shows only a
+            // notice that it is waiting (design §11.5), not the message:
+            // it is not in the inbox until the certified open
+            // ([`Draft::certified_read`]).
+            if d.certified == Some(mm_client::Certified::Waiting) {
+                continue;
+            }
             let opened = d.locked_reason.is_none();
             let verified = d.signature == SignatureState::Verified;
             view.inbox.push(Received {
