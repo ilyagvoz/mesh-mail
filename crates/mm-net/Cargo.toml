@@ -10,6 +10,11 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Slow tests run on request only, never in CI (see CLAUDE.md):
+#   cargo test --workspace --locked --features slow-tests
+slow-tests = []
+
 [dependencies]
 hmac = "0.13.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }

@@ -663,6 +663,7 @@ impl Transport {
         let mut silent = 0u32;
         // When the last progress or fresh attempt was.
         let mut last = started;
+        let window = link.receive_window;
         let authenticate = |conn: Connection, took: Duration| {
             let auth = self.auth.clone();
             let c = conn.clone();
@@ -673,9 +674,16 @@ impl Transport {
                     .checked_sub(took)
                     .unwrap_or_else(Instant::now),
                 fut: Box::pin(async move {
-                    tokio::time::timeout(auth_limit, auth.initiate(&c, expected))
-                        .await
-                        .unwrap_or(Err(AuthError::Timeout))
+                    let signing_in = tokio::time::timeout(auth_limit, auth.initiate(&c, expected));
+                    let nudge = nudge_once_confirmed(&c, window);
+                    tokio::pin!(signing_in, nudge);
+                    let mut nudging = true;
+                    loop {
+                        tokio::select! {
+                            r = &mut signing_in => break r.unwrap_or(Err(AuthError::Timeout)),
+                            () = &mut nudge, if nudging => nudging = false,
+                        }
+                    }
                 }),
             }
         };
@@ -1108,6 +1116,58 @@ async fn diallers_ids_in(conn: &Connection) {
     {
         tokio::time::sleep(step.min(limit.saturating_sub(started.elapsed()))).await;
         step = (step * 2).min(Duration::from_millis(8));
+    }
+}
+
+/// The longest wait between two looks at whether the peer has confirmed
+/// the handshake of a dial (see [`nudge_once_confirmed`]), and the
+/// shortest: a peer that never confirms costs the dial at most one look
+/// each 5 ms until its sign-in limit, even on a LAN.
+const CONFIRM_LOOK_MAX: Duration = Duration::from_millis(20);
+const CONFIRM_LOOK_MIN: Duration = Duration::from_millis(5);
+
+/// For a dialler signing in on `conn`, whose receive window is `window`:
+/// once the peer has confirmed the handshake, sends it one small frame
+/// that it must acknowledge (MAX_DATA, by widening the window a byte and
+/// back), so that what this side sent before and the peer never got is
+/// resent within a round trip, not a probe timeout or more later.
+///
+/// The dialler's Finished leaves in one datagram with its first 1-RTT
+/// packets: its connection IDs and the AuthInit. Where that datagram is
+/// lost, the dialler resends the Finished on its handshake probe timer,
+/// but the peer, still in its handshake, had thrown away any 1-RTT packet
+/// that reached it before (quinn does not buffer them), and once it
+/// confirms, the dialler has nothing more in flight that the peer must
+/// acknowledge. Its own ACKs elicit nothing, so the AuthInit stays
+/// unacknowledged until the dialler's application-data probe timer fires,
+/// which, with the backoff the lost handshake cost, came about 11 s in on
+/// a 1.2 s link: past the dialler's sign-in limit. The peer's
+/// acknowledgement of this frame lets loss detection see the AuthInit
+/// lost at once (RFC 9002 §6.1.2: sent over 9/8 of a round trip before a
+/// packet acknowledged) and resend it. Where nothing was lost the frame
+/// costs one small packet and the peer's ACK, which it mostly sends with
+/// its answer anyway.
+///
+/// quinn 0.11 offers no PING to an application; a larger connection-level
+/// receive window is the one change it announces at once. The window is
+/// set back right away, and stays as configured. Ends when the frame is
+/// sent, or when the connection closes first.
+async fn nudge_once_confirmed(conn: &Connection, window: u64) {
+    let mut step = CONFIRM_LOOK_MIN;
+    while conn.stats().frame_rx.handshake_done == 0 {
+        if conn.close_reason().is_some() {
+            return;
+        }
+        tokio::time::sleep(step).await;
+        let limit = (conn.rtt() / 32).clamp(CONFIRM_LOOK_MIN, CONFIRM_LOOK_MAX);
+        step = (step * 2).min(limit);
+    }
+    let Ok(wider) = VarInt::from_u64(window.saturating_add(1)) else {
+        return;
+    };
+    conn.set_receive_window(wider);
+    if let Ok(window) = VarInt::from_u64(window) {
+        conn.set_receive_window(window);
     }
 }
 
@@ -3525,11 +3585,9 @@ mod tests {
         }
     }
 
-    /// Splits a datagram into its long-header packets and the short-header
-    /// (1-RTT) packet that may end it: QUIC lets a sender coalesce them,
-    /// and a receiver takes each part as well on its own. A datagram it
-    /// cannot read is all long-header part.
-    fn split_short(d: &[u8]) -> (&[u8], &[u8]) {
+    /// Where the long-header packet that starts at `i` in `d` ends, if
+    /// it can be read.
+    fn long_packet_end(d: &[u8], i: usize) -> Option<usize> {
         fn varint(b: &[u8], at: usize) -> Option<(usize, usize)> {
             let n = 1 << (b.get(at)? >> 6);
             let mut v = u64::from(b[at] & 0x3f);
@@ -3538,24 +3596,28 @@ mod tests {
             }
             Some((usize::try_from(v).ok()?, n))
         }
-        // Where the long-header packet at `i` ends.
-        let end = |i: usize| -> Option<usize> {
-            // Version, connection IDs, an Initial's token, length.
-            let mut j = i + 5;
-            j += 1 + usize::from(*d.get(j)?);
-            j += 1 + usize::from(*d.get(j)?);
-            if (d[i] >> 4) & 0x3 == 0 {
-                let (token, n) = varint(d, j)?;
-                j += n + token;
-            }
-            let (len, n) = varint(d, j)?;
-            Some(j + n + len)
-        };
+        // Version, connection IDs, an Initial's token, length.
+        let mut j = i + 5;
+        j += 1 + usize::from(*d.get(j)?);
+        j += 1 + usize::from(*d.get(j)?);
+        if (d[i] >> 4) & 0x3 == 0 {
+            let (token, n) = varint(d, j)?;
+            j += n + token;
+        }
+        let (len, n) = varint(d, j)?;
+        Some(j + n + len).filter(|e| *e <= d.len())
+    }
+
+    /// Splits a datagram into its long-header packets and the short-header
+    /// (1-RTT) packet that may end it: QUIC lets a sender coalesce them,
+    /// and a receiver takes each part as well on its own. A datagram it
+    /// cannot read is all long-header part.
+    fn split_short(d: &[u8]) -> (&[u8], &[u8]) {
         let mut i = 0;
         while i < d.len() && d[i] & 0x80 != 0 {
-            match end(i) {
-                Some(e) if e <= d.len() => i = e,
-                _ => return (d, &[]),
+            match long_packet_end(d, i) {
+                Some(e) => i = e,
+                None => return (d, &[]),
             }
         }
         d.split_at(i)
@@ -3655,6 +3717,178 @@ mod tests {
         assert!(
             ids > 0,
             "authentication began before the dialler's IDs were in"
+        );
+    }
+
+    /// What [`relay_losing_finished`] saw: when the peer's confirmation
+    /// of the handshake reached the dialler, how many of the dialler's
+    /// datagrams it lost, and how many of those carried 1-RTT packets.
+    #[derive(Debug, Default)]
+    struct LostFinished {
+        lost: usize,
+        lost_1rtt: usize,
+        confirmed: Option<Instant>,
+    }
+
+    /// Whether a datagram carries a Handshake packet: the dialler's
+    /// Finished, or its ACK of the peer's handshake.
+    fn carries_handshake(d: &[u8]) -> bool {
+        let mut i = 0;
+        while i < d.len() && d[i] & 0x80 != 0 {
+            if (d[i] >> 4) & 0x3 == 2 {
+                return true;
+            }
+            match long_packet_end(d, i) {
+                Some(e) => i = e,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// A UDP relay to `peer` that holds every datagram back `one_way`, in
+    /// order each way, and loses the dialler's first datagram that ends
+    /// its handshake (its Finished, sent with the first 1-RTT packets:
+    /// connection IDs and the AuthInit) and any other it sends within
+    /// 50 ms of it. It notes when the peer's first datagram after the
+    /// resent Finished reaches the dialler: the confirmation.
+    async fn relay_losing_finished(
+        peer: SocketAddr,
+        one_way: Duration,
+    ) -> (SocketAddr, Arc<Mutex<LostFinished>>) {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(LostFinished::default()));
+        let (up, down) = (in_order(socket.clone()), in_order(socket.clone()));
+        tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                let mut dialler = None;
+                // Until when the dialler's datagrams are lost.
+                let mut losing: Option<Instant> = None;
+                // When the resent Finished reaches the peer.
+                let mut resent: Option<Instant> = None;
+                let lose = |data: &[u8]| {
+                    let mut seen = lock(&seen);
+                    seen.lost += 1;
+                    seen.lost_1rtt += usize::from(!split_short(data).1.is_empty());
+                };
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                    let now = Instant::now();
+                    let data = buf[..n].to_vec();
+                    if from == peer {
+                        let Some(d) = dialler else { continue };
+                        let due = now + one_way;
+                        if resent.is_some_and(|r| now >= r) {
+                            lock(&seen).confirmed.get_or_insert(due);
+                        }
+                        let _ = down.send((due.into(), data, d));
+                        continue;
+                    }
+                    dialler = Some(from);
+                    let ends_handshake =
+                        carries_handshake(&data) || !split_short(&data).1.is_empty();
+                    match losing {
+                        None if ends_handshake => {
+                            losing = Some(now + ms(50));
+                            lose(&data);
+                            continue;
+                        }
+                        Some(until) if now < until => {
+                            lose(&data);
+                            continue;
+                        }
+                        Some(_) if resent.is_none() && carries_handshake(&data) => {
+                            resent = Some(now + one_way);
+                        }
+                        _ => {}
+                    }
+                    let _ = up.send(((now + one_way).into(), data, peer));
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Signs in over a [`relay_losing_finished`] with `one_way` each way,
+    /// and gives how long after the peer's confirmation of the handshake
+    /// the sign-in ended, and the round trip.
+    async fn sign_in_after_a_lost_finished(one_way: Duration) -> (Duration, Duration) {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let rtt = one_way * 2;
+        let mut settings = EndpointSettings::new(b"mm1".to_vec());
+        settings.server_link.initial_rtt = rtt;
+        let transport = |id, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                settings.clone(),
+                Arc::new(SharedSecretTrust::new(id, mesh, secret)),
+                seed,
+            )
+            .unwrap()
+        };
+        let (dialler, peer) = (transport(a, 1), Arc::new(transport(b, 2)));
+        let (via, seen) = relay_losing_finished(peer.local_addr().unwrap(), one_way).await;
+        let admitted = tokio::spawn({
+            let peer = peer.clone();
+            async move { peer.admit(peer.incoming().await.unwrap()).await }
+        });
+        let mut link = LinkClass::classify(&LinkEstimate {
+            srtt: Some(rtt),
+            ..LinkEstimate::default()
+        })
+        .settings();
+        link.initial_rtt = rtt;
+        let dialled = tokio::time::timeout(Duration::from_secs(30), dialler.dial(via, b, link))
+            .await
+            .expect("dial returns");
+        let signed_in = Instant::now();
+        let seen = std::mem::take(&mut *lock(&seen));
+        // The AuthInit went with what was lost, not after it.
+        assert!(
+            seen.lost_1rtt > 0,
+            "the relay lost no 1-RTT packet: {seen:?}"
+        );
+        let confirmed = seen.confirmed.expect("the handshake was confirmed");
+        let after = signed_in.saturating_duration_since(confirmed);
+        let dialled = dialled.unwrap_or_else(|e| {
+            panic!("dial failed {after:?} after the confirmation: {e}");
+        });
+        assert_eq!(dialled.peer(), b);
+        admitted.await.unwrap().expect("admitted");
+        (after, rtt)
+    }
+
+    /// Tester's finding on #108: where the datagram with the dialler's
+    /// Finished and its AuthInit is lost, the peer throws away any 1-RTT
+    /// packet until the resent Finished arrives, and nothing told the
+    /// dialler to resend the AuthInit before its application-data probe
+    /// timer, about 11 s in on a 1.2 s link. Now the dialler sends one
+    /// frame the peer must acknowledge once it confirms the handshake,
+    /// and the AuthInit is resent a round trip later: the sign-in ends
+    /// two round trips after the confirmation (the resend, and the
+    /// peer's answer), not six as before. Half a round trip is left for
+    /// a loaded machine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_in_lost_with_the_finished_is_resent_once_confirmed() {
+        let (after, rtt) = sign_in_after_a_lost_finished(ms(300)).await;
+        assert!(
+            after <= rtt * 5 / 2,
+            "signed in {after:?} after the confirmation, rtt {rtt:?}"
+        );
+    }
+
+    /// The same over the 1.2 s link of the finding.
+    #[cfg(feature = "slow-tests")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_in_lost_with_the_finished_on_a_1_2_s_link_is_resent_once_confirmed() {
+        let (after, rtt) = sign_in_after_a_lost_finished(ms(600)).await;
+        assert!(
+            after <= rtt * 5 / 2,
+            "signed in {after:?} after the confirmation, rtt {rtt:?}"
         );
     }
 
