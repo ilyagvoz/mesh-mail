@@ -31,7 +31,7 @@ use mm_admission::ids::Kid;
 use mm_admission::net::Clock;
 use mm_admission::object::{Body, ObjectType, revoke};
 use mm_admission::rng::OsRng;
-use mm_admission::trust::{Judge, TrustSet};
+use mm_admission::trust::{Judge, NodeStatus, TrustSet};
 use mm_net::rpc::{prio, status};
 use mm_net::{PeerId, Request, Response, Session, Value};
 use mm_node::Spawner;
@@ -396,12 +396,12 @@ impl Discovery {
                         held.iter()
                             .filter(|(oid, _)| acted.contains(*oid))
                             .filter_map(|(_, node)| *node)
-                            .filter(|n| !judge.node(n).is_allied())
+                            .filter(|n| is_removed(&judge.node(n)))
                             .collect(),
                     );
                 }
                 st.revocations = acted;
-                d.note_news(&mut st, &held, now);
+                d.note_news(&trust, &mut st, &held, now);
             }
             st.revocations.extend(held.into_keys());
             d.refresh_allied(&trust, &mut st, true);
@@ -1025,7 +1025,7 @@ impl Discovery {
             // another has as many objects as before, so its size says
             // nothing. News is looked at at once.
             let held = revocation_ids(&trust);
-            let news = self.note_news(&mut st, &held, now_ms);
+            let news = self.note_news(&trust, &mut st, &held, now_ms);
             st.revocations.extend(held.into_keys());
             self.refresh_allied(&trust, &mut st, news);
             drop(trust);
@@ -1071,21 +1071,38 @@ impl Discovery {
 
     /// Notes the revocations and suspension votes in `held` not acted on
     /// yet. One about an operator (or anything but a node) plans a
-    /// rotation now (§7.3), as its nodes' standing can change in many ways;
-    /// one about a node waits until it removes the node, which
+    /// rotation now (§7.3), as its nodes' standing can change in many ways,
+    /// and so does one about a node that is not allied now, whatever the
+    /// reason: other nodes may still find it allied and hand it keys. One
+    /// about a node still allied waits until it removes the node, which
     /// [`Self::refresh_allied`] sees: a Revocation that does not count yet
     /// (rule K's power not held, §6.8) makes no rotation for a node that
     /// is still allied. Returns whether there was news.
-    fn note_news(&self, st: &mut State, held: &HeldRevocations, now_ms: u64) -> bool {
+    fn note_news(
+        &self,
+        trust: &TrustSet,
+        st: &mut State,
+        held: &HeldRevocations,
+        now_ms: u64,
+    ) -> bool {
         let mut news = false;
+        let mut judge = None;
         for (oid, subject) in held {
             if st.revocations.contains(oid) {
                 continue;
             }
             news = true;
-            if subject.is_none()
-                && let Some(r) = st.ring.as_ref()
-            {
+            let now = match subject {
+                None => true,
+                Some(node) => !judge
+                    .get_or_insert_with(|| {
+                        let (tau, clock) = (self.clock)();
+                        trust.judge(tau, clock)
+                    })
+                    .node(node)
+                    .is_allied(),
+            };
+            if now && let Some(r) = st.ring.as_ref() {
                 st.rotation
                     .trigger(r, now_ms, &mut OsRng, &self.config.params);
             }
@@ -1280,16 +1297,25 @@ fn revocation_ids(trust: &TrustSet) -> HeldRevocations {
 }
 
 /// The nodes that a held Revocation or suspension vote names and that are
-/// not allied now (revoked, suspended, held back, struck, or out of
-/// date): those this node treats as removed. A Revocation that is stored
-/// but does not count yet leaves its node allied, and so out of this set,
-/// until what gives it its power arrives (rule K, §6.8).
+/// removed now (see [`is_removed`]): those this node treats as removed. A
+/// Revocation that is stored but does not count yet leaves its node
+/// allied, and so out of this set, until what gives it its power arrives
+/// (rule K, §6.8).
 fn removed_nodes(trust: &TrustSet, judge: &Judge<'_>) -> BTreeSet<NodeId> {
     revocation_ids(trust)
         .into_values()
         .flatten()
-        .filter(|n| !judge.node(n).is_allied())
+        .filter(|n| is_removed(&judge.node(n)))
         .collect()
+}
+
+/// Whether a node of this standing counts as removed: not allied, and not
+/// only out of date. Being out of date follows the mesh clock's state
+/// (validity windows are not enforced while it is unsynced, §13.3), so
+/// counting it would rotate the key at each change of that state; and
+/// expiry was never a reason to rotate (§7.3).
+fn is_removed(status: &NodeStatus) -> bool {
+    !matches!(status, NodeStatus::Allied(_) | NodeStatus::Expired)
 }
 
 fn jittered(d: Duration) -> Duration {

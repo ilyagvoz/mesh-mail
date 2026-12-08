@@ -150,7 +150,12 @@ impl KeyStore {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        // A schema 1 store stays at 1 until its first save fills
+        // `discovery_removed`: a start that stops before then (a crash, or
+        // a failed write) leaves it to be taken up as schema 1 again.
+        if keeps_removed {
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        }
         tx.commit()?;
         Ok(Self {
             conn,
@@ -302,6 +307,9 @@ impl KeyStore {
                 ins.execute([node.0.as_slice()])?;
             }
         }
+        if !self.keeps_removed {
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        }
         tx.commit()?;
         self.keeps_removed = true;
         Ok(())
@@ -452,20 +460,26 @@ mod tests {
         )
         .unwrap();
         drop(c);
+        let version = |s: &KeyStore| -> i64 {
+            s.conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap()
+        };
+        let s = KeyStore::open(&path).unwrap();
+        assert_eq!(version(&s), 1, "not moved on before the first save");
+        drop(s);
         let mut s = KeyStore::open(&path).unwrap();
-        let version: i64 = s
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(version(&s), 1, "nor at a start that saved nothing");
         let mut saved = s.load().unwrap().unwrap();
         assert_eq!(saved.ring.as_ref().unwrap().current, key(4, 0));
         assert_eq!(saved.acted, [[0; 32]].into());
         assert_eq!(saved.removed, None);
         saved.removed = Some(BTreeSet::new());
         s.save(&saved).unwrap();
+        assert_eq!(version(&s), SCHEMA_VERSION, "moved on by the first save");
         drop(s);
         let s = KeyStore::open(&path).unwrap();
+        assert_eq!(version(&s), SCHEMA_VERSION);
         assert_eq!(
             s.load().unwrap(),
             Some(saved),
