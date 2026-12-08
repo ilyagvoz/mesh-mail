@@ -1536,6 +1536,7 @@ impl ClientImpl for StandIn {
                             w.envelopes_of(m)
                         },
                         server_changed: warns,
+                        unchecked: false,
                     });
                 }
             }

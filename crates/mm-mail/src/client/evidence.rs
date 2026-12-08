@@ -396,7 +396,9 @@ pub fn rebuild_sent_copy(
 /// agree with the Submit it carries no key 9: only every Envelope rebuilt,
 /// from which the verifier's origin check names the server. The committed
 /// wrap hashes (key 10) come from the list the rebuilt Envelopes carry, so
-/// they go in whenever the Envelopes rebuild.
+/// they go in whenever the Envelopes rebuild. A copy its node sent without
+/// the list makes no file: the error says the device cannot check it yet
+/// ([`Unchecked`]).
 pub fn export_sent_copy(
     secrets: &DeviceSecrets,
     dir: &ClientDirectory,
@@ -415,7 +417,7 @@ pub fn export_sent_copy(
                 "this device cannot check the Sent copy yet: {}",
                 match why {
                     Unchecked::TooLarge { .. } =>
-                        "its recipient lists are too large to come with it",
+                        "your server says its recipient lists are too large to come with it",
                     Unchecked::NotSent => "your server did not send its recipient lists",
                 }
             ));
@@ -642,6 +644,9 @@ mod tests {
     fn a_missing_list_is_unchecked_unless_its_size_is_impossible() {
         let limits = Limits::default();
         assert_eq!(class(300, 1), Ok(Some(Unchecked::NotSent)));
+        let one = SubmissionDest::max_list_bytes(1, &limits);
+        assert_eq!(class(one, 1), Ok(Some(Unchecked::NotSent)));
+        assert_eq!(class(one + 1, 1), Err(()));
         assert_eq!(
             class(proto::MAX_INLINE_DESTS, 1),
             Err(()),

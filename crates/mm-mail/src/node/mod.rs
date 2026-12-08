@@ -3222,11 +3222,6 @@ impl MailCore {
     /// device then shows that it could not check the copy, not that this
     /// server changed it (`client::evidence::Unchecked`).
     fn sent_copy_dests(&self, body: &[u8]) -> Option<Vec<u8>> {
-        let v = mm_core::cbor::decode(body, self.limits.max_envelope_bytes).ok()?;
-        let copy = SentCopy::from_value(&v, &self.limits).ok()?;
-        if copy.dests.total > proto::MAX_INLINE_DESTS {
-            return None;
-        }
         let unread = |why: &str| {
             tracing::warn!(
                 node = %self.me.name,
@@ -3234,9 +3229,22 @@ impl MailCore {
             );
             None
         };
+        let Some(copy) = mm_core::cbor::decode(body, self.limits.max_envelope_bytes)
+            .ok()
+            .and_then(|v| SentCopy::from_value(&v, &self.limits).ok())
+        else {
+            return unread("the Sent copy does not parse");
+        };
+        if copy.dests.total > proto::MAX_INLINE_DESTS {
+            return None;
+        }
         let Some(node) = self.node.get() else {
             return unread("node not attached");
         };
+        #[cfg(test)]
+        if tests::take(&self.faults.dests_read) {
+            return unread("injected read failure");
+        }
         match node.blob(&copy.dests.root) {
             Ok(Some(bytes)) if bytes.len() as u64 == copy.dests.total => Some(bytes),
             Ok(Some(bytes)) => unread(&format!(
