@@ -1929,9 +1929,12 @@ impl DeviceLoop {
         }
         let sent = self.send_draft(d);
         // Not sealed yet, the message stays queued, and the client's next
-        // sync may seal it before the run sends the draft again: it stays
-        // armed until then, so that seal cheats too and no honest copy of a
-        // cheating message goes out. The device's next send rearms.
+        // sync may seal it before the run sends the draft again: the device
+        // stays armed until its next send, so that seal cheats too. The
+        // arming is the device's, not the message's: if the run gives up
+        // on this draft (its case fails), whatever the device seals until
+        // its next send cheats alike, and what is still queued then seals
+        // as that send arms it.
         if sent.is_ok() {
             cheats::disarm_seal(&kid);
         }
