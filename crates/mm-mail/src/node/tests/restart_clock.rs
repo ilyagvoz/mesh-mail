@@ -245,7 +245,8 @@ fn expired_mail_a_day_slow_restart_finds_unqueued_is_not_put_back() {
     // other too.
     let live = stored_unqueued(&f, &sealed_long_ago(&f));
     // Its ttl passed half a day ago.
-    let env = stored_unqueued(&f, &sealed_ago(&f, 30 * DAY_MS + DAY_MS / 2));
+    let expired = sealed_ago(&f, 30 * DAY_MS + DAY_MS / 2);
+    let env = stored_unqueued(&f, &expired);
     let (clock, node) = restart_off_by(&f, -DAY_MS);
     let ttl = ttl_of(&env);
     assert!(
@@ -255,6 +256,12 @@ fn expired_mail_a_day_slow_restart_finds_unqueued_is_not_put_back() {
     assert!(
         matches!(held(&node, &env), Held::Unknown),
         "queued by a clock a day behind"
+    );
+    // Nor does the device's repeat Submit before the time settles.
+    Fixture::submit(&node.core, &f.alice.kid(), &expired);
+    assert!(
+        matches!(held(&node, &env), Held::Unknown),
+        "queued at a repeat Submit by a clock a day behind"
     );
 
     settle_by(&clock, &node, -DAY_MS);
