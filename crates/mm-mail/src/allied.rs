@@ -298,7 +298,7 @@ pub fn start_allied_node_with_time(
             node_auth: auth.clone(),
             params: setup.params,
             seed: setup.seed,
-            hooks: vec![NodeHook::new(disc.clone(), auth.clone())],
+            hooks: vec![NodeHook::new(disc.clone())],
             trust_store: Some(store.clone()),
         },
         data_dir,
