@@ -1348,6 +1348,9 @@ struct SessionInner {
     handshake: Duration,
     handshake_lost: bool,
     link: Mutex<LinkSettings>,
+    /// The keep-alive interval QUIC uses on this connection: the one in
+    /// force when it was made, which reclassifying does not change.
+    keep_alive: Duration,
     confirmed: Confirmed,
     /// The rate the peer stated in its Hello (key 2 `bw_kbps`, §8.4).
     stated_kbps: Option<u64>,
@@ -1485,6 +1488,7 @@ impl Session {
                 established: Instant::now(),
                 handshake,
                 handshake_lost,
+                keep_alive: link.keep_alive,
                 link: Mutex::new(link),
                 confirmed: Confirmed::new(last),
                 stated_kbps,
@@ -1550,6 +1554,21 @@ impl Session {
     /// The settings this side uses for framing and batching.
     pub fn link(&self) -> LinkSettings {
         *lock(&self.inner.link)
+    }
+
+    /// The interval at which this side's QUIC sends a keep-alive when it
+    /// has nothing else to send, as set when the connection was made.
+    pub fn keep_alive(&self) -> Duration {
+        self.inner.keep_alive
+    }
+
+    /// A count that grows with every authenticated packet the peer sends
+    /// on this connection that acknowledges, pings or carries stream data:
+    /// a live peer answers each keep-alive (§14.1), so a count that stays
+    /// still for several keep-alive intervals means nothing gets through.
+    pub fn heard(&self) -> u64 {
+        let rx = self.inner.conn.stats().frame_rx;
+        rx.acks + rx.ping + rx.stream
     }
 
     /// Reclassifies the session (design §14.1: every minute, from live
