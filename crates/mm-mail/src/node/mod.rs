@@ -172,6 +172,17 @@ impl From<proto::WireError> for Refuse {
     }
 }
 
+/// The HLC could not be kept on disk. A full disk (or quota) kept nothing
+/// of it and the clock did not move: the device is told to come back, as
+/// for a full store. Anything else is an internal error.
+fn clock_refuse(e: std::io::Error) -> Refuse {
+    let code = match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => status::BUSY,
+        _ => status::INTERNAL,
+    };
+    Refuse(code, format!("clock: {e}"))
+}
+
 /// Status 13: the mailbox's uploads that no message names yet hold all
 /// its `upload_quota` allows (§11.6 item 8). The device submits what it
 /// has uploaded, or waits for an upload it left to be collected.
@@ -555,7 +566,7 @@ impl MailCore {
         }
         lock(&self.hlc)
             .tick(self.clock.now_ms())
-            .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
+            .map_err(clock_refuse)
     }
 
     /// The next HLC where waiting would lose something: a counter-only
@@ -573,8 +584,7 @@ impl MailCore {
                 "mesh time is not settled yet (design v1.4 row 48)".into(),
             ));
         }
-        hlc.tick_logical()
-            .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
+        hlc.tick_logical().map_err(clock_refuse)
     }
 
     fn sign<B: Body>(&self, hlc: u64, body: B) -> Result<SignedObject, Refuse> {

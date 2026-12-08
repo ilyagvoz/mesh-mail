@@ -648,6 +648,8 @@ async fn a_mail_server_restarted_on_a_full_disk_starts() {
 
     mm_faultdisk::set_full(dir.path(), true).unwrap();
     let n2 = start(&kit, None, None, dir.path(), false);
+    // And stays up on the full disk.
+    tokio::time::sleep(ms(300)).await;
     assert!(n2.mail.handle.is_running());
     mm_faultdisk::set_full(dir.path(), false).unwrap();
     n2.mail.handle.check_store().unwrap();

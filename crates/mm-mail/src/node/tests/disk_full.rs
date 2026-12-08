@@ -3,7 +3,8 @@
 //! as for a full mail store, never "internal error"; the mail it sent is
 //! kept and goes once space returns. And a server restarted while its
 //! disk is full comes up, answers busy, and takes mail again once space
-//! returns.
+//! returns. The mail clock's own file (not SQLite) on a full disk is told
+//! busy too.
 
 use super::*;
 
@@ -89,4 +90,29 @@ fn a_server_restarted_on_a_full_disk_starts_and_recovers() {
     Fixture::submit(&node.core, &f.alice.kid(), &submission);
     assert_eq!(bob_inbox(&node.core, &f), 2);
     node.handle.check_store().unwrap();
+}
+
+/// The mail clock is kept in a plain file, which the SQLite shim does not
+/// reach: its write meets a real ENOSPC here, through `/dev/full`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_under_the_mail_clock_tells_devices_busy() {
+    let f = Fixture::new();
+    let (_, submission) = f.seal();
+    // The clock writes `mail.tmp`, then renames it over `mail.hlc`.
+    let tmp = dir(&f).join("mail.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+    // Past the clock's persist step (10 s), so the next tick writes.
+    f.clock.advance(11_000);
+    assert_eq!(
+        Fixture::try_submit(f.core(), &f.alice.kid(), &submission),
+        Err(status::BUSY),
+        "a full disk under the clock must answer busy, not internal error"
+    );
+    assert_eq!(bob_inbox(f.core(), &f), 0);
+
+    std::fs::remove_file(&tmp).unwrap();
+    Fixture::submit(f.core(), &f.alice.kid(), &submission);
+    assert_eq!(bob_inbox(f.core(), &f), 1);
 }

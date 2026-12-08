@@ -81,7 +81,10 @@ async fn a_node_restarted_on_a_full_disk_starts_and_recovers() {
     assert!(s2.is_running(), "s2 did not start on a full disk");
     // The full disk is still in force for the new run.
     let refused = s2.refused_writes().unwrap();
-    assert!(s2.submit(&mail("s2", "s1", 1, 99, 300)).is_err());
+    match s2.submit(&mail("s2", "s1", 1, 99, 300)) {
+        Err(mm_node::NodeError::Store(e)) => assert!(e.disk_full(), "{e}"),
+        r => panic!("a write on a full disk: {r:?}"),
+    }
     assert!(
         s2.refused_writes().unwrap() > refused,
         "no write really failed"
