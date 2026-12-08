@@ -5161,7 +5161,16 @@ struct RootView {
 
 /// One suspension question: subject, kind, at, votes before, and whether
 /// an undecided vote counts toward it (design v1.4 row 33 (a)).
+#[cfg(any(test, feature = "plan-check"))]
 type SuspensionAsk = (Kid, u64, u64, u64, bool);
+
+/// The votes against one subject of one kind, judged as far as asked, kept
+/// by a judge ([`Judge::vote_run`]).
+type SharedVoteRun<'a> = Rc<RefCell<suspension::VoteRun<&'a Statement>>>;
+
+/// For each of one key's votes, how many of its earlier listed ones fall in
+/// the quota window ([`suspension::earlier_votes`]).
+type EarlierVotes = Rc<HashMap<Oid, u64>>;
 
 /// The allied rule evaluated over a view at one mesh time.
 pub struct Judge<'a> {
@@ -5171,7 +5180,17 @@ pub struct Judge<'a> {
     root: Arc<RootView>,
     params: Params,
     tol: u64,
-    /// Suspension answers by [`SuspensionAsk`].
+    /// The votes against each subject, by (subject, kind, whether an
+    /// undecided vote counts toward the suspension), judged as far as
+    /// asked ([`suspension::VoteRun`]).
+    vote_runs: RefCell<HashMap<(Kid, u64, bool), SharedVoteRun<'a>>>,
+    /// For each key's votes, by (signer, whether an undecided vote counts
+    /// toward the suspension asked), how many of its earlier listed votes
+    /// fall in the quota window ([`suspension::earlier_votes`]).
+    vote_quotas: RefCell<HashMap<(Kid, bool), EarlierVotes>>,
+    /// Suspension answers by [`SuspensionAsk`], on the reference
+    /// ([`Self::suspended_reference`]).
+    #[cfg(any(test, feature = "plan-check"))]
     suspensions: RefCell<HashMap<SuspensionAsk, bool>>,
     /// What this judge, its twins and the judges dated from it share: all
     /// that the view alone decides ([`Shared`]).
@@ -5689,6 +5708,9 @@ impl<'a> Judge<'a> {
             root,
             params,
             tol,
+            vote_runs: RefCell::default(),
+            vote_quotas: RefCell::default(),
+            #[cfg(any(test, feature = "plan-check"))]
             suspensions: RefCell::default(),
             shared,
             sweeps: RefCell::default(),
@@ -6396,7 +6418,7 @@ impl<'a> Judge<'a> {
     /// voted, and that includes not being suspended then (§6.6 rule 2,
     /// §6.8): judged by votes strictly earlier than that vote, so the
     /// question always moves back in time and two operators voting against
-    /// each other cannot loop. Results are kept for the life of the judge.
+    /// each other cannot loop.
     ///
     /// `undecided_counts`: whether an undecided vote counts toward this
     /// suspension. Each undecided vote is taken the way that cannot add
@@ -6405,7 +6427,204 @@ impl<'a> Judge<'a> {
     /// it voted, an undecided vote against that voter is taken the other
     /// way from the suspension the voter's vote counts toward, and so on
     /// down.
+    ///
+    /// Whether each vote counts does not depend on the date asked, so the
+    /// votes against `subject` are judged once for the life of the judge,
+    /// in `hlc` order and only as far as asked ([`suspension::VoteRun`]),
+    /// and each question is then a binary search: a thief of one operator
+    /// key who signs votes without end costs every judgement their number
+    /// times its logarithm, not its square for each date asked.
     fn suspended_by_votes_before(
+        &self,
+        subject: &Kid,
+        kind: u64,
+        at: u64,
+        before: u64,
+        undecided_counts: bool,
+    ) -> bool {
+        let run = self.vote_run(subject, kind, undecided_counts);
+        // Judging a vote may ask this run again, about earlier dates only,
+        // and those it has judged: no borrow is held while a vote is
+        // judged.
+        loop {
+            let Some((i, vote)) = run.borrow().next_before(before) else {
+                break;
+            };
+            let counts = self.vote_counts(vote, undecided_counts);
+            run.borrow_mut().judge(i, counts);
+        }
+        let r = run.borrow().suspended(at, before);
+        // Every answer checked against the reference, in every suite:
+        // `--features mm-admission/plan-check`.
+        #[cfg(feature = "plan-check")]
+        assert_eq!(
+            r,
+            self.suspended_reference(subject, kind, at, before, undecided_counts),
+            "the suspension of {subject} (kind {kind}) at {at}, by votes before {before}, differs from its reference"
+        );
+        r
+    }
+
+    /// The votes against `subject` of `kind` that may count whatever their
+    /// signer: in time, not lifted by a root that counts, and not by the
+    /// subject's own operator (for a node, an operator that certified it).
+    /// Kept for the life of the judge, with what [`Self::vote_counts`] has
+    /// judged of them.
+    fn vote_run(&self, subject: &Kid, kind: u64, undecided_counts: bool) -> SharedVoteRun<'a> {
+        let key = (*subject, kind, undecided_counts);
+        if let Some(r) = self.vote_runs.borrow().get(&key) {
+            return Rc::clone(r);
+        }
+        let own_ops: BTreeSet<Kid> = if kind == revoke::NODE {
+            self.view
+                .node_certs(subject)
+                .iter()
+                .map(|s| s.header.signer)
+                .collect()
+        } else {
+            BTreeSet::from([*subject])
+        };
+        let lifted = self.lifted_votes(subject);
+        let votes: Vec<(u64, Kid, &'a Statement)> = self
+            .view
+            .votes(subject)
+            .into_iter()
+            .filter(|s| match &s.body {
+                Body::SuspensionVote(v) => v.subject_kind == kind,
+                _ => false,
+            })
+            .filter(|s| self.in_time(s) && !lifted.contains(&s.oid()))
+            .filter(|s| !own_ops.contains(&s.header.signer))
+            .map(|s| (s.header.hlc_ms(), s.header.signer, s))
+            .collect();
+        let run = Rc::new(RefCell::new(suspension::VoteRun::new(
+            votes,
+            self.params.admission_quorum,
+            self.params.suspension_period,
+        )));
+        self.vote_runs.borrow_mut().insert(key, Rc::clone(&run));
+        run
+    }
+
+    /// The votes against `subject` lifted by a SuspensionLift that counts.
+    fn lifted_votes(&self, subject: &Kid) -> HashSet<Oid> {
+        self.view
+            .lifts(subject)
+            .into_iter()
+            .filter(|s| self.root_counts(s))
+            .flat_map(|s| match &s.body {
+                Body::SuspensionLift(l) => l.votes.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Whether a vote that [`Self::vote_run`] took counts toward the
+    /// suspension: its signer certified to vote and not suspended when it
+    /// voted (by votes strictly earlier, undecided ones taken the other
+    /// way), and in the counting part of its chain within its quota, or
+    /// undecided where an undecided vote counts (design v1.4 row 33 (a):
+    /// where it counts toward this suspension it is not listed for its
+    /// signer's quota, and where it counts toward none it is listed). An
+    /// excluded vote never counts.
+    fn vote_counts(&self, s: &Statement, undecided_counts: bool) -> bool {
+        let h = s.header.hlc_ms();
+        self.certification(&s.header.signer, h, rights::VOTE)
+            .is_some()
+            && !self.suspended_by_votes_before(
+                &s.header.signer,
+                revoke::OPERATOR,
+                h,
+                h,
+                !undecided_counts,
+            )
+            && match self.op_chain(s) {
+                ChainVerdict::Counts => self.within_vote_quota(s, undecided_counts),
+                ChainVerdict::Undecided => undecided_counts,
+                ChainVerdict::Excluded => false,
+            }
+    }
+
+    /// Whether a vote is within its signer's `suspend_quota` (§6.8): fewer
+    /// than that many of its earlier votes (lower `cseq`) fall within 30
+    /// days before it. An excluded vote is never listed, and an undecided
+    /// one is taken the way that cannot add trust: not listed where an
+    /// undecided vote counts toward the suspension (`undecided_counts`, the
+    /// allied rule's own test), listed where it counts toward none (the
+    /// lenient twin's, and a voter's check one level down; design v1.4 rows
+    /// 27 (e) and 33 (a)).
+    ///
+    /// The counts of all the signer's votes are worked out at once, the
+    /// first time one is asked ([`suspension::earlier_votes`]), so a vote's
+    /// quota no longer reads its signer's whole chain.
+    fn within_vote_quota(&self, vote: &Statement, undecided_counts: bool) -> bool {
+        if vote.header.chain.is_none() {
+            return false;
+        }
+        let signer = vote.header.signer;
+        let key = (signer, undecided_counts);
+        let cached = self.vote_quotas.borrow().get(&key).map(Rc::clone);
+        let counts = match cached {
+            Some(c) => c,
+            None => {
+                let votes: Vec<(u64, u64, Oid, bool)> = self
+                    .view
+                    .chain(&signer)
+                    .into_iter()
+                    .filter(|s| matches!(s.body, Body::SuspensionVote(_)))
+                    .filter_map(|s| {
+                        let pos = s.header.chain?;
+                        let listed = match self.op_chain(s) {
+                            ChainVerdict::Counts => true,
+                            ChainVerdict::Undecided => !undecided_counts,
+                            ChainVerdict::Excluded => false,
+                        };
+                        Some((pos.cseq, s.header.hlc_ms(), s.oid(), listed))
+                    })
+                    .collect();
+                let c = Rc::new(suspension::earlier_votes(votes, SUSPEND_QUOTA_WINDOW));
+                self.vote_quotas.borrow_mut().insert(key, Rc::clone(&c));
+                c
+            }
+        };
+        let earlier = match counts.get(&vote.oid()) {
+            Some(n) => *n,
+            // Every chained statement is in its signer's chain index; were
+            // one not, it is counted the way the reference does.
+            None => self.earlier_votes_scan(vote, undecided_counts),
+        };
+        earlier < self.params.suspend_quota
+    }
+
+    /// [`Self::within_vote_quota`]'s count, by a scan of the signer's whole
+    /// chain: how it was worked out before, and the reference.
+    fn earlier_votes_scan(&self, vote: &Statement, undecided_counts: bool) -> u64 {
+        let Some(pos) = vote.header.chain else {
+            return 0;
+        };
+        let h = vote.header.hlc_ms();
+        self.view
+            .chain(&vote.header.signer)
+            .into_iter()
+            .filter(|s| matches!(s.body, Body::SuspensionVote(_)))
+            .filter(|s| s.header.chain.is_some_and(|p| p.cseq < pos.cseq))
+            .filter(|s| s.header.hlc_ms().saturating_add(SUSPEND_QUOTA_WINDOW) > h)
+            .filter(|s| match self.op_chain(s) {
+                ChainVerdict::Counts => true,
+                ChainVerdict::Undecided => !undecided_counts,
+                ChainVerdict::Excluded => false,
+            })
+            .count() as u64
+    }
+
+    /// [`Self::suspended_by_votes_before`] worked out the way it was before
+    /// [`suspension::VoteRun`]: every vote against `subject` read afresh
+    /// for each date asked, each vote's quota by a scan of its signer's
+    /// chain, and the distinct voters counted again for each vote. The
+    /// reference the bounded answer is held to; it asks only itself one
+    /// level down, so it shares nothing with what it checks.
+    #[cfg(any(test, feature = "plan-check"))]
+    fn suspended_reference(
         &self,
         subject: &Kid,
         kind: u64,
@@ -6417,12 +6636,13 @@ impl<'a> Judge<'a> {
         if let Some(r) = self.suspensions.borrow().get(&key) {
             return *r;
         }
-        let r = self.suspended_uncached(subject, kind, at, before, undecided_counts);
+        let r = self.suspended_reference_uncached(subject, kind, at, before, undecided_counts);
         self.suspensions.borrow_mut().insert(key, r);
         r
     }
 
-    fn suspended_uncached(
+    #[cfg(any(test, feature = "plan-check"))]
+    fn suspended_reference_uncached(
         &self,
         subject: &Kid,
         kind: u64,
@@ -6439,16 +6659,7 @@ impl<'a> Judge<'a> {
         } else {
             BTreeSet::from([*subject])
         };
-        let lifted: HashSet<Oid> = self
-            .view
-            .lifts(subject)
-            .into_iter()
-            .filter(|s| self.root_counts(s))
-            .flat_map(|s| match &s.body {
-                Body::SuspensionLift(l) => l.votes.clone(),
-                _ => Vec::new(),
-            })
-            .collect();
+        let lifted = self.lifted_votes(subject);
         let mut votes: Vec<(u64, Kid)> = self
             .view
             .votes(subject)
@@ -6464,7 +6675,7 @@ impl<'a> Judge<'a> {
                 let h = s.header.hlc_ms();
                 self.certification(&s.header.signer, h, rights::VOTE)
                     .is_some()
-                    && !self.suspended_by_votes_before(
+                    && !self.suspended_reference(
                         &s.header.signer,
                         revoke::OPERATOR,
                         h,
@@ -6472,12 +6683,11 @@ impl<'a> Judge<'a> {
                         !undecided_counts,
                     )
             })
-            // Design v1.4 row 33 (a): an undecided vote is taken the way
-            // that cannot add trust: where it counts toward this suspension
-            // it is not listed for its signer's quota, and where it counts
-            // toward none it is listed. An excluded vote never counts.
             .filter(|s| match self.op_chain(s) {
-                ChainVerdict::Counts => self.within_vote_quota(s, undecided_counts),
+                ChainVerdict::Counts => {
+                    s.header.chain.is_some()
+                        && self.earlier_votes_scan(s, undecided_counts) < self.params.suspend_quota
+                }
                 ChainVerdict::Undecided => undecided_counts,
                 ChainVerdict::Excluded => false,
             })
@@ -6499,35 +6709,6 @@ impl<'a> Judge<'a> {
             }
         }
         false
-    }
-
-    /// Whether a vote is within its signer's `suspend_quota` (§6.8): fewer
-    /// than that many of its earlier votes (lower `cseq`) fall within 30
-    /// days before it. An excluded vote is never listed, and an undecided
-    /// one is taken the way that cannot add trust: not listed where an
-    /// undecided vote counts toward the suspension (`undecided_counts`, the
-    /// allied rule's own test), listed where it counts toward none (the
-    /// lenient twin's, and a voter's check one level down; design v1.4 rows
-    /// 27 (e) and 33 (a)).
-    fn within_vote_quota(&self, vote: &Statement, undecided_counts: bool) -> bool {
-        let Some(pos) = vote.header.chain else {
-            return false;
-        };
-        let h = vote.header.hlc_ms();
-        let earlier = self
-            .view
-            .chain(&vote.header.signer)
-            .into_iter()
-            .filter(|s| matches!(s.body, Body::SuspensionVote(_)))
-            .filter(|s| s.header.chain.is_some_and(|p| p.cseq < pos.cseq))
-            .filter(|s| s.header.hlc_ms().saturating_add(SUSPEND_QUOTA_WINDOW) > h)
-            .filter(|s| match self.op_chain(s) {
-                ChainVerdict::Counts => true,
-                ChainVerdict::Undecided => !undecided_counts,
-                ChainVerdict::Excluded => false,
-            })
-            .count() as u64;
-        earlier < self.params.suspend_quota
     }
 
     /// Whether endorsement `e` in `op`'s chain counts under rule 3, the
@@ -7138,6 +7319,9 @@ impl<'a> Judge<'a> {
 mod judge_reference;
 #[cfg(any(test, feature = "plan-check"))]
 mod plan_reference;
+mod suspension;
+#[cfg(test)]
+mod suspension_reference;
 mod tally;
 
 #[cfg(test)]
