@@ -49,8 +49,11 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # Step limits sit inside the 4-minute job limit, so a slow step fails
-      # on its own and the cache step above still has time to save.
+      # The job's 4-minute limit is the binding one: it caps the whole run.
+      # The step limits below are per-step guards that stop one hung or slow
+      # step early, so it fails on its own and the cache step above still
+      # saves. Together they add up to more than 4 minutes, so a run where
+      # several steps go slow at once is stopped by the job's limit instead.
       # The desktop app (mm-desktop) is left out of CI: its GUI and keychain
       # stack alone would take most of a cold run. Lint and test it locally.
       - name: Clippy
@@ -62,8 +65,7 @@ jobs:
       # running the tests, not building them. Doc tests still compile in
       # the Test step: rustdoc builds them as it runs them. Warm, this step
       # takes about 30 s; its 2 minutes leave room for a run whose cache
-      # missed, which builds every dependency here (about a minute). The
-      # job's 4-minute limit still caps the whole run.
+      # missed, which builds every dependency here (about a minute).
       - name: Build tests
         timeout-minutes: 2
         run: cargo test --config .github/cargo-ci.toml --workspace --exclude mm-desktop --locked --no-run
