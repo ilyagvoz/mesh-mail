@@ -437,3 +437,97 @@ pub fn refused_with(r: Result<Admitted, Refusal>, code: u64) -> Refusal {
 
 #[allow(unused_imports)]
 pub use auth::{CLOSE_EXPIRED, CLOSE_REFUSED, CLOSE_REVOKED, CLOSE_SUSPENDED};
+
+/// Design v1.4 row 40 (e): an honest operator's Revocation of its own key
+/// that every node deletes, and that later decides again. op1's chain gets
+/// a trunk of six statements (`trunk`); the honest tool revokes op1 on top
+/// of it (`honest`, `last_good` = the trunk's top). A thief of op1's key
+/// then signs `low`, a Revocation of op1 on a fork after the trunk's fourth
+/// statement (the lowest), and three heads (`heads`), each on a fork after
+/// the trunk's first, second and third statement and climbing two above
+/// the trunk's top: their walks join the lowest one's lower than the honest
+/// one's, so with them held the cap cuts the honest one and every node
+/// deletes it (rows 35 (d), 40 (c, d)). Last the thief signs `lower`, on a
+/// fork after the trunk's first statement: now every walk joins the
+/// lowest one's at that statement, the honest one's `last_good` sits lowest
+/// of the heads, and the thief's first lies on its walk, so the honest one
+/// would decide again, held or not. `stmts` are the trunk and the thief's
+/// statements below its heads, none of them Revocations.
+pub struct OwnAgain {
+    pub key: SigningKey,
+    pub trunk: Vec<SignedObject>,
+    pub stmts: Vec<SignedObject>,
+    pub honest: SignedObject,
+    pub low: SignedObject,
+    pub heads: Vec<SignedObject>,
+    pub lower: SignedObject,
+}
+
+pub fn own_again(m: &Mesh) -> OwnAgain {
+    use mm_admission::object::{Revocation, revoke};
+    let o1 = &m.ops["op1"];
+    let key = SigningKey::from_seed(&o1.key.to_seed());
+    let pending = |chain: &mut Chain, at: u64| {
+        mint::pending_admission(
+            &key,
+            chain,
+            m.mesh,
+            &m.nodes["n1"].cert,
+            T0 + 7 * DAY,
+            "sponsored",
+            hlc(at),
+        )
+        .unwrap()
+    };
+    let own_rev = |chain: &mut Chain, last_good: &SignedObject, at: u64| {
+        mint::revoke_chained(
+            &key,
+            chain,
+            m.mesh,
+            Revocation {
+                subject: key.kid(),
+                subject_kind: revoke::OPERATOR,
+                reason: revoke::COMPROMISE,
+                effective: T0,
+                last_good: Some(last_good.oid()),
+                evidence: vec![],
+            },
+            hlc(at),
+        )
+        .unwrap()
+    };
+    let mut c = o1.chain.clone();
+    let mut trunk = Vec::new();
+    let mut forks = Vec::new();
+    for i in 0..6u64 {
+        trunk.push(pending(&mut c, T0 + i));
+        forks.push(c.clone());
+    }
+    let honest = own_rev(&mut c, &trunk[5], T0 + DAY);
+    let mut lc = forks[3].clone();
+    let low = own_rev(&mut lc, &trunk[3], T0 + DAY + 1);
+    let mut stmts = trunk.clone();
+    let mut heads = Vec::new();
+    for (k, fork) in forks.iter().take(3).enumerate() {
+        let mut hc = fork.clone();
+        let mut top = None;
+        // From the trunk's statement k + 1 up to two above its top.
+        for j in k..7 {
+            let q = pending(&mut hc, T0 + 10 * (k as u64 + 1) + j as u64);
+            stmts.push(q.clone());
+            top = Some(q);
+        }
+        heads.push(own_rev(&mut hc, &top.unwrap(), T0 + DAY + 2 + k as u64));
+    }
+    let mut wc = forks[0].clone();
+    let lower = own_rev(&mut wc, &trunk[0], T0 + DAY + 9);
+    OwnAgain {
+        key,
+        trunk,
+        stmts,
+        honest,
+        low,
+        heads,
+        lower,
+    }
+}

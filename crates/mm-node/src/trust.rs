@@ -54,7 +54,7 @@
 //!   holds back. An export whose required groups pass key 7's bound fails
 //!   with [`mm_admission::Error::KitTooLarge`].
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -207,7 +207,36 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     epoch BLOB NOT NULL,
     seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS own_revocations (
+    oid BLOB PRIMARY KEY,
+    signer BLOB NOT NULL UNIQUE,
+    bytes BLOB NOT NULL,
+    last_good BLOB
+);
 ";
+
+/// Row 40 (e): how many Revocations of operator keys by themselves, one
+/// per key, the node keeps aside for its own operator's tools. An honest
+/// tool signs one of each key it holds, so this is far more than any
+/// operator needs; past it a new one is stored as any other, and not kept
+/// aside.
+pub const MAX_OWN_REVOCATIONS: usize = 64;
+
+/// Row 40 (e): a Revocation of an operator key by itself that this node's
+/// own operator's tool stored through it ([`NodeTrust::insert_own`]), kept
+/// aside with the statement it names as `last_good`, whatever the trust
+/// set deletes.
+#[derive(Clone, Debug)]
+struct OwnRevocation {
+    signer: Kid,
+    rev: SignedObject,
+    /// The tool's own statement that `rev` names as `last_good`, once the
+    /// node has held it.
+    last_good: Option<SignedObject>,
+    /// Whether it decided here when last looked at (in memory only: after a
+    /// restart, one that decides is handed on once more).
+    deciding: bool,
+}
 
 /// Who sent a waiting object, as the `pending` table keeps it: NULL for
 /// the node itself, an empty blob for a join kit, a peer's node id, and
@@ -354,6 +383,11 @@ struct Db {
     /// Objects a sweep inside another step wrote, for the next
     /// [`NodeTrust::sweep`] to hand to the node (to push and act on).
     unannounced: Vec<Oid>,
+    /// Row 40 (e): the Revocations of operator keys by themselves that this
+    /// node's own operator's tools stored through it, by `oid`, kept aside
+    /// (on disk too) whatever the trust set deletes: at most
+    /// [`MAX_OWN_REVOCATIONS`], one per key.
+    own: BTreeMap<Oid, OwnRevocation>,
 }
 
 impl Db {
@@ -364,9 +398,48 @@ impl Db {
             peer_rows: HashMap::new(),
             refused,
             unannounced: Vec::new(),
+            own: BTreeMap::new(),
         };
         db.reindex(set)?;
+        db.load_own()?;
         Ok(db)
+    }
+
+    /// Reads the Revocations kept aside for the node's own tools (row 40
+    /// (e)); a row that no longer decodes is left out.
+    fn load_own(&mut self) -> Result<(), TrustError> {
+        type Row = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+        let rows: Vec<Row> = {
+            let mut q = self
+                .conn
+                .prepare("SELECT oid, signer, bytes, last_good FROM own_revocations")?;
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (oid, signer, bytes, lg) in rows {
+            let (Some(oid), Ok(signer), Ok(rev)) = (
+                oid_from(&oid),
+                <[u8; 32]>::try_from(signer.as_slice()),
+                SignedObject::decode(&bytes, MAX_OBJECT_BYTES),
+            ) else {
+                tracing::warn!("a Revocation kept aside for the node's tools is unreadable");
+                continue;
+            };
+            if rev.oid() != oid {
+                continue;
+            }
+            let last_good = lg.and_then(|b| SignedObject::decode(&b, MAX_OBJECT_BYTES).ok());
+            self.own.insert(
+                oid,
+                OwnRevocation {
+                    signer: Kid(signer),
+                    rev,
+                    last_good,
+                    deciding: false,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Takes `logged` and `peer_rows` from the log and what `set`, just
@@ -538,7 +611,11 @@ impl NodeTrust {
                     (set, epoch, genesis, refused)
                 }
             };
-        let db = Db::new(conn, &set, refused)?;
+        let mut set = set;
+        let mut db = Db::new(conn, &set, refused)?;
+        // Row 40 (e): what was kept aside and decides again, after a
+        // restart too.
+        restore_own(&mut db, &mut set)?;
         // The hold is alerted from the start, not only after a sync.
         let alerts = TrustAlerts {
             withheld: set.withheld(),
@@ -864,6 +941,7 @@ impl NodeTrust {
         each: Vec<Oid>,
         open: Vec<Oid>,
     ) -> Vec<Oid> {
+        let aside: HashSet<Oid> = self.db().own.keys().copied().collect();
         let mut junk = lock(&self.shared.junk);
         let sent = junk
             .revocations_open_sent
@@ -871,7 +949,10 @@ impl NodeTrust {
             .or_default();
         let mut out = each;
         out.extend(open.into_iter().filter(|o| sent.insert(*o)));
-        out.sort();
+        // What the node's own tools signed goes last (row 40 (e)): it may
+        // decide only beside a thief's Revocation in the same turn, so a
+        // peer must take that one first, or it refuses the honest one.
+        out.sort_by_key(|o| (aside.contains(o), *o));
         out
     }
 
@@ -947,6 +1028,108 @@ impl NodeTrust {
         self.insert_from(obj, Source::Local)
     }
 
+    /// Stores one of the node's own objects as [`Self::insert`], and, when
+    /// it is a Revocation of an operator key by itself that the set now
+    /// holds, keeps it aside for good (row 40 (e)), with the statement it
+    /// names as `last_good`: the node's own operator's tool signed it, and
+    /// a thief's Revocations of the key can make every node delete it
+    /// (row 40 (c)), this one too. Kept aside, it is stored again, and
+    /// sent again to every Ready peer, whenever it would decide again
+    /// ([`TrustSet::would_decide_again`]). Only this call keeps one aside:
+    /// what a peer sends, and what a restart reloads from the log, never
+    /// is. One per key, at most [`MAX_OWN_REVOCATIONS`]: an honest tool
+    /// signs one Revocation of its key; a second of the same key is stored
+    /// as any other, and not kept aside.
+    pub fn insert_own(&self, obj: SignedObject) -> Result<Vec<Oid>, TrustError> {
+        let r = self.insert(obj.clone());
+        let oid = obj.oid();
+        let set = self.read();
+        // Stored now (so its signature verified), or held: a peer's
+        // Revocation may have swept it out again in between, and a failed
+        // write leaves it held but not on disk.
+        let stored_now = r.as_ref().is_ok_and(|v| v.contains(&oid));
+        if !(stored_now || set.contains(&oid)) || !set.is_own_revocation_kind(&obj) {
+            return r;
+        }
+        let stored = match r {
+            Ok(v) => v,
+            Err(e) => {
+                drop(set);
+                return Err(e);
+            }
+        };
+        let Ok(s) = Statement::parse(obj.clone(), Some(&set.mesh_id())) else {
+            return Ok(stored);
+        };
+        let signer = s.header.signer;
+        let last_good = own_last_good(&set, &s);
+        let mut db = self.db();
+        if db.own.contains_key(&oid) {
+            return Ok(stored);
+        }
+        if db.own.values().any(|o| o.signer == signer) {
+            tracing::warn!(%oid, "a second Revocation of an operator key by itself: not kept aside");
+            return Ok(stored);
+        }
+        if db.own.len() >= MAX_OWN_REVOCATIONS {
+            tracing::warn!(%oid, "own Revocations kept aside are at their bound: not kept aside");
+            return Ok(stored);
+        }
+        db.conn.execute(
+            "INSERT INTO own_revocations (oid, signer, bytes, last_good) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                oid.0.to_vec(),
+                signer.0.to_vec(),
+                obj.encode(),
+                last_good.as_ref().map(SignedObject::encode)
+            ],
+        )?;
+        // Whether it decides now: stored as the operator's own it was handed
+        // on, deciding or not, so it is handed on again only once it starts
+        // to decide.
+        let deciding = set.decides_placed(&signer, &signer, &oid);
+        db.own.insert(
+            oid,
+            OwnRevocation {
+                signer,
+                rev: obj,
+                last_good,
+                deciding,
+            },
+        );
+        Ok(stored)
+    }
+
+    /// Whether objects wait to be handed to the node by [`Self::sweep`]:
+    /// an own Revocation stored again or deciding again (row 40 (e)), or
+    /// what a sweep inside another step wrote. The node wakes its trust
+    /// loop for them.
+    pub fn has_unannounced(&self) -> bool {
+        !self.db().unannounced.is_empty()
+    }
+
+    /// The Revocations kept aside for the node's own tools (row 40 (e)),
+    /// in `oid` order.
+    pub fn own_revocations(&self) -> Vec<Oid> {
+        self.db().own.keys().copied().collect()
+    }
+
+    /// Row 40 (e): stores again what was kept aside for the node's own
+    /// tools and decides again ([`restore_own`]), and forgets that it went
+    /// to any peer as an open one (row 40 (d)), so it goes to each again.
+    fn restore_own_with(&self, db: &mut Db, set: &mut TrustSet) -> Result<(), TrustError> {
+        let again = restore_own(db, set)?;
+        if !again.is_empty() {
+            let mut junk = lock(&self.shared.junk);
+            for sent in junk.revocations_open_sent.values_mut() {
+                for o in &again {
+                    sent.remove(o);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies and stores `obj`, keeping it on disk. Returns the oids
     /// newly stored: the object and the waiting ones it unlocked (and any
     /// log row a reload refused that it makes acceptable). An object that
@@ -977,6 +1160,15 @@ impl NodeTrust {
                 // Row 35 (d): a Revocation displaced by a better one is
                 // deleted, and is not passed on.
                 drop_displaced(&mut db, &mut set)?;
+                // Row 40 (e): what this one changed may let an own
+                // Revocation decide again: a Revocation or a chain link
+                // (and what it unlocked).
+                if stored.len() > 1
+                    || obj.object_type() == ObjectType::Revocation
+                    || set.get(&oid).is_some_and(|s| s.header.chain.is_some())
+                {
+                    self.restore_own_with(&mut db, &mut set)?;
+                }
                 stored.retain(|o| set.contains(o));
                 Ok(stored)
             }
@@ -1049,11 +1241,16 @@ impl NodeTrust {
     /// authenticator absorbs a joiner's bundle before it accepts (§6.7 step
     /// 5). Returns their oids, with those that a sweep inside another step
     /// (the hold's end, the pruner) wrote since the last call, so the node
-    /// pushes and acts on each once.
+    /// pushes and acts on each once. What it writes may let a Revocation
+    /// kept aside for the node's own tools decide again (row 40 (e)), so it
+    /// looks at those then, as [`Self::insert`] does.
     pub fn sweep(&self) -> Result<Vec<Oid>, TrustError> {
-        let set = self.read();
+        let mut set = self.write();
         let mut db = self.db();
         let mut new = sweep_into(&mut db, &set)?;
+        if !new.is_empty() {
+            self.restore_own_with(&mut db, &mut set)?;
+        }
         let mut out = std::mem::take(&mut db.unannounced);
         out.append(&mut new);
         Ok(out)
@@ -1237,6 +1434,7 @@ impl NodeTrust {
         // Under the same lock: what the authenticator stored a moment ago
         // must be on disk before the set is rebuilt from the disk.
         let swept = sweep_into(&mut db, &set)?;
+        let swept_any = !swept.is_empty();
         db.unannounced.extend(swept);
         let kept: HashSet<Oid> = set.kept_objects(tau_ms).into_iter().collect();
         let genesis = self.shared.genesis.oid();
@@ -1247,6 +1445,10 @@ impl NodeTrust {
             .filter(|o| *o != genesis && !kept.contains(o))
             .collect();
         if drop.is_empty() {
+            // Row 40 (e): what it swept in may let one kept aside decide.
+            if swept_any {
+                self.restore_own_with(&mut db, &mut set)?;
+            }
             return Ok(0);
         }
         {
@@ -1269,6 +1471,7 @@ impl NodeTrust {
         fresh.carry_peer_notes(&mut set);
         *set = fresh;
         db.reindex(&set)?;
+        self.restore_own_with(&mut db, &mut set)?;
         Ok(drop.len())
     }
 
@@ -1484,6 +1687,122 @@ fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
     }
     db.peer_rows.extend(peer_rows);
     Ok(())
+}
+
+/// Row 40 (e): stores again each Revocation kept aside for the node's own
+/// tools that `set` no longer holds but that would decide now
+/// ([`TrustSet::would_decide_again`]), with the tool's own statement it
+/// names as `last_good` when `set` no longer holds that either, as the tool
+/// does. One that `set` still holds but that did not decide (a node's own
+/// tools' objects are stored without a sweep, and a sweep may not have
+/// come since) and decides now is handed on as well: a peer may have
+/// deleted it meanwhile. What it stores is logged, and with what starts to
+/// decide, handed to the node through [`NodeTrust::sweep`], which sends
+/// each such Revocation to every Ready peer at its group's pace (row 40
+/// (a)). Also notes the `last_good` of one held whose `last_good` was not
+/// kept aside yet. Returns the Revocations that start to decide.
+fn restore_own(db: &mut Db, set: &mut TrustSet) -> Result<Vec<Oid>, TrustError> {
+    if db.own.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stored = Vec::new();
+    let mut again = Vec::new();
+    let mut noted = Vec::new();
+    let mut now_deciding = Vec::new();
+    for (oid, own) in &db.own {
+        if set.contains(oid) {
+            if own.last_good.is_none()
+                && let Some(g) = set.get(oid).and_then(|s| own_last_good(set, s))
+            {
+                noted.push((*oid, g));
+            }
+            let decides = set.decides_placed(&own.signer, &own.signer, oid);
+            if decides && !own.deciding {
+                tracing::info!(%oid, "an own Revocation decides again: sent again");
+                again.push(*oid);
+            }
+            now_deciding.push((*oid, decides));
+            continue;
+        }
+        now_deciding.push((*oid, false));
+        if !set.would_decide_again(&own.rev, own.last_good.as_ref()) {
+            continue;
+        }
+        if let Some(g) = &own.last_good
+            && !set.contains(&g.oid())
+        {
+            match set.insert(g.clone()) {
+                Ok(Inserted::Stored { oid, also, .. }) => {
+                    stored.push(oid);
+                    stored.extend(also);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(oid = %g.oid(), "an own last_good not stored again: {e}");
+                    continue;
+                }
+            }
+        }
+        // One that waited for that `last_good` (a peer's copy) may be
+        // stored by now.
+        if set.contains(oid) {
+            if set.decides_placed(&own.signer, &own.signer, oid) {
+                again.push(*oid);
+                now_deciding.push((*oid, true));
+            }
+            continue;
+        }
+        match set.insert(own.rev.clone()) {
+            Ok(Inserted::Stored { oid, also, .. }) => {
+                tracing::info!(%oid, "an own Revocation decides again: stored and sent again");
+                stored.push(oid);
+                stored.extend(also);
+                again.push(oid);
+                now_deciding.push((oid, true));
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(%oid, "an own Revocation not stored again: {e}"),
+        }
+    }
+    for (oid, g) in noted {
+        db.conn.execute(
+            "UPDATE own_revocations SET last_good = ?2 WHERE oid = ?1",
+            params![oid.0.to_vec(), g.encode()],
+        )?;
+        if let Some(o) = db.own.get_mut(&oid) {
+            o.last_good = Some(g);
+        }
+    }
+    for (oid, d) in now_deciding {
+        if let Some(o) = db.own.get_mut(&oid) {
+            o.deciding = d;
+        }
+    }
+    if !stored.is_empty() {
+        stored.retain(|o| set.contains(o));
+        record(db, set, &stored)?;
+        // What storing a `last_good` again unlocked may have swept others.
+        drop_displaced(db, set)?;
+        stored.retain(|o| set.contains(o));
+    }
+    for o in &again {
+        if !stored.contains(o) {
+            stored.push(*o);
+        }
+    }
+    db.unannounced.extend(stored);
+    Ok(again)
+}
+
+/// The held statement Revocation `s` names as `last_good`, when the
+/// Revocation's own signer signed it: the tool's own statement (row 40
+/// (e)).
+fn own_last_good(set: &TrustSet, s: &Statement) -> Option<SignedObject> {
+    let Body::Revocation(r) = &s.body else {
+        return None;
+    };
+    let g = set.get(&r.last_good?)?;
+    (g.header.signer == s.header.signer).then(|| g.obj.clone())
 }
 
 /// Deletes from the log the Revocations `set` deleted as displaced (row 35
