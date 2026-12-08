@@ -108,8 +108,12 @@ fn a_rounds_keep_plan_grows_in_step_with_the_chain() {
     } else {
         512
     };
-    let (_, small) = chain(36_100, pairs);
-    let (_, large) = chain(36_101, 4 * pairs);
+    // Built side by side, before anything is timed.
+    let (small, large) = std::thread::scope(|s| {
+        let small = s.spawn(|| chain(36_100, pairs).1);
+        let large = chain(36_101, 4 * pairs).1;
+        (small.join().unwrap(), large)
+    });
     assert!(large.len() >= 8 * pairs, "{} held", large.len());
     // Warm both up once (allocator, caches).
     let _ = (round(&small), round(&large));

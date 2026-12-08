@@ -154,6 +154,7 @@ pub struct AlliedNode {
     pub mesh: Arc<TrustSetMesh>,
     advertise: Arc<RwLock<Vec<PeerAddr>>>,
     record_failures: Arc<AtomicU64>,
+    record_checks: Arc<AtomicU64>,
     stop: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -174,6 +175,14 @@ impl AlliedNode {
     /// later).
     pub fn own_record_failures(&self) -> u64 {
         self.record_failures.load(Ordering::Relaxed)
+    }
+
+    /// How many times the node has finished checking whether its own
+    /// PeerRecord is due (once a discovery tick). A check that starts after
+    /// a change of addresses or of the clock acts on it, so once this has
+    /// grown by two since the change, the node has decided on it.
+    pub fn own_record_checks(&self) -> u64 {
+        self.record_checks.load(Ordering::Acquire)
     }
 
     /// Stops the node and its discovery: no more beacons, dials or key
@@ -331,6 +340,7 @@ pub fn start_allied_node_with_time(
         advertise.clone(),
     );
     let record_failures = record.failures.clone();
+    let record_checks = record.checks.clone();
     let tick = disc.params().tick;
     disc_spawn(Box::pin(record.run(tick)));
     disc.start(
@@ -347,6 +357,7 @@ pub fn start_allied_node_with_time(
         mesh,
         advertise,
         record_failures,
+        record_checks,
         stop: Arc::new(stop),
     })
 }
@@ -390,6 +401,8 @@ struct OwnRecord {
     /// `peer_record_min_interval` later.
     failed_at: Mutex<Option<u64>>,
     failures: Arc<AtomicU64>,
+    /// How many checks [`OwnRecord::step`] has finished.
+    checks: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for OwnRecord {
@@ -443,6 +456,7 @@ impl OwnRecord {
             last: Mutex::new(last),
             failed_at: Mutex::new(None),
             failures: Arc::new(AtomicU64::new(0)),
+            checks: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -451,6 +465,7 @@ impl OwnRecord {
     async fn run(self, tick: std::time::Duration) {
         loop {
             self.step();
+            self.checks.fetch_add(1, Ordering::Release);
             tokio::time::sleep(tick).await;
         }
     }

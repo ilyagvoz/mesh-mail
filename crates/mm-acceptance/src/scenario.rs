@@ -2561,7 +2561,9 @@ impl Run {
                 Err(e) if Instant::now() >= deadline => {
                     return Err(format!("{JOINER} did not start: {e}"));
                 }
-                Err(_) => sleep(POLL).await,
+                // A node starts in well under a second: a short poll, so
+                // the rogues dial as soon as it answers.
+                Err(_) => sleep(Duration::from_millis(50)).await,
             }
         }
         let mut out = Vec::new();
