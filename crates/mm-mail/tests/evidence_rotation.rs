@@ -82,7 +82,12 @@ fn start(rt: &tokio::runtime::Runtime, mesh: MeshId, dir: &Path) -> MailNode {
             mesh.0,
             [0x42; 32],
         )),
-        params: NodeParams::default(),
+        // One node has no neighbour to settle its time (design v1.4 row
+        // 48): these tests date by its own clock from the start.
+        params: NodeParams {
+            time_settle_wait: std::time::Duration::ZERO,
+            ..NodeParams::default()
+        },
         seed: 1,
         hooks: Vec::new(),
         trust_store: None,
