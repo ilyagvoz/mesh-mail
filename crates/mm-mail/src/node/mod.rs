@@ -497,13 +497,20 @@ impl MailCore {
 
     /// The next HLC where waiting would lose something: a counter-only
     /// tick while mesh time is not settled, never ahead of the last time
-    /// used (row 48).
+    /// used (row 48). BUSY at a first start, which has no time used to
+    /// date at: a counter alone would date it at 1970.
     fn tick_now(&self) -> Result<u64, Refuse> {
         if self.clock.settled() {
             return self.tick();
         }
-        lock(&self.hlc)
-            .tick_logical()
+        let mut hlc = lock(&self.hlc);
+        if hlc.last_ms() == 0 {
+            return Err(Refuse(
+                status::BUSY,
+                "mesh time is not settled yet (design v1.4 row 48)".into(),
+            ));
+        }
+        hlc.tick_logical()
             .map_err(|e| Refuse(status::INTERNAL, format!("clock: {e}")))
     }
 

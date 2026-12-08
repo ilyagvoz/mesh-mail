@@ -149,7 +149,8 @@ fn a_first_start_signs_nothing_until_its_time_settles() {
 }
 
 /// A TTL Bounce cannot wait: while the time is not settled it takes the
-/// counter alone, never a time ahead of the last one used.
+/// counter alone, never a time ahead of the last one used; at a first
+/// start, with no time used, it is BUSY.
 #[test]
 fn a_tick_that_cannot_wait_moves_only_the_counter() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -160,6 +161,10 @@ fn a_tick_that_cannot_wait_moves_only_the_counter() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("n1");
     let clock = Arc::new(Settling::default());
+    // A first start has no time used to date at: not even the counter.
+    let core = open(&dir, clock.clone(), &rt);
+    assert_eq!(core.tick_now().unwrap_err().0, status::BUSY);
+    drop(core);
     clock.settled.store(true, Ordering::SeqCst);
     let core = open(&dir, clock.clone(), &rt);
     let used = core.tick().unwrap();

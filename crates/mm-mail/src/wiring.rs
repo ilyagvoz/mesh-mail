@@ -83,6 +83,7 @@ pub fn start_node_with_time(
     let mesh = me.mesh;
     // Design v1.4 row 48: the node dates nothing until its time settles,
     // and starts from the offset it last adopted.
+    time.set_name(&name);
     time.set_settle_wait(setup.params.time_settle_wait);
     time.keep_in(&data_dir.join("mesh.offset"));
     let identity = mm_crypto::SigningKey::from_seed(&me.signing.to_seed());

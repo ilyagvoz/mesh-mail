@@ -1373,10 +1373,15 @@ impl NodeHandle {
         Ok(self.get()?.params.request_timeout)
     }
 
-    /// Closes every connection.
+    /// Closes every connection, and keeps the mesh offset in force with
+    /// the system clock's reading now (design v1.4 row 48), so the next
+    /// start can tell whether the clock was set back while stopped.
     pub fn shutdown(&self) {
         if let Ok(inner) = self.get() {
             inner.transport.shutdown();
+            if let Some(time) = &inner.time {
+                time.keep_now();
+            }
         }
     }
 }
