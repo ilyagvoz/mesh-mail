@@ -1991,6 +1991,8 @@ impl Run {
 
     /// Send one message from `sender` to user `to` on the healed mesh,
     /// retrying while the client refuses, and return what the run expects.
+    /// A retry is the same draft, so it waits on the message a refused try
+    /// may have queued ([`ClientImpl::send`]) and never sends a copy.
     async fn send_one(
         &mut self,
         label: &str,
@@ -2673,6 +2675,8 @@ impl Run {
             };
             let spec = self.clients[device].clone();
             let deadline = Instant::now() + self.bound(Duration::from_secs(60));
+            // The same draft each time: a retry waits on what an earlier
+            // try queued ([`ClientImpl::send`]).
             let id = loop {
                 match timeout(INSPECT_TIMEOUT, client.send(&spec, draft.clone())).await {
                     Ok(Ok(id)) => break id,

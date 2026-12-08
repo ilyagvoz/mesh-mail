@@ -347,6 +347,9 @@ pub struct Shared {
     /// Each account's address → the public keys of its MEKs, as its
     /// KeyBundles publish them, for a cheating sender to seal to.
     meks: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    /// What each device has queued, so a retried send is never a second
+    /// copy: see [`Queued`].
+    queued: Queued,
 }
 
 impl std::fmt::Debug for Shared {
@@ -888,6 +891,180 @@ fn read_refusals(seen: &mut (Vec<u64>, u64), log: &mm_node::RefusalLog) {
     seen.0.extend(std::iter::repeat_n(0, lost as usize));
     seen.0.extend(new.into_iter().map(u64::from));
     seen.1 = log.total();
+}
+
+/// The messages each device has queued, by the run's draft, so that the
+/// run's retry of a send asks for the message already queued and never
+/// queues a second copy.
+///
+/// The client queues a message for good at once and seals it whenever the
+/// recipients' keys are held, at a later sync if need be ([`Client::send`]);
+/// the adapter's send waits only a few seconds for that seal. A run that
+/// sends again after "not sealed", or after a reply that came too late,
+/// would otherwise queue one more copy each time, and every copy goes out
+/// once the keys arrive, some of them in a later phase of the run. Every
+/// draft the run sends carries a random marker, so the same draft from the
+/// same device is always such a retry. Kept across the device's restarts,
+/// as its database is.
+#[derive(Default)]
+pub(crate) struct Queued(Mutex<Vec<(String, Draft, mm_client::LocalId)>>);
+
+impl Queued {
+    /// `client`'s local id for `draft` from `device`: the one it queued for
+    /// the same draft before, or one queued now.
+    pub(crate) fn queue(
+        &self,
+        client: &mut Client,
+        device: &str,
+        draft: &Draft,
+    ) -> Result<mm_client::LocalId, String> {
+        let before = lock(&self.0)
+            .iter()
+            .find(|(d, x, _)| d == device && x == draft)
+            .map(|(_, _, id)| *id);
+        if let Some(id) = before {
+            tracing::info!(
+                device,
+                local = id.0,
+                "send retried: waiting on the message already queued"
+            );
+            return Ok(id);
+        }
+        // Only the device's own thread sends for it, so nothing queues the
+        // same draft between the look above and the note below.
+        let id = client
+            .send(&client_draft(draft))
+            .map_err(|e| e.to_string())?;
+        lock(&self.0).push((device.to_owned(), draft.clone(), id));
+        Ok(id)
+    }
+}
+
+/// The client's draft for the run's.
+fn client_draft(d: &Draft) -> mm_client::Draft {
+    mm_client::Draft {
+        id: None,
+        to: d.to.join(", "),
+        cc: d.cc.join(", "),
+        bcc: d.bcc.join(", "),
+        subject: d.subject.clone(),
+        body: String::from_utf8_lossy(&d.body).into_owned(),
+        in_reply_to: None,
+        read_receipt: d.want_read_receipt,
+        certified_read: d.certified_read,
+        updated_ms: now_ms(),
+        attachments: d
+            .attachments
+            .iter()
+            .map(|(name, data)| mm_client::Attachment {
+                name: name.clone(),
+                mime: "application/octet-stream".into(),
+                data: data.clone(),
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod queued_tests {
+    use mm_client::testing::{FakeNode, ManualClock, SeededRng, TestCrypto, unique};
+    use mm_client::{ClientParts, KeyVault, MemoryVault, OutboxState, Params};
+
+    use super::*;
+
+    /// A device that cannot seal yet: the recipient has published no keys,
+    /// so its message waits in the outbox, as one does in the run while a
+    /// joining node's directory has not reached the sender.
+    #[test]
+    fn a_send_retried_under_a_slow_seal_goes_out_once() {
+        let node = FakeNode::new();
+        node.add_user("alice@north");
+        node.simulate_devices("alice@north");
+        let clock = ManualClock::new(1_800_000_000_000);
+        let dir = std::env::temp_dir().join(format!(
+            "mm-accept-queued-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = MemoryVault::default();
+        let parts = ClientParts {
+            node: Box::new(node.link("alice@north")),
+            crypto: Box::new(TestCrypto::new(
+                "alice@north",
+                Box::new(clock.clone()),
+                Box::new(SeededRng::new(7)),
+            )),
+            clock: Box::new(clock.clone()),
+            rng: Box::new(SeededRng::new(8)),
+            params: Params::default(),
+        };
+        let mut a = Client::open(
+            &dir.join("client.db"),
+            "alice@north",
+            &vault as &dyn KeyVault,
+            parts,
+        )
+        .unwrap();
+        let queued = Queued::default();
+        let draft = |n: u32| Draft {
+            to: vec!["bob@south".into()],
+            subject: format!("note {n}"),
+            body: format!("note {n}\nmm-accept-{n:016x}\n").into_bytes(),
+            want_read_receipt: true,
+            ..Draft::default()
+        };
+        let sync = |a: &mut Client| {
+            for _ in 0..5 {
+                a.sync_now().unwrap();
+            }
+        };
+
+        // Each message sent, then sent again three times, as the run's
+        // loops do while it comes back "not sealed".
+        let mut ids = Vec::new();
+        let mut retried = Vec::new();
+        for n in 0..2 {
+            let id = queued.queue(&mut a, "A1", &draft(n)).unwrap();
+            for _ in 0..3 {
+                sync(&mut a);
+                assert!(
+                    matches!(
+                        a.message(id).unwrap().outbox,
+                        Some(OutboxState::AwaitingKeys { .. })
+                    ),
+                    "Bob's keys are not held yet"
+                );
+                retried.push((id, queued.queue(&mut a, "A1", &draft(n)).unwrap()));
+            }
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1], "another draft is another message");
+
+        // Bob's keys arrive: what was queued goes out, one copy each.
+        node.add_user("bob@south");
+        sync(&mut a);
+        assert!(a.list(Folder::Outbox).unwrap().is_empty());
+        assert_eq!(
+            (
+                a.list(Folder::Sent).unwrap().len(),
+                node.filed_for("bob@south")
+            ),
+            (2, 2),
+            "(copies sent, copies filed for Bob) of two messages"
+        );
+        for id in &ids {
+            let msg_id = a.message(*id).unwrap().msg_id.expect("sealed");
+            assert_eq!(node.times_filed(&msg_id, "bob@south"), 1);
+        }
+        // Each retry named the message it retried.
+        for (id, again) in retried {
+            assert_eq!(again, id);
+        }
+        // The same draft from another device is that device's own message.
+        assert_ne!(queued.queue(&mut a, "A1b", &draft(0)).unwrap(), ids[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1736,6 +1913,8 @@ impl DeviceLoop {
             .collect();
         let kid = self.secrets.device.kid();
         let armed = !entries.is_empty() || d.forge_from.is_some();
+        // Armed for this draft alone: whatever an earlier send left armed
+        // goes, even for an honest draft.
         if armed {
             cheats::arm_seal(
                 &kid,
@@ -1745,9 +1924,15 @@ impl DeviceLoop {
                     forge_from: d.forge_from.clone(),
                 },
             );
+        } else {
+            cheats::disarm_seal(&kid);
         }
         let sent = self.send_draft(d);
-        if armed {
+        // Not sealed yet, the message stays queued, and the client's next
+        // sync may seal it before the run sends the draft again: it stays
+        // armed until then, so that seal cheats too and no honest copy of a
+        // cheating message goes out. The device's next send rearms.
+        if sent.is_ok() {
             cheats::disarm_seal(&kid);
         }
         sent
@@ -1755,29 +1940,9 @@ impl DeviceLoop {
 
     fn send_draft(&mut self, d: &Draft) -> Result<MsgId, String> {
         let id = self
-            .client
-            .send(&mm_client::Draft {
-                id: None,
-                to: d.to.join(", "),
-                cc: d.cc.join(", "),
-                bcc: d.bcc.join(", "),
-                subject: d.subject.clone(),
-                body: String::from_utf8_lossy(&d.body).into_owned(),
-                in_reply_to: None,
-                read_receipt: d.want_read_receipt,
-                certified_read: d.certified_read,
-                updated_ms: now_ms(),
-                attachments: d
-                    .attachments
-                    .iter()
-                    .map(|(name, data)| mm_client::Attachment {
-                        name: name.clone(),
-                        mime: "application/octet-stream".into(),
-                        data: data.clone(),
-                    })
-                    .collect(),
-            })
-            .map_err(|e| e.to_string())?;
+            .shared
+            .queued
+            .queue(&mut self.client, &self.secrets.device_name, d)?;
         // Sealed at once when every recipient's keys are held; otherwise
         // give the link a few seconds to fetch them.
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -1792,8 +1957,10 @@ impl DeviceLoop {
             }
             if Instant::now() > deadline {
                 let detail = self.client.message(id).map_err(|e| e.to_string())?;
+                // Still queued: the client seals it once the keys arrive,
+                // and a send of the same draft waits on it again.
                 return Err(format!(
-                    "not sealed: {}",
+                    "not sealed (queued; sending the same draft again waits on it): {}",
                     detail.outbox.map(|o| format!("{o:?}")).unwrap_or_default()
                 ));
             }
