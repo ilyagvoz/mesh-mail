@@ -1769,6 +1769,9 @@ impl DeviceLoop {
             (None, None) => Ok(None),
         };
         match rebuilt {
+            // A copy its node sent without the list stays unchecked, and is
+            // read again: fetching the list's chunks may settle it later.
+            Ok(Some(r)) if r.unchecked.is_some() => Some(r),
             Ok(Some(r)) => {
                 self.rebuilt.insert(v.0, r.clone());
                 Some(r)

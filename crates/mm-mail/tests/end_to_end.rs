@@ -464,11 +464,13 @@ fn one_message_with_every_receipt() {
     .unwrap()
     .unwrap();
     assert!(changed.changed, "an altered key 9 shows as a change");
-    // A server that withholds a key 9 small enough to come inline changed
-    // the message too.
+    // A copy that comes without a key 9 small enough to come inline, as
+    // from a node that could not read the list from its own store, is
+    // unchecked: shown, but not blamed on the server, and no evidence file
+    // is made from it.
     let mut withheld = copy.clone();
     withheld.dests = None;
-    let changed = evidence::rebuild_sent_copy(
+    let unchecked = evidence::rebuild_sent_copy(
         &alice_b_dir,
         &alice_b_secrets.home,
         &alice_b_secrets.mailbox,
@@ -477,8 +479,49 @@ fn one_message_with_every_receipt() {
         &b_receipts,
     )
     .unwrap()
-    .unwrap();
-    assert!(changed.changed, "a withheld key 9 shows as a change");
+    .expect("a copy without its list is not left silent");
+    assert_eq!(
+        unchecked,
+        evidence::Rebuild {
+            bodies: Vec::new(),
+            changed: false,
+            unchecked: Some(evidence::Unchecked::NotSent),
+        },
+        "a missing key 9 is unchecked, not a change"
+    );
+    let why = evidence::export_sent_copy(
+        &alice_b_secrets,
+        &alice_b_dir,
+        &msg_id,
+        &withheld,
+        &b_receipts,
+        &users[1].mailbox,
+    )
+    .unwrap_err();
+    assert!(why.contains("cannot check"), "{why}");
+    // A server that claims the list is too large to come inline (key 9's
+    // size, which nobody signs) and leaves it out: no list that agrees with
+    // this one-destination Submit is that large, so the device shows the
+    // change rather than waiting for a fetch.
+    let mut inflated = withheld.clone();
+    let v = mm_core::cbor::decode(&inflated.entry, limits.max_envelope_bytes).unwrap();
+    let mut sc = mm_core::types::SentCopy::from_value(&v, &limits).unwrap();
+    sc.dests.total = mm_mail::proto::MAX_INLINE_DESTS + 1;
+    inflated.entry = mm_core::cbor::encode(&sc.to_value());
+    let changed = evidence::rebuild_sent_copy(
+        &alice_b_dir,
+        &alice_b_secrets.home,
+        &alice_b_secrets.mailbox,
+        &msg_id,
+        &inflated,
+        &b_receipts,
+    )
+    .unwrap()
+    .expect("an inflated, withheld key 9 is not left silent");
+    assert!(
+        changed.changed && changed.unchecked.is_none(),
+        "an impossible key-9 size shows as a change: {changed:?}"
+    );
     // Another user's device does not take Alice's Submit for its own.
     assert_eq!(
         evidence::rebuild_sent_copy(

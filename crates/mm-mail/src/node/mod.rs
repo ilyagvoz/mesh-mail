@@ -3217,14 +3217,36 @@ impl MailCore {
     /// with the entry, so the sender's other devices can check it against
     /// the Submit and rebuild the Envelopes (§11.3 "Rebuilding the
     /// Envelopes") without fetching its chunks.
+    ///
+    /// A list this node cannot read whole is left out, and logged: the
+    /// device then shows that it could not check the copy, not that this
+    /// server changed it (`client::evidence::Unchecked`).
     fn sent_copy_dests(&self, body: &[u8]) -> Option<Vec<u8>> {
         let v = mm_core::cbor::decode(body, self.limits.max_envelope_bytes).ok()?;
         let copy = SentCopy::from_value(&v, &self.limits).ok()?;
         if copy.dests.total > proto::MAX_INLINE_DESTS {
             return None;
         }
-        let bytes = self.node.get()?.blob(&copy.dests.root).ok()??;
-        (bytes.len() as u64 == copy.dests.total).then_some(bytes)
+        let unread = |why: &str| {
+            tracing::warn!(
+                node = %self.me.name,
+                "a Sent copy goes out without its recipient lists: {why}"
+            );
+            None
+        };
+        let Some(node) = self.node.get() else {
+            return unread("node not attached");
+        };
+        match node.blob(&copy.dests.root) {
+            Ok(Some(bytes)) if bytes.len() as u64 == copy.dests.total => Some(bytes),
+            Ok(Some(bytes)) => unread(&format!(
+                "the stored list is {} bytes, not {}",
+                bytes.len(),
+                copy.dests.total
+            )),
+            Ok(None) => unread("the list is not held whole"),
+            Err(e) => unread(&e.to_string()),
+        }
     }
 
     fn device_request(&self, device: Kid, req: &Request) -> Result<Value, Refuse> {

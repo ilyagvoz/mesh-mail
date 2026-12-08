@@ -766,6 +766,34 @@ impl SubmissionDest {
         let v = crate::cbor::decode(bytes, cap)?;
         Self::list_from(&v, 4, limits)
     }
+
+    /// The most bytes [`SubmissionDest::list_value`] can encode to for
+    /// `lists` lists that each pass [`SubmissionDest::from_value`] under
+    /// `limits`: every list at its largest (the sealed recipient list at
+    /// `max_rcpts_sealed`, as many wrap hashes as that allows, every
+    /// integer at its widest), plus room for the array headers.
+    ///
+    /// The origin stores the Submission's key-4 list re-encoded from what it
+    /// parsed, so a Sent copy whose key 9 claims a larger `total` names no
+    /// list that agrees with a Submit of `lists` destinations: the size is
+    /// the server's own (design v1.4 §11.3, "Rebuilding the Envelopes").
+    pub fn max_list_bytes(lists: usize, limits: &Limits) -> u64 {
+        let largest = SubmissionDest {
+            node: Kid([0xff; 32]),
+            release_epoch: u64::MAX,
+            suite: u64::MAX,
+            rcpts_sealed: Sealed {
+                enc: Vec::new(),
+                ct: vec![0; limits.max_rcpts_sealed],
+            },
+            wraps: [0xff; 32],
+            wrap_hashes: vec![[0xff; 32]; limits.max_rcpts_sealed / 32],
+        };
+        // `enc` and `ct` share max_rcpts_sealed: two byte-string headers of
+        // at most 9 bytes each, where the one above counts 1 for `enc`.
+        let one = crate::cbor::encode(&largest.to_value()).len() as u64 + 16;
+        (lists as u64).saturating_mul(one).saturating_add(9)
+    }
 }
 
 /// A chunked blob's reference: `{0: root, 1: count, 2: total}`.
@@ -1040,4 +1068,51 @@ impl SentCopy {
 /// outside this module).
 pub fn fixed_ids_from<const N: usize>(v: &Value, key: u64) -> Result<Vec<[u8; N]>, FormatError> {
     as_array(v, key)?.iter().map(|i| as_fixed(i, key)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list at the limits, with `enc` and `ct` split so both byte-string
+    /// headers are wide, still parses and encodes within
+    /// [`SubmissionDest::max_list_bytes`].
+    #[test]
+    fn max_list_bytes_bounds_every_list_that_parses() {
+        let limits = Limits::default();
+        let widest = SubmissionDest {
+            node: Kid([1; 32]),
+            release_epoch: u64::MAX,
+            suite: u64::MAX,
+            rcpts_sealed: Sealed {
+                enc: vec![2; 300],
+                ct: vec![3; limits.max_rcpts_sealed - 300],
+            },
+            wraps: [4; 32],
+            wrap_hashes: (0..limits.max_rcpts_sealed / 32)
+                .map(|i| {
+                    let mut h = [5; 32];
+                    h[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    h
+                })
+                .collect(),
+        };
+        for lists in [1, 2, 8, limits.max_submit_refs] {
+            let dests = vec![widest.clone(); lists];
+            let bytes = crate::cbor::encode(&SubmissionDest::list_value(&dests));
+            let v = crate::cbor::decode(&bytes, usize::MAX).unwrap();
+            assert_eq!(
+                SubmissionDest::list_from(&v, 4, &limits).unwrap().len(),
+                lists
+            );
+            let bound = SubmissionDest::max_list_bytes(lists, &limits);
+            assert!(bytes.len() as u64 <= bound, "{} > {bound}", bytes.len());
+            // Tight enough to tell a size claim from a real list: within a
+            // few bytes a list.
+            assert!(bound - bytes.len() as u64 <= 32 * lists as u64 + 9);
+        }
+        // One list is far below what a Pull carries inline, so a claim of a
+        // larger key 9 for a one-destination message is never true.
+        assert!(SubmissionDest::max_list_bytes(1, &limits) < 16 * 1024);
+    }
 }
