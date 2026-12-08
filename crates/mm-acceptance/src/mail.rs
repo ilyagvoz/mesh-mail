@@ -642,7 +642,7 @@ fn discovery_params() -> DiscoveryParams {
 }
 
 /// The node's parameters in the run.
-fn node_params(refusal_host_limit: u32) -> NodeParams {
+pub(crate) fn node_params(refusal_host_limit: u32) -> NodeParams {
     NodeParams {
         refusals_per_minute_per_host: refusal_host_limit as usize,
         ..NodeParams::default()

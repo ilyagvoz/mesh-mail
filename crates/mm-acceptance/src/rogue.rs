@@ -35,7 +35,8 @@ use mm_testkit::{NodeCtx, Proto};
 use quinn::Connection;
 
 use crate::admission::RogueCreds;
-use crate::mail::{MailNodes, NodesState};
+use crate::mail::{MailNodes, NodesState, node_params};
+use crate::scenario::REFUSAL_HOST_LIMIT;
 use crate::sut::{BoxFut, RogueImpl, RogueReport, RogueSession, RogueSpec};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -47,8 +48,36 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const FIRST_BEACON: Duration = Duration::from_secs(15);
 /// After the first beacon, how much longer it listens for more.
 const MORE_BEACONS: Duration = Duration::from_secs(2);
-/// How long a dial may take, refusal delay and slow links included.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a dial may take: its QUIC handshake, then at most
+/// [`auth_patience`] for the node's answer.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long a rogue waits for a node to answer its AuthInit once its own
+/// QUIC handshake is done: past the node's whole authentication window, so
+/// that the node, not the rogue's patience, ends every dial.
+///
+/// The node's window opens only when its own handshake is done, which can
+/// be a probe timeout after the rogue's: if the datagram that carries the
+/// rogue's TLS Finished is lost, the rogue already counts the handshake
+/// done and sends its AuthInit, the node drops those 1-RTT packets while
+/// it still waits for the Finished (quinn does not buffer them), and the
+/// AuthInit is sent again only on a later probe timeout. On P2 (1.2 s
+/// round trip) that put the AuthInit at the node 11.5 s after the rogue's
+/// handshake (seed 77, rogue (c) at N3): past the 10 s a dialler waits by
+/// default, so the rogue gave the dial up as stuck (0x18), which a node
+/// rightly does not count as a refusal, and it had moved on before the
+/// node's refusal could come. The node itself was within its window.
+///
+/// So: the node's window (its auth timeout and its longest refusal delay),
+/// once more for a handshake that finished late at the node, and a few
+/// round trips of the slowest link for the close to travel. A node that
+/// never answers still fails the checks: the rogue sees no close code.
+fn auth_patience() -> Duration {
+    let node = node_params(REFUSAL_HOST_LIMIT);
+    let window = mm_net::auth::auth_timeout(node.auth_timeout_min, node.server_initial_rtt)
+        + node.refusal_delay.1;
+    window * 2 + crate::topology::LONGEST_RTT * 2
+}
 
 /// Runs rogues against the nodes of a [`MailNodes`].
 pub struct MailRogues {
@@ -315,13 +344,10 @@ async fn run_rogue(
         dials: AtomicU64::new(0),
     });
     let socket = ctx.bind_udp_std().map_err(|e| format!("bind: {e}"))?;
-    let transport = Transport::new(
-        socket,
-        EndpointSettings::new(mm_net::ALPN),
-        auth.clone(),
-        ctx.seed(),
-    )
-    .map_err(|e| format!("endpoint: {e}"))?;
+    let mut settings = EndpointSettings::new(mm_net::ALPN);
+    settings.auth_timeout_min = auth_patience();
+    let transport = Transport::new(socket, settings, auth.clone(), ctx.seed())
+        .map_err(|e| format!("endpoint: {e}"))?;
     for t in &spec.targets {
         let (Some(addr), Some(id)) = (ctx.peer(t, Proto::Udp), ids.get(t)) else {
             continue;
@@ -376,6 +402,23 @@ impl RogueImpl for MailRogues {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rogue outwaits the node's whole authentication window twice
+    /// over, and its dial outlasts that wait.
+    #[test]
+    fn a_rogue_outwaits_the_nodes_authentication() {
+        let node = node_params(REFUSAL_HOST_LIMIT);
+        let window = mm_net::auth::auth_timeout(node.auth_timeout_min, node.server_initial_rtt)
+            + node.refusal_delay.1;
+        let patience = auth_patience();
+        assert!(patience >= window * 2, "{patience:?} vs {window:?}");
+        // A dial is its QUIC handshake, then the wait for the answer; the
+        // Constrained settings the rogue dials with ask no more of it.
+        let constrained = LinkClass::Constrained.settings();
+        let limit = mm_net::auth::auth_timeout(patience, constrained.initial_rtt);
+        assert_eq!(limit, patience);
+        assert!(DIAL_TIMEOUT >= limit + crate::topology::LONGEST_RTT * 3);
+    }
 
     #[test]
     fn whole_frame_needs_its_length_and_every_byte() {
