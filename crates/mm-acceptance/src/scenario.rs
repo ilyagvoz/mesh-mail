@@ -868,7 +868,13 @@ impl Run {
         let monitor = self.spawn_monitor(faults.clone());
 
         // A full disk on N1 from a third of the window, for at least a third
-        // and until N1 has answered busy (up to 90% of the window).
+        // and until N1 has answered busy (the task polls N1's count of busy
+        // answers). Under the link outages, N1's neighbours may get no offer
+        // through to it for the rest of the window, so the disk stays full
+        // past the heal, until N1 has answered busy or the arrivals wait
+        // ends: the check then rests on N1's answer to an offer, not on
+        // whether a short up spell happened to carry one while the disk was
+        // full.
         let disk_task = if self.sys.has(Part::DiskFull) {
             let node = self.sys.node.clone().ok_or("no node")?;
             let spec = self.nodes["N1"].clone();
@@ -880,7 +886,6 @@ impl Run {
                 .unwrap_or(0);
             faults.busy_before.store(before, Ordering::Relaxed);
             Some(tokio::spawn(async move {
-                let t0 = Instant::now();
                 sleep(window / 3).await;
                 let s = lock(&spec).clone();
                 if let Err(e) = node.set_disk_full(&s, true) {
@@ -888,7 +893,7 @@ impl Run {
                     return;
                 }
                 sleep(window / 3).await;
-                while t0.elapsed() < window.mul_f64(0.9) {
+                loop {
                     let s = lock(&spec).clone();
                     let busy = timeout(INSPECT_TIMEOUT, node.inspect(&s))
                         .await
@@ -944,17 +949,11 @@ impl Run {
             tokio::time::sleep_until(started + window).await;
         }
 
-        // Heal, on every path: every link up, everyone online, disk free, no
-        // fault task left running into later phases.
+        // Heal, on every path: every link up, everyone online, no fault task
+        // left running into later phases. N1's disk stays full until it has
+        // answered busy or the arrivals wait below ends.
         for t in &offline_tasks {
             t.abort();
-        }
-        if let Some(t) = disk_task {
-            t.abort();
-            if let Some(node) = self.sys.node.clone() {
-                let s = lock(&self.nodes["N1"]).clone();
-                let _ = node.set_disk_full(&s, false);
-            }
         }
         for (a, b) in &links {
             self.mesh.net().stop_schedule(a, b);
@@ -963,6 +962,7 @@ impl Run {
             self.mesh.set_offline(name, false);
         }
         if let Some(e) = send_error {
+            self.free_disk(disk_task);
             monitor.abort();
             return Err(e);
         }
@@ -975,12 +975,31 @@ impl Run {
 
         // Wait for every copy to show, display each once per recipient, then
         // wait for every receipt.
-        let deadline = healed + bound;
+        let mut deadline = healed + bound;
         let _ = self
             .wait_settled(deadline, "arrivals", |_, clients| {
                 check_arrived(&msgs, clients)
             })
             .await;
+        let never_busy = disk_task.as_ref().is_some_and(|t| !t.is_finished());
+        self.free_disk(disk_task);
+        if never_busy {
+            // N1 held mail back without answering busy: the full-disk check
+            // fails on that alone. Mail it held gets the same time again to
+            // arrive, so the checks after this one judge delivery, not the
+            // disk.
+            self.mesh
+                .net()
+                .note("N1 never answered busy by the end of the arrivals wait");
+            deadline = Instant::now() + bound;
+            let _ = self
+                .wait_settled(
+                    deadline,
+                    "arrivals after freeing N1's disk",
+                    |_, clients| check_arrived(&msgs, clients),
+                )
+                .await;
+        }
         let mut display_errors = Problems::default();
         for m in &msgs {
             for r in m.normal_rcpts() {
@@ -1402,6 +1421,19 @@ impl Run {
                 }
             }
             sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Ends the full-disk fault: stops `task`, if any, and frees N1's
+    /// disk. Freeing a disk that is already free does nothing.
+    fn free_disk(&self, task: Option<JoinHandle<()>>) {
+        let Some(t) = task else {
+            return;
+        };
+        t.abort();
+        if let Some(node) = self.sys.node.clone() {
+            let s = lock(&self.nodes["N1"]).clone();
+            let _ = node.set_disk_full(&s, false);
         }
     }
 
