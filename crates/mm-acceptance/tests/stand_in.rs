@@ -145,6 +145,14 @@ struct Flaws {
     /// Nodes ignore the run's per-host refusal bound and keep the design's
     /// 20 a minute, so the rogues' refusals block the shared loopback host.
     default_host_bound: bool,
+    /// A refused rogue's credentials are kept in the node's trust store,
+    /// waiting for a signer: the allied set and the directory stay as they
+    /// were, so only the trust store's fingerprint shows it.
+    refusal_keeps_creds: bool,
+    /// A refusal writes a few bytes on the auth stream just before it
+    /// closes: the close drops them before the rogue reads them, so only
+    /// the frames counted on arrival show them.
+    refusal_sends_frames: bool,
     // ---- the run's quiet wait ------------------------------------------------
     /// The origin holds the "a1 to b1" message for 14 s after it is
     /// submitted before sending it on, reporting it in its backlog: a slow
@@ -188,6 +196,8 @@ struct NodeState {
     /// per-host bound blocked it.
     host_refusals: u32,
     hosts_blocked: u64,
+    /// What the node's trust store took from refused peers.
+    kept_creds: BTreeSet<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -1297,6 +1307,10 @@ impl NodeImpl for StandIn {
             Ok(NodeView {
                 allied: n.allied.clone(),
                 state_fingerprint,
+                trust_held: std::iter::once(b"charter".to_vec())
+                    .chain(n.kept_creds.iter().cloned())
+                    .collect(),
+                trust_peers: BTreeSet::new(),
                 origin_copies: n.origin.len() + kept,
                 filed: n.filed.clone(),
                 time,
@@ -1718,7 +1732,11 @@ impl RogueImpl for StandIn {
         let me = self.clone();
         Box::pin(async move {
             let mut rx = spec.lan.attach(&ctx);
-            let mut report = RogueReport::default();
+            let mut report = RogueReport {
+                identity: spec.name.as_bytes().to_vec(),
+                presented: [rogue_cert(&spec.name)].into(),
+                ..RogueReport::default()
+            };
             // Listen for a beacon interval (longer, up to 3 s, until one is
             // heard, so a busy machine still hears one), then dial every
             // target once.
@@ -1761,6 +1779,9 @@ impl RogueImpl for StandIn {
                             close = None; // dropped without reply
                         } else {
                             n.refusals.push(Refusal { code });
+                            if flaws.refusal_keeps_creds {
+                                n.kept_creds.insert(rogue_cert(&spec.name));
+                            }
                             n.host_refusals += 1;
                             let bound = if flaws.default_host_bound {
                                 20
@@ -1776,6 +1797,8 @@ impl RogueImpl for StandIn {
                         target: t.clone(),
                         close_code: close,
                         app_bytes: if accepted { 100 } else { 0 },
+                        stream_frames: u64::from(accepted || flaws.refusal_sends_frames),
+                        close_reason_bytes: 0,
                         auth_accepted: accepted,
                     });
                 }
@@ -1789,6 +1812,11 @@ impl RogueImpl for StandIn {
     fn report(&self, spec: &RogueSpec) -> RogueReport {
         self.w().rogues.get(&spec.name).cloned().unwrap_or_default()
     }
+}
+
+/// The id of the one object a stand-in rogue presents: its certificate.
+fn rogue_cert(name: &str) -> Vec<u8> {
+    format!("{name}'s NodeCert").into_bytes()
 }
 
 /// Replace `path` with `bytes` in one step: write a temporary file beside
@@ -2422,6 +2450,34 @@ fn cases() -> Vec<Case> {
                 ..f()
             },
             fails: &[RogueStolenKitAndKey, RogueRevokedViaJoiner],
+        },
+        Case {
+            name: "refusal-keeps-creds",
+            flaws: Flaws {
+                refusal_keeps_creds: true,
+                ..f()
+            },
+            fails: &[
+                RogueNoCert,
+                RogueUncertifiedOperator,
+                RogueStolenKit,
+                RogueStolenKitAndKey,
+                RogueRevokedViaJoiner,
+            ],
+        },
+        Case {
+            name: "refusal-sends-frames",
+            flaws: Flaws {
+                refusal_sends_frames: true,
+                ..f()
+            },
+            fails: &[
+                RogueNoCert,
+                RogueUncertifiedOperator,
+                RogueStolenKit,
+                RogueStolenKitAndKey,
+                RogueRevokedViaJoiner,
+            ],
         },
         Case {
             name: "revoked-refused-as-unknown",
