@@ -363,6 +363,11 @@ async fn a_key_held_above_the_cap_is_replaced_over_real_sessions() {
 /// The Hello rule alone over real sessions: N1 holds a key above its cap
 /// and its own rotation is far off, so it takes N2's key because its Hello
 /// states no epoch and N2 sends.
+///
+/// Only N1 dials: N2 cannot resolve N1's address. Were both to dial, the
+/// two crossed handshakes could finish either side of N1's adoption, and
+/// the Hello N2 keeps from N1 (that of the last handshake, whatever the
+/// tie-break then keeps) would state the epoch N1 had just taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_holding_a_key_above_its_cap_states_no_epoch_and_is_sent_one() {
     let _turn = TURN.lock().await;
@@ -376,14 +381,26 @@ async fn a_node_holding_a_key_above_its_cap_states_no_epoch_and_is_sent_one() {
         Opts {
             key: Some(Some(top.clone())),
             params: DiscoveryParams {
-                rotation_jitter: secs(3600),
+                // The rotation the held-over key plans is due within
+                // this wait: 30 days, so it never comes in the test.
+                rotation_jitter: secs(30 * 86_400),
                 ..common::fast_params()
             },
             ..Opts::genesis()
         },
     );
-    net.add_founded("N2", Opts::genesis());
     let n1 = net.started("N1").await;
+    // Before it meets anyone, N1 holds the key above its cap and states
+    // no epoch.
+    assert_eq!(n1.disc.current_key(), Some(top));
+    assert_eq!(mm_discovery::wire::hello_epoch(&n1.disc.hello()), None);
+    net.add_founded(
+        "N2",
+        Opts {
+            resolve: false,
+            ..Opts::genesis()
+        },
+    );
     let n2 = net.started("N2").await;
     let kit = n2.disc.current_key().unwrap();
     net.wait(secs(30), "N1 to take N2's key", || {
@@ -392,9 +409,12 @@ async fn a_node_holding_a_key_above_its_cap_states_no_epoch_and_is_sent_one() {
     .await;
     assert_eq!(n1.disc.stats().rotations, 0);
     assert_eq!(n1.disc.stats().keys_adopted, 1);
+    assert_eq!(n1.disc.stats().keys_sent, 0, "N1 handed on no key");
     assert_eq!(n2.disc.current_key(), Some(kit));
     assert_eq!(n2.disc.stats().keys_refused, 0);
-    // N1's Hello, as N2 holds it from their session, stated no epoch.
+    assert_eq!(n2.disc.stats().keys_sent, 1);
+    // N1's Hello, as N2 holds it from their one session, stated no epoch.
+    assert_eq!(n2.handle.stats().unwrap().sessions_opened, 1);
     let hello = n2
         .auth
         .peer_hello(&PeerId(n1.id.0))
