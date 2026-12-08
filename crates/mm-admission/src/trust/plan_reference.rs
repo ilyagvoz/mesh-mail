@@ -683,19 +683,32 @@ mod tests {
 
     /// A node Revocation at the very `cseq` the run is kept from (a fork:
     /// the live vote there keeps the run above it) is not in the run, so
-    /// it keeps no NodeCert of its node: only one above `from` does (row
-    /// 33 (f)).
+    /// it keeps no NodeCert of its node; one above `from` is, and keeps
+    /// its node's NodeCert by the same key, lowest in the chain (row 33
+    /// (f)).
     #[test]
-    fn a_node_revocation_beside_the_runs_floor_keeps_no_resolver() {
+    fn only_a_node_revocation_above_the_runs_floor_keeps_a_resolver() {
         let mut m = Mesh::new(9_500);
         let mesh = m.mesh;
         let mut t = m.trust(&["n1", "n2", "n3", "n4"]);
         // Years on, when op2's genesis statements keep nothing.
         let tau = T0 + 1000 * DAY;
-        let node = SigningKey::generate(&mut m.rng);
-        // A NodeCert of the node, long expired and never endorsed.
-        let cert = m.cert_for(&node, "x", "op2", (T0 - DAY, T0 + DAY), hlc(T0));
-        let after_cert = m.ops["op2"].chain.clone();
+        let revoke = |subject: &SigningKey| Revocation {
+            subject: subject.kid(),
+            subject_kind: revoke::NODE,
+            reason: revoke::COMPROMISE,
+            effective: tau,
+            last_good: None,
+            evidence: vec![],
+        };
+        // NodeCerts of two nodes, long expired and never endorsed.
+        let (a, b) = (
+            SigningKey::generate(&mut m.rng),
+            SigningKey::generate(&mut m.rng),
+        );
+        let cert_a = m.cert_for(&a, "a", "op2", (T0 - DAY, T0 + DAY), hlc(T0));
+        let cert_b = m.cert_for(&b, "b", "op2", (T0 - DAY, T0 + DAY), hlc(T0));
+        let after_certs = m.ops["op2"].chain.clone();
         // Next, a live vote, which keeps the run above it.
         let o = m.ops.get_mut("op2").unwrap();
         let vote = mint::suspension_vote(
@@ -712,25 +725,13 @@ mod tests {
             hlc(tau),
         )
         .unwrap();
-        // At the same `cseq`, a Revocation of the node.
-        let mut fork = after_cert;
-        let rev = mint::revoke_chained(
-            &o.key,
-            &mut fork,
-            mesh,
-            Revocation {
-                subject: node.kid(),
-                subject_kind: revoke::NODE,
-                reason: revoke::COMPROMISE,
-                effective: tau,
-                last_good: None,
-                evidence: vec![],
-            },
-            hlc(tau),
-        )
-        .unwrap();
-        for obj in [cert.clone(), vote.clone(), rev.clone()] {
-            assert!(t.insert(obj).unwrap().is_stored());
+        // Above it, a Revocation of node b: in the run.
+        let rev_b = mint::revoke_chained(&o.key, &mut o.chain, mesh, revoke(&b), hlc(tau)).unwrap();
+        // At the vote's own `cseq`, a Revocation of node a: not in it.
+        let mut fork = after_certs;
+        let rev_a = mint::revoke_chained(&o.key, &mut fork, mesh, revoke(&a), hlc(tau)).unwrap();
+        for obj in [&cert_a, &cert_b, &vote, &rev_a, &rev_b] {
+            assert!(t.insert(obj.clone()).unwrap().is_stored());
         }
         let j = t.judge(tau, ClockState::Synced);
         let plan = t.plan_with(&j, tau);
@@ -743,7 +744,13 @@ mod tests {
             .unwrap()
             .cseq;
         assert_eq!(plan.from.get(&op2), Some(&at));
-        assert!(plan.live.contains(&vote.oid()) && plan.live.contains(&rev.oid()));
-        assert!(!plan.live.contains(&cert.oid()));
+        for o in [&vote, &rev_a, &rev_b] {
+            assert!(plan.live.contains(&o.oid()));
+        }
+        assert!(plan.live.contains(&cert_b.oid()), "rev_b's resolver");
+        assert!(
+            !plan.live.contains(&cert_a.oid()),
+            "rev_a is not in the run"
+        );
     }
 }

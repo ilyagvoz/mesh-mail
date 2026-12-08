@@ -2,9 +2,9 @@
 //! square (the follow-up on pull request #81). A thief of an operator key
 //! can grow the key's chain without end, since its Endorsements are
 //! stored, and each fetch round builds the plan again. When each live
-//! Endorsement scanned every earlier one of its signer, a chain of 8194
-//! statements took about 2.5 s a round in a debug build, four times what
-//! half of it took. A binary of its own, with one test, so no other test
+//! Endorsement scanned every earlier one of its signer, what this test
+//! times took about 5.6 s on a chain of 8192 statements in a debug build,
+//! some 15 times what a quarter of it took. A binary of its own, with one test, so no other test
 //! shares its CPU while it times.
 mod common;
 use std::time::{Duration, Instant};
