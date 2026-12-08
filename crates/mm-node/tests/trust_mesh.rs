@@ -1459,3 +1459,222 @@ async fn an_own_revocation_deleted_everywhere_goes_again_once_it_decides_again()
     n1.stop();
     n2.stop();
 }
+
+/// Row 40 (e) and §9.4: the pages of one push go one after another, each
+/// once the one before was answered. With one object a page, n1 sends n3
+/// (a bare session that holds each answer a while) the group's turn once
+/// the thief's lower Revocation makes the honest one decide again: the
+/// lower one first, the honest one last, and no page while another is
+/// unanswered, so a peer has stored the lower one when the honest one
+/// comes, and takes it. Pages sent side by side could come the other way
+/// round, and the peer would refuse the honest one until the group's next
+/// turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pages_of_a_push_go_one_after_another() {
+    let m = Mesh::new(40_952);
+    let s = common::own_again(&m);
+    let honest = s.honest.oid();
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = m.trust(&["n1", "n2", "n3", "n4"]);
+    for x in &s.stmts {
+        assert!(initial.insert(x.clone()).unwrap().is_stored());
+    }
+    let nt = open(&m, "n1", &dir.path().join("n1"), initial);
+    nt.insert_own(s.honest.clone()).unwrap();
+    let n2 = mm_admission::trust::Source::Peer(m.nodes["n2"].key.kid());
+    for r in std::iter::once(&s.low).chain(&s.heads) {
+        nt.insert_from(r.clone(), n2).unwrap();
+    }
+    assert!(!nt.contains(&honest), "deleted from the trust set");
+    let mut params = NodeParams::for_tests();
+    params.trust_page_bytes = 1;
+    let n1 = start_with(&m, "n1", nt, vec![], params, Arc::new(SystemClock));
+    let h1 = n1.handle.clone();
+    let (tr, s3) = dial(&m, "n3", "n1", h1.local_addr().unwrap())
+        .await
+        .expect("n3 is allied");
+    // Each PutObjects of op1's Revocations n3 gets: its objects, and how
+    // many of those were unanswered when it came.
+    let group: Arc<Vec<Vec<u8>>> = Arc::new(
+        [&s.low, &s.lower, &s.honest]
+            .into_iter()
+            .chain(&s.heads)
+            .map(SignedObject::encode)
+            .collect(),
+    );
+    type Got = Arc<Mutex<Vec<(Vec<Vec<u8>>, u64)>>>;
+    let got: Got = Arc::default();
+    let unanswered = Arc::new(AtomicU64::new(0));
+    let server = {
+        let (s3, got, unanswered) = (s3.clone(), got.clone(), unanswered.clone());
+        tokio::spawn(async move {
+            while let Ok(stream) = s3.accept_stream().await {
+                let (got, unanswered, group) = (got.clone(), unanswered.clone(), group.clone());
+                tokio::spawn(async move {
+                    let Ok(req) = stream.read(Duration::from_secs(5)).await else {
+                        return;
+                    };
+                    let resp = match req.request.op {
+                        mm_node::trust::op::STATE_DELTA => page(vec![], ([3; 8], 0), false),
+                        mm_node::trust::op::PUT_OBJECTS => {
+                            let objects: Vec<Vec<u8>> = req
+                                .request
+                                .body
+                                .get(0)
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|o| o.as_bytes().map(<[u8]>::to_vec))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if objects.iter().any(|o| group.contains(o)) {
+                                let before = unanswered.fetch_add(1, SeqCst);
+                                got.lock().unwrap().push((objects, before));
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                unanswered.fetch_sub(1, SeqCst);
+                            }
+                            Response::ok(Value::Null)
+                        }
+                        _ => Response::error(status::INTERNAL),
+                    };
+                    let _ = req.respond(&resp).await;
+                });
+            }
+        })
+    };
+    let p3 = peer_id(&m, "n3");
+    wait_for("n1 ready with n3", || {
+        h1.trust_ready().unwrap().contains(&p3)
+    })
+    .await;
+    let put = mm_node::trust::put_request(&[s.lower.encode()]);
+    let resp = s3
+        .call(&put, prio::AUTH, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(resp.is_ok());
+    let has = |got: &[(Vec<Vec<u8>>, u64)], o: &SignedObject| {
+        got.iter().position(|(b, _)| b.contains(&o.encode()))
+    };
+    wait_for("n3 gets the honest one", || {
+        has(&got.lock().unwrap(), &s.honest).is_some()
+    })
+    .await;
+    let got = got.lock().unwrap().clone();
+    let (lower, last) = (has(&got, &s.lower), has(&got, &s.honest));
+    assert!(lower.is_some() && lower < last, "{lower:?} {last:?}");
+    let last = last.unwrap();
+    assert_eq!(
+        got[last].1, 0,
+        "the honest one came while {} page(s) were unanswered",
+        got[last].1
+    );
+    server.abort();
+    tr.shutdown();
+    n1.stop();
+}
+
+/// §9.4: a page that gets no answer after all its sends ends the push to
+/// that peer, and its group is owed again. n3 answers nothing to op1's
+/// Revocations: n1 sends it the first page of the group's turn twice
+/// (`trust_push_sends`), never the next, which could otherwise overtake a
+/// page the peer is still working on, and on a link that answers nothing
+/// would hold each page's sends in turn; then, at each next turn the pace
+/// gives the group, the turn again from its first page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_with_no_answer_ends_the_push() {
+    let m = Mesh::new(40_953);
+    let s = common::own_again(&m);
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = m.trust(&["n1", "n2", "n3", "n4"]);
+    for x in &s.stmts {
+        assert!(initial.insert(x.clone()).unwrap().is_stored());
+    }
+    let nt = open(&m, "n1", &dir.path().join("n1"), initial);
+    nt.insert_own(s.honest.clone()).unwrap();
+    let n2 = mm_admission::trust::Source::Peer(m.nodes["n2"].key.kid());
+    for r in std::iter::once(&s.low).chain(&s.heads) {
+        nt.insert_from(r.clone(), n2).unwrap();
+    }
+    let mut params = NodeParams::for_tests();
+    params.trust_page_bytes = 1;
+    params.trust_push_sends = 2;
+    params.request_timeout = Duration::from_millis(400);
+    params.backoff_base = Duration::from_millis(50);
+    params.backoff_cap = Duration::from_millis(50);
+    let n1 = start_with(&m, "n1", nt, vec![], params, Arc::new(SystemClock));
+    let h1 = n1.handle.clone();
+    let (tr, s3) = dial(&m, "n3", "n1", h1.local_addr().unwrap())
+        .await
+        .expect("n3 is allied");
+    let group: Arc<Vec<Vec<u8>>> = Arc::new(
+        [&s.low, &s.lower, &s.honest]
+            .into_iter()
+            .chain(&s.heads)
+            .map(SignedObject::encode)
+            .collect(),
+    );
+    // The pages of op1's Revocations n3 gets, each left unanswered.
+    let got: Arc<Mutex<Vec<Vec<Vec<u8>>>>> = Arc::default();
+    let server = {
+        let (s3, got) = (s3.clone(), got.clone());
+        tokio::spawn(async move {
+            while let Ok(stream) = s3.accept_stream().await {
+                let (got, group) = (got.clone(), group.clone());
+                tokio::spawn(async move {
+                    let Ok(req) = stream.read(Duration::from_secs(5)).await else {
+                        return;
+                    };
+                    let resp = match req.request.op {
+                        mm_node::trust::op::STATE_DELTA => page(vec![], ([3; 8], 0), false),
+                        mm_node::trust::op::PUT_OBJECTS => {
+                            let objects: Vec<Vec<u8>> = req
+                                .request
+                                .body
+                                .get(0)
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|o| o.as_bytes().map(<[u8]>::to_vec))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if objects.iter().any(|o| group.contains(o)) {
+                                got.lock().unwrap().push(objects);
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                            Response::ok(Value::Null)
+                        }
+                        _ => Response::error(status::INTERNAL),
+                    };
+                    let _ = req.respond(&resp).await;
+                });
+            }
+        })
+    };
+    let p3 = peer_id(&m, "n3");
+    wait_for("n1 ready with n3", || {
+        h1.trust_ready().unwrap().contains(&p3)
+    })
+    .await;
+    let put = mm_node::trust::put_request(&[s.lower.encode()]);
+    let resp = s3
+        .call(&put, prio::AUTH, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(resp.is_ok());
+    wait_for("the turn sent again", || got.lock().unwrap().len() >= 4).await;
+    let got = got.lock().unwrap().clone();
+    assert!(
+        got.iter().all(|p| *p == got[0]),
+        "only the first page, again and again"
+    );
+    assert!(
+        !got[0].contains(&s.honest.encode()),
+        "the honest one goes last"
+    );
+    server.abort();
+    tr.shutdown();
+    n1.stop();
+}

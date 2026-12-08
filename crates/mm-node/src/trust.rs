@@ -403,13 +403,19 @@ impl Db {
             own: BTreeMap::new(),
         };
         db.reindex(set)?;
-        db.load_own()?;
+        db.load_own(set)?;
         Ok(db)
     }
 
     /// Reads the Revocations kept aside for the node's own tools (row 40
-    /// (e)); a row that no longer decodes is left out.
-    fn load_own(&mut self) -> Result<(), TrustError> {
+    /// (e)). A row that no longer decodes, whose Revocation is not an
+    /// operator key's of itself, or whose `signer` is not the key that
+    /// signed it is left out, and deleted; a `last_good` that is not the statement the
+    /// Revocation names, signed by that key, is dropped (it is noted again
+    /// once the set holds the right one). The rows are only ever written by
+    /// [`NodeTrust::insert_own`], so this guards against a damaged or
+    /// edited file, not the network.
+    fn load_own(&mut self, set: &TrustSet) -> Result<(), TrustError> {
         type Row = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
         let rows: Vec<Row> = {
             let mut q = self
@@ -418,19 +424,42 @@ impl Db {
             q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
-        for (oid, signer, bytes, lg) in rows {
+        let mut bad = Vec::new();
+        for (raw, signer, bytes, lg) in rows {
             let (Some(oid), Ok(signer), Ok(rev)) = (
-                oid_from(&oid),
+                oid_from(&raw),
                 <[u8; 32]>::try_from(signer.as_slice()),
                 SignedObject::decode(&bytes, MAX_OBJECT_BYTES),
             ) else {
                 tracing::warn!("a Revocation kept aside for the node's tools is unreadable");
+                bad.push(raw);
                 continue;
             };
-            if rev.oid() != oid {
+            let parsed = (rev.oid() == oid && set.is_own_revocation_kind(&rev))
+                .then(|| Statement::parse(rev.clone(), Some(&set.mesh_id())).ok())
+                .flatten();
+            let Some(Statement {
+                header,
+                body: Body::Revocation(r),
+                ..
+            }) = parsed
+            else {
+                tracing::warn!(%oid, "a row kept aside is no operator key's Revocation of itself");
+                bad.push(raw);
+                continue;
+            };
+            if header.signer.0 != signer {
+                tracing::warn!(%oid, "a Revocation kept aside names another signer: left out");
+                bad.push(raw);
                 continue;
             }
-            let last_good = lg.and_then(|b| SignedObject::decode(&b, MAX_OBJECT_BYTES).ok());
+            let last_good = lg
+                .and_then(|b| SignedObject::decode(&b, MAX_OBJECT_BYTES).ok())
+                .filter(|g| {
+                    Some(g.oid()) == r.last_good
+                        && Statement::parse(g.clone(), Some(&set.mesh_id()))
+                            .is_ok_and(|gs| gs.header.signer == header.signer)
+                });
             self.own.insert(
                 oid,
                 OwnRevocation {
@@ -440,6 +469,12 @@ impl Db {
                     deciding: false,
                 },
             );
+        }
+        // A row left out is deleted, or its `oid` and `signer` would stay
+        // taken, and the tool's Revocation could never be kept aside again.
+        for raw in bad {
+            self.conn
+                .execute("DELETE FROM own_revocations WHERE oid = ?1", [raw])?;
         }
         Ok(())
     }
@@ -949,12 +984,17 @@ impl NodeTrust {
             .revocations_open_sent
             .entry((peer, group.0, group.1))
             .or_default();
+        // What the node's own tools signed goes after the rest of what
+        // decides (row 40 (e)): it may decide only beside a thief's
+        // Revocation in the same turn, so a peer must take that one first,
+        // or it refuses the honest one. The open ones go after it: they cut
+        // nothing (row 40 (d)), so it needs none of them, and a thief may
+        // sign many, which would hold it back a page each.
         let mut out = each;
-        out.extend(open.into_iter().filter(|o| sent.insert(*o)));
-        // What the node's own tools signed goes last (row 40 (e)): it may
-        // decide only beside a thief's Revocation in the same turn, so a
-        // peer must take that one first, or it refuses the honest one.
         out.sort_by_key(|o| (aside.contains(o), *o));
+        let mut fresh: Vec<Oid> = open.into_iter().filter(|o| sent.insert(*o)).collect();
+        fresh.sort_by_key(|o| (aside.contains(o), *o));
+        out.extend(fresh);
         out
     }
 
@@ -1114,6 +1154,15 @@ impl NodeTrust {
     /// in `oid` order.
     pub fn own_revocations(&self) -> Vec<Oid> {
         self.db().own.keys().copied().collect()
+    }
+
+    /// The tool's own statement kept aside with the Revocation `oid` as its
+    /// `last_good` (row 40 (e)), once the node has held it.
+    pub fn own_last_good(&self, oid: &Oid) -> Option<Oid> {
+        self.db()
+            .own
+            .get(oid)
+            .and_then(|o| o.last_good.as_ref().map(SignedObject::oid))
     }
 
     /// Row 40 (e): stores again what was kept aside for the node's own
@@ -1394,6 +1443,7 @@ impl NodeTrust {
         }
         let mut db = self.db();
         let swept = sweep_into(&mut db, &set)?;
+        let swept_any = !swept.is_empty();
         db.unannounced.extend(swept);
         let brought: HashSet<Kid> = served
             .iter()
@@ -1411,16 +1461,21 @@ impl NodeTrust {
             let mut a = lock(&self.shared.alerts);
             a.withheld = remaining.clone();
         }
-        if remaining.len() == held.len() {
-            return Ok(false);
+        let ended = remaining.len() < held.len();
+        if ended {
+            db.conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'hold'",
+                [kids_to_bytes(&remaining)],
+            )?;
+            set.end_withheld();
+            set.hold_withheld(&remaining);
         }
-        db.conn.execute(
-            "UPDATE meta SET v = ?1 WHERE k = 'hold'",
-            [kids_to_bytes(&remaining)],
-        )?;
-        set.end_withheld();
-        set.hold_withheld(&remaining);
-        Ok(true)
+        // Row 40 (e): what it wrote may let one kept aside decide again;
+        // the next sweep finds nothing new to write, so it would not look.
+        if swept_any {
+            self.restore_own_with(&mut db, &mut set)?;
+        }
+        Ok(ended)
     }
 
     // ----- the §9.1 pruner -----
@@ -1722,7 +1777,8 @@ fn record(db: &mut Db, set: &TrustSet, oids: &[Oid]) -> Result<(), TrustError> {
 /// deleted it meanwhile. What it stores is logged, and with what starts to
 /// decide, handed to the node through [`NodeTrust::sweep`], which sends
 /// each such Revocation to every Ready peer at its group's pace (row 40
-/// (a)). Also notes the `last_good` of one held whose `last_good` was not
+/// (a)); each also gets a new row at the log's end, so a peer not Ready
+/// now pulls it when it next syncs. Also notes the `last_good` of one held whose `last_good` was not
 /// kept aside yet. Returns the Revocations that start to decide.
 fn restore_own(db: &mut Db, set: &mut TrustSet) -> Result<Vec<Oid>, TrustError> {
     if db.own.is_empty() {
@@ -1807,6 +1863,19 @@ fn restore_own(db: &mut Db, set: &mut TrustSet) -> Result<Vec<Oid>, TrustError> 
         // What storing a `last_good` again unlocked may have swept others.
         drop_displaced(db, set)?;
         stored.retain(|o| set.contains(o));
+    }
+    // One held all along that starts to decide is written to the log
+    // again, at its end: a push reaches only the peers Ready now, and a
+    // peer that pulled it before and deleted it since has its bookmark
+    // past its old row, so only a new row serves it to every peer that
+    // syncs later (after a restart too). What was stored again has one.
+    let held: Vec<Oid> = again
+        .iter()
+        .copied()
+        .filter(|o| !stored.contains(o) && set.contains(o))
+        .collect();
+    if !held.is_empty() {
+        record(db, set, &held)?;
     }
     for o in &again {
         if !stored.contains(o) {

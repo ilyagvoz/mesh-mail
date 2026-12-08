@@ -1285,7 +1285,9 @@ impl NodeHandle {
     /// newly stored. An operator key's Revocation of itself is also kept
     /// aside for good, and stored and sent again whenever it would decide
     /// again after a sweep deleted it (design v1.4 row 40 (e),
-    /// [`NodeTrust::insert_own`]).
+    /// [`NodeTrust::insert_own`]). This is the only way in for that: no
+    /// operator tool ships yet, and one that revokes its key must store the
+    /// Revocation here, not through [`NodeTrust::insert`].
     pub fn insert_trust(&self, obj: SignedObject) -> Result<Vec<Oid>, NodeError> {
         let inner = self.get()?;
         let nt = inner.trust.clone().ok_or(NodeError::NoTrust)?;
@@ -3250,9 +3252,12 @@ impl Inner {
             // decides of it then.
             let (revs, rest) = nt.paced_revocations(&rest);
             if revs.is_empty() {
-                for batch in pages(nt.encoded(&rest), self.params.trust_page_bytes) {
-                    self.push_batch(&targets, &batch, true);
-                }
+                self.push_pages(
+                    &targets,
+                    pages(nt.encoded(&rest), self.params.trust_page_bytes),
+                    true,
+                    &[],
+                );
             }
             let rest_set: HashSet<Oid> = rest.iter().copied().collect();
             for s in &targets {
@@ -3281,6 +3286,7 @@ impl Inner {
                     // Revocation was (a Revocation may so go before its
                     // `last_good`, which the peer then asks for); sent again
                     // until answered, like any revocation (§9.4).
+                    let gone: Vec<trust::RevocationGroup> = go.iter().map(|(_, g, _)| *g).collect();
                     let at: HashMap<Oid, Vec<Oid>> =
                         go.into_iter().map(|(first, _, d)| (first, d)).collect();
                     let mut oids: Vec<Oid> = Vec::new();
@@ -3291,15 +3297,21 @@ impl Inner {
                             oids.extend(d);
                         }
                     }
-                    for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
-                        self.push_batch(std::slice::from_ref(s), &batch, true);
-                    }
+                    self.push_pages(
+                        std::slice::from_ref(s),
+                        pages(nt.encoded(&oids), self.params.trust_page_bytes),
+                        true,
+                        &gone,
+                    );
                 }
                 let (send, owed) = nt.records_to_send(kid(s.peer()), slow_link(s), &records);
                 let oids: Vec<Oid> = send.iter().map(|(o, _)| *o).collect();
-                for batch in pages(nt.encoded(&oids), self.params.trust_page_bytes) {
-                    self.push_batch(std::slice::from_ref(s), &batch, false);
-                }
+                self.push_pages(
+                    std::slice::from_ref(s),
+                    pages(nt.encoded(&oids), self.params.trust_page_bytes),
+                    false,
+                    &[],
+                );
                 let mut b = lock(&self.record_backlog);
                 nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
             }
@@ -3310,42 +3322,83 @@ impl Inner {
         }
     }
 
-    /// Sends one PutObjects batch to each of `targets`. With `resend`, a
-    /// send that gets no answer (it timed out, or its stream failed) is
-    /// sent again while the session lives, after `backoff_base`, doubling
-    /// up to `backoff_cap`, at most `trust_push_sends` sends in all: a
-    /// revocation must reach every Ready peer (§8.6, §9.4), not only those
-    /// whose link kept the first send. Any answer ends it (12: the peer
-    /// held it). PeerRecords go once: the pace sends the newest later. A
-    /// push may still arrive after requests sent after it, so what a peer
-    /// must hold before it takes a discovery key it pulls (see
-    /// [`Self::catch_up_trust`]).
-    fn push_batch(self: &Arc<Self>, targets: &[Session], batch: &[Vec<u8>], resend: bool) {
-        let req = trust::put_request(batch);
+    /// Sends PutObjects `batches`, pages of one push, to each of
+    /// `targets`, one after another: a page goes only once the one before
+    /// it was answered, or got none after all its sends, so a peer stores
+    /// them in the order given. A Revocation may decide at a peer only
+    /// after another in the same push (a group's turn carries what the
+    /// node's own tools signed last, row 40 (e)); pages sent side by side
+    /// could arrive the other way round, and the peer would refuse it.
+    /// With `resend`, a send that gets no answer (it timed out, or its
+    /// stream failed) is sent again while the session lives, after
+    /// `backoff_base`, doubling up to `backoff_cap`, at most
+    /// `trust_push_sends` sends in all: a revocation must reach every
+    /// Ready peer (§8.6, §9.4), not only those whose link kept the first
+    /// send. Any answer ends it (12: the peer held it); a page with none
+    /// after all its sends ends the push to that peer, and puts `groups`,
+    /// the Revocation groups whose turn it carried, back in what the peer
+    /// is owed, so the next turn the pace gives sends what decides of each
+    /// again, in order, from its first page. PeerRecords go once: the pace
+    /// sends the newest later. A push may still arrive after
+    /// requests sent after it, so what a peer must hold before it takes a
+    /// discovery key it pulls (see [`Self::catch_up_trust`]).
+    fn push_pages(
+        self: &Arc<Self>,
+        targets: &[Session],
+        batches: Vec<Vec<Vec<u8>>>,
+        resend: bool,
+        groups: &[trust::RevocationGroup],
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        let reqs: Arc<Vec<Request>> =
+            Arc::new(batches.iter().map(|b| trust::put_request(b)).collect());
         let p = &self.params;
         let sends = if resend { p.trust_push_sends.max(1) } else { 1 };
         let (timeout, first, cap) = (p.request_timeout, p.backoff_base, p.backoff_cap);
         let (delay, drops) = (p.trust_push_delay, p.trust_push_drops);
+        let groups: Arc<[trust::RevocationGroup]> = groups.into();
         for s in targets {
-            let (s, req) = (s.clone(), req.clone());
-            add(&self.stats.trust_pushes, 1);
+            let (s, reqs, groups) = (s.clone(), reqs.clone(), groups.clone());
+            let inner = Arc::clone(self);
+            add(&self.stats.trust_pushes, reqs.len() as u64);
             self.go(async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let mut wait = first;
-                for n in 1..=sends {
-                    // A dropped send stands for one that got no answer.
-                    let answered = u32::try_from(n).map_or(true, |n| n > drops)
-                        && s.call(&req, prio::AUTH, timeout).await.is_ok();
-                    if answered || n == sends || s.is_closed() {
-                        return;
+                for req in reqs.iter() {
+                    let mut wait = first;
+                    for n in 1..=sends {
+                        // A dropped send stands for one that got no answer.
+                        let answered = u32::try_from(n).map_or(true, |n| n > drops)
+                            && s.call(req, prio::AUTH, timeout).await.is_ok();
+                        if answered {
+                            break;
+                        }
+                        if s.is_closed() {
+                            return;
+                        }
+                        // A page that got no answer ends the push: the next
+                        // could overtake it, and a link that answers nothing
+                        // would hold every page's sends in turn. Its groups
+                        // are owed again; the rest goes with the peer's next
+                        // sync.
+                        if n == sends {
+                            if !groups.is_empty() {
+                                lock(&inner.revocation_backlog)
+                                    .entry(s.peer())
+                                    .or_default()
+                                    .extend(groups.iter().copied());
+                            }
+                            return;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = s.closed() => return,
+                        }
+                        wait = (wait * 2).min(cap);
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(wait) => {}
-                        _ = s.closed() => return,
-                    }
-                    wait = (wait * 2).min(cap);
                 }
             });
         }
@@ -3388,9 +3441,12 @@ impl Inner {
                         .remove(&origin);
                 }
             }
-            for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
-                self.push_batch(std::slice::from_ref(s), &batch, false);
-            }
+            self.push_pages(
+                std::slice::from_ref(s),
+                pages(nt.encoded(&send), self.params.trust_page_bytes),
+                false,
+                &[],
+            );
         }
     }
 
@@ -3416,6 +3472,7 @@ impl Inner {
         for (peer, groups) in owed {
             let s = &ready[&peer];
             let mut send = Vec::new();
+            let mut gone = Vec::new();
             for group in groups {
                 // Taken out first, so a group a store owes meanwhile stays
                 // owed; put back if the pace holds it back.
@@ -3431,6 +3488,7 @@ impl Inner {
                 }
                 if nt.pace_revocation(kid(peer), group, slow_link(s)) {
                     send.extend(nt.group_turn(kid(peer), group, each, open));
+                    gone.push(group);
                 } else {
                     lock(&self.revocation_backlog)
                         .entry(peer)
@@ -3438,9 +3496,12 @@ impl Inner {
                         .insert(group);
                 }
             }
-            for batch in pages(nt.encoded(&send), self.params.trust_page_bytes) {
-                self.push_batch(std::slice::from_ref(s), &batch, true);
-            }
+            self.push_pages(
+                std::slice::from_ref(s),
+                pages(nt.encoded(&send), self.params.trust_page_bytes),
+                true,
+                &gone,
+            );
         }
         let ready: HashSet<Kid> = ready.keys().map(|p| kid(*p)).collect();
         nt.prune_revocation_paces(|p| ready.contains(p));
