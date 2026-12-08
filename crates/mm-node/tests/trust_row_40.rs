@@ -330,3 +330,205 @@ fn open_revocations_go_to_each_peer_once() {
     nt.prune_revocation_paces(|p| *p != to);
     assert_eq!(turn(to), all(&[&late]));
 }
+
+/// Row 40 (e): the operator's own node keeps its tool's Revocation of the
+/// operator's key aside, and sends it again once it decides again
+/// ([`common::own_again`]). The thief's lowest and three heads that join
+/// lower make the node delete it from its trust set, as every node does;
+/// it stays aside, across a restart, and a peer's copy is refused. Once
+/// the thief's lower one comes, it decides again: the node stores it again
+/// and hands it on ([`NodeTrust::sweep`]) to go to every Ready peer, the
+/// one the lower one came from included, at its group's next turn.
+#[test]
+fn an_own_revocation_is_kept_aside_and_sent_again_once_it_decides_again() {
+    let m = Mesh::new(40_905);
+    let s = common::own_again(&m);
+    let op1 = s.key.kid();
+    let from = m.nodes["n3"].key.kid();
+    let to = m.nodes["n2"].key.kid();
+    let dir = tempfile::tempdir().unwrap();
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let _now = clock(&nt, T0);
+    for x in &s.stmts {
+        nt.insert(x.clone()).unwrap();
+    }
+    assert_eq!(
+        nt.insert_own(s.honest.clone()).unwrap(),
+        vec![s.honest.oid()]
+    );
+    assert_eq!(nt.own_revocations(), vec![s.honest.oid()]);
+    for r in std::iter::once(&s.low).chain(&s.heads) {
+        assert!(
+            nt.insert_from(r.clone(), Source::Peer(from))
+                .unwrap()
+                .contains(&r.oid())
+        );
+    }
+    assert!(!nt.contains(&s.honest.oid()), "deleted from the trust set");
+    assert_eq!(nt.own_revocations(), vec![s.honest.oid()], "but kept aside");
+    // A peer's copy is refused, as on every node.
+    assert!(nt.insert_from(s.honest.clone(), Source::Peer(to)).is_err());
+    let _ = nt.sweep().unwrap();
+    // A restart keeps it aside.
+    drop(nt);
+    let nt = NodeTrust::open(dir.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let _now = clock(&nt, T0);
+    assert!(!nt.contains(&s.honest.oid()));
+    assert_eq!(nt.own_revocations(), vec![s.honest.oid()]);
+    let _ = nt.sweep().unwrap();
+    let stored = nt.insert_from(s.lower.clone(), Source::Peer(from)).unwrap();
+    assert!(stored.contains(&s.lower.oid()));
+    assert!(nt.contains(&s.honest.oid()), "stored again");
+    assert!(
+        nt.deciding_revocations((op1, op1))
+            .contains(&s.honest.oid())
+    );
+    let again = nt.sweep().unwrap();
+    assert!(
+        again.contains(&s.honest.oid()),
+        "handed on to go: {again:?}"
+    );
+    let (paced, _) = nt.paced_revocations(&again);
+    assert_eq!(paced, vec![(s.honest.oid(), (op1, op1))]);
+    for peer in [from, to] {
+        let (send, owed) = nt.revocations_to_send(peer, false, &paced);
+        assert!(owed.is_empty());
+        assert!(send[0].2.contains(&s.honest.oid()), "{send:?}");
+    }
+}
+
+/// Row 40 (e): the thief's lower Revocation may reach the node's trust set
+/// behind the store's back, as when the authenticator absorbs a joiner's
+/// bundle (§6.7 step 5). The sweep that writes it to disk, or a prune
+/// that writes it first, then looks at what was kept aside too, and the
+/// honest one goes again as when a peer sends the lower one.
+#[test]
+fn an_own_revocation_decides_again_after_the_authenticator_stores() {
+    for via_prune in [false, true] {
+        let m = Mesh::new(40_908);
+        let s = common::own_again(&m);
+        let from = m.nodes["n3"].key.kid();
+        let (_d, nt) = open(&m);
+        let _now = clock(&nt, T0);
+        for x in &s.stmts {
+            nt.insert(x.clone()).unwrap();
+        }
+        nt.insert_own(s.honest.clone()).unwrap();
+        for r in std::iter::once(&s.low).chain(&s.heads) {
+            nt.insert_from(r.clone(), Source::Peer(from)).unwrap();
+        }
+        assert!(!nt.contains(&s.honest.oid()), "deleted from the trust set");
+        let _ = nt.sweep().unwrap();
+        let absorbed = nt.set().write().unwrap().absorb(vec![s.lower.clone()]);
+        assert!(absorbed.contains(&s.lower.oid()), "{absorbed:?}");
+        assert!(!nt.contains(&s.honest.oid()));
+        if via_prune {
+            let _ = nt.prune(T0).unwrap();
+            assert!(nt.contains(&s.honest.oid()), "stored again by the prune");
+        }
+        let again = nt.sweep().unwrap();
+        assert!(nt.contains(&s.honest.oid()), "stored again");
+        assert!(
+            again.contains(&s.lower.oid()) && again.contains(&s.honest.oid()),
+            "handed on to go: {again:?}"
+        );
+    }
+}
+
+/// Row 40 (e): only the operator's own tool, through
+/// [`NodeTrust::insert_own`], keeps a Revocation aside, and only an
+/// operator key's Revocation of itself: what a peer sends, what the node
+/// stores as its own otherwise (a reload of its log), another kind of
+/// Revocation, and a second of the same key are not.
+#[test]
+fn only_the_tools_own_revocation_of_its_key_is_kept_aside() {
+    let m = Mesh::new(40_906);
+    let s = common::own_again(&m);
+    let from = m.nodes["n3"].key.kid();
+    let (_d, nt) = open(&m);
+    let _now = clock(&nt, T0);
+    for x in &s.stmts {
+        nt.insert(x.clone()).unwrap();
+    }
+    nt.insert_from(s.low.clone(), Source::Peer(from)).unwrap();
+    nt.insert(s.heads[0].clone()).unwrap();
+    assert!(nt.own_revocations().is_empty());
+    let k2 = SigningKey::from_seed(&m.nodes["n2"].key.to_seed());
+    nt.insert_own(self_revocation(&k2, &m, T0)).unwrap();
+    assert!(nt.own_revocations().is_empty(), "a node key's");
+    nt.insert_own(s.heads[1].clone()).unwrap();
+    assert_eq!(nt.own_revocations(), vec![s.heads[1].oid()]);
+    nt.insert_own(s.honest.clone()).unwrap();
+    assert_eq!(nt.own_revocations(), vec![s.heads[1].oid()], "one per key");
+}
+
+/// Row 40 (e): the operator's tool revokes its key only after the thief's
+/// lowest and heads are held, so the node stores its Revocation (its own
+/// tools' objects are stored without a sweep) but it decides nothing, and
+/// no turn of the group carries it. Once the thief's lower one comes it
+/// decides, though the node never deleted it: the node hands it on to go
+/// to every Ready peer, the one the lower one came from included. In a
+/// turn it goes after the thief's Revocations, so a peer takes the lower
+/// one first and then the honest one, which decides there too.
+#[test]
+fn an_own_revocation_held_that_starts_to_decide_goes_again_after_the_rest() {
+    // A mesh in which the honest one sorts before the lower one by `oid`,
+    // so a turn in `oid` order would carry it first.
+    let (m, s) = (40_907..)
+        .map(|seed| {
+            let m = Mesh::new(seed);
+            let s = common::own_again(&m);
+            (m, s)
+        })
+        .find(|(_, s)| s.honest.oid() < s.lower.oid())
+        .unwrap();
+    let op1 = s.key.kid();
+    let from = m.nodes["n3"].key.kid();
+    let (_d, nt) = open(&m);
+    let _now = clock(&nt, T0);
+    for x in &s.stmts {
+        nt.insert(x.clone()).unwrap();
+    }
+    for r in std::iter::once(&s.low).chain(&s.heads) {
+        nt.insert_from(r.clone(), Source::Peer(from)).unwrap();
+    }
+    nt.insert_own(s.honest.clone()).unwrap();
+    assert!(nt.contains(&s.honest.oid()));
+    let (each, open) = nt.deciding_and_open((op1, op1));
+    assert!(!each.contains(&s.honest.oid()) && !open.contains(&s.honest.oid()));
+    let _ = nt.sweep().unwrap();
+    let stored = nt.insert_from(s.lower.clone(), Source::Peer(from)).unwrap();
+    assert!(stored.contains(&s.lower.oid()));
+    assert!(nt.contains(&s.honest.oid()), "never deleted");
+    let again = nt.sweep().unwrap();
+    assert_eq!(again, vec![s.honest.oid()], "handed on to go to every peer");
+    let (paced, _) = nt.paced_revocations(&again);
+    let (send, _) = nt.revocations_to_send(from, false, &paced);
+    let turn = &send[0].2;
+    assert!(turn.contains(&s.lower.oid()));
+    assert_eq!(
+        turn.last(),
+        Some(&s.honest.oid()),
+        "last in the turn: {turn:?}"
+    );
+    // A peer that held the thief's lowest and heads takes the turn in
+    // that order, and holds the honest one after it.
+    let dir2 = tempfile::tempdir().unwrap();
+    let peer = NodeTrust::open(dir2.path(), m.trust(&["n1", "n2", "n3", "n4"])).unwrap();
+    let _now2 = clock(&peer, T0);
+    for x in &s.stmts {
+        peer.insert(x.clone()).unwrap();
+    }
+    for r in std::iter::once(&s.low).chain(&s.heads) {
+        peer.insert_from(r.clone(), Source::Peer(from)).unwrap();
+    }
+    let me = m.nodes["n1"].key.kid();
+    for b in nt.encoded(turn) {
+        let _ = peer.insert_bytes(&b, Source::Peer(me));
+    }
+    assert!(peer.contains(&s.honest.oid()));
+    assert!(
+        peer.deciding_revocations((op1, op1))
+            .contains(&s.honest.oid())
+    );
+}

@@ -317,7 +317,11 @@ async fn a_link_no_peer_holds_raises_an_alert_with_its_evidence() {
     assert_eq!(a[0].oid, s.vote.oid());
     assert_eq!(a[0].key, s.m.ops["op3"].key.kid());
     assert!(a[0].undecided.contains(&s.rev.oid()));
-    assert_eq!(a, nt.read().missing_link_details(TAU));
+    // The alert leaves out who vouches for the key, which is no evidence.
+    let mut details = nt.read().missing_link_details(TAU);
+    assert_eq!(details[0].vouchers, vec![a[0].key]);
+    details[0].vouchers.clear();
+    assert_eq!(a, details);
     // Still held back, never allied again.
     assert!(held_back(&nt.read().judge(TAU, SYNCED).node(&n4)));
     assert_eq!(

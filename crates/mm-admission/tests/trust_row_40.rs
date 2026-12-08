@@ -1768,3 +1768,128 @@ fn d_of_one_last_good_the_one_that_sits_on_it_is_kept() {
     assert!(counts(&t, &ps[3], tau), "P4 counts");
     assert!(!counts(&t, &q5, tau), "Q5 does not");
 }
+
+/// Row 40 (e): an honest operator's Revocation of its own key that a sweep
+/// deleted can decide again ([`common::own_again`]). The thief's lowest
+/// and three heads that join lower cut it, and it goes (c); while they
+/// decide it would not, so nothing stores it again. Once the thief's lower
+/// one comes, it would decide again, with its `last_good` held or kept
+/// aside by the tool; stored again by the node's own tools it decides, and
+/// the next sweep keeps it. One whose `last_good` the node no longer holds
+/// and that is not given would wait for it, so it would not decide yet.
+#[test]
+fn e_an_own_revocation_deleted_by_a_sweep_decides_again() {
+    let m = Mesh::new(40_050);
+    let s = own_again(&m);
+    let op1 = s.key.kid();
+    let mut t = start(&m);
+    for x in &s.stmts {
+        assert!(t.insert(x.clone()).unwrap().is_stored());
+    }
+    assert!(t.insert(s.honest.clone()).unwrap().is_stored());
+    assert!(t.is_own_revocation_kind(&s.honest));
+    assert!(!t.is_own_revocation_kind(&s.stmts[0]));
+    assert!(
+        t.insert_from(s.low.clone(), peer(&m, "n2"))
+            .unwrap()
+            .is_stored()
+    );
+    assert!(t.contains(&s.honest.oid()), "a head beside the lowest");
+    for h in &s.heads {
+        assert!(
+            t.insert_from(h.clone(), peer(&m, "n2"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    assert!(!t.contains(&s.honest.oid()), "cut by the cap, and deleted");
+    let lg = Some(&s.trunk[5]);
+    assert!(!t.would_decide_again(&s.honest, lg));
+    // From a peer it is refused now.
+    assert!(t.insert_from(s.honest.clone(), peer(&m, "n3")).is_err());
+    assert!(
+        t.insert_from(s.lower.clone(), peer(&m, "n2"))
+            .unwrap()
+            .is_stored()
+    );
+    assert!(t.would_decide_again(&s.honest, lg));
+    assert!(
+        t.would_decide_again(&s.honest, None),
+        "its last_good is held"
+    );
+    // Not a Revocation of a key by itself, or one held: nothing to do.
+    assert!(!t.would_decide_again(&s.lower, None));
+    assert!(t.insert(s.honest.clone()).unwrap().is_stored());
+    assert!(t.deciding_revocations(&op1, &op1).contains(&s.honest.oid()));
+    // The next sweep (after a peer's Revocation) keeps it.
+    let mut c = m.ops["op1"].chain.clone();
+    let late = node_rev(&s.key, &mut c, &m, "n1", T0, T0 + 100);
+    assert!(t.insert_from(late, peer(&m, "n2")).unwrap().is_stored());
+    assert!(t.contains(&s.honest.oid()));
+}
+
+/// Row 40 (e): what the tool keeps aside stands in for a `last_good` the
+/// node no longer holds, but only the statement the Revocation names, by
+/// its own key: another key's statement, or one it does not name, is not
+/// taken, and then it waits for it.
+#[test]
+fn e_a_last_good_kept_aside_counts_only_if_named_and_own() {
+    let mut m = Mesh::new(40_051);
+    let s = own_again(&m);
+    // A Revocation of op1 by itself naming op2's statement, which the node
+    // does not hold: given as kept aside, it is not taken.
+    let n1 = m.nodes["n1"].cert.clone();
+    let theirs = m.endorse("op2", &n1, hlc(T0) + 50);
+    let mut c = m.ops["op1"].chain.clone();
+    let foreign = own_rev(&s.key, &mut c, &m, theirs.oid(), T0 + DAY + 30);
+    // A node that never held the trunk's top.
+    let mut t = start(&m);
+    for x in s.stmts.iter().filter(|x| x.oid() != s.trunk[5].oid()) {
+        assert!(t.insert(x.clone()).unwrap().is_stored());
+    }
+    for r in std::iter::once(&s.low).chain(&s.heads).chain([&s.lower]) {
+        assert!(
+            t.insert_from(r.clone(), peer(&m, "n2"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    assert!(
+        !t.would_decide_again(&s.honest, None),
+        "waits for its last_good"
+    );
+    assert!(
+        !t.would_decide_again(&s.honest, Some(&s.trunk[4])),
+        "not the one named"
+    );
+    assert!(
+        !t.would_decide_again(&foreign, Some(&theirs)),
+        "not its own"
+    );
+    assert!(t.would_decide_again(&s.honest, Some(&s.trunk[5])));
+}
+
+/// Row 40 (e): one that would be kept only as open does not decide again.
+/// A node that lacks a link of the honest one's own walk (as when a prune
+/// dropped it) would keep it open, its branch not known: that is no later
+/// Revocation, and the link, once fetched, cuts it again, so nothing
+/// stores it again for it.
+#[test]
+fn e_one_that_would_only_be_open_does_not_decide_again() {
+    let m = Mesh::new(40_052);
+    let s = own_again(&m);
+    let mut t = start(&m);
+    for x in s.stmts.iter().filter(|x| x.oid() != s.trunk[4].oid()) {
+        assert!(t.insert(x.clone()).unwrap().is_stored());
+    }
+    for r in std::iter::once(&s.low).chain(&s.heads).chain([&s.lower]) {
+        assert!(
+            t.insert_from(r.clone(), peer(&m, "n2"))
+                .unwrap()
+                .is_stored()
+        );
+    }
+    assert!(!t.would_decide_again(&s.honest, Some(&s.trunk[5])));
+    assert!(t.insert(s.trunk[4].clone()).unwrap().is_stored());
+    assert!(t.would_decide_again(&s.honest, Some(&s.trunk[5])));
+}

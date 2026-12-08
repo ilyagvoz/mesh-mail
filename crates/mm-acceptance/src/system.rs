@@ -38,8 +38,11 @@ pub fn current() -> System {
             Part::FalseRejection,
             Part::FalseCode4,
             Part::ForeignRelease,
+            Part::MislabelledMek,
+            Part::ForgedFrom,
             Part::CrashPoint,
             Part::DiskFull,
+            Part::ClockSkew,
             Part::LoseAcceptance,
             Part::SwapList,
         ]

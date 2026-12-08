@@ -1014,3 +1014,154 @@ fn attachment_and_long_body_over_poor_links() {
         n.handle.shutdown();
     }
 }
+
+/// A Bcc recipient on a third node gets its own variant (design §11.2):
+/// sealed only to it, sent in a Submission of its own, filed by its home
+/// node under that variant's `msg_id`, and opened with a verified
+/// signature. The To recipient's node never files it, and the To copy
+/// names no Bcc recipient.
+#[test]
+fn bcc_reaches_a_mailbox_on_another_node() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh bcc"));
+    let kits = [NodeKit::new("n1"), NodeKit::new("n2"), NodeKit::new("n3")];
+    let users = [
+        UserKit::new("a1", 0),
+        UserKit::new("b1", 1),
+        UserKit::new("c1", 2),
+    ];
+    let nodes: Vec<MailNode> = (0..3)
+        .map(|i| start(&rt, mesh, &kits, &users, i, tmp.path()))
+        .collect();
+    for a in 0..3 {
+        for b in 0..3 {
+            if a != b {
+                nodes[a]
+                    .handle
+                    .add_peer(PeerAddr {
+                        id: PeerId(nodes[b].core.id().0),
+                        name: nodes[b].core.name().to_owned(),
+                        addr: nodes[b].handle.local_addr().unwrap(),
+                        link_rate_kbps: None,
+                    })
+                    .unwrap();
+            }
+        }
+    }
+    let mut devices: Vec<Client> = ["A1", "B1", "C1"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            device(
+                &rt,
+                mesh,
+                &kits,
+                &users[i],
+                name,
+                nodes[i].handle.local_addr().unwrap(),
+                tmp.path(),
+            )
+            .0
+        })
+        .collect();
+    for d in &mut devices {
+        d.sync_now().unwrap();
+    }
+    wait_for("the directory to converge", Duration::from_secs(30), || {
+        nodes.iter().all(|n| n.core.records().len() == 3)
+            && nodes[0].core.fingerprint() == nodes[1].core.fingerprint()
+            && nodes[0].core.fingerprint() == nodes[2].core.fingerprint()
+    });
+    let sent_id = devices[0]
+        .send(&Draft {
+            to: "b1@n2".into(),
+            bcc: "c1@n3".into(),
+            subject: "bcc".into(),
+            body: "seen by two".into(),
+            read_receipt: true,
+            ..Draft::default()
+        })
+        .unwrap();
+    let mut variants = Vec::new();
+    wait_for("A1 to seal it", Duration::from_secs(30), || {
+        devices[0].sync_now().unwrap();
+        variants = devices[0].variants(sent_id).unwrap();
+        !variants.is_empty()
+    });
+    assert_eq!(variants.len(), 2, "the visible variant and one Bcc variant");
+    let main = devices[0].message(sent_id).unwrap().msg_id.unwrap();
+    assert_eq!(main, variants[0], "the message's id is its visible variant");
+    let bcc_variant = variants[1];
+
+    // Both recipients open their copy.
+    let mut opened = [None, None];
+    wait_for("B1 and C1 to open it", Duration::from_secs(60), || {
+        for d in &mut devices {
+            d.sync_now().unwrap();
+        }
+        for (k, d) in devices[1..].iter().enumerate() {
+            opened[k] = d
+                .list(Folder::Inbox)
+                .unwrap()
+                .into_iter()
+                .find(|m| !m.locked)
+                .map(|m| (m.id, m.msg_id));
+        }
+        opened.iter().all(Option::is_some)
+    });
+    let (b_local, b_msg) = opened[0].unwrap();
+    let (c_local, c_msg) = opened[1].unwrap();
+    assert_eq!(b_msg, Some(main));
+    assert_eq!(c_msg, Some(bcc_variant), "C1 holds the Bcc variant");
+    let b = devices[1].open_message(b_local).unwrap();
+    let c = devices[2].open_message(c_local).unwrap();
+    for d in [&b, &c] {
+        assert_eq!(d.from, "a1@n1");
+        assert_eq!(d.body, "seen by two");
+        assert_eq!(d.signature, SignatureState::Verified);
+        assert_eq!(d.to, ["b1@n2"]);
+        assert!(d.read_receipt_sent);
+    }
+
+    // Each home node filed its own variant once; n2 never saw c1.
+    assert_eq!(nodes[2].core.filings(), [(bcc_variant, "c1@n3".to_owned())]);
+    assert_eq!(nodes[1].core.filings(), [(main, "b1@n2".to_owned())]);
+
+    // The acceptance run's adapter names every variant by the id it gave
+    // the message at send: c2's filing and C1's copy count for it.
+    let aliases = mm_acceptance::mail::MsgAliases::default();
+    let run_id = aliases
+        .record_sent(&devices[0], "A1", sent_id)
+        .unwrap()
+        .expect("sealed");
+    assert_eq!(run_id.0, main.0);
+    let filed = aliases.filings(nodes[2].core.filings());
+    assert_eq!(filed.len(), 1);
+    assert_eq!(
+        (&filed[0].msg, filed[0].mailbox.as_str()),
+        (&run_id, "c1@n3")
+    );
+    assert_eq!(aliases.message_of(&c_msg.unwrap().0), run_id);
+
+    // The Bcc variant's receipts come back to A1 under its own id.
+    wait_for("C1's read receipt at A1", Duration::from_secs(30), || {
+        devices[2].sync_now().unwrap();
+        devices[0].sync_now().unwrap();
+        let got = devices[0].receipts(&bcc_variant).unwrap();
+        [
+            StatementKind::Accept,
+            StatementKind::Delivery,
+            StatementKind::Read,
+        ]
+        .iter()
+        .all(|k| got.iter().any(|r| r.kind == *k))
+    });
+    for n in &nodes {
+        n.handle.shutdown();
+    }
+}

@@ -762,6 +762,7 @@ impl Node {
         endpoint.refusals_per_minute = p.refusals_per_minute;
         endpoint.refusals_per_minute_per_host = p.refusals_per_minute_per_host;
         endpoint.refusal_block = p.refusal_block;
+        endpoint.refusal_delay = p.refusal_delay;
         if service.is_some() {
             // Devices reach a node that serves them on the same socket.
             endpoint.extra_alpns.push(mm_net::DEVICE_ALPN.to_vec());
@@ -939,22 +940,27 @@ impl NodeHandle {
     pub fn blob_state(&self, root: &Root) -> Result<Option<BlobState>, NodeError> {
         let inner = self.get()?;
         let store = lock(&inner.store);
-        let Some(m) = store.manifest(root)? else {
-            return Ok(None);
-        };
-        let missing = store.missing_chunks(root)?;
-        let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
-        let held = (0..m.have)
-            .filter(|i| !missing.iter().any(|c| c.index == *i))
-            .collect();
-        Ok(Some(BlobState {
-            manifest_have: m.have,
-            manifest_complete: m.complete,
-            count: m.total,
-            chunk_size: m.chunk_size,
-            held,
-            partial,
-        }))
+        Ok(blob_state_in(&store, root)?)
+    }
+
+    /// What is held of `root`, whether `owner` pinned it, and whether
+    /// `owner` is uploading it, read at one moment: no collection of a
+    /// stale upload ([`Self::collect_stale_uploads`]) falls between the
+    /// three, so a Submit that checks its attachments never sees an object
+    /// still held but neither pinned nor uploaded by a mailbox whose upload
+    /// was collected meanwhile.
+    pub fn blob_view(
+        &self,
+        root: &Root,
+        owner: &[u8],
+    ) -> Result<(Option<BlobState>, bool, bool), NodeError> {
+        let inner = self.get()?;
+        let store = lock(&inner.store);
+        Ok((
+            blob_state_in(&store, root)?,
+            store.blob_pinned(root, owner)?,
+            store.uploading(root, owner)?,
+        ))
     }
 
     /// Keeps `root` for `owner` (a mailbox), whatever items reference it:
@@ -968,11 +974,61 @@ impl NodeHandle {
         Ok(lock(&self.get()?.store).blob_pinned(root, owner)?)
     }
 
-    /// Records that the mailbox `owner` is uploading `root`, whose chunk
-    /// list is whole and checked. The root is pinned for it only once it
-    /// has sent the bytes of every chunk ([`Self::finish_upload`]).
-    pub fn begin_upload(&self, root: &Root, owner: &[u8]) -> Result<(), NodeError> {
-        Ok(lock(&self.get()?.store).begin_upload(root, owner)?)
+    /// Records that the mailbox `owner` is uploading `object`, whose
+    /// chunk list is whole and checked. The root is pinned for it only once
+    /// it has sent the bytes of every chunk ([`Self::finish_upload`]). The
+    /// upload is staged until a message names it ([`Self::claim_uploads`]):
+    /// it takes room in `owner`'s `upload_quota`, all it may need held from
+    /// now until it is whole, so an upload once begun can always finish;
+    /// and it is collected once it has made no progress for
+    /// `upload_grace`. Returns `false`, and records nothing, if a new
+    /// upload does not fit in what is left of the quota
+    /// ([`Self::upload_fits`]).
+    pub fn begin_upload(&self, object: &ChunkRef, owner: &[u8]) -> Result<bool, NodeError> {
+        let inner = self.get()?;
+        let now = inner.now();
+        Ok(lock(&inner.store).begin_upload(
+            &object.root,
+            owner,
+            upload_reserve(object),
+            upload_quota(&inner.params),
+            now,
+        )?)
+    }
+
+    /// Whether a new upload of `object` by `owner` fits in what is left of
+    /// its `upload_quota` (see [`Self::begin_upload`]).
+    pub fn upload_fits(&self, object: &ChunkRef, owner: &[u8]) -> Result<bool, NodeError> {
+        let inner = self.get()?;
+        let staged = lock(&inner.store).staged_bytes(owner)?;
+        Ok(staged.saturating_add(upload_reserve(object)) <= upload_quota(&inner.params))
+    }
+
+    /// Bytes of `owner`'s `upload_quota` that its uploads no message names
+    /// yet take here: what each holds, or, until it is whole, what it may
+    /// need if that is more.
+    pub fn staged_bytes(&self, owner: &[u8]) -> Result<u64, NodeError> {
+        Ok(lock(&self.get()?.store).staged_bytes(owner)?)
+    }
+
+    /// Whether `root` is an upload of `owner`'s that no message names yet.
+    pub fn upload_staged(&self, root: &Root, owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).upload_staged(root, owner)?)
+    }
+
+    /// A message of `owner`'s names `roots`: each must be pinned for
+    /// `owner`, and from now on none is collected. Returns `false`, and
+    /// changes nothing, if one is not (never uploaded whole, or collected).
+    pub fn claim_uploads(&self, roots: &[Root], owner: &[u8]) -> Result<bool, NodeError> {
+        Ok(lock(&self.get()?.store).claim_uploads(roots, owner)?)
+    }
+
+    /// Collects every upload that no message names and that no device of
+    /// its mailbox has touched for `upload_grace`. The housekeeping loop
+    /// runs this every `upload_sweep`. Returns how many were collected.
+    pub fn collect_stale_uploads(&self) -> Result<usize, NodeError> {
+        let inner = self.get()?;
+        Ok(inner.collect_stale_uploads()?)
     }
 
     /// Whether `owner` is uploading `root` and has not finished.
@@ -983,6 +1039,8 @@ impl NodeHandle {
     /// As [`Self::put_piece`], for `owner`'s upload: a chunk counts as
     /// held for it only once its bytes came from it, even when the node
     /// holds the chunk already for another object.
+    /// The bytes taken count toward `owner`'s `upload_quota`: a piece past
+    /// it is refused ([`crate::store::OwnedPiece::OverQuota`]).
     pub fn put_owned_piece(
         &self,
         root: &Root,
@@ -991,8 +1049,19 @@ impl NodeHandle {
         data: &[u8],
         last: bool,
         owner: &[u8],
-    ) -> Result<Option<u64>, NodeError> {
-        Ok(lock(&self.get()?.store).put_owned_piece(root, index, offset, data, last, owner)?)
+    ) -> Result<crate::store::OwnedPiece, NodeError> {
+        let inner = self.get()?;
+        let now = inner.now();
+        Ok(lock(&inner.store).put_owned_piece(
+            root,
+            index,
+            offset,
+            data,
+            last,
+            owner,
+            upload_quota(&inner.params),
+            now,
+        )?)
     }
 
     /// What `owner` has sent of `root` in its upload: as
@@ -1213,11 +1282,14 @@ impl NodeHandle {
     /// Stores one of the operator's own statements (a Revocation, say):
     /// kept on disk, pushed to every Ready peer (design §9.4 "Eager
     /// push"), and acted on like one that arrived by sync. Returns the oids
-    /// newly stored.
+    /// newly stored. An operator key's Revocation of itself is also kept
+    /// aside for good, and stored and sent again whenever it would decide
+    /// again after a sweep deleted it (design v1.4 row 40 (e),
+    /// [`NodeTrust::insert_own`]).
     pub fn insert_trust(&self, obj: SignedObject) -> Result<Vec<Oid>, NodeError> {
         let inner = self.get()?;
         let nt = inner.trust.clone().ok_or(NodeError::NoTrust)?;
-        let stored = nt.insert(obj)?;
+        let stored = nt.insert_own(obj)?;
         inner.after_trust_store(stored.clone(), None);
         Ok(stored)
     }
@@ -1286,6 +1358,18 @@ impl Inner {
 
     fn now(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// See [`NodeHandle::collect_stale_uploads`].
+    fn collect_stale_uploads(&self) -> Result<usize, crate::store::StoreError> {
+        let before = self
+            .now()
+            .saturating_sub(self.params.upload_grace.as_millis() as u64);
+        let n = self.store().collect_uploads(before)?;
+        if n > 0 {
+            tracing::info!(node = %self.name, "collected {n} uploads no message names");
+        }
+        Ok(n)
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -3220,7 +3304,8 @@ impl Inner {
                 nt.settle_owed(&send, owed, b.entry(s.peer()).or_default());
             }
         }
-        if standing {
+        // An own Revocation that decides again waits to go (row 40 (e)).
+        if standing || nt.has_unannounced() {
             self.trust_wake.notify_one();
         }
     }
@@ -3823,8 +3908,32 @@ async fn accept_loop(inner: Arc<Inner>) {
     }
 }
 
+/// What an upload of `object` may need: each chunk at its longest
+/// (`chunk_size` plus its tag), the most the node takes of one, and its
+/// entry in the chunk list. Held for the upload until it is whole; then it
+/// takes what the object holds. A device that states a chunk size larger
+/// than it sends only holds more of its own mailbox's room.
+fn upload_reserve(object: &ChunkRef) -> u64 {
+    let per_chunk = object
+        .chunk_size
+        .saturating_add(chunks::CHUNK_TAG)
+        .saturating_add(crate::store::LIST_ENTRY_BYTES);
+    object.count.saturating_mul(per_chunk)
+}
+
+/// The `upload_quota` a node applies: as set, but never less than twice
+/// `max_message_bytes`, so a node whose message limit was raised and its
+/// quota forgotten does not refuse its largest messages for ever. The
+/// default leaves more, for padding, tags and rounding (§16.2).
+pub fn upload_quota(params: &NodeParams) -> u64 {
+    params
+        .upload_quota
+        .max(params.max_message_bytes.saturating_mul(2))
+}
+
 async fn housekeeping_loop(inner: Arc<Inner>) {
     let mut last_rotation = Instant::now();
+    let mut last_upload_sweep = Instant::now();
     loop {
         tokio::time::sleep(inner.params.tick).await;
         if inner.crashed() {
@@ -3868,6 +3977,12 @@ async fn housekeeping_loop(inner: Arc<Inner>) {
         }
         if changed {
             inner.queue_changed.notify_waiters();
+        }
+        if last_upload_sweep.elapsed() >= inner.params.upload_sweep {
+            last_upload_sweep = Instant::now();
+            if let Err(e) = inner.collect_stale_uploads() {
+                tracing::warn!(node = %inner.name, "collecting stale uploads failed: {e}");
+            }
         }
         if last_rotation.elapsed() >= inner.params.cert_rotation {
             last_rotation = Instant::now();
@@ -4345,6 +4460,26 @@ async fn pull_loop(inner: Arc<Inner>, s: Session) {
             }
         }
     }
+}
+
+/// What `store` holds of `root`, or `None` if nothing of it is.
+fn blob_state_in(store: &Store, root: &Root) -> Result<Option<BlobState>, StoreError> {
+    let Some(m) = store.manifest(root)? else {
+        return Ok(None);
+    };
+    let missing = store.missing_chunks(root)?;
+    let partial: Vec<(u64, u64)> = missing.iter().map(|c| (c.index, c.have)).collect();
+    let held = (0..m.have)
+        .filter(|i| !missing.iter().any(|c| c.index == *i))
+        .collect();
+    Ok(Some(BlobState {
+        manifest_have: m.have,
+        manifest_complete: m.complete,
+        count: m.total,
+        chunk_size: m.chunk_size,
+        held,
+        partial,
+    }))
 }
 
 #[cfg(test)]

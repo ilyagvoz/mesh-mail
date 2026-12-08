@@ -177,6 +177,68 @@ impl MailStore {
         Ok(())
     }
 
+    /// Saves this node's newly signed NodeKeys under `key` and raises the
+    /// version of each of `bump`'s directory records, in one transaction.
+    /// Apart, a crash or a failure between the two would leave the new keys
+    /// kept and the versions not raised, for good: the next start reuses
+    /// the kept keys and raises nothing, so the records would have changed
+    /// at the same version, and peers, which take a record only at a
+    /// higher version, would never take them (design §9).
+    pub fn save_node_keys(&mut self, key: &str, keys: &[u8], bump: &[MailboxId]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)",
+            params![key, keys],
+        )?;
+        #[cfg(test)]
+        super::tests::between_key_save_and_bump()?;
+        for mailbox in bump {
+            bump_version(&tx, mailbox)?;
+        }
+        tx.commit()?;
+        #[cfg(test)]
+        super::tests::after_key_commit()?;
+        Ok(())
+    }
+
+    /// After a save of new NodeKeys reported a failure: `Some(true)` if
+    /// the store holds `keys` with each of `bump`'s versions one above
+    /// `versions` and no transaction open (the commit landed), `Some(false)`
+    /// if it holds `old` at `versions` (it did not), `None` if neither, or
+    /// a read fails.
+    pub fn node_keys_outcome(
+        &self,
+        key: &str,
+        keys: &[u8],
+        old: &[u8],
+        bump: &[MailboxId],
+        versions: &[u64],
+    ) -> Option<bool> {
+        #[cfg(test)]
+        if super::tests::fail_key_reread() {
+            return None;
+        }
+        if !self.conn.is_autocommit() {
+            return None;
+        }
+        let saved = self.meta(key).ok()??;
+        let now: Vec<u64> = bump
+            .iter()
+            .map(|m| self.version(m))
+            .collect::<Result<_>>()
+            .ok()?;
+        let raised = now.iter().zip(versions).all(|(n, v)| *n == v + 1);
+        if saved == keys && raised {
+            Some(true)
+        } else if saved == old && now == versions {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     // ----- directory -----
 
     pub fn user_cert(&self, mailbox: &MailboxId) -> Result<Option<Vec<u8>>> {
@@ -299,12 +361,7 @@ impl MailStore {
     }
 
     pub fn bump_version(&self, mailbox: &MailboxId) -> Result<u64> {
-        let v = self.version(mailbox)? + 1;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO versions(mailbox, version) VALUES (?1, ?2)",
-            params![&mailbox.0[..], v],
-        )?;
-        Ok(v)
+        bump_version(&self.conn, mailbox)
     }
 
     pub fn remote(&self, address: &str) -> Result<Option<(u64, Vec<u8>)>> {
@@ -597,6 +654,23 @@ impl MailStore {
         })?;
         rows.collect()
     }
+}
+
+/// Raises a mailbox's directory record version by one (from 0 if it has
+/// none); the new version. Runs alone or inside a transaction.
+fn bump_version(conn: &Connection, mailbox: &MailboxId) -> Result<u64> {
+    // `execute`, not a `RETURNING` row: outside a transaction it reports a
+    // failed commit, which a dropped row reader would not.
+    conn.execute(
+        "INSERT INTO versions(mailbox, version) VALUES (?1, 1)
+         ON CONFLICT(mailbox) DO UPDATE SET version = version + 1",
+        [&mailbox.0[..]],
+    )?;
+    conn.query_row(
+        "SELECT version FROM versions WHERE mailbox = ?1",
+        [&mailbox.0[..]],
+        |r| r.get(0),
+    )
 }
 
 // Reads that also run inside a transaction (a `Transaction` derefs to its

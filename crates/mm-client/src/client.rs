@@ -883,6 +883,9 @@ impl Client {
         let notice = (folder == "inbox" && state == "open")
             .then(|| note.clone())
             .flatten();
+        let rejected_code = (folder == "inbox" && state == "rejected")
+            .then(|| note.as_deref().and_then(rejection_code))
+            .flatten();
         let mut not_counted = Vec::new();
         let (attachments, body_pending, body_failed) = self.attachment_summaries(id.0)?;
         let mut problem = None;
@@ -964,6 +967,7 @@ impl Client {
             locked_reason,
             certified,
             notice,
+            rejected_code,
             read_receipt_requested: read_requested,
             read_receipt_sent: read_sent,
             recipients,
@@ -2157,10 +2161,20 @@ impl Client {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let blobs: Vec<SealedBlob> = from_cbor(&blobs)?;
-            let result = blobs
-                .iter()
-                .try_for_each(|b| self.node.put_blob(b))
-                .and_then(|()| self.node.submit(&submission));
+            // Status 13 on an upload: the mailbox's unsent uploads are at
+            // the server's quota (§11.6 item 8). It passes as other
+            // messages go out or the server collects what was left unsent,
+            // so it only waits, unlike a 13 on the Submit itself.
+            let result = match blobs.iter().try_for_each(|b| self.node.put_blob(b)) {
+                Err(NodeError::Status { code: 13, .. }) => {
+                    self.defer_submission(
+                        &msg_id_bytes,
+                        "your server's space for files not sent yet is full; trying again later",
+                    )?;
+                    continue;
+                }
+                r => r.and_then(|()| self.node.submit(&submission)),
+            };
             match result {
                 Ok(receipt) => match self.crypto.verify_statement(&receipt, None, &NoStatements) {
                     Ok(info) if info.msg_id == msg_id && info.kind == StatementKind::Submission => {
@@ -2591,12 +2605,17 @@ impl Client {
         };
         let now = now_i(self.clock.now_ms());
         let tx = self.store.conn.transaction()?;
+        // Shown as unverified, with the reason (§11.4 step 7): from the
+        // sender its certificates prove, when they do, and otherwise from
+        // nobody, never from the Message's `from` text.
         tx.execute(
-            "UPDATE messages SET state = 'rejected', note = ?2, signature = ?3 WHERE id = ?1",
+            "UPDATE messages SET state = 'rejected', note = ?2, signature = ?3,
+             from_addr = COALESCE(?4, from_addr) WHERE id = ?1",
             params![
                 id,
-                format!("{} (reason code {})", rejection.detail, rejection.code),
-                to_cbor(&SignatureState::Invalid(rejection.detail.clone()))
+                rejection_note(rejection),
+                to_cbor(&SignatureState::Invalid(rejection.detail.clone())),
+                rejection.sender
             ],
         )?;
         tx.execute(
@@ -3161,6 +3180,21 @@ fn oid_of(bytes: &[u8]) -> Result<[u8; 32], ClientError> {
     bytes
         .try_into()
         .map_err(|_| ClientError::Store("bad stored certificate id".into()))
+}
+
+/// The note kept with a message this device refused: the reason for the
+/// user, and the status-3 reason code it sent (§11.4 step 7).
+fn rejection_note(r: &crate::crypto::Rejection) -> String {
+    format!("{} (reason code {})", r.detail, r.code)
+}
+
+/// The reason code in a note [`rejection_note`] wrote.
+fn rejection_code(note: &str) -> Option<u8> {
+    note.strip_suffix(')')?
+        .rsplit_once("(reason code ")?
+        .1
+        .parse()
+        .ok()
 }
 
 fn now_i(ms: u64) -> i64 {

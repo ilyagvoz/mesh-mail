@@ -120,6 +120,18 @@ pub struct OwnedChunks {
     pub partial: Vec<(u64, u64)>,
 }
 
+/// What became of a piece of a mailbox's upload
+/// ([`Store::put_owned_piece`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedPiece {
+    /// Taken or ignored, as [`Store::put_piece`] answers: the bytes now
+    /// held of the chunk, or `None` if the piece was ignored.
+    Held(Option<u64>),
+    /// Refused: it would take the bytes the mailbox's staged uploads hold
+    /// past its quota. Nothing changed.
+    OverQuota,
+}
+
 /// A chunk still to fetch: its index, id and the bytes already held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingChunk {
@@ -158,7 +170,8 @@ pub struct CustodyOutcome {
 /// 2: `delivered.acceptance` (design v1.4 §10.7).
 /// 3: `custody_owed.ttl_ms` (custody owed is kept to the item's ttl + 30 d).
 /// 4: `peer_rates` (each peer link's rate estimate, design §14.6, row 44).
-const SCHEMA_VERSION: i64 = 4;
+/// 5: `staged_uploads` (device uploads no message names yet, §11.6 item 8).
+const SCHEMA_VERSION: i64 = 5;
 
 /// Partial manifests kept aside per root for fetches whose items state
 /// other counts (see [`Store::put_manifest_page`]). With the one in
@@ -170,6 +183,14 @@ pub const MAX_PARKED_MANIFESTS: usize = 3;
 /// How long past an item's ttl custody owed for it is still sent: as long
 /// as the sender keeps custody receipts (design §10.4, "TTL plus 30 days").
 const CUSTODY_KEEP_MS: u64 = 30 * 24 * 3600 * 1000;
+
+/// What one id of a chunk list costs to keep, counted toward an upload's
+/// room (its row and index entry, rounded up).
+pub const LIST_ENTRY_BYTES: u64 = 64;
+
+/// What a mailbox's staged uploads take of its quota (see `staged_uploads`).
+const STAGED_SUM: &str =
+    "SELECT COALESCE(SUM(MAX(bytes, reserved)), 0) FROM staged_uploads WHERE owner = ?1";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
@@ -254,6 +275,26 @@ CREATE TABLE IF NOT EXISTS blob_uploads (
 -- `chunks` table is shared by id across objects, so knowing an id proves
 -- nothing: an upload counts a chunk as the mailbox's only once its bytes
 -- came from it.
+-- A device upload that no message names yet, for the mailbox (`owner`)
+-- uploading it: from its checked chunk list until a Submit names it or a
+-- filing pins it. It counts toward the mailbox's upload quota as the
+-- larger of `bytes`, what the mailbox has sent of it (once whole, what
+-- the object holds), and `reserved`, what it may need, held from its start
+-- until it is whole, so an upload once begun always has room to finish.
+-- `touched_ms` is the mailbox's last progress on any of its uploads (a
+-- chunk list or a whole chunk taken); staged uploads with none for the
+-- grace time are collected: the pin or upload ends, and the chunks go
+-- unless something else references them.
+CREATE TABLE IF NOT EXISTS staged_uploads (
+    root BLOB NOT NULL,
+    owner BLOB NOT NULL,
+    bytes INTEGER NOT NULL,
+    reserved INTEGER NOT NULL,
+    touched_ms INTEGER NOT NULL,
+    PRIMARY KEY (root, owner)
+);
+CREATE INDEX IF NOT EXISTS staged_uploads_by_owner ON staged_uploads(owner);
+CREATE INDEX IF NOT EXISTS staged_uploads_by_touch ON staged_uploads(touched_ms);
 CREATE TABLE IF NOT EXISTS chunk_owners (
     owner BLOB NOT NULL,
     chunk_id BLOB NOT NULL,
@@ -407,6 +448,23 @@ impl Store {
         )?;
         if !has_owed_ttl {
             tx.execute_batch("ALTER TABLE custody_owed ADD COLUMN ttl_ms INTEGER")?;
+        }
+        if version < 5 {
+            // Uploads under way from before staging: unsent for certain, so
+            // staged from now, with their room held as for a new one. One
+            // its mailbox also had pinned (a filing pinned it, which then
+            // left the upload row) is named, and stays so. A finished upload
+            // from then cannot be told from a named one and is kept.
+            tx.execute_batch(
+                "INSERT OR IGNORE INTO staged_uploads (root, owner, bytes, reserved, touched_ms)
+                 SELECT b.root, b.owner, 0,
+                     COALESCE((SELECT m.total * (m.chunk_size + 16 + 64)
+                               FROM manifests m WHERE m.root = b.root), 0),
+                     CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                 FROM blob_uploads b
+                 WHERE NOT EXISTS (SELECT 1 FROM blob_pins p
+                                   WHERE p.root = b.root AND p.owner = b.owner)",
+            )?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         tx.commit()?;
@@ -1564,12 +1622,19 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps `root` for `owner` (see the `blob_pins` table).
+    /// Keeps `root` for `owner` (see the `blob_pins` table). A message
+    /// names it now, so an upload of it by `owner` is no longer staged.
     pub fn pin_blob(&mut self, root: &Root, owner: &[u8]) -> Result<()> {
-        self.conn.execute(
+        let tx = self.tx()?;
+        tx.execute(
             "INSERT OR IGNORE INTO blob_pins (root, owner) VALUES (?1, ?2)",
             params![&root[..], owner],
         )?;
+        tx.execute(
+            "DELETE FROM staged_uploads WHERE root = ?1 AND owner = ?2",
+            params![&root[..], owner],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1583,13 +1648,131 @@ impl Store {
     }
 
     /// Records that `owner` is uploading `root`, whose chunk list is whole
-    /// and checked (see the `blob_uploads` table).
-    pub fn begin_upload(&mut self, root: &Root, owner: &[u8]) -> Result<()> {
-        self.conn.execute(
+    /// and checked (see the `blob_uploads` table), and stages the upload
+    /// (see `staged_uploads`) at `now`, holding `reserve` bytes of
+    /// `owner`'s `quota` for it until it is whole. A new upload is refused,
+    /// and `false` returned, when that does not fit; one already under way
+    /// or pinned for `owner` is left as it is.
+    pub fn begin_upload(
+        &mut self,
+        root: &Root,
+        owner: &[u8],
+        reserve: u64,
+        quota: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let tx = self.tx()?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blob_uploads WHERE root = ?1 AND owner = ?2)
+                 OR EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1 AND owner = ?2)",
+            params![&root[..], owner],
+            |r| r.get(0),
+        )?;
+        if known {
+            return Ok(true);
+        }
+        if Self::staged_in(&tx, owner)?.saturating_add(reserve) > quota {
+            return Ok(false);
+        }
+        tx.execute(
             "INSERT OR IGNORE INTO blob_uploads (root, owner) VALUES (?1, ?2)",
             params![&root[..], owner],
         )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO staged_uploads (root, owner, bytes, reserved, touched_ms)
+             VALUES (?1, ?2, 0, ?3, ?4)",
+            params![&root[..], owner, reserve.min(i64::MAX as u64), now],
+        )?;
+        Self::progress_in(&tx, owner, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// `owner` made progress on its uploads at `now`: a chunk list or a
+    /// chunk taken. The grace time of all its staged uploads starts over,
+    /// so the parts of one message that take turns on a slow link keep
+    /// each other, while uploads that only wait, on each other's room or
+    /// for nothing, age together.
+    fn progress_in(tx: &Transaction<'_>, owner: &[u8], now: u64) -> Result<()> {
+        tx.execute(
+            "UPDATE staged_uploads SET touched_ms = MAX(touched_ms, ?2) WHERE owner = ?1",
+            params![owner, now.min(i64::MAX as u64)],
+        )?;
         Ok(())
+    }
+
+    /// Bytes of `owner`'s quota that its staged uploads take (see
+    /// `staged_uploads`).
+    pub fn staged_bytes(&self, owner: &[u8]) -> Result<u64> {
+        Ok(self.conn.query_row(STAGED_SUM, [owner], |r| r.get(0))?)
+    }
+
+    fn staged_in(tx: &Transaction<'_>, owner: &[u8]) -> Result<u64> {
+        Ok(tx.query_row(STAGED_SUM, [owner], |r| r.get(0))?)
+    }
+
+    /// Whether `root` is a staged upload of `owner`'s.
+    pub fn upload_staged(&self, root: &Root, owner: &[u8]) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM staged_uploads WHERE root = ?1 AND owner = ?2)",
+            params![&root[..], owner],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A message of `owner`'s names `roots`: each must be pinned for
+    /// `owner` (its upload whole), and none of them is staged any more,
+    /// so none is collected. All or nothing, in one transaction with the
+    /// check, so a collection cannot come between the two: returns `false`,
+    /// and changes nothing, if a root is not pinned for `owner`.
+    pub fn claim_uploads(&mut self, roots: &[Root], owner: &[u8]) -> Result<bool> {
+        let tx = self.tx()?;
+        for root in roots {
+            let pinned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blob_pins WHERE root = ?1 AND owner = ?2)",
+                params![&root[..], owner],
+                |r| r.get(0),
+            )?;
+            if !pinned {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM staged_uploads WHERE root = ?1 AND owner = ?2",
+                params![&root[..], owner],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Collects every staged upload untouched since before `before_ms`:
+    /// its pin or unfinished upload for its mailbox ends, and the object's
+    /// manifest and chunks go unless an item, another pin or another
+    /// upload still references them (chunks shared by id with other
+    /// objects stay too). Returns how many uploads were collected.
+    pub fn collect_uploads(&mut self, before_ms: u64) -> Result<usize> {
+        let tx = self.tx()?;
+        let stale: Vec<(Vec<u8>, Vec<u8>)> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT root, owner FROM staged_uploads WHERE touched_ms < ?1")?;
+            stmt.query_map([before_ms.min(i64::MAX as u64)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
+        for (root, owner) in &stale {
+            for table in ["staged_uploads", "blob_pins", "blob_uploads"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE root = ?1 AND owner = ?2"),
+                    params![root, owner],
+                )?;
+            }
+        }
+        for (root, _) in &stale {
+            Self::gc_root(&tx, root)?;
+        }
+        tx.commit()?;
+        Ok(stale.len())
     }
 
     /// Whether `owner` is uploading `root` and has not finished.
@@ -1648,6 +1831,17 @@ impl Store {
         tx.execute(
             "DELETE FROM blob_uploads WHERE root = ?1 AND owner = ?2",
             params![&root[..], owner],
+        )?;
+        // Whole: it takes what the object holds, no more and no less: its
+        // chunks at their length, those it holds already for other objects
+        // too, and its chunk list.
+        tx.execute(
+            "UPDATE staged_uploads SET reserved = 0, bytes =
+                 (SELECT COALESCE(SUM(length(c.data)), 0) + COUNT(*) * ?3
+                  FROM manifest_chunks m JOIN chunks c ON c.chunk_id = m.chunk_id
+                  WHERE m.root = ?1)
+             WHERE root = ?1 AND owner = ?2",
+            params![&root[..], owner, LIST_ENTRY_BYTES],
         )?;
         tx.commit()?;
         Ok(true)
@@ -1713,13 +1907,23 @@ impl Store {
         data: &[u8],
         last: bool,
     ) -> Result<Option<u64>> {
-        self.put_piece_for(root, index, offset, data, last, None)
+        Ok(
+            match self.put_piece_for(root, index, offset, data, last, None)? {
+                OwnedPiece::Held(held) => held,
+                OwnedPiece::OverQuota => None,
+            },
+        )
     }
 
     /// As [`Self::put_piece`], for a mailbox's upload: a chunk is taken
     /// until `owner` has sent its bytes itself, even when the node holds
     /// it already for another object, and once they check it is counted
-    /// as the owner's (see the `chunk_owners` table).
+    /// as the owner's (see the `chunk_owners` table). The bytes taken
+    /// count toward `owner`'s staged uploads (see `staged_uploads`), and a
+    /// piece that would take them past `quota` is refused (one within what
+    /// was held for the upload never is); one taken touches the upload at
+    /// `now`, which starts its grace time over.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_owned_piece(
         &mut self,
         root: &Root,
@@ -1728,8 +1932,10 @@ impl Store {
         data: &[u8],
         last: bool,
         owner: &[u8],
-    ) -> Result<Option<u64>> {
-        self.put_piece_for(root, index, offset, data, last, Some(owner))
+        quota: u64,
+        now: u64,
+    ) -> Result<OwnedPiece> {
+        self.put_piece_for(root, index, offset, data, last, Some((owner, quota, now)))
     }
 
     fn put_piece_for(
@@ -1739,8 +1945,20 @@ impl Store {
         offset: u64,
         data: &[u8],
         last: bool,
-        owner: Option<&[u8]>,
-    ) -> Result<Option<u64>> {
+        upload: Option<(&[u8], u64, u64)>,
+    ) -> Result<OwnedPiece> {
+        let owner = upload.map(|(o, _, _)| o);
+        // What `owner`'s staged upload of this root counts changes by.
+        let count = |tx: &Transaction<'_>, delta: i64| -> Result<()> {
+            if let Some((owner, _, _)) = upload {
+                tx.execute(
+                    "UPDATE staged_uploads SET bytes = MAX(bytes + ?3, 0)
+                     WHERE root = ?1 AND owner = ?2",
+                    params![&root[..], owner, delta],
+                )?;
+            }
+            Ok(())
+        };
         let tx = self.tx()?;
         let expected: Option<Vec<u8>> = match owner {
             None => tx
@@ -1763,7 +1981,7 @@ impl Store {
                 .optional()?,
         };
         let Some(expected) = expected.map(id32) else {
-            return Ok(None);
+            return Ok(OwnedPiece::Held(None));
         };
         let chunk_size: u64 = tx.query_row(
             "SELECT chunk_size FROM manifests WHERE root = ?1",
@@ -1780,16 +1998,34 @@ impl Store {
             .optional()?
             .unwrap_or(0);
         if offset != held {
-            return Ok(None);
+            return Ok(OwnedPiece::Held(None));
         }
         if held + data.len() as u64 > max_len {
             tx.execute(
                 "DELETE FROM chunk_parts WHERE root = ?1 AND idx = ?2",
                 params![&root[..], index],
             )?;
+            count(&tx, -(held as i64))?;
             tx.commit()?;
-            return Ok(None);
+            return Ok(OwnedPiece::Held(None));
         }
+        if let Some((owner, quota, _)) = upload {
+            // What this upload takes of the quota now, and with the piece:
+            // nothing more while it stays within what was held for it.
+            let (bytes, reserved): (u64, u64) = tx
+                .query_row(
+                    "SELECT bytes, reserved FROM staged_uploads WHERE root = ?1 AND owner = ?2",
+                    params![&root[..], owner],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or((0, 0));
+            let grows = (bytes + data.len() as u64).saturating_sub(bytes.max(reserved));
+            if grows > 0 && Self::staged_in(&tx, owner)?.saturating_add(grows) > quota {
+                return Ok(OwnedPiece::OverQuota);
+            }
+        }
+        count(&tx, data.len() as i64)?;
         tx.execute(
             "INSERT INTO chunk_parts (root, idx, data) VALUES (?1, ?2, ?3)
              ON CONFLICT (root, idx) DO UPDATE SET data = CAST(data || excluded.data AS BLOB)",
@@ -1811,18 +2047,23 @@ impl Store {
                     "INSERT OR IGNORE INTO chunks (chunk_id, data) VALUES (?1, ?2)",
                     params![&expected[..], whole],
                 )?;
-                if let Some(owner) = owner {
+                if let Some((owner, _, now)) = upload {
                     tx.execute(
                         "INSERT OR IGNORE INTO chunk_owners (owner, chunk_id) VALUES (?1, ?2)",
                         params![owner, &expected[..]],
                     )?;
+                    // A whole chunk that checks is progress: the mailbox's
+                    // grace time starts over. Pieces that come to nothing
+                    // are none.
+                    Self::progress_in(&tx, owner, now)?;
                 }
             } else {
+                count(&tx, -(whole.len() as i64))?;
                 now_held = 0;
             }
         }
         tx.commit()?;
-        Ok(Some(now_held))
+        Ok(OwnedPiece::Held(Some(now_held)))
     }
 
     /// The whole object, if every chunk is held.
@@ -3135,7 +3376,7 @@ mod tests {
         s.put_blob(&merkle_root(&ids[..1]), 4096, &ids[..1], &chunks[..1])
             .unwrap();
         s.put_manifest_page(&object, 0, &ids).unwrap();
-        s.begin_upload(&root, &owner).unwrap();
+        assert!(s.begin_upload(&root, &owner, 0, u64::MAX, 0).unwrap());
         assert!(s.uploading(&root, &owner).unwrap());
         assert!(s.owned_chunks(&root, &owner).unwrap().held.is_empty());
         assert!(!s.finish_upload(&root, &owner).unwrap());
@@ -3151,7 +3392,7 @@ mod tests {
         assert!(s.manifest(&root).unwrap().is_some());
         // Its bytes, from the uploader: then the root is pinned for it.
         for (i, c) in chunks.iter().enumerate() {
-            s.put_owned_piece(&root, i as u64, 0, c, true, &owner)
+            s.put_owned_piece(&root, i as u64, 0, c, true, &owner, u64::MAX, 0)
                 .unwrap();
         }
         assert_eq!(s.owned_chunks(&root, &owner).unwrap().held, vec![0, 1]);
@@ -3159,6 +3400,219 @@ mod tests {
         assert!(s.blob_pinned(&root, &owner).unwrap());
         assert!(!s.uploading(&root, &owner).unwrap());
         assert!(s.owned_chunks(&root, &[2; 16]).unwrap().held.is_empty());
+    }
+
+    /// Uploads one object for `owner` through the store, as ChunkPut does:
+    /// the checked list, then each chunk whole, then the pin.
+    fn upload(s: &mut Store, owner: &[u8], data: &[u8], quota: u64, now: u64) -> Root {
+        let (chunks, ids, object) = split_ref(data, 4096);
+        assert!(s.begin_upload(&object.root, owner, 0, quota, now).unwrap());
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        for (i, c) in chunks.iter().enumerate() {
+            let got = s
+                .put_owned_piece(&object.root, i as u64, 0, c, true, owner, quota, now)
+                .unwrap();
+            assert_eq!(got, OwnedPiece::Held(Some(c.len() as u64)));
+        }
+        assert!(s.finish_upload(&object.root, owner).unwrap());
+        object.root
+    }
+
+    /// What a mailbox's unsent uploads take is bounded: a new upload is
+    /// begun only if the room it may need is left, and then never refused
+    /// halfway; a piece past that room and past the quota is refused and
+    /// changes nothing. A message naming an upload frees its room.
+    #[test]
+    fn unsent_uploads_are_bounded_per_mailbox() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        let quota = 11_000;
+        let first = upload(&mut s, &a, &[1u8; 6000], quota, 0);
+        // Whole: its chunks and its list of two.
+        assert_eq!(s.staged_bytes(&a).unwrap(), 6128);
+        // A second upload of 6000 bytes that holds 4000 at its start: its
+        // first chunk is within that, its second goes past the quota.
+        let (chunks, ids, object) = split_ref(&[2u8; 6000], 4096);
+        assert!(s.begin_upload(&object.root, &a, 4000, quota, 0).unwrap());
+        assert_eq!(s.staged_bytes(&a).unwrap(), 10_128);
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        let put = |s: &mut Store, i: usize| {
+            s.put_owned_piece(&object.root, i as u64, 0, &chunks[i], true, &a, quota, 0)
+                .unwrap()
+        };
+        assert_eq!(put(&mut s, 0), OwnedPiece::Held(Some(4096)));
+        assert_eq!(s.staged_bytes(&a).unwrap(), 10_224);
+        assert_eq!(put(&mut s, 1), OwnedPiece::OverQuota);
+        assert_eq!(s.staged_bytes(&a).unwrap(), 10_224, "nothing counted");
+        assert_eq!(s.owned_chunks(&object.root, &a).unwrap().held, vec![0]);
+        // A third upload whose room is not left is not begun.
+        let third = [3u8; 32];
+        assert!(!s.begin_upload(&third, &a, 777, quota, 0).unwrap());
+        assert!(!s.uploading(&third, &a).unwrap());
+        assert!(s.begin_upload(&third, &a, 776, quota, 0).unwrap());
+        // Another mailbox has its own room.
+        upload(&mut s, &b, &[4u8; 6000], quota, 0);
+        // A message names the first upload: its room is free again, and
+        // the second goes on.
+        assert!(s.claim_uploads(&[first], &a).unwrap());
+        assert_eq!(put(&mut s, 1), OwnedPiece::Held(Some(1904)));
+        // A root not whole for the mailbox cannot be named.
+        assert!(!s.claim_uploads(&[first, third], &a).unwrap());
+        // An upload begun with room for all it sends is never refused, even
+        // with the quota full: what was held for it was counted already.
+        let c = [5u8; 16];
+        let data: Vec<u8> = (0..9000u32).map(|i| (i % 251) as u8).collect();
+        let (chunks, ids, object) = split_ref(&data, 4096);
+        assert!(s.begin_upload(&object.root, &c, 10_000, quota, 0).unwrap());
+        assert!(!s.begin_upload(&[7; 32], &c, 1001, quota, 0).unwrap());
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let got = s
+                .put_owned_piece(&object.root, i as u64, 0, chunk, true, &c, quota, 0)
+                .unwrap();
+            assert_eq!(got, OwnedPiece::Held(Some(chunk.len() as u64)));
+        }
+        assert!(s.finish_upload(&object.root, &c).unwrap());
+        assert_eq!(
+            s.staged_bytes(&c).unwrap(),
+            9000 + 3 * LIST_ENTRY_BYTES,
+            "whole: what it holds"
+        );
+        // A list of chunks the mailbox holds already costs what they hold:
+        // naming one chunk twice over makes no upload free.
+        let (chunks, _, _) = split_ref(&data, 4096);
+        let ids = vec![chunk_id(&chunks[0]); 2];
+        let twice = ChunkRef {
+            root: merkle_root(&ids),
+            count: 2,
+            chunk_size: 4096,
+        };
+        let before = s.staged_bytes(&c).unwrap();
+        assert!(s.begin_upload(&twice.root, &c, 0, u64::MAX, 0).unwrap());
+        s.put_manifest_page(&twice, 0, &ids).unwrap();
+        assert!(s.finish_upload(&twice.root, &c).unwrap());
+        assert_eq!(
+            s.staged_bytes(&c).unwrap(),
+            before + 2 * (4096 + LIST_ENTRY_BYTES)
+        );
+        // A chunk that fails its id gives back what it counted.
+        let before = s.staged_bytes(&b).unwrap();
+        let (_, ids, object) = split_ref(&[5u8; 3000], 4096);
+        assert!(s.begin_upload(&object.root, &b, 0, quota, 0).unwrap());
+        s.put_manifest_page(&object, 0, &ids).unwrap();
+        let wrong = vec![9u8; 3000 + CHUNK_TAG as usize];
+        assert_eq!(
+            s.put_owned_piece(&object.root, 0, 0, &wrong, true, &b, quota, 0)
+                .unwrap(),
+            OwnedPiece::Held(Some(0))
+        );
+        assert_eq!(s.staged_bytes(&b).unwrap(), before);
+    }
+
+    /// An upload no message names goes once it has made no progress for
+    /// the grace time, its chunks with it; one that went on since, a named
+    /// one, and the chunks an item still needs stay.
+    #[test]
+    fn unsent_uploads_are_collected_after_their_grace_time() {
+        let mut s = Store::open_in_memory().unwrap();
+        // Mailbox A stops at 1 000; mailbox B goes on until 5 000.
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        let quota = u64::MAX;
+        let idle = upload(&mut s, &a, &[1u8; 5000], quota, 1_000);
+        let named = upload(&mut s, &a, &[3u8; 5000], quota, 1_000);
+        let filed = upload(&mut s, &a, &[4u8; 5000], quota, 1_000);
+        // Half sent: its list and one chunk.
+        let (chunks, ids, half) = split_ref(&[5u8; 9000], 4096);
+        assert!(s.begin_upload(&half.root, &a, 0, quota, 1_000).unwrap());
+        s.put_manifest_page(&half, 0, &ids).unwrap();
+        s.put_owned_piece(&half.root, 0, 0, &chunks[0], true, &a, quota, 1_000)
+            .unwrap();
+        // Sent, and its item still queued here: the item needs its chunks.
+        let (_, _, queued_obj) = split_ref(&[6u8; 5000], 4096);
+        let queued = upload(&mut s, &a, &[6u8; 5000], quota, 1_000);
+        assert!(s.claim_uploads(&[queued], &a).unwrap());
+        let item = TestItem::mail(node("a"), node("c"), [1; 16], 10_000, b"att".to_vec())
+            .with_chunks(vec![queued_obj]);
+        let bytes = item.encode();
+        let eid = TestCodec.id(&bytes);
+        s.insert_received(&eid, &bytes, &item.meta, &[], 2, node("a"), false, 0)
+            .unwrap();
+        // A message names one, a filing pins another.
+        assert!(s.claim_uploads(&[named], &a).unwrap());
+        s.pin_blob(&filed, &a).unwrap();
+        // B: one part of a message whole at 1 000, another still going on
+        // at 5 000, a chunk at a time: the whole part is kept with it.
+        let done = upload(&mut s, &b, &[7u8; 5000], quota, 1_000);
+        let (tchunks, tids, tobj) = split_ref(&[2u8; 5000], 4096);
+        let going = tobj.root;
+        assert!(s.begin_upload(&going, &b, 0, quota, 1_000).unwrap());
+        s.put_manifest_page(&tobj, 0, &tids).unwrap();
+        s.put_owned_piece(&going, 0, 0, &tchunks[0], true, &b, quota, 1_000)
+            .unwrap();
+        s.put_owned_piece(&going, 1, 0, &tchunks[1], true, &b, quota, 5_000)
+            .unwrap();
+        // Asking what is held, or sending pieces that come to nothing, is
+        // no progress.
+        assert!(s.begin_upload(&idle, &a, 0, quota, 5_000).unwrap());
+        let junk = vec![0u8; 808];
+        assert_eq!(
+            s.put_owned_piece(&half.root, 2, 0, &junk, true, &a, quota, 5_000)
+                .unwrap(),
+            OwnedPiece::Held(Some(0))
+        );
+
+        assert_eq!(s.collect_uploads(1_000).unwrap(), 0, "none older yet");
+        assert_eq!(s.collect_uploads(2_000).unwrap(), 2, "A's idle and half");
+        for gone in [idle, half.root] {
+            assert!(!s.blob_pinned(&gone, &a).unwrap());
+            assert!(!s.uploading(&gone, &a).unwrap());
+            assert!(s.manifest(&gone).unwrap().is_none());
+            assert!(s.read_blob(&gone).unwrap().is_none());
+        }
+        assert!(s.chunk_at(&half.root, 0).unwrap().is_none());
+        for kept in [named, filed, queued] {
+            assert!(s.blob_pinned(&kept, &a).unwrap());
+            assert!(s.blob_complete(&kept).unwrap());
+        }
+        assert_eq!(s.staged_bytes(&a).unwrap(), 0);
+        assert!(s.uploading(&going, &b).unwrap());
+        assert!(s.blob_pinned(&done, &b).unwrap());
+        // B's go in their turn; the item's chunks never do.
+        assert_eq!(s.collect_uploads(i64::MAX as u64).unwrap(), 2);
+        assert!(!s.blob_pinned(&done, &b).unwrap());
+        assert!(s.blob_complete(&queued).unwrap());
+        assert_eq!(s.staged_bytes(&b).unwrap(), 0);
+    }
+
+    /// An upload under way in a store from before staging is staged when
+    /// the store opens, so it is bounded and collected like a new one.
+    #[test]
+    fn uploads_under_way_are_staged_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.db");
+        {
+            let s = Store::open(&path).unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO blob_uploads (root, owner) VALUES (?1, ?2)",
+                    params![&[1u8; 32][..], &[2u8; 16][..]],
+                )
+                .unwrap();
+            // An upload row a filing pinned over, as stores before staging
+            // could hold: the mailbox received the file, so it is named.
+            s.conn
+                .execute_batch(
+                    "INSERT INTO blob_uploads (root, owner) VALUES (zeroblob(32), zeroblob(16));
+                     INSERT INTO blob_pins (root, owner) VALUES (zeroblob(32), zeroblob(16));
+                     PRAGMA user_version = 4;",
+                )
+                .unwrap();
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert!(s.upload_staged(&[1; 32], &[2; 16]).unwrap());
+        assert!(!s.upload_staged(&[0; 32], &[0; 16]).unwrap());
+        assert_eq!(s.collect_uploads(u64::MAX).unwrap(), 1);
+        assert!(s.blob_pinned(&[0; 32], &[0; 16]).unwrap());
     }
 
     #[test]

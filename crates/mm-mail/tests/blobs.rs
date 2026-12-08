@@ -48,6 +48,16 @@ fn node_key() -> SigningKey {
 }
 
 fn start(rt: &tokio::runtime::Runtime, mesh: MeshId, dir: &std::path::Path) -> MailNode {
+    start_with(rt, mesh, dir, NodeParams::default(), Arc::new(SystemClock))
+}
+
+fn start_with(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    dir: &std::path::Path,
+    params: NodeParams,
+    clock: Arc<dyn mm_node::Clock>,
+) -> MailNode {
     let _g = rt.enter();
     let signing = node_key();
     let entry = NodeEntry {
@@ -77,7 +87,7 @@ fn start(rt: &tokio::runtime::Runtime, mesh: MeshId, dir: &std::path::Path) -> M
             mesh.0,
             [0x42; 32],
         )),
-        params: NodeParams::default(),
+        params,
         seed: 1,
         hooks: Vec::new(),
         trust_store: None,
@@ -87,7 +97,7 @@ fn start(rt: &tokio::runtime::Runtime, mesh: MeshId, dir: &std::path::Path) -> M
         setup,
         &dir.join("n1"),
         UdpSocket::bind("127.0.0.1:0").unwrap(),
-        Arc::new(SystemClock),
+        clock,
         {
             let h = rt.handle().clone();
             Arc::new(move |f| {
@@ -99,6 +109,18 @@ fn start(rt: &tokio::runtime::Runtime, mesh: MeshId, dir: &std::path::Path) -> M
 }
 
 fn device(rt: &tokio::runtime::Runtime, mesh: MeshId, node: &MailNode, local: &str) -> DeviceParts {
+    device_named(rt, mesh, node, local, &format!("device {local}"), true)
+}
+
+/// A device of `local`'s mailbox with its own key, from `label`.
+fn device_named(
+    rt: &tokio::runtime::Runtime,
+    mesh: MeshId,
+    node: &MailNode,
+    local: &str,
+    label: &str,
+    primary: bool,
+) -> DeviceParts {
     let _g = rt.enter();
     let home = node_key().kid();
     let addr = node.handle.local_addr().unwrap();
@@ -107,10 +129,10 @@ fn device(rt: &tokio::runtime::Runtime, mesh: MeshId, node: &MailNode, local: &s
         mailbox: mailbox(local),
         home,
         uik: uik(local),
-        device: SigningKey::from_seed(&seed(&format!("device {local}"))),
-        device_kem: KemSecretKey::from_bytes(seed(&format!("device kem {local}"))),
+        device: SigningKey::from_seed(&seed(label)),
+        device_kem: KemSecretKey::from_bytes(seed(&format!("{label} kem"))),
         device_name: local.to_uppercase(),
-        primary: true,
+        primary,
         meks: vec![MailboxKey {
             epoch: 1,
             secret: KemSecretKey::from_bytes(seed(&format!("mek {local}"))),
@@ -796,5 +818,191 @@ fn an_upload_is_kept_over_pages_held_from_an_earlier_fetch() {
         let page = a.node.manifest_page(&blob.root, 0).unwrap();
         assert_eq!((page.total, page.ids), (3, ids));
     }
+    n1.handle.shutdown();
+}
+
+/// The wall clock moved by an offset a test sets: the node's grace time
+/// passes without a real wait.
+#[derive(Debug, Default)]
+struct OffsetClock(std::sync::atomic::AtomicU64);
+
+impl OffsetClock {
+    fn advance(&self, by: Duration) {
+        self.0
+            .fetch_add(by.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl mm_node::Clock for OffsetClock {
+    fn now_ms(&self) -> u64 {
+        now_ms() + self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A blob of `len` bytes of noise in 16 KiB chunks.
+fn blob_of(len: usize, x: u64) -> SealedBlob {
+    let chunks: Vec<Vec<u8>> = noise(len, x)
+        .chunks(16 * 1024)
+        .map(<[u8]>::to_vec)
+        .collect();
+    let ids: Vec<[u8; 32]> = chunks.iter().map(|c| chunk_id(c)).collect();
+    SealedBlob {
+        root: merkle_root(&ids),
+        chunk_size: 16 * 1024,
+        chunks,
+    }
+}
+
+/// Design §11.6 item 8. A mailbox's uploads that no message names are
+/// bounded by the node's upload quota, for all its devices together, and
+/// one past it is refused with status 13; an upload no device touches for
+/// the grace time is collected, while one a message names, or one a
+/// device keeps working on, stays. A device whose upload was collected
+/// uploads it again and sends its message.
+#[test]
+fn unsent_uploads_are_bounded_and_collected_after_their_grace_time() {
+    let rt = runtime();
+    let tmp = tempfile::tempdir().unwrap();
+    let mesh = MeshId(seed("mesh blobs"));
+    let clock = Arc::new(OffsetClock::default());
+    let grace = Duration::from_secs(3600);
+    // Objects of at most 10 chunks of 16 KiB; room for two of them.
+    let params = NodeParams {
+        max_message_bytes: 160_000,
+        upload_quota: 320_000,
+        upload_grace: grace,
+        ..NodeParams::default()
+    };
+    let n1 = start_with(&rt, mesh, tmp.path(), params, clock.clone());
+    let mut laptop = device(&rt, mesh, &n1, "a1");
+    let mut phone = device_named(&rt, mesh, &n1, "a1", "a1's phone", false);
+    let mut z = device(&rt, mesh, &n1, "z1");
+    z.node.refresh().unwrap();
+    phone.node.refresh().unwrap();
+    let start = std::time::Instant::now();
+    let z_record: Vec<_> = loop {
+        let got = laptop.node.refresh().unwrap();
+        if got.len() == 2 {
+            break got.into_iter().filter(|r| r.address == "z1@n1").collect();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{got:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let staged = |n1: &MailNode| n1.handle.staged_bytes(&mailbox("a1").0).unwrap();
+
+    // What one chunk of 16 KiB may need: its bytes, tag and list entry.
+    let room = 16 * 1024 + 16 + 64;
+    // The laptop leaves a 155 KB upload (10 chunks) unsent: it takes its
+    // bytes and its list.
+    let left = blob_of(155_000, 11);
+    laptop.node.put_blob(&left).unwrap();
+    let left_takes = 155_000 + 10 * 64;
+    assert_eq!(staged(&n1), left_takes);
+    // The quota is the mailbox's: the phone cannot begin 150 KB more (10
+    // chunks), and its chunk list is refused before any of its bytes are
+    // taken.
+    let more = blob_of(150_000, 12);
+    assert!(left_takes + 10 * room > 320_000);
+    assert_eq!(status(phone.node.put_blob(&more)), 13);
+    assert_eq!(staged(&n1), left_takes);
+    // 100 KB (7 chunks) fit: the phone begins them, and sends one chunk.
+    let half = blob_of(100_000, 13);
+    let (_, have, whole) = raw_put(&mut phone.node, half.root, 0, &half.manifest(), 7).unwrap();
+    assert_eq!((have, whole), (7, false));
+    let (bitmap, whole) = raw_chunk(&mut phone.node, half.root, 0, &half.chunks[0], 7);
+    assert_eq!((bitmap, whole), (vec![0b1000_0000], false));
+    assert_eq!(staged(&n1), left_takes + 7 * room, "its room is held");
+    // Another mailbox has its own room.
+    z.node.put_blob(&blob_of(150_000, 14)).unwrap();
+
+    // The laptop sends a message with a file: uploaded, then named.
+    let composed = Composed {
+        from: "a1@n1".into(),
+        to: vec!["z1@n1".into()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "the file".into(),
+        body: "here it is".into(),
+        in_reply_to: None,
+        read_receipt: false,
+        certified_read: false,
+        created_ms: now_ms(),
+        attachments: vec![Attachment {
+            name: "f.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: noise(20_000, 14),
+        }],
+    };
+    let variants = laptop
+        .crypto
+        .seal(&composed, &z_record, &mut Counter(0))
+        .unwrap();
+    let sent = &variants[0];
+    assert_eq!(sent.blobs.len(), 1);
+    // The phone's half-sent upload holds the room: the laptop waits.
+    assert_eq!(status(laptop.node.put_blob(&sent.blobs[0])), 13);
+    // The laptop's unsent upload goes once the grace time has passed with
+    // no progress; asking what is held is none. The phone's half goes
+    // with it, and so does Z's unsent upload. Not before.
+    clock.advance(grace / 2);
+    laptop.node.put_blob(&left).unwrap();
+    assert_eq!(n1.handle.collect_stale_uploads().unwrap(), 0);
+    assert_eq!(
+        fetch(&mut laptop.node, &left.root, 10).unwrap().len(),
+        155_000
+    );
+    clock.advance(grace / 2 + Duration::from_secs(1));
+    assert_eq!(n1.handle.collect_stale_uploads().unwrap(), 3);
+    assert_eq!(staged(&n1), 0);
+    assert_eq!(status(laptop.node.manifest_page(&left.root, 0)), 5);
+    assert_eq!(status(fetch(&mut laptop.node, &left.root, 10)), 5);
+    assert_eq!(status(phone.node.manifest_page(&half.root, 0)), 5);
+
+    // Now the message's file fits, and the message names it.
+    laptop.node.put_blob(&sent.blobs[0]).unwrap();
+    assert!(staged(&n1) > 20_000);
+    assert!(!laptop.node.submit(&sent.submission).unwrap().is_empty());
+    assert_eq!(staged(&n1), 0, "a named file leaves the quota");
+    // An upload the phone keeps going on, a chunk at a time over a link
+    // that is mostly down, stays.
+    let kept = blob_of(30_000, 15);
+    raw_put(&mut phone.node, kept.root, 0, &kept.manifest(), 2).unwrap();
+    raw_chunk(&mut phone.node, kept.root, 0, &kept.chunks[0], 2);
+    clock.advance(grace * 2 / 3);
+    let (_, whole) = raw_chunk(&mut phone.node, kept.root, 1, &kept.chunks[1], 2);
+    assert!(whole);
+    clock.advance(grace * 2 / 3);
+    assert_eq!(n1.handle.collect_stale_uploads().unwrap(), 0);
+    assert_eq!(fetch(&mut phone.node, &kept.root, 2).unwrap().len(), 30_000);
+    // The sent file stays, for the sender's devices and its recipient,
+    // however long: a message names it.
+    clock.advance(grace * 10);
+    assert_eq!(
+        n1.handle.collect_stale_uploads().unwrap(),
+        1,
+        "the phone's, at last"
+    );
+    let file = &sent.blobs[0];
+    let count = file.chunks.len() as u64;
+    let want: Vec<u8> = file.chunks.concat();
+    assert_eq!(fetch(&mut phone.node, &file.root, count).unwrap(), want);
+    assert_eq!(fetch(&mut z.node, &file.root, count).unwrap(), want);
+
+    // A message whose file was collected before it was sent: the device
+    // uploads it again and the message goes.
+    let mut late = composed.clone();
+    late.subject = "the file, again".into();
+    late.attachments[0].data = noise(20_000, 16);
+    let later = laptop
+        .crypto
+        .seal(&late, &z_record, &mut Counter(10))
+        .unwrap();
+    let lv = &later[0];
+    laptop.node.put_blob(&lv.blobs[0]).unwrap();
+    clock.advance(grace * 2);
+    assert_eq!(n1.handle.collect_stale_uploads().unwrap(), 1);
+    assert_eq!(status(laptop.node.submit(&lv.submission)), 20);
+    laptop.node.put_blob(&lv.blobs[0]).unwrap();
+    assert!(!laptop.node.submit(&lv.submission).unwrap().is_empty());
     n1.handle.shutdown();
 }
