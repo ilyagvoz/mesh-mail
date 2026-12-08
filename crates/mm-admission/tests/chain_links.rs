@@ -26,7 +26,8 @@ use mm_admission::object::{Revocation, SignedObject, SuspensionVote, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::{Signer, SigningKey};
 use mm_admission::trust::{
-    HELD_BACK, LinkKind, MissingLink, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender, TrustSet,
+    HELD_BACK, LinkKind, MissingLink, NO_VOUCHER, NodeStatus, STRUCK_BY_ITS_OPERATOR, Sender,
+    TrustSet,
 };
 
 /// 60 days on: the vote is past its own §9.1 liveness (hlc + 44 d).
@@ -668,15 +669,17 @@ fn missing(oid: u8, key: u8, kind: LinkKind) -> MissingLink {
         } else {
             vec![]
         },
+        vouchers: vec![],
     }
 }
 
-/// The order links are asked for in (design v1.4 row 35 (e)): in turns,
-/// each turn the next walk link of each key, then the next `last_good` of
-/// each key that its Revocation of itself waits for, whatever their
-/// `oid`s; a key's own in `oid` order; no `oid` twice. So neither key 1's
-/// made-up `last_good`s nor key 8's many walk links hold back another
-/// key's first link.
+/// The order links are asked for in (design v1.4 row 35 (e)), for links
+/// built without vouchers, each its key's own group: in turns, each turn
+/// the next walk link of each key, then the next `last_good` of each key
+/// that its Revocation of itself waits for, whatever their `oid`s; a key's
+/// own in `oid` order; no `oid` twice. So neither key 1's made-up
+/// `last_good`s nor key 8's many walk links hold back another key's first
+/// link.
 #[test]
 fn links_are_asked_for_one_key_in_turn_walk_links_first() {
     use LinkKind::{LastGood, Walk};
@@ -719,6 +722,7 @@ fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
         undecided: vec![],
         kind: LinkKind::LastGood,
         senders,
+        vouchers: vec![],
     };
     let mut links: Vec<MissingLink> = (1..=20)
         .map(|i| lg(i, vec![Sender::Under(p(1))]))
@@ -737,4 +741,162 @@ fn a_keys_last_goods_are_asked_for_one_sender_in_turn() {
         .collect();
     assert_eq!(&order[..6], &[200, 230, 240, 250, 1, 21]);
     assert_eq!(order.len(), 44);
+}
+
+/// Links go in turns by the keys with standing that vouch for their keys
+/// (design v1.4 row 35 (e)): each turn one walk link and then one
+/// `last_good` of each such key's group, within a group one key's a turn,
+/// the group's own key first. So the six keys that operator key 9 vouches
+/// for (a thief of it can mint them), whose made-up `last_good`s sort
+/// lowest, and their walk links, take one place of each kind a turn
+/// between them: key 50's `last_good` (250), which key 3 vouches for and
+/// key 9 too (the thief endorsed it), and key 3's walk link come in the
+/// first turn, and key 9's own walk link (240) first of its group, though
+/// its minted keys' sort lower. A link with no vouchers is its key's own;
+/// keys that nobody with standing vouches for share one group, last.
+#[test]
+fn links_are_asked_for_one_voucher_group_in_turn() {
+    use LinkKind::{LastGood, Walk};
+    let vouched = |oid: u8, key: u8, kind: LinkKind, by: &[u8]| MissingLink {
+        vouchers: by.iter().map(|b| Kid([*b; 32])).collect(),
+        ..missing(oid, key, kind)
+    };
+    let mut links: Vec<MissingLink> = (1..=6).map(|k| vouched(k, k, LastGood, &[9])).collect();
+    links.extend([
+        vouched(7, 1, Walk, &[9]),
+        vouched(8, 2, Walk, &[9]),
+        vouched(240, 9, Walk, &[9]),
+        vouched(250, 50, LastGood, &[3, 9]),
+        vouched(230, 3, Walk, &[3]),
+        missing(100, 60, LastGood),
+        MissingLink {
+            vouchers: vec![NO_VOUCHER],
+            ..missing(101, 70, LastGood)
+        },
+        MissingLink {
+            vouchers: vec![NO_VOUCHER],
+            ..missing(102, 71, LastGood)
+        },
+    ]);
+    let order: Vec<u8> = MissingLink::fetch_order(&links)
+        .iter()
+        .map(|o| o.0[0])
+        .collect();
+    assert_eq!(
+        order,
+        vec![230, 240, 250, 1, 100, 101, 7, 2, 102, 8, 3, 4, 5, 6]
+    );
+}
+
+/// Within a group the group's own key's links take every other place, its
+/// first place first, and the other keys' links go in turns by key in the
+/// places between (design v1.4 row 35 (e)). Operator key 9's own links
+/// (1, 2, 3) and those of keys 5 and 6 that it vouches for: in turns by
+/// key, own first, this was 1, 10, 20, 2, 11, 3.
+#[test]
+fn a_groups_own_key_takes_every_other_place() {
+    let lg = |oid: u8, key: u8| MissingLink {
+        vouchers: vec![Kid([9; 32])],
+        ..missing(oid, key, LinkKind::LastGood)
+    };
+    let links = vec![
+        lg(1, 9),
+        lg(2, 9),
+        lg(3, 9),
+        lg(10, 5),
+        lg(11, 5),
+        lg(20, 6),
+    ];
+    let order: Vec<u8> = MissingLink::fetch_order(&links)
+        .iter()
+        .map(|o| o.0[0])
+        .collect();
+    assert_eq!(order, vec![1, 10, 2, 20, 3, 11]);
+}
+
+/// A stolen operator key's own honest Revocation of itself is not pushed
+/// back by the keys the thief mints under it (design v1.4 row 35 (e)).
+/// The thief of operator key 0x80 mints 4095 node keys, all in that key's
+/// group, each with a Revocation of itself naming a made-up `last_good`,
+/// and signs 100 more Revocations of 0x80 itself, each naming a made-up
+/// `last_good`, all sent from peer 0x10, which sorts ahead of the honest
+/// peer 0x20 that sent the key's honest Revocation of itself. In turns by
+/// key, own first, the honest `last_good` came at place 4096 of 4196
+/// (counted from 0), past the 4096 that a fetch round asks for, half of
+/// them in order; with the key's own links in every other place it comes
+/// at place 2, third.
+#[test]
+fn a_stolen_keys_minted_keys_do_not_push_back_its_own_revocation() {
+    let op = Kid([0x80; 32]);
+    let (rogue, honest) = (Kid([0x10; 32]), Kid([0x20; 32]));
+    let oid = |tag: u8, i: u32| {
+        let mut o = [0u8; 32];
+        o[0] = tag;
+        o[28..].copy_from_slice(&i.to_be_bytes());
+        Oid(o)
+    };
+    let link = |oid: Oid, key: Kid, from: Kid| MissingLink {
+        oid,
+        key,
+        last_good: oid,
+        undecided: vec![],
+        kind: LinkKind::LastGood,
+        senders: vec![Sender::Other(from)],
+        vouchers: vec![op],
+    };
+    let good = Oid([0xee; 32]);
+    let mut links = vec![link(good, op, honest)];
+    links.extend((1..=100).map(|i| link(oid(0, i), op, rogue)));
+    links.extend((1..=4095u32).map(|i| {
+        let mut k = [0u8; 32];
+        k[..4].copy_from_slice(&i.to_be_bytes());
+        link(oid(1, i), Kid(k), rogue)
+    }));
+    let order = MissingLink::fetch_order(&links);
+    assert_eq!(order.len(), 4196);
+    let at = order.iter().position(|o| *o == good).unwrap();
+    assert_eq!(at, 2, "the honest last_good at place {at}");
+    // The thief's first fake of the key, then its first minted key.
+    assert_eq!(&order[..2], &[oid(0, 1), oid(1, 1)]);
+}
+
+/// The edges of a group's own key's every other place (design v1.4 row
+/// 35 (e)): a group whose own key alone has links keeps them in order, one
+/// whose own key has none takes its keys in turns as before, and an `oid`
+/// that the own key and another key of its group both wait for comes once,
+/// at the first place either lane reaches it.
+#[test]
+fn a_groups_own_key_lane_edges() {
+    let lg = |oid: u8, key: u8, by: u8| MissingLink {
+        vouchers: vec![Kid([by; 32])],
+        ..missing(oid, key, LinkKind::LastGood)
+    };
+    let order = |links: &[MissingLink]| -> Vec<u8> {
+        MissingLink::fetch_order(links)
+            .iter()
+            .map(|o| o.0[0])
+            .collect()
+    };
+    // Own key 9 alone.
+    assert_eq!(
+        order(&[lg(3, 9, 9), lg(1, 9, 9), lg(2, 9, 9)]),
+        vec![1, 2, 3]
+    );
+    // No own links: keys 5 and 6 in turns.
+    assert_eq!(
+        order(&[lg(10, 5, 9), lg(11, 5, 9), lg(20, 6, 9)]),
+        vec![10, 20, 11]
+    );
+    // Key 5 also waits for 2: the other keys' lane reaches it first, in
+    // the first turn, so the own key's next turn finds nothing new.
+    assert_eq!(
+        order(&[
+            lg(1, 9, 9),
+            lg(2, 9, 9),
+            lg(2, 5, 9),
+            lg(11, 5, 9),
+            lg(20, 6, 9),
+        ]),
+        vec![1, 2, 20, 11]
+    );
 }

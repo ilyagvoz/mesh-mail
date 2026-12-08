@@ -268,6 +268,10 @@ pub struct MessageDetail {
     /// sealed its key to an older certificate of this device after it had
     /// accepted a newer one (design §11.4).
     pub notice: Option<String>,
+    /// For received mail this device refused: the status-3 reason code it
+    /// sent (§11.5). The message is shown as unverified with that reason,
+    /// never as authentic (§11.4 step 7).
+    pub rejected_code: Option<u8>,
     pub read_receipt_requested: bool,
     pub read_receipt_sent: bool,
     /// For sent mail: one line per recipient.

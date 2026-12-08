@@ -945,6 +945,7 @@ impl Transport {
             .map_err(|e| AdmitError::Handshake(e.to_string()))?;
         let took = started.elapsed();
         let admitting = self.note_inbound(addr, &conn);
+        diallers_ids_in(&conn).await;
         let link = self.settings.server_link;
         let limit = auth_timeout(self.settings.auth_timeout_min, link.initial_rtt);
         let result = tokio::time::timeout(limit, self.auth.respond(&conn))
@@ -1066,6 +1067,47 @@ impl Redial {
     /// joins in: an eighth more than a `handshake`.
     pub fn patience(&self, handshake: Duration) -> Duration {
         (handshake + handshake / 8).max(self.min_wait)
+    }
+}
+
+/// The longest an accepted connection waits for the dialler's connection
+/// IDs before it authenticates (see [`diallers_ids_in`]): an eighth of its
+/// round trip, within these bounds.
+const IDS_WAIT_MIN: Duration = Duration::from_millis(25);
+const IDS_WAIT_MAX: Duration = Duration::from_millis(250);
+
+/// Waits until the dialler's NEW_CONNECTION_ID frames have arrived on
+/// `conn`, an accepted connection whose handshake has finished, or for at
+/// most an eighth of its round trip (see [`IDS_WAIT_MIN`]).
+///
+/// QUIC switches an accepted connection to the dialler's next connection
+/// ID as soon as those frames arrive, and retires the first one. The
+/// dialler stops routing a retired ID the moment the retirement arrives,
+/// so a packet still in flight with the old ID that arrives after it, as
+/// when the link reorders packets a few milliseconds apart, is dropped
+/// and resent only after loss detection, a round trip or more later. The
+/// dialler sends its IDs and its authentication at about the same time,
+/// so without this wait the authentication's answer could be the packet
+/// lost so: the peer had registered the session, and closed any other it
+/// held, while the dialler was left with none for a round trip or two
+/// (seen at 3.5 to 8 s on a 3 s link). Answering after the switch puts
+/// the answer on an ID that the dialler keeps. If the wait runs out, as
+/// when the IDs' packet was lost, the switch comes only once the dialler
+/// resends them, a probe timeout later, long after the answer went out
+/// on the old ID: no reordering of a few milliseconds puts the
+/// retirement ahead of it then. A dialler without IDs to give (zero-
+/// length ones) costs the full wait; this crate's endpoints always give
+/// them.
+async fn diallers_ids_in(conn: &Connection) {
+    let limit = (conn.rtt() / 8).clamp(IDS_WAIT_MIN, IDS_WAIT_MAX);
+    let started = Instant::now();
+    let mut step = Duration::from_millis(1);
+    while conn.stats().frame_rx.new_connection_id == 0
+        && conn.close_reason().is_none()
+        && started.elapsed() < limit
+    {
+        tokio::time::sleep(step.min(limit.saturating_sub(started.elapsed()))).await;
+        step = (step * 2).min(Duration::from_millis(8));
     }
 }
 
@@ -3416,6 +3458,167 @@ mod tests {
         let admitted = lock(&admitted);
         assert_eq!(admitted.len(), 1, "the peer registered one session");
         assert!(!s.is_closed() && !admitted[0].is_closed());
+    }
+
+    /// Authenticates like [`crate::SharedSecretTrust`], and notes how many
+    /// NEW_CONNECTION_ID frames the accepted connection had had from the
+    /// dialler when its authentication began.
+    #[derive(Debug)]
+    struct NotesIds(crate::SharedSecretTrust, Arc<Mutex<Option<u64>>>);
+
+    impl Authenticator for NotesIds {
+        fn local_id(&self) -> PeerId {
+            self.0.local_id()
+        }
+
+        fn initiate<'a>(
+            &'a self,
+            conn: &'a Connection,
+            expected: PeerId,
+        ) -> crate::auth::BoxFuture<'a, Result<Authenticated, AuthError>> {
+            self.0.initiate(conn, expected)
+        }
+
+        fn respond<'a>(
+            &'a self,
+            conn: &'a Connection,
+        ) -> crate::auth::BoxFuture<'a, Result<Responded, AuthError>> {
+            *lock(&self.1) = Some(conn.stats().frame_rx.new_connection_id);
+            self.0.respond(conn)
+        }
+    }
+
+    /// Splits a datagram into its long-header packets and the short-header
+    /// (1-RTT) packet that may end it: QUIC lets a sender coalesce them,
+    /// and a receiver takes each part as well on its own. A datagram it
+    /// cannot read is all long-header part.
+    fn split_short(d: &[u8]) -> (&[u8], &[u8]) {
+        fn varint(b: &[u8], at: usize) -> Option<(usize, usize)> {
+            let n = 1 << (b.get(at)? >> 6);
+            let mut v = u64::from(b[at] & 0x3f);
+            for x in b.get(at + 1..at + n)? {
+                v = (v << 8) | u64::from(*x);
+            }
+            Some((usize::try_from(v).ok()?, n))
+        }
+        // Where the long-header packet at `i` ends.
+        let end = |i: usize| -> Option<usize> {
+            // Version, connection IDs, an Initial's token, length.
+            let mut j = i + 5;
+            j += 1 + usize::from(*d.get(j)?);
+            j += 1 + usize::from(*d.get(j)?);
+            if (d[i] >> 4) & 0x3 == 0 {
+                let (token, n) = varint(d, j)?;
+                j += n + token;
+            }
+            let (len, n) = varint(d, j)?;
+            Some(j + n + len)
+        };
+        let mut i = 0;
+        while i < d.len() && d[i] & 0x80 != 0 {
+            match end(i) {
+                Some(e) if e <= d.len() => i = e,
+                _ => return (d, &[]),
+            }
+        }
+        d.split_at(i)
+    }
+
+    /// A UDP relay to `peer` that passes the dialler's long-header packets
+    /// (Initials, and the Handshake packets that end the handshake) at
+    /// once and holds its 1-RTT packets back `hold`, in order, and holds
+    /// every datagram from the peer back `down`, in order. The peer thus
+    /// finishes the handshake `hold` before it has anything the dialler
+    /// sent with or after its Finished, such as its connection IDs; on a
+    /// real link that gap comes from packets reordered or sent a moment
+    /// apart.
+    async fn relay_holding_1rtt(peer: SocketAddr, hold: Duration, down: Duration) -> SocketAddr {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let ordered = |delay: Duration| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>, SocketAddr)>();
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                while let Some((at, data, to)) = rx.recv().await {
+                    tokio::time::sleep_until((at + delay).into()).await;
+                    let _ = socket.send_to(&data, to).await;
+                }
+            });
+            tx
+        };
+        let (up_late, down_late) = (ordered(hold), ordered(down));
+        tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                let mut dialler = None;
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                    let now = Instant::now();
+                    if from == peer {
+                        if let Some(d) = dialler {
+                            let _ = down_late.send((now, buf[..n].to_vec(), d));
+                        }
+                        continue;
+                    }
+                    dialler = Some(from);
+                    let (long, short) = split_short(&buf[..n]);
+                    if !long.is_empty() {
+                        let _ = socket.send_to(long, peer).await;
+                    }
+                    if !short.is_empty() {
+                        let _ = up_late.send((now, short.to_vec(), peer));
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    /// A dialled peer authenticates only once the dialler's connection IDs
+    /// are in, so its answer goes out on an ID the dialler still routes
+    /// (see `diallers_ids_in`). Here those IDs reach it 10 ms after the
+    /// handshake ends, within its wait of an eighth of a 600 ms round trip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dialled_peer_answers_once_it_has_the_diallers_connection_ids() {
+        use crate::SharedSecretTrust;
+        let (mesh, secret) = ([1; 32], [2; 32]);
+        let (a, b) = (PeerId::for_test_name("a"), PeerId::for_test_name("b"));
+        let noted = Arc::new(Mutex::new(None));
+        let transport = |auth: Arc<dyn Authenticator>, seed| {
+            Transport::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                EndpointSettings::new(b"mm1".to_vec()),
+                auth,
+                seed,
+            )
+            .unwrap()
+        };
+        let dialler = transport(Arc::new(SharedSecretTrust::new(a, mesh, secret)), 1);
+        let peer = Arc::new(transport(
+            Arc::new(NotesIds(
+                SharedSecretTrust::new(b, mesh, secret),
+                noted.clone(),
+            )),
+            2,
+        ));
+        let via = relay_holding_1rtt(peer.local_addr().unwrap(), ms(10), ms(600)).await;
+        let admitted = tokio::spawn({
+            let peer = peer.clone();
+            async move { peer.admit(peer.incoming().await.unwrap()).await }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            dialler.dial(via, b, LinkClass::Lan.settings()),
+        )
+        .await
+        .expect("dial returns")
+        .expect("dial succeeds");
+        admitted.await.unwrap().expect("admitted");
+        let ids = lock(&noted).expect("authentication began");
+        assert!(
+            ids > 0,
+            "authentication began before the dialler's IDs were in"
+        );
     }
 
     fn ms(n: u64) -> Duration {

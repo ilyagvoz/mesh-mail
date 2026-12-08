@@ -79,6 +79,10 @@ fn a_bad_wrap_is_rejected_with_a_signed_reason() {
     let detail = b.message(inbox[0].id).unwrap();
     assert!(detail.locked_reason.unwrap().contains("code 2"));
     assert!(matches!(detail.signature, SignatureState::Invalid(_)));
+    // Shown as unverified with the code it sent (§11.4 step 7), and from
+    // nobody: nothing proves who sent what does not open.
+    assert_eq!(detail.rejected_code, Some(2));
+    assert_eq!(detail.from, "");
     assert!(
         b.search("unopenable").unwrap().is_empty(),
         "nothing unopened is indexed"
@@ -105,6 +109,7 @@ fn a_wrong_key_from_the_node_is_rejected_after_delivery() {
     settle(&mut b);
     let detail = b.message(b.list(Folder::Inbox).unwrap()[0].id).unwrap();
     assert!(detail.locked_reason.unwrap().contains("code 4"));
+    assert_eq!(detail.rejected_code, Some(4));
 }
 
 /// Status 8 on a Release says the DeliveryReceipt itself is wrong for the
@@ -126,6 +131,10 @@ fn a_release_refused_as_invalid_is_not_asked_again() {
     assert_eq!(node.calls(Op::Release), 1, "asked again after status 8");
     let detail = b.message(b.list(Folder::Inbox).unwrap()[0].id).unwrap();
     assert!(detail.locked_reason.unwrap().contains("status 8"));
+    assert_eq!(
+        detail.rejected_code, None,
+        "a refused release is no rejection"
+    );
 
     a.send(&draft("bob@south", "x", "z")).unwrap();
     settle(&mut a);

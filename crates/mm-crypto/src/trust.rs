@@ -396,6 +396,36 @@ pub fn verify_sender(
     dir: &dyn Directory,
     limits: &Limits,
 ) -> Result<SenderInfo, SenderFault> {
+    let sender = verify_signer(sm, mesh, envelope_hlc, dir, limits)?;
+    let m = sender.message.body();
+    let from = &m.from;
+    let user = &sender.user;
+    let addr_ok = parse_address(&from.addr).is_some_and(|(local, name)| {
+        local == user.cert.body().local
+            && (dir.node_name_valid(&user.home, name, hlc_ms(envelope_hlc))
+                || dir.node_name_valid(&user.home, name, m.date))
+    });
+    if from.uik != user.uik_kid()
+        || from.mailbox != user.mailbox()
+        || from.node != user.home
+        || !addr_ok
+    {
+        return Err(SenderFault::Certificates);
+    }
+    Ok(sender)
+}
+
+/// [`verify_sender`] without its `from` check: who signed the Message, as
+/// the certificates it carries prove it. A device that rejects a message
+/// for its `from` (code 8) or its recipients (code 10) shows the sender
+/// from this, never from the Message's text (design §11.4 checks 5 and 7).
+pub fn verify_signer(
+    sm: &SignedObject,
+    mesh: &MeshId,
+    envelope_hlc: u64,
+    dir: &dyn Directory,
+    limits: &Limits,
+) -> Result<SenderInfo, SenderFault> {
     if sm.t() != ObjectType::Message {
         return Err(SenderFault::Format);
     }
@@ -413,20 +443,6 @@ pub fn verify_sender(
     device_valid_at(&device, &user, envelope_hlc, dir).map_err(|_| SenderFault::Certificates)?;
     let message = sig::verify::<Message>(sm, &device.key, mesh, limits)
         .map_err(|_| SenderFault::Signature)?;
-    let m = message.body();
-    let from = &m.from;
-    let addr_ok = parse_address(&from.addr).is_some_and(|(local, name)| {
-        local == user.cert.body().local
-            && (dir.node_name_valid(&user.home, name, hlc_ms(envelope_hlc))
-                || dir.node_name_valid(&user.home, name, m.date))
-    });
-    if from.uik != user.uik_kid()
-        || from.mailbox != user.mailbox()
-        || from.node != user.home
-        || !addr_ok
-    {
-        return Err(SenderFault::Certificates);
-    }
     Ok(SenderInfo {
         message,
         user,
