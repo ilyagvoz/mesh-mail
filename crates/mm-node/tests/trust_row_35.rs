@@ -1679,6 +1679,133 @@ fn a_stolen_operator_keys_4096_minted_keys_do_not_hide_an_honest_last_good() {
     );
 }
 
+/// A Revocation of op2 by itself for compromise, naming `last_good`.
+fn op2_revokes_itself(m: &mut Mesh, last_good: Oid, at: u64) -> SignedObject {
+    let op2 = m.ops["op2"].key.kid();
+    let o = m.ops.get_mut("op2").unwrap();
+    mint::revoke_chained(
+        &o.key,
+        &mut o.chain,
+        m.mesh,
+        Revocation {
+            subject: op2,
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::COMPROMISE,
+            effective: T0,
+            last_good: Some(last_good),
+            evidence: vec![],
+        },
+        at,
+    )
+    .unwrap()
+}
+
+/// op2 is stolen. Its holder revokes it, naming as `last_good` an
+/// Endorsement by op2 that this node lacks, and an honest peer sends that
+/// Revocation; the thief mints `minted` node keys under op2, each with a
+/// Revocation of itself naming a made-up `last_good`, and signs one more
+/// Revocation of op2 naming a made-up `last_good`, all sent from an allied
+/// peer whose id sorts ahead of the honest one's. Returns the honest
+/// `last_good`'s place in the fetch order, the links in all, and whether
+/// the first fetch call asked for it; it asserts that the honest
+/// Revocation is then stored.
+fn stolen_operator_keys_own_revocation(seed: u64, minted: usize) -> (usize, usize, bool) {
+    let mut m = Mesh::new(seed);
+    let (_d, nt) = open(&m);
+    clock(&nt, T0, ClockState::Synced);
+    // Two peers that op2 did not certify, the thief's ahead.
+    let mut peers = [m.nodes["n3"].key.kid(), m.nodes["n4"].key.kid()];
+    peers.sort();
+    let [rogue, honest] = peers;
+    let k = SigningKey::generate(&mut m.rng);
+    let c = m.cert_for(&k, "j2", "op1", (T0, T0 + 300 * DAY), hlc(T0));
+    let good = m.endorse("op2", &c, hlc(T0) + 1);
+    let rv = op2_revokes_itself(&mut m, good.oid(), hlc(T0) + 2);
+    assert!(
+        nt.insert_from(rv.clone(), Source::Peer(honest))
+            .unwrap()
+            .is_empty()
+    );
+    let mut t = Minter {
+        m: &mut m,
+        nt: &nt,
+        op: "op2",
+        rogue: Source::Peer(rogue),
+        at: 8,
+    };
+    for i in 0..minted as u32 {
+        assert!(t.node(Kid([0xff; 32]), false, i + 1).1);
+    }
+    let at = t.next();
+    let mut lg = [0u8; 32];
+    lg[31] = 1;
+    let fake = op2_revokes_itself(&mut m, Oid(lg), at);
+    assert!(matches!(nt.insert_from(fake, Source::Peer(rogue)), Ok(v) if v.is_empty()));
+    let details = nt.read().missing_link_details(T0);
+    assert_eq!(details.len(), minted + 2);
+    let order = MissingLink::fetch_order(&details);
+    let place = order.iter().position(|o| *o == good.oid()).unwrap();
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let g = good.clone();
+    futures_lite_block_on(nt.fetch_missing_links(
+        T0,
+        &[(rogue, false), (honest, true)],
+        |holds, ids| {
+            let want = ids.contains(&g.oid());
+            asked.fetch_or(want, Ordering::SeqCst);
+            let give = *holds && want;
+            let c = g.clone();
+            async move { Some(if give { vec![c.encode()] } else { Vec::new() }) }
+        },
+    ));
+    let asked = asked.load(Ordering::SeqCst);
+    if asked {
+        assert!(nt.contains(&good.oid()));
+        assert!(
+            nt.contains(&rv.oid()),
+            "the honest Revocation was not stored"
+        );
+    }
+    (place, order.len(), asked)
+}
+
+/// A stolen operator key's own honest Revocation of itself is not pushed
+/// back by the keys the thief mints under it (row 35 (e)): they share the
+/// key's group, but the key's own links take every other place of it. In
+/// turns by key, the key's own first, op2's honest `last_good` came after
+/// the thief's fake and all 24 minted keys' (place 25 of 26, counted
+/// from 0); now it comes at place 2, third, after one of each. The full-size case is the slow test below.
+#[test]
+fn a_stolen_operator_keys_minted_keys_do_not_push_back_its_own_revocation() {
+    let (place, total, asked) = stolen_operator_keys_own_revocation(35_927, 24);
+    assert_eq!(total, 26);
+    assert_eq!(place, 2, "honest last_good at place {place} of {total}");
+    assert!(asked, "not asked for in the first fetch");
+}
+
+/// The full-size case of
+/// `a_stolen_operator_keys_minted_keys_do_not_push_back_its_own_revocation`
+/// (row 35 (e)): 4095 minted keys and the thief's fake fill the thief
+/// peer's bound of waiting Revocations. In turns by key the honest
+/// `last_good` came at place 4096 of 4097 (counted from 0), and was asked
+/// for only in the second fetch; now it is at place 2, asked for in the
+/// first, and stored.
+///
+/// Slow (4095 keys minted, certified, endorsed and checked): run with
+/// `--features slow-tests`.
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow: run with --features slow-tests"
+)]
+fn a_stolen_operator_keys_4095_minted_keys_do_not_push_back_its_own_revocation() {
+    let n = MAX_PENDING_REVOCATIONS_PER_PEER - 1;
+    let (place, total, asked) = stolen_operator_keys_own_revocation(35_928, n);
+    assert_eq!(total, n + 2);
+    assert_eq!(place, 2, "honest last_good at place {place} of {total}");
+    assert!(asked, "not asked for in the first fetch");
+}
+
 /// The store judges NodeKeys at the authenticator's clock (row 35 (b)):
 /// one more than a rotation ahead of it is refused.
 #[test]

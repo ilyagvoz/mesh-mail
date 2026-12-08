@@ -4475,8 +4475,9 @@ impl MissingLink {
     /// of each key that
     /// vouches for its key, and each turn of a list takes its next `oid`
     /// not already taken, so each `oid` comes once, at its first place.
-    /// Within a group the links go in turns by key, the group's own key
-    /// first, then the others in id order (a key's walk links in `oid`
+    /// Within a group the group's own key's links take every other place,
+    /// its first place first, and the other keys' links go in turns by key,
+    /// in id order, in the places between (a key's walk links in `oid`
     /// order). A key's `last_good`s go in turns of their own, by the
     /// [`Sender`]s of the Revocations that wait for them: each of the key's
     /// turns takes the next of each sender's (senders in [`Sender`] order,
@@ -4498,6 +4499,16 @@ impl MissingLink {
     /// one sender however many objects it sends, and a node the key
     /// certified (which a thief of an operator key can mint) comes after
     /// every other.
+    ///
+    /// The keys a thief mints under a stolen operator key share that key's
+    /// group, and so does the key's own honest Revocation of itself. So
+    /// that they cannot push it back, the group's own key has every other
+    /// place of its group: the thief's thousands of keys take one place
+    /// between two of its own, and its honest `last_good` is asked for by
+    /// the group's place 2p - 1, where p is its place in the key's own
+    /// turns of senders (both counted from 1). The group's other keys come at most about twice
+    /// as late as they would without it, and only while its own key has
+    /// links waiting.
     pub fn fetch_order(links: &[MissingLink]) -> Vec<Oid> {
         type Keys<T> = BTreeMap<Kid, BTreeMap<Kid, T>>;
         let mut walks: Keys<Vec<Oid>> = BTreeMap::new();
@@ -4535,10 +4546,12 @@ impl MissingLink {
             v.sort();
             v
         };
-        // A group's keys in turns, the group's own key first.
+        // A group's own key in every other place, the group's other keys
+        // in turns in the places between.
         let group = |v: Kid, mut keys: BTreeMap<Kid, Vec<Oid>>| {
             let own = keys.remove(&v);
-            in_turns(vec![own.into_iter().chain(keys.into_values()).collect()])
+            let others = in_turns(vec![keys.into_values().collect()]);
+            in_turns(vec![own.into_iter().chain([others]).collect()])
         };
         let walks: Vec<Vec<Oid>> = walks
             .into_iter()

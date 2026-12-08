@@ -1310,11 +1310,12 @@ impl NodeTrust {
             // OperatorCert can name) never crowd them out; then subjects.
             // The links go in turns by the keys with standing that vouch
             // for their keys, one walk link and then one `last_good` of
-            // each such key's group a turn, within a group one key's a
-            // turn, and a key's `last_good`s in turns by sender (row 35
+            // each such key's group a turn, within a group its own key's
+            // every other place and the other keys' one key's a turn in
+            // between, and a key's `last_good`s in turns by sender (row 35
             // (e)), so no keys that one stolen operator key minted crowd
-            // out another group's links, no key's another key's, and no
-            // sender's another sender's.
+            // out another group's links or that key's own, no key's
+            // another key's, and no sender's another sender's.
             let mut order: Vec<Oid> = MissingLink::fetch_order(&details);
             // Past what a round asks a peer for, half the round goes in
             // order and half to a window over the rest that moves on each
