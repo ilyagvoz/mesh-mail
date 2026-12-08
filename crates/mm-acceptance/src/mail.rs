@@ -1831,6 +1831,16 @@ impl DeviceLoop {
             if d.certified == Some(mm_client::Certified::Waiting) {
                 continue;
             }
+            // On a slow link a large file waits until its user asks for it
+            // (design §14.1); the run's users want every file, so each
+            // asks, and the next sync passes fetch it.
+            for a in &d.attachments {
+                if matches!(a.state, mm_client::AttachmentState::OnRequest { .. }) {
+                    self.client
+                        .request_attachment(s.id, a.index)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             let opened = d.locked_reason.is_none();
             let verified = d.signature == SignatureState::Verified;
             view.inbox.push(Received {

@@ -15,8 +15,9 @@ use super::wire::{
 };
 use crate::crypto::{SealedBlob, StatementKind, merkle_root};
 use crate::node::{
-    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
-    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LinkSpeed, LogEntry,
+    ManifestPage, NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy,
+    SyncState,
 };
 use crate::store::{from_cbor, to_cbor};
 use crate::types::MailboxId;
@@ -71,6 +72,8 @@ struct Mailbox {
     /// Stand in for this user's devices: sign delivery (and read, if asked)
     /// as soon as mail is filed.
     simulated_devices: bool,
+    /// The class this user's links report (design §14.1).
+    link_speed: LinkSpeed,
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +159,7 @@ impl FakeNode {
             floor: 0,
             reachable: true,
             simulated_devices: false,
+            link_speed: LinkSpeed::Fast,
         });
         record(address)
     }
@@ -183,6 +187,14 @@ impl FakeNode {
     pub fn set_user_reachable(&self, address: &str, up: bool) {
         if let Some(mb) = self.lock().mailboxes.get_mut(address) {
             mb.reachable = up;
+        }
+    }
+
+    /// Sets the class this user's links report from now on, as a link
+    /// reclassified from its measurements would (design §14.1).
+    pub fn set_user_link_speed(&self, address: &str, speed: LinkSpeed) {
+        if let Some(mb) = self.lock().mailboxes.get_mut(address) {
+            mb.link_speed = speed;
         }
     }
 
@@ -679,6 +691,14 @@ fn finish<T>(fault: Option<Fault>, value: T) -> Result<T, NodeError> {
 }
 
 impl HomeNode for FakeLink {
+    fn link_speed(&self) -> LinkSpeed {
+        self.node
+            .lock()
+            .mailboxes
+            .get(&self.address)
+            .map_or(LinkSpeed::Fast, |m| m.link_speed)
+    }
+
     fn pull(&mut self, request: &PullRequest) -> Result<PullPage, NodeError> {
         let (mut st, fault) = self.enter(Op::Pull)?;
         if let Some(n) = st.pulls_before_cut {
@@ -778,7 +798,7 @@ impl HomeNode for FakeLink {
         &mut self,
         root: &[u8; 32],
         want: &[(u64, u64)],
-        on_piece: &mut dyn FnMut(ChunkPiece),
+        on_piece: &mut dyn FnMut(ChunkPiece) -> bool,
     ) -> Result<(), NodeError> {
         let (mut st, fault) = self.enter(Op::GetChunks)?;
         let Some(chunks) = st.blobs.get(root).cloned() else {
@@ -808,12 +828,14 @@ impl HomeNode for FakeLink {
                 if st.corrupt_pieces {
                     data[0] ^= 1;
                 }
-                on_piece(ChunkPiece {
+                if !on_piece(ChunkPiece {
                     index,
                     offset: off as u64,
                     data,
                     last: end == chunk.len(),
-                });
+                }) {
+                    return finish(fault, ());
+                }
                 off = end;
                 if off >= chunk.len() {
                     break;

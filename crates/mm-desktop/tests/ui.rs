@@ -963,3 +963,145 @@ fn one_file_dialog_at_a_time_and_none_without_a_message() {
         app.status()
     );
 }
+
+/// On a slow link a large file waits for the user (design §14.1): the
+/// reader shows its size on a Download button, and the file comes once
+/// it is pressed.
+#[test]
+fn a_large_file_on_a_slow_link_waits_for_its_download_button() {
+    let rig = Rig::new();
+    rig.node
+        .set_user_link_speed(ME, mm_client::LinkSpeed::Constrained);
+    // Ada sends a file larger than a slow link fetches unasked.
+    let ada_vault = MemoryVault::default();
+    let mut ada = Client::open(
+        &rig.dir.join("ada.db"),
+        "ada@north",
+        &ada_vault,
+        ClientParts {
+            node: Box::new(rig.node.link("ada@north")),
+            crypto: Box::new(TestCrypto::new(
+                "ada@north",
+                Box::new(rig.clock.clone()),
+                Box::new(SeededRng::new(6)),
+            )),
+            clock: Box::new(rig.clock.clone()),
+            rng: Box::new(SeededRng::new(7)),
+            params: Params::default(),
+        },
+    )
+    .unwrap();
+    let survey: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    ada.send(&Draft {
+        to: ME.into(),
+        subject: "Survey".into(),
+        body: "The survey is attached.".into(),
+        attachments: vec![mm_client::Attachment {
+            name: "survey.bin".into(),
+            mime: "application/octet-stream".into(),
+            data: survey.clone(),
+        }],
+        ..Draft::default()
+    })
+    .unwrap();
+    for _ in 0..4 {
+        ada.sync_now().unwrap();
+    }
+
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let fetch = app.detail().unwrap().attachments[0].download_bytes;
+    assert!(fetch >= 300_000, "{fetch}");
+    let label = format!("Download ({})", mm_desktop::format::size(fetch));
+    let mut ui = simulator(app.view());
+    assert!(ui.find("not downloaded: your connection is slow").is_ok());
+    let _ = ui.click(label.as_str()).unwrap();
+    let pressed: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        matches!(pressed[..], [Message::DownloadAttachment(i, 0)] if i == id),
+        "{pressed:?}"
+    );
+    assert!(app.detail().unwrap().attachments[0].state != mm_client::AttachmentState::Ready);
+
+    let _ = app.update(Message::DownloadAttachment(id, 0));
+    let _ = app.update(Message::SyncNow);
+    assert_eq!(
+        app.detail().unwrap().attachments[0].state,
+        mm_client::AttachmentState::Ready
+    );
+    let mut ui = simulator(app.view());
+    assert!(ui.find("Save as…").is_ok());
+    assert!(ui.find(label.as_str()).is_err());
+    assert_eq!(app.status(), "Up to date.");
+}
+
+/// A copy of my own sent mail, sent from another device, whose text is
+/// too long for a slow link to fetch unasked, has its Download button too.
+#[test]
+fn a_long_sent_copy_on_a_slow_link_has_its_download_button() {
+    let rig = Rig::new();
+    rig.node
+        .set_user_link_speed(ME, mm_client::LinkSpeed::Constrained);
+    let laptop_vault = MemoryVault::default();
+    let mut laptop = Client::open(
+        &rig.dir.join("laptop.db"),
+        ME,
+        &laptop_vault,
+        ClientParts {
+            node: Box::new(rig.node.link(ME)),
+            crypto: Box::new(TestCrypto::new(
+                ME,
+                Box::new(rig.clock.clone()),
+                Box::new(SeededRng::new(8)),
+            )),
+            clock: Box::new(rig.clock.clone()),
+            rng: Box::new(SeededRng::new(9)),
+            params: Params::default(),
+        },
+    )
+    .unwrap();
+    let body: String = (0..1_200_000u32)
+        .map(|i| char::from(b'a' + (i * 7 % 26) as u8))
+        .collect();
+    laptop
+        .send(&Draft {
+            to: "ada@north".into(),
+            subject: "Minutes".into(),
+            body: body.clone(),
+            ..Draft::default()
+        })
+        .unwrap();
+    for _ in 0..4 {
+        laptop.sync_now().unwrap();
+    }
+
+    let vault = MemoryVault::default();
+    let mut app = rig.app(&vault);
+    let _ = app.update(Message::SyncNow);
+    let _ = app.update(Message::ShowView(View::Sent));
+    let id = app.list()[0].id;
+    let _ = app.update(Message::Select(id));
+    let waits = app.detail().unwrap().body_waits.clone().unwrap();
+    assert!(app.detail().unwrap().locked_reason.is_none());
+    let label = format!(
+        "Download the text ({})",
+        mm_desktop::format::size(waits.download_bytes)
+    );
+    let mut ui = simulator(app.view());
+    assert!(ui.find("still being fetched").is_err());
+    let _ = ui.click(label.as_str()).unwrap();
+    let pressed: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        matches!(pressed[..], [Message::DownloadAttachment(i, n)] if i == id && n == waits.index),
+        "{pressed:?}"
+    );
+
+    let _ = app.update(Message::DownloadAttachment(id, waits.index));
+    let _ = app.update(Message::SyncNow);
+    let d = app.detail().unwrap();
+    assert!(d.body_waits.is_none(), "{d:?}");
+    assert_eq!(d.body, body);
+}

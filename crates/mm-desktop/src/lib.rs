@@ -25,9 +25,9 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Font, Subscription, Task, Theme};
 use mm_client::{
-    Attachment, AttachmentState, Certified, Client, Connectivity, DeliveryState, Draft, DraftId,
-    Folder, LocalId, MessageDetail, MessageSummary, Oid, OutboxState, Params, SignatureState,
-    SyncReport,
+    Attachment, AttachmentState, AttachmentSummary, Certified, Client, Connectivity, DeliveryState,
+    Draft, DraftId, Folder, LocalId, MessageDetail, MessageSummary, Oid, OutboxState, Params,
+    SignatureState, SyncReport,
 };
 use picker::{FilePicker, Pick, SystemPicker};
 
@@ -273,6 +273,9 @@ pub enum Message {
     SaveAttachment(LocalId, u32),
     /// Opens the system's dialog to choose where to save a file.
     SaveAttachmentAs(LocalId, u32),
+    /// Fetches a received file, or a long text, that waits for the user's
+    /// ask because the link is slow (design §14.1).
+    DownloadAttachment(LocalId, u32),
     /// Where that dialog said to save it (`None` if it was cancelled).
     SaveAttachmentTo(LocalId, u32, Option<PathBuf>),
     ComposeCertified(bool),
@@ -704,6 +707,22 @@ impl App {
                     Err(e) => format!("Could not save the file: {e}"),
                 };
             }
+            Message::DownloadAttachment(id, index) => {
+                // Kept on this computer: the fetch goes on with each sync,
+                // over dropped links and restarts, until the file is here.
+                let asked = self.client().request_attachment(id, index);
+                match asked {
+                    Ok(()) => {
+                        self.status = if self.connectivity.is_online() {
+                            "Downloading…".into()
+                        } else {
+                            "Offline: it downloads when your server is reachable.".into()
+                        };
+                        task = self.start_sync(true);
+                    }
+                    Err(e) => self.status = format!("Could not download the file: {e}"),
+                }
+            }
             Message::SaveAttachmentAs(id, index) => {
                 if !self.picking {
                     let name = self
@@ -814,6 +833,7 @@ impl App {
                             if !parts.is_empty() {
                                 self.status = format!("Synced: {}.", parts.join(", "));
                             } else if self.status.starts_with("Offline")
+                                || self.status.starts_with("Downloading")
                                 || self.status.starts_with("Back online")
                                 || self.status.starts_with("Sending")
                             {
@@ -1176,6 +1196,16 @@ impl App {
                         }
                         s
                     }
+                    AttachmentState::OnRequest {
+                        chunks_held,
+                        chunks,
+                    } => {
+                        let mut s = "not downloaded: your connection is slow".to_owned();
+                        if *chunks_held > 0 {
+                            s.push_str(&format!(" ({chunks_held} of {chunks} parts here)"));
+                        }
+                        s
+                    }
                     AttachmentState::Failed(why) => format!("cannot be opened: {why}"),
                 };
                 let mut line = row![
@@ -1189,6 +1219,16 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(iced::Center);
+                if matches!(a.state, AttachmentState::OnRequest { .. }) {
+                    line = line.push(
+                        button(text(format!(
+                            "Download ({})",
+                            format::size(a.download_bytes)
+                        )))
+                        .on_press(Message::DownloadAttachment(d.id, a.index))
+                        .style(button::secondary),
+                    );
+                }
                 if a.state == AttachmentState::Ready {
                     line = line
                         .push(
@@ -1218,6 +1258,22 @@ impl App {
                         .style(button::primary),
                 );
             }
+            if let Some(b) = &d.body_waits {
+                page = page.push(download_text_button(d.id, b));
+            }
+        } else if let Some(b) = &d.body_waits {
+            // A copy of your own sent mail has no locked reason, but its
+            // long text waits for the ask all the same on a slow link.
+            page = page
+                .push(rule::horizontal(1))
+                .push(
+                    text(
+                        "The text is long and your connection is slow, so it is \
+                         fetched only when you ask for it.",
+                    )
+                    .style(text::warning),
+                )
+                .push(download_text_button(d.id, b));
         } else if d.body_pending {
             page = page.push(rule::horizontal(1)).push(
                 text("The text is long and is still being fetched from your server.")
@@ -1333,6 +1389,18 @@ fn selected_row(theme: &Theme, status: button::Status) -> button::Style {
         text_color: palette.primary.weak.text,
         ..button::subtle(theme, status)
     }
+}
+
+/// The button that asks for a message's long text, which waits on a slow
+/// link (design §14.1).
+fn download_text_button<'a>(id: LocalId, body: &AttachmentSummary) -> Element<'a, Message> {
+    button(text(format!(
+        "Download the text ({})",
+        format::size(body.download_bytes)
+    )))
+    .on_press(Message::DownloadAttachment(id, body.index))
+    .style(button::primary)
+    .into()
 }
 
 fn state_text<'a>(state: &DeliveryState) -> iced::widget::Text<'a> {

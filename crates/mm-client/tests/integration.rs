@@ -28,6 +28,8 @@ mod common;
 mod attachments;
 #[path = "certified.rs"]
 mod certified;
+#[path = "files_on_slow_links.rs"]
+mod files_on_slow_links;
 #[path = "mail.rs"]
 mod mail;
 #[path = "namesakes.rs"]
