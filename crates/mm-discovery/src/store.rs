@@ -153,7 +153,9 @@ impl KeyStore {
         // A schema 1 store stays at 1 until its first save fills
         // `discovery_removed`: a start that stops before then (a crash, or
         // a failed write) leaves it to be taken up as schema 1 again.
-        if keeps_removed {
+        // A store already at this version writes nothing here, so a node
+        // restarted on a full disk still opens it.
+        if keeps_removed && version != SCHEMA_VERSION {
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
         }
         tx.commit()?;

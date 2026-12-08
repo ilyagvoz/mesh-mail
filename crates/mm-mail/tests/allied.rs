@@ -632,6 +632,28 @@ async fn a_mail_server_keeps_its_discovery_key_across_a_restart() {
     n2.shutdown();
 }
 
+/// A mail server restarted while its disk is full comes up: none of its
+/// stores (node, mail, trust, discovery) writes on an open that has
+/// nothing new to keep, so the full disk (`mm-faultdisk`, real failing
+/// writes) does not stop the start.
+#[cfg(feature = "fault-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mail_server_restarted_on_a_full_disk_starts() {
+    let founding = found_at(&plan(), now_ms()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let kit = NodeBootstrap::decode(&founding.nodes["N2"]).unwrap();
+    let n2 = start(&kit, None, None, dir.path(), false);
+    n2.shutdown();
+    drop(n2);
+
+    mm_faultdisk::set_full(dir.path(), true).unwrap();
+    let n2 = start(&kit, None, None, dir.path(), false);
+    assert!(n2.mail.handle.is_running());
+    mm_faultdisk::set_full(dir.path(), false).unwrap();
+    n2.mail.handle.check_store().unwrap();
+    n2.shutdown();
+}
+
 /// Design §7.3: a mail server's discovery waits for an op-13 answer longer
 /// than a peer holds the op 13 for its trust sync (half the node's request
 /// timeout), so a BUSY is not taken for no answer. Here discovery asks for
