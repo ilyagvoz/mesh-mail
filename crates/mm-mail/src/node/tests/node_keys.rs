@@ -15,7 +15,7 @@ use crate::node::{DAY_MS, NODE_KEYS, RENEW_RETRY_MS};
 use crate::proto::Material;
 
 /// This node's own records (alice's and bob's), in address order.
-fn own(core: &MailCore) -> Vec<(String, u64, Vec<u8>)> {
+pub(super) fn own(core: &MailCore) -> Vec<(String, u64, Vec<u8>)> {
     let mut r = core.records();
     r.retain(|(a, _, _)| a.ends_with("@n1"));
     r
@@ -42,7 +42,7 @@ fn node_keys(bytes: &[u8]) -> NodeKeys {
 }
 
 /// Moves the core's monotonic clock ahead by `ms`.
-fn mono_advance(f: &Fixture, ms: u64) {
+pub(super) fn mono_advance(f: &Fixture, ms: u64) {
     f.core()
         .faults
         .mono_ahead_ms
@@ -463,26 +463,23 @@ fn a_transaction_that_cannot_be_rolled_back_holds_records_back() {
     served_with(&renewed, &new_keys, &new_versions);
 }
 
-/// A record that went out at a version read inside a transaction left
-/// open (another path's failed commit) never has other keys at that
-/// version: once the save in doubt rolls the transaction back, the version
-/// is lower than the one sent, so nothing goes out until a save raises it
-/// above the one sent.
+/// A version the store holds below one a record may have gone out at
+/// (a store put back from a copy, say) never has other keys at that
+/// version: the keys stay in doubt, though they are the old ones, and the
+/// next save raises the version above the one sent. A transaction left
+/// open no longer brings this about: no read sees inside one
+/// ([`MailStore`]'s guard), so this lowers the version by hand.
 #[test]
-fn a_version_rolled_back_below_one_sent_is_raised_above_it() {
-    let alice = user_keys("alice").0;
+fn a_version_held_below_one_sent_is_raised_above_it() {
     let f = Fixture::new();
-    let (keys, versions) = kept(&f);
-    {
-        let mut store = f.core().store();
-        std::mem::forget(store.tx().unwrap());
-        store.bump_version(&alice).unwrap();
-    }
-    let early = own(f.core());
-    assert_eq!(early[0].1, versions[0] + 1, "alice's went out uncommitted");
+    let (keys, sent) = kept(&f);
     f.clock.advance(336 * DAY_MS as i64);
+    FAIL_KEY_SAVE.with(|x| x.set(true));
+    reads_fail();
     assert!(own(f.core()).is_empty(), "the save fails: in doubt");
-    assert_eq!(kept(&f), (keys.clone(), versions.clone()), "rolled back");
+    assert_eq!(kept(&f), (keys.clone(), sent.clone()), "nothing landed");
+    set_version(&f, "alice", sent[0] - 1);
+    reads_work();
     assert!(
         own(f.core()).is_empty(),
         "alice's version is below the one sent"
@@ -491,8 +488,19 @@ fn a_version_rolled_back_below_one_sent_is_raised_above_it() {
     let renewed = own(f.core());
     let (new_keys, new_versions) = kept(&f);
     assert_ne!(new_keys, keys);
-    assert_eq!(new_versions, [versions[0] + 2, versions[1] + 1]);
+    assert_eq!(new_versions, [sent[0] + 1, sent[1] + 1]);
     served_with(&renewed, &new_keys, &new_versions);
+}
+
+/// Sets an account's record version in the store, by a connection of its
+/// own.
+fn set_version(f: &Fixture, local: &str, version: u64) {
+    let db = rusqlite::Connection::open(f.tmp.path().join("n1").join("mail.db")).unwrap();
+    db.execute(
+        "UPDATE versions SET version = ?2 WHERE mailbox = ?1",
+        rusqlite::params![&user_keys(local).0.0[..], version],
+    )
+    .unwrap();
 }
 
 /// Keys in doubt that come to serve again (the mesh's clock stepped back
