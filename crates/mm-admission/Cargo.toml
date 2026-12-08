@@ -48,3 +48,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "syn
 # This crate's fast integration tests, in one binary (see the file).
 [[test]]
 name = "integration"
+
+# Its own binary: it measures its own process's resident memory.
+[[test]]
+name = "trust_row_35_memory"

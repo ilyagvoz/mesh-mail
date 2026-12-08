@@ -37,3 +37,7 @@ workspace = true
 # This crate's fast integration tests, in one binary (see the file).
 [[test]]
 name = "integration"
+
+# Its own binary: it tests the first mailbox opens of a fresh process.
+[[test]]
+name = "first_open"

@@ -15,8 +15,6 @@ mod common;
 mod attachments;
 #[path = "certified.rs"]
 mod certified;
-#[path = "first_open.rs"]
-mod first_open;
 #[path = "mail.rs"]
 mod mail;
 #[path = "namesakes.rs"]

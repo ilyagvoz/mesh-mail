@@ -29,8 +29,6 @@ mod rules;
 mod trust_row_33;
 #[path = "trust_row_35.rs"]
 mod trust_row_35;
-#[path = "trust_row_35_memory.rs"]
-mod trust_row_35_memory;
 #[path = "trust_row_40.rs"]
 mod trust_row_40;
 #[path = "trust_rows.rs"]

@@ -2,7 +2,7 @@
 //! wait on an Endorsement's signer stays within its per-peer bounds, however
 //! often colluding peers make it drop the same NodeCert. A binary of its
 //! own, with one test, so the memory it reads is this test's alone.
-use crate::common;
+mod common;
 use common::*;
 use mm_admission::mint::{self, Chain};
 use mm_admission::object::SignedObject;
