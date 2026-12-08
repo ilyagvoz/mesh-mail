@@ -13,7 +13,7 @@ use mm_admission::TrustSet;
 use mm_admission::beacon::{self, DiscKey, FLAG_JOINERS};
 use mm_admission::ids::Kid;
 use mm_admission::net::system_clock;
-use mm_admission::object::{Revocation, revoke};
+use mm_admission::object::{ObjectType, Revocation, revoke};
 use mm_admission::rng::SeededRng;
 use mm_admission::sig::Signer;
 use mm_admission::trust::ClockState;
@@ -848,9 +848,12 @@ fn an_adopted_key_and_its_adoption_gap_survive_a_restart() {
     assert_eq!(d.current_key(), Some(high));
 }
 
-/// What was acted on is kept by object, not counted: a revocation that
-/// arrives while one acted on is gone from the trust set (pruned, or a
-/// store rebuilt from the kit) is still news at the next start.
+/// What was acted on is kept by object and by node, not counted: a
+/// revocation that arrives while one acted on is gone from the trust set
+/// (pruned, or a store rebuilt from the kit) is still news at the next
+/// start. The one that was gone is news again when it comes back if its
+/// node was allied in between, as it was here: it may have been handed
+/// the key then.
 #[test]
 fn a_new_revocation_is_news_even_when_an_old_one_is_gone() {
     let net = Net::new(48, LinkProfile::perfect());
@@ -878,15 +881,15 @@ fn a_new_revocation_is_news_even_when_an_old_one_is_gone() {
     d.tick();
     assert_eq!(d.planned_rotation(), None, "rotated");
     drop(d);
-    // N3's revocation coming back is not news: it was acted on.
+    // N3 was allied in that start (its revocation gone): its revocation
+    // coming back removes it again, and that is news.
     let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
     trust.write().unwrap().insert(n3).unwrap();
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     d.tick();
-    assert_eq!(
-        d.planned_rotation(),
-        None,
-        "gone and back: acted on already"
+    assert!(
+        d.planned_rotation().is_some(),
+        "N3 allied in between, then revoked again"
     );
 }
 
@@ -1005,4 +1008,424 @@ fn a_revocation_acted_on_while_running_is_not_news_at_the_next_start() {
     drop(d);
     let d = start_n1(&net, dir.path(), &trust, None, &t);
     assert_eq!(d.planned_rotation(), None, "acted on already");
+}
+
+/// A Revocation stored before what gives it its power (rule K, §6.8):
+/// op1's NodeCert of N3 and op1's Revocation of N3 are held, but not the
+/// endorsements that vouch for that NodeCert, so the Revocation does not
+/// count and N3 stays allied: nothing is planned. When the endorsements
+/// arrive, N3 is revoked with no new Revocation: a rotation is planned
+/// then, once, and is not planned again later or at the next start.
+/// Before the fix the rotation came when the Revocation was stored, while
+/// N3 was allied and could still be handed the new key, and none came
+/// once N3 was revoked.
+#[test]
+fn a_revocation_rotates_the_key_once_its_power_arrives() {
+    let mut net = Net::new(55, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let kit = boot.kit.disc_key.clone().unwrap();
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let n3 = net.id("N3");
+    let power = net.late_power("N3");
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    for o in [power.cert, power.revocation] {
+        assert!(trust.write().unwrap().insert(o).unwrap().is_stored());
+    }
+    d.tick();
+    assert!(d.is_allied(&n3), "the Revocation does not count yet");
+    assert_eq!(d.planned_rotation(), None, "nothing to rotate for yet");
+
+    for o in power.endorsements {
+        trust.write().unwrap().insert(o).unwrap();
+    }
+    d.tick();
+    assert!(!d.is_allied(&n3), "revoked once the power is held");
+    let (at, baseline) = d
+        .planned_rotation()
+        .expect("N3 revoked with no new Revocation plans a rotation");
+    assert_eq!(baseline, kit.epoch);
+    t.store(at, Ordering::SeqCst);
+    d.tick();
+    assert_eq!(d.epoch(), kit.epoch + 1, "rotated");
+    // Later, and after a restart: N3's removal was acted on.
+    t.fetch_add(MIN, Ordering::SeqCst);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None);
+    assert_eq!(d.stats().rotations, 1);
+    drop(d);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None, "acted on already");
+    assert_eq!(d.epoch(), kit.epoch + 1);
+}
+
+/// The power arrives while discovery is down (learned just before a
+/// crash): the next start plans the rotation.
+#[test]
+fn a_revocation_whose_power_arrived_while_down_plans_a_rotation_at_start() {
+    let mut net = Net::new(57, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let power = net.late_power("N3");
+    for o in [power.cert, power.revocation] {
+        trust.write().unwrap().insert(o).unwrap();
+    }
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None);
+    drop(d);
+    for o in power.endorsements {
+        trust.write().unwrap().insert(o).unwrap();
+    }
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert!(d.planned_rotation().is_some(), "planned at start");
+}
+
+/// A Revocation of an operator key plans a rotation at once, as before:
+/// its nodes' standing can change in many ways (a `last_good` that
+/// excludes their NodeCerts, endorsements that stop counting).
+#[test]
+fn a_revocation_of_an_operator_plans_a_rotation_at_once() {
+    use mm_admission::mint;
+    let mut net = Net::new(58, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    let mesh = net.ops.mesh;
+    let now = now_ms();
+    let (op4, chain4) = net.ops.keys.get_mut("op4").unwrap();
+    // Everything it signed so far stands.
+    let last_good = chain4.head;
+    let rev = mint::revoke_chained(
+        &*op4,
+        chain4,
+        mesh,
+        Revocation {
+            subject: op4.kid(),
+            subject_kind: revoke::OPERATOR,
+            reason: revoke::COMPROMISE,
+            effective: now - MIN,
+            last_good,
+            evidence: Vec::new(),
+        },
+        mint::hlc(now - MIN),
+    )
+    .unwrap();
+    assert!(trust.write().unwrap().insert(rev).unwrap().is_stored());
+    d.tick();
+    assert!(d.planned_rotation().is_some(), "planned at once");
+}
+
+/// The revocations and suspension votes a trust set holds.
+fn held_ids(trust: &RwLock<TrustSet>) -> Vec<mm_admission::Oid> {
+    trust
+        .read()
+        .unwrap()
+        .objects()
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.object_type(),
+                ObjectType::Revocation | ObjectType::SuspensionVote
+            )
+        })
+        .map(|o| o.oid())
+        .collect()
+}
+
+/// A store kept before removed nodes were (schema 1): what it acted on is
+/// no news at the upgrade, and what it had not acted on still is.
+fn schema_1_store(net: &Net, dir: &std::path::Path, acted: &[mm_admission::Oid]) {
+    let kit = net.boot("N1").kit.disc_key.clone().unwrap();
+    let c = rusqlite::Connection::open(dir.join(mm_discovery::store::FILE_NAME)).unwrap();
+    c.execute_batch(
+        "CREATE TABLE discovery (id INTEGER PRIMARY KEY CHECK (id = 1), cur_epoch INTEGER,
+             cur_key BLOB, began_ms INTEGER, prev_epoch INTEGER, prev_key BLOB,
+             prev_replaced_ms INTEGER, adopted_ms INTEGER, rotate_at_ms INTEGER,
+             rotate_baseline INTEGER);
+         CREATE TABLE discovery_acted (oid BLOB PRIMARY KEY);
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO discovery (id, cur_epoch, cur_key, began_ms) VALUES (1, ?1, ?2, ?3)",
+        rusqlite::params![kit.epoch, kit.key.to_vec(), now_ms()],
+    )
+    .unwrap();
+    for oid in acted {
+        c.execute(
+            "INSERT INTO discovery_acted (oid) VALUES (?1)",
+            [oid.0.to_vec()],
+        )
+        .unwrap();
+    }
+}
+
+/// A revocation held but not acted on by a schema 1 store (learned just
+/// before a crash) is still news at the upgrade.
+#[test]
+fn a_revocation_not_acted_on_before_the_upgrade_plans_a_rotation() {
+    let net = Net::new(60, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let acted = held_ids(&trust);
+    trust
+        .write()
+        .unwrap()
+        .insert(revocation(&net, "N3"))
+        .unwrap();
+    let dir = common::tempdir();
+    schema_1_store(&net, dir.path(), &acted);
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert!(d.planned_rotation().is_some(), "planned at start");
+}
+
+/// A store kept before removed nodes were (schema 1) takes the nodes
+/// removed by what it acted on as no news: upgrading rotates nothing.
+#[test]
+fn a_store_from_before_removed_nodes_were_kept_rotates_nothing_at_upgrade() {
+    let net = Net::new(59, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    trust
+        .write()
+        .unwrap()
+        .insert(revocation(&net, "N3"))
+        .unwrap();
+    let dir = common::tempdir();
+    schema_1_store(&net, dir.path(), &held_ids(&trust));
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert!(!d.is_allied(&net.id("N3")));
+    assert_eq!(d.planned_rotation(), None, "N3's revocation was acted on");
+    drop(d);
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    d.tick();
+    assert_eq!(d.planned_rotation(), None, "nor at the next start");
+}
+
+/// A schema 1 store opened by this code and left before its first save
+/// (a crash, or a failed first write, which stops the node's start) is
+/// taken up as schema 1 again: what it acted on is still no news.
+#[test]
+fn a_start_that_saved_nothing_after_the_upgrade_still_rotates_nothing() {
+    let net = Net::new(63, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    trust
+        .write()
+        .unwrap()
+        .insert(revocation(&net, "N3"))
+        .unwrap();
+    let dir = common::tempdir();
+    schema_1_store(&net, dir.path(), &held_ids(&trust));
+    drop(mm_discovery::KeyStore::open_in(dir.path()).unwrap());
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let d = start_n1(&net, dir.path(), &trust, None, &t);
+    assert_eq!(d.planned_rotation(), None, "N3's revocation was acted on");
+}
+
+const DAY: u64 = 86_400_000;
+
+/// A clock whose state the test sets: 0 synced, 1 unsynced.
+fn state_clock(at: &Arc<AtomicU64>, st: &Arc<AtomicU64>) -> mm_admission::net::Clock {
+    let (at, st) = (at.clone(), st.clone());
+    Arc::new(move || {
+        let s = match st.load(Ordering::SeqCst) {
+            0 => ClockState::Synced,
+            _ => ClockState::Unsynced,
+        };
+        (at.load(Ordering::SeqCst), s)
+    })
+}
+
+/// N1 with its allied set looked at again on every tick.
+fn start_n1_with(
+    net: &Net,
+    dir: &std::path::Path,
+    trust: &Arc<RwLock<TrustSet>>,
+    clock: mm_admission::net::Clock,
+) -> Arc<Discovery> {
+    let boot = net.boot("N1");
+    let mut dc = DiscoveryConfig::new(boot.identity().kid());
+    dc.params.allied_refresh = std::time::Duration::ZERO;
+    Discovery::open(dc, boot.kit.disc_key.clone(), trust.clone(), clock, dir).unwrap()
+}
+
+/// Runs every planned rotation, moving the clock to each plan.
+fn drain(d: &Discovery, t: &AtomicU64) {
+    for _ in 0..10 {
+        let Some((at, _)) = d.planned_rotation() else {
+            return;
+        };
+        t.store(at.max(t.load(Ordering::SeqCst)), Ordering::SeqCst);
+        d.tick();
+    }
+}
+
+/// N3, out of date and named by a Revocation that does not count yet, is
+/// then revoked by a new Revocation that counts: a rotation is planned.
+#[test]
+fn a_new_revocation_of_a_node_out_of_date_plans_a_rotation() {
+    let mut net = Net::new(61, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let n3 = net.id("N3");
+    let power = net.late_power("N3");
+    let t = Arc::new(AtomicU64::new(now_ms() + 301 * DAY));
+    let st = Arc::new(AtomicU64::new(0));
+    let d = start_n1_with(&net, dir.path(), &trust, state_clock(&t, &st));
+    d.tick();
+    for o in [power.cert, power.revocation] {
+        trust.write().unwrap().insert(o).unwrap();
+    }
+    d.tick();
+    drain(&d, &t);
+    assert!(!d.is_allied(&n3), "N3 out of date at +301 d");
+    assert_eq!(d.planned_rotation(), None);
+    revoke(&net, "N3", &trust);
+    d.tick();
+    assert!(d.planned_rotation().is_some(), "planned");
+}
+
+/// N3 is suspended (other nodes that lack the votes still find it
+/// allied), then revokes itself: the Revocation, new and about a node not
+/// allied here, plans a rotation of its own, although N3 was removed
+/// already.
+#[test]
+fn a_new_revocation_of_a_node_already_removed_plans_a_rotation() {
+    use mm_admission::object::SuspensionVote;
+    let mut net = Net::new(64, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let n3 = net.id("N3");
+    let t = Arc::new(AtomicU64::new(now_ms()));
+    let st = Arc::new(AtomicU64::new(0));
+    let d = start_n1_with(&net, dir.path(), &trust, state_clock(&t, &st));
+    d.tick();
+    let mesh = net.ops.mesh;
+    for (key, chain) in net.ops.keys.values_mut() {
+        let vote = mm_admission::mint::suspension_vote(
+            key,
+            chain,
+            mesh,
+            SuspensionVote {
+                subject: n3,
+                subject_kind: revoke::NODE,
+                reason: 2,
+                evidence: vec![],
+                note: String::new(),
+            },
+            mm_admission::mint::hlc(now_ms() - MIN),
+        )
+        .unwrap();
+        trust.write().unwrap().insert(vote).unwrap();
+    }
+    d.tick();
+    assert!(!d.is_allied(&n3), "N3 suspended");
+    drain(&d, &t);
+    assert_eq!(d.planned_rotation(), None);
+    let before = d.stats().rotations;
+    revoke(&net, "N3", &trust);
+    d.tick();
+    assert!(d.planned_rotation().is_some(), "planned");
+    drain(&d, &t);
+    assert_eq!(d.stats().rotations, before + 1);
+}
+
+/// The node's clock state moves between synced and unsynced (validity
+/// windows are not enforced while unsynced, §13.3), so N3, out of date and
+/// named by a Revocation that does not count, is allied and out of date by
+/// turns: no rotation.
+#[test]
+fn a_node_out_of_date_by_turns_rotates_nothing() {
+    let mut net = Net::new(62, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let n3 = net.id("N3");
+    let power = net.late_power("N3");
+    let t = Arc::new(AtomicU64::new(now_ms() + 301 * DAY));
+    let st = Arc::new(AtomicU64::new(0));
+    let d = start_n1_with(&net, dir.path(), &trust, state_clock(&t, &st));
+    d.tick();
+    for o in [power.cert, power.revocation] {
+        trust.write().unwrap().insert(o).unwrap();
+    }
+    d.tick();
+    drain(&d, &t);
+    let before = d.stats().rotations;
+    for _ in 0..6 {
+        st.store(1, Ordering::SeqCst);
+        d.tick();
+        assert!(d.is_allied(&n3), "allied while unsynced");
+        st.store(0, Ordering::SeqCst);
+        d.tick();
+        assert!(!d.is_allied(&n3), "out of date while synced");
+        drain(&d, &t);
+    }
+    assert_eq!(d.stats().rotations, before, "no rotation");
+}
+
+/// N3 is suspended and its NodeCert has lapsed: while the clock is
+/// synced it is out of date, and while unsynced (validity windows not
+/// enforced, §13.3) it is suspended. It stays removed through every
+/// change of clock state: no rotation after the first.
+#[test]
+fn a_suspended_node_out_of_date_by_turns_rotates_nothing() {
+    use mm_admission::object::SuspensionVote;
+    let mut net = Net::new(65, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let n3 = net.id("N3");
+    let t = Arc::new(AtomicU64::new(now_ms() + 301 * DAY));
+    let st = Arc::new(AtomicU64::new(1));
+    let d = start_n1_with(&net, dir.path(), &trust, state_clock(&t, &st));
+    d.tick();
+    let mesh = net.ops.mesh;
+    for (key, chain) in net.ops.keys.values_mut() {
+        let vote = mm_admission::mint::suspension_vote(
+            key,
+            chain,
+            mesh,
+            SuspensionVote {
+                subject: n3,
+                subject_kind: revoke::NODE,
+                reason: 2,
+                evidence: vec![],
+                note: String::new(),
+            },
+            mm_admission::mint::hlc(t.load(Ordering::SeqCst) - MIN),
+        )
+        .unwrap();
+        trust.write().unwrap().insert(vote).unwrap();
+    }
+    d.tick();
+    assert!(!d.is_allied(&n3), "N3 suspended");
+    drain(&d, &t);
+    let before = d.stats().rotations;
+    for _ in 0..6 {
+        st.store(0, Ordering::SeqCst);
+        d.tick();
+        assert!(!d.is_allied(&n3), "out of date while synced");
+        drain(&d, &t);
+        st.store(1, Ordering::SeqCst);
+        d.tick();
+        assert!(!d.is_allied(&n3), "suspended while unsynced");
+        drain(&d, &t);
+    }
+    assert_eq!(d.stats().rotations, before, "no rotation");
 }

@@ -249,6 +249,31 @@ impl Admin for AdmissionAdmin {
 
 /// Founds the mesh with validity windows around `now` (ms).
 pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
+    found_with_operators(plan, now).map(|(f, _)| f)
+}
+
+/// The operators' signing keys and statement chains as the founding left
+/// them, for tests that mint what an operator of the founded mesh would
+/// sign later (a NodeCert, an endorsement, a Revocation). Secret: it is
+/// never part of a [`Founding`], which is all a node is given.
+pub struct Operators {
+    pub mesh: MeshId,
+    /// Per operator name in the plan.
+    pub keys: BTreeMap<String, (SigningKey, Chain)>,
+}
+
+impl std::fmt::Debug for Operators {
+    /// The operators' names, never their keys.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Operators")
+            .field("mesh", &self.mesh)
+            .field("operators", &self.keys.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// As [`found_at`], with the operators' keys and chains.
+pub fn found_with_operators(plan: &Plan, now: u64) -> Result<(Founding, Operators), Error> {
     let mut rng = SeededRng::new(plan.seed);
     let at = mint::hlc(now.saturating_sub(HOUR));
     let validity = (now.saturating_sub(DAY), now + 300 * DAY);
@@ -621,7 +646,11 @@ pub fn found_at(plan: &Plan, now: u64) -> Result<Founding, Error> {
         };
         founding.rogues.insert(*v, creds.encode());
     }
-    Ok(founding)
+    let keys = ops
+        .into_iter()
+        .map(|(name, (key, chain, _))| (name, (key, chain)))
+        .collect();
+    Ok((founding, Operators { mesh, keys }))
 }
 
 #[cfg(test)]
