@@ -50,8 +50,9 @@ pub use crypto::{
 pub use error::ClientError;
 pub use mm_core::MessageId;
 pub use node::{
-    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
-    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy, SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LinkSpeed, LogEntry,
+    ManifestPage, NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SentCopy,
+    SyncState,
 };
 pub use params::Params;
 pub use types::{

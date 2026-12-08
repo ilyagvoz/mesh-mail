@@ -17,9 +17,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mm_client::{
-    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, ManifestPage,
-    NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SealedBlob, SentCopy,
-    SyncState,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LinkSpeed, LogEntry,
+    ManifestPage, NodeError, OutgoingReceipt, PullPage, PullRequest, ReleaseOutcome, SealedBlob,
+    SentCopy, SyncState,
 };
 use mm_core::MessageId;
 use mm_core::ids::NodeId;
@@ -336,13 +336,17 @@ impl QuicHomeNode {
     /// on constrained and severe links the device keeps only its own
     /// node's users, the addresses it has looked up, and what it asks for.
     fn lazy(&self) -> bool {
-        let class = match &self.wire {
+        matches!(self.class(), LinkClass::Constrained | LinkClass::Severe)
+    }
+
+    /// The live session's class, else the configured one (design §14.1).
+    fn class(&self) -> LinkClass {
+        match &self.wire {
             Wire::Quic {
                 session: Some(s), ..
             } if !s.is_closed() => s.link().class,
             _ => self.cfg.link.class,
-        };
-        matches!(class, LinkClass::Constrained | LinkClass::Severe)
+        }
     }
 
     /// Reads the trust feed, then the directory: on LAN and WAN links every
@@ -600,6 +604,16 @@ impl QuicHomeNode {
 }
 
 impl HomeNode for QuicHomeNode {
+    /// Files to the device follow the link's class (design §14.1): eager on
+    /// LAN and WAN, on demand on constrained and severe links.
+    fn link_speed(&self) -> LinkSpeed {
+        match self.class() {
+            LinkClass::Lan | LinkClass::Wan => LinkSpeed::Fast,
+            LinkClass::Constrained => LinkSpeed::Constrained,
+            LinkClass::Severe => LinkSpeed::Severe,
+        }
+    }
+
     fn pull(&mut self, request: &PullRequest) -> Result<PullPage, NodeError> {
         self.refresh_if_due()?;
         let mut body = vec![

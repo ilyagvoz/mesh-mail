@@ -273,6 +273,9 @@ pub enum Message {
     SaveAttachment(LocalId, u32),
     /// Opens the system's dialog to choose where to save a file.
     SaveAttachmentAs(LocalId, u32),
+    /// Fetches a received file that waits for the user's ask because the
+    /// link is slow (design §14.1).
+    DownloadAttachment(LocalId, u32),
     /// Where that dialog said to save it (`None` if it was cancelled).
     SaveAttachmentTo(LocalId, u32, Option<PathBuf>),
     ComposeCertified(bool),
@@ -703,6 +706,22 @@ impl App {
                     },
                     Err(e) => format!("Could not save the file: {e}"),
                 };
+            }
+            Message::DownloadAttachment(id, index) => {
+                // Kept on this computer: the fetch goes on with each sync,
+                // over dropped links and restarts, until the file is here.
+                let asked = self.client().request_attachment(id, index);
+                match asked {
+                    Ok(()) => {
+                        self.status = if self.connectivity.is_online() {
+                            "Downloading the file…".into()
+                        } else {
+                            "The file downloads when your server is reachable.".into()
+                        };
+                        task = self.start_sync(true);
+                    }
+                    Err(e) => self.status = format!("Could not download the file: {e}"),
+                }
             }
             Message::SaveAttachmentAs(id, index) => {
                 if !self.picking {
@@ -1176,6 +1195,16 @@ impl App {
                         }
                         s
                     }
+                    AttachmentState::OnRequest {
+                        chunks_held,
+                        chunks,
+                    } => {
+                        let mut s = "not downloaded: your connection is slow".to_owned();
+                        if *chunks_held > 0 {
+                            s.push_str(&format!(" ({chunks_held} of {chunks} parts here)"));
+                        }
+                        s
+                    }
                     AttachmentState::Failed(why) => format!("cannot be opened: {why}"),
                 };
                 let mut line = row![
@@ -1189,6 +1218,13 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(iced::Center);
+                if matches!(a.state, AttachmentState::OnRequest { .. }) {
+                    line = line.push(
+                        button(text(format!("Download ({})", format::size(a.size))))
+                            .on_press(Message::DownloadAttachment(d.id, a.index))
+                            .style(button::secondary),
+                    );
+                }
                 if a.state == AttachmentState::Ready {
                     line = line
                         .push(

@@ -51,6 +51,11 @@ impl fmt::Debug for Attachment {
 pub enum AttachmentState {
     /// Held here: [`crate::Client::attachment`] returns it.
     Ready,
+    /// Not fetched: the link to the home node is slow, so the file waits
+    /// until the user asks for it ([`crate::Client::request_attachment`]),
+    /// with its size shown first (design §14.1). So many of its encrypted
+    /// chunks are already here, from a faster link or an earlier ask.
+    OnRequest { chunks_held: u64, chunks: u64 },
     /// Being fetched from the home node, resumably; so many of its
     /// encrypted chunks are here.
     Fetching { chunks_held: u64, chunks: u64 },

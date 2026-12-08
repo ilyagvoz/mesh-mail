@@ -16,7 +16,7 @@ use crate::crypto::{
 };
 use crate::error::ClientError;
 use crate::node::{
-    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LogEntry, NodeError,
+    ChunkPiece, DirectoryRecord, EntryBody, HomeNode, IncomingMail, LinkSpeed, LogEntry, NodeError,
     OutgoingReceipt, PullRequest, SentCopy, SyncState,
 };
 use crate::params::Params;
@@ -1055,12 +1055,12 @@ impl Client {
             i64,
             bool,
             Option<String>,
-            Option<Vec<u8>>,
+            bool,
             bool,
         );
         let mut stmt = self.store.conn.prepare(
             "SELECT a.idx, a.name, a.mime, a.size, a.data IS NOT NULL, a.root, a.count,
-                    a.long_body, a.note, NULL, a.failed
+                    a.long_body, a.note, a.on_request AND NOT a.asked, a.failed
              FROM attachments a WHERE a.message_id = ?1 ORDER BY a.idx",
         )?;
         let rows: Vec<Row> = stmt
@@ -1083,8 +1083,7 @@ impl Client {
         let mut out = Vec::new();
         let mut body_pending = false;
         let mut body_failed = None;
-        for (idx, name, mime, size, ready, root, count, long_body, note, _manifest, failed) in rows
-        {
+        for (idx, name, mime, size, ready, root, count, long_body, note, waits, failed) in rows {
             let state = if ready {
                 AttachmentState::Ready
             } else if failed {
@@ -1100,16 +1099,29 @@ impl Client {
                     )?,
                     None => 0,
                 };
-                AttachmentState::Fetching {
-                    chunks_held: u64::try_from(held).unwrap_or(0),
-                    chunks: u64::try_from(count).unwrap_or(0),
+                let chunks_held = u64::try_from(held).unwrap_or(0);
+                let chunks = u64::try_from(count).unwrap_or(0);
+                // A long body never waits for an ask (design §11.6 item
+                // 7), so it never shows as one that does.
+                if waits && !long_body {
+                    AttachmentState::OnRequest {
+                        chunks_held,
+                        chunks,
+                    }
+                } else {
+                    AttachmentState::Fetching {
+                        chunks_held,
+                        chunks,
+                    }
                 }
             };
             if long_body {
                 // The body itself, not a file: shown once it is here.
                 match state {
                     AttachmentState::Failed(why) => body_failed = Some(why),
-                    AttachmentState::Fetching { .. } => body_pending = true,
+                    AttachmentState::Fetching { .. } | AttachmentState::OnRequest { .. } => {
+                        body_pending = true
+                    }
                     AttachmentState::Ready => {}
                 }
                 continue;
@@ -1134,18 +1146,28 @@ impl Client {
     /// One file of a message, once held on this device (always, for mail
     /// this device sent; for received mail, once fetched and opened).
     pub fn attachment(&self, id: LocalId, index: u32) -> Result<Attachment, ClientError> {
-        type Row = (String, String, Option<Vec<u8>>, Option<String>, bool);
+        type Row = (String, String, Option<Vec<u8>>, Option<String>, bool, bool);
         let row: Option<Row> = self
             .store
             .conn
             .query_row(
-                "SELECT name, mime, data, note, failed FROM attachments
+                "SELECT name, mime, data, note, failed, on_request AND NOT asked
+                 FROM attachments
                  WHERE message_id = ?1 AND idx = ?2 AND long_body = 0",
                 params![id.0, i64::from(index)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((name, mime, data, note, failed)) = row else {
+        let Some((name, mime, data, note, failed, waits)) = row else {
             return Err(ClientError::NotFound);
         };
         match data {
@@ -1154,9 +1176,46 @@ impl Client {
                 "{name} cannot be opened: {}",
                 note.unwrap_or_default()
             ))),
+            None if waits => Err(ClientError::Invalid(format!(
+                "{name} is not here yet: your connection is slow, so it is fetched only \
+                 when you ask for it"
+            ))),
             None => Err(ClientError::Invalid(format!(
                 "{name} is not here yet; it is being fetched from your server"
             ))),
+        }
+    }
+
+    /// The user asks for one file of a received message: it is fetched by
+    /// the next sync passes, whatever the link, ahead of files nobody asked
+    /// for (design §14.1, §14.2), and resumes where a cut left it. The ask
+    /// is kept on this device, so it holds over a dropped link and a
+    /// restart. The app starts a sync after it; this call only records it.
+    /// A file already here, or already asked for, is left as it is.
+    pub fn request_attachment(&mut self, id: LocalId, index: u32) -> Result<(), ClientError> {
+        let row: Option<(bool, bool)> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT data IS NOT NULL, failed FROM attachments
+                 WHERE message_id = ?1 AND idx = ?2 AND long_body = 0",
+                params![id.0, i64::from(index)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => Err(ClientError::NotFound),
+            Some((true, _)) => Ok(()),
+            Some((false, true)) => Err(ClientError::Invalid(
+                "this file cannot be fetched or opened".into(),
+            )),
+            Some((false, false)) => {
+                self.store.conn.execute(
+                    "UPDATE attachments SET asked = 1 WHERE message_id = ?1 AND idx = ?2",
+                    params![id.0, i64::from(index)],
+                )?;
+                Ok(())
+            }
         }
     }
 
@@ -2722,17 +2781,36 @@ impl Client {
 
     /// Fetches the chunks of received files and long bodies from the home
     /// node, resuming at byte offsets after a cut (§11.6 items 5 and 6),
-    /// and opens each once it is whole. Long bodies go first. A refusal
-    /// that may pass is noted on the file and tried again with the next
-    /// sync; only a sign that the link is down stops the pass.
+    /// and opens each once it is whole. Long bodies go first, then the
+    /// files the user asked for (§14.2). On a slow link only those come:
+    /// other files wait for an ask, but on a constrained link those up to
+    /// `eager_file_max_bytes` (§14.1). A refusal that may pass is noted on
+    /// the file and tried again with the next sync; only a sign that the
+    /// link is down stops the pass.
     fn fetch_attachments(&mut self) -> Result<(), Halt> {
+        // Which files wait for an ask, by the link as it stands now. A pass
+        // on a fast link clears the mark, and fetches them all.
+        let wait_over: Option<i64> = match self.node.link_speed() {
+            LinkSpeed::Fast => None,
+            LinkSpeed::Constrained => {
+                Some(i64::try_from(self.params.eager_file_max_bytes).unwrap_or(i64::MAX))
+            }
+            LinkSpeed::Severe => Some(-1),
+        };
+        self.store.conn.execute(
+            "UPDATE attachments
+             SET on_request = (?1 IS NOT NULL AND size > ?1 AND long_body = 0 AND asked = 0)
+             WHERE data IS NULL AND failed = 0",
+            [wait_over],
+        )?;
         type Row = (i64, i64, Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, bool);
         let rows: Vec<Row> = {
             let mut stmt = self.store.conn.prepare(
                 "SELECT message_id, idx, root, count, chunk_size, manifest, reference, long_body
                  FROM attachments
                  WHERE data IS NULL AND failed = 0 AND root IS NOT NULL AND reference IS NOT NULL
-                 ORDER BY long_body DESC, message_id, idx",
+                   AND on_request = 0
+                 ORDER BY long_body DESC, asked DESC, message_id, idx",
             )?;
             stmt.query_map([], |r| {
                 Ok((

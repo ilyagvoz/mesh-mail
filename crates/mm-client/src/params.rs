@@ -27,6 +27,10 @@ pub struct Params {
     /// Most files one message may carry: Charter #48 `max_attachments`
     /// (128) less one, kept for a long body sent as a file (§11.3 step 9).
     pub max_attachments: usize,
+    /// Largest file fetched without the user's asking on a constrained
+    /// link (design §14.1: "on demand (eager ≤ 256 KiB)"). Long bodies
+    /// always come at once; on a severe link no file does.
+    pub eager_file_max_bytes: u64,
 }
 
 impl Default for Params {
@@ -40,6 +44,7 @@ impl Default for Params {
             pull_max_items: 64,
             pull_pages_per_pass: 64,
             max_attachments: 127,
+            eager_file_max_bytes: 256 * 1024,
         }
     }
 }

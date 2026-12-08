@@ -14,6 +14,22 @@ use crate::crypto::SealedBlob;
 use crate::types::MailboxId;
 use mm_core::MessageId;
 
+/// How slow the link to the home node is, as its class says (design
+/// §14.1): the client fetches files on its own only on a fast link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkSpeed {
+    /// LAN or WAN, or not known: files come as soon as their mail does.
+    #[default]
+    Fast,
+    /// Constrained (under 512 kbit/s, over 400 ms RTT or over 3% loss):
+    /// files up to [`crate::Params::eager_file_max_bytes`] come at once,
+    /// larger ones when the user asks.
+    Constrained,
+    /// Severe (under 32 kbit/s, over 1.5 s RTT or over 10% loss): files
+    /// come only when the user asks.
+    Severe,
+}
+
 /// A device's position in its mailbox log (§12.2): the log's epoch and the
 /// last `seq` the device has applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +256,11 @@ pub trait HomeNode: Send {
             code: 2,
             detail: "OpenRelease is not supported by this link".into(),
         })
+    }
+    /// The class of the link as it stands now (design §14.1). A link that
+    /// cannot tell says [`LinkSpeed::Fast`], so files come as before.
+    fn link_speed(&self) -> LinkSpeed {
+        LinkSpeed::Fast
     }
     /// PublishKeys (op 28): the user's own certificates in, one status per
     /// object out (0 stored, 12 already held, 23 stored but not yet valid

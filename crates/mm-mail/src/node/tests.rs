@@ -2475,6 +2475,24 @@ fn last_pull(sent: &Sent) -> (Value, usize) {
     (body.clone(), *size)
 }
 
+/// Files to a device follow its link's class (design §14.1): the client
+/// fetches every file on LAN and WAN links, and on constrained and severe
+/// ones waits for the user's ask (but for small files on constrained).
+#[test]
+fn a_link_reports_its_class_for_fetching_files() {
+    use mm_client::{HomeNode as _, LinkSpeed};
+    use mm_net::link::LinkClass;
+    let f = Fixture::new();
+    for (class, speed) in [
+        (LinkClass::Lan, LinkSpeed::Fast),
+        (LinkClass::Wan, LinkSpeed::Fast),
+        (LinkClass::Constrained, LinkSpeed::Constrained),
+        (LinkClass::Severe, LinkSpeed::Severe),
+    ] {
+        assert_eq!(alice_link(&f, class).0.link_speed(), speed, "{class:?}");
+    }
+}
+
 /// Row 45, the device's half of §12.1's brief forms: after a Submit, the
 /// link names the msg_id in its next Pull, gets the Submit and the
 /// SubmissionReceipt in brief, and hands the client the same entries a

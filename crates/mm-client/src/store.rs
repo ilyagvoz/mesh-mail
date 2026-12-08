@@ -14,7 +14,7 @@ use crate::vault::DbKey;
 use mm_core::MessageId;
 
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -286,6 +286,16 @@ CREATE INDEX raw_entries_waiting ON raw_entries (waits) WHERE waits = 1;
 CREATE INDEX raw_entries_msg_id ON raw_entries (msg_id);
 ";
 
+/// Version 7: files on slow links (design §14.1). On a constrained or
+/// severe link a received file waits until the user asks for it.
+const SCHEMA_V7: &str = "
+-- 1: the user asked for this file: it is fetched whatever the link.
+ALTER TABLE attachments ADD COLUMN asked INTEGER NOT NULL DEFAULT 0;
+-- 1: the last fetch pass ran on a slow link and left this file until the
+-- user asks; 0 again once a pass runs on a fast link.
+ALTER TABLE attachments ADD COLUMN on_request INTEGER NOT NULL DEFAULT 0;
+";
+
 /// The local database.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -366,7 +376,7 @@ impl Store {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
-            0..=5 => {
+            0..=6 => {
                 let tx = self.conn.transaction()?;
                 // Builds of the attachments work made before it took
                 // version 5 wrote its tables as version 3 (with no home
@@ -420,9 +430,10 @@ impl Store {
                 if version <= 4 && !files_early {
                     tx.execute_batch(SCHEMA_V5)?;
                 }
-                if !claims_early {
+                if version <= 5 && !claims_early {
                     tx.execute_batch(SCHEMA_V6)?;
                 }
+                tx.execute_batch(SCHEMA_V7)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
                 tx.commit()?;
                 Ok(())
@@ -647,7 +658,7 @@ mod tests {
     /// How an older database was laid out.
     #[derive(Clone, Copy, Debug)]
     enum Old {
-        /// A released schema version, 1 to 5, as that version made it.
+        /// A released schema version, 1 to 6, as that version made it.
         Released(i64),
         /// An unreleased build of the attachments work from before it took
         /// version 5: 3 is versions 1 and 2 with the files tables, 4 adds
@@ -676,12 +687,13 @@ mod tests {
     }
 
     /// Every layout an older build may have left, oldest first.
-    const OLD_LAYOUTS: [Old; 8] = [
+    const OLD_LAYOUTS: [Old; 9] = [
         Old::Released(1),
         Old::Released(2),
         Old::Released(3),
         Old::Released(4),
         Old::Released(5),
+        Old::Released(6),
         Old::EarlyFiles(3),
         Old::EarlyFiles(4),
         Old::EarlyClaims(4),
@@ -709,6 +721,9 @@ mod tests {
                 }
                 if version >= 5 {
                     conn.execute_batch(SCHEMA_V5).unwrap();
+                }
+                if version >= 6 {
+                    conn.execute_batch(SCHEMA_V6).unwrap();
                 }
             }
             Old::EarlyFiles(_) => {
@@ -750,7 +765,7 @@ mod tests {
         }
     }
 
-    /// A database written at a released `version` (1 to 5).
+    /// A database written at a released `version` (1 to 6).
     fn seed_old_db(path: &Path, key: &DbKey, version: i64, set_aside: &[SetAside<'_>]) {
         seed_db(path, key, Old::Released(version), set_aside);
     }
@@ -1217,6 +1232,53 @@ mod tests {
             .query_row("SELECT count(*) FROM attachments", [], |r| r.get(0))
             .unwrap();
         assert_eq!(files, 0);
+        drop(store);
+        remove_db(&path);
+    }
+
+    /// A version 6 database keeps the files it holds and those still on the
+    /// way, and gains the columns of files on slow links, with no file asked
+    /// for or left for an ask: the next fetch pass decides by its link.
+    #[test]
+    fn a_schema_6_database_keeps_its_files_and_asks_for_none() {
+        let path = temp_db();
+        let key = DbKey::generate(&mut SeededRng::new(14));
+        seed_old_db(&path, &key, 6, &[(1, "inbox", "", false)]);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key.to_hex()))
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO attachments (message_id, idx, name, mime, size, root, data)
+                     VALUES (1, 0, 'a.txt', 'text/plain', 2, x'01', x'6869'),
+                            (1, 1, 'b.bin', 'application/octet-stream', 9, x'02', NULL);
+                 INSERT INTO blob_chunks (root, idx, data, complete)
+                     VALUES (x'02', 0, x'00', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(user_version(&store), SCHEMA_VERSION);
+        let rows: Vec<(String, Option<Vec<u8>>, i64, i64)> = store
+            .conn
+            .prepare("SELECT name, data, asked, on_request FROM attachments ORDER BY idx")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("a.txt".into(), Some(b"hi".to_vec()), 0, 0),
+                ("b.bin".into(), None, 0, 0),
+            ]
+        );
+        let pieces: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM blob_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pieces, 1);
         drop(store);
         remove_db(&path);
     }
