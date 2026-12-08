@@ -396,7 +396,9 @@ impl Discovery {
                         held.iter()
                             .filter(|(oid, _)| acted.contains(*oid))
                             .filter_map(|(_, node)| *node)
-                            .filter(|n| is_removed(&judge.node(n)))
+                            // Acted on, so taken as removed then: one out
+                            // of date now stays so.
+                            .filter(|n| is_removed(&judge.node(n), true))
                             .collect(),
                     );
                 }
@@ -672,7 +674,7 @@ impl Discovery {
         let changed = len != st.trust_len;
         let (tau, clock) = (self.clock)();
         let judge = trust.judge(tau, clock);
-        let removed = removed_nodes(trust, &judge);
+        let removed = removed_nodes(trust, &judge, st.removed.as_ref());
         if let Some(acted) = &st.removed
             && !removed.is_subset(acted)
             && let Some(r) = st.ring.as_ref()
@@ -1297,25 +1299,36 @@ fn revocation_ids(trust: &TrustSet) -> HeldRevocations {
 }
 
 /// The nodes that a held Revocation or suspension vote names and that are
-/// removed now (see [`is_removed`]): those this node treats as removed. A
-/// Revocation that is stored but does not count yet leaves its node
-/// allied, and so out of this set, until what gives it its power arrives
-/// (rule K, §6.8).
-fn removed_nodes(trust: &TrustSet, judge: &Judge<'_>) -> BTreeSet<NodeId> {
+/// removed now (see [`is_removed`]), given those removed at the last look
+/// (`before`): those this node treats as removed. A Revocation that is
+/// stored but does not count yet leaves its node allied, and so out of
+/// this set, until what gives it its power arrives (rule K, §6.8).
+fn removed_nodes(
+    trust: &TrustSet,
+    judge: &Judge<'_>,
+    before: Option<&BTreeSet<NodeId>>,
+) -> BTreeSet<NodeId> {
     revocation_ids(trust)
         .into_values()
         .flatten()
-        .filter(|n| is_removed(&judge.node(n)))
+        .filter(|n| is_removed(&judge.node(n), before.is_some_and(|b| b.contains(n))))
         .collect()
 }
 
-/// Whether a node of this standing counts as removed: not allied, and not
-/// only out of date. Being out of date follows the mesh clock's state
-/// (validity windows are not enforced while it is unsynced, §13.3), so
-/// counting it would rotate the key at each change of that state; and
-/// expiry was never a reason to rotate (§7.3).
-fn is_removed(status: &NodeStatus) -> bool {
-    !matches!(status, NodeStatus::Allied(_) | NodeStatus::Expired)
+/// Whether a node of this standing counts as removed, given whether it was
+/// at the last look: not allied, and not only out of date. Being out of
+/// date follows the mesh clock's state (validity windows are not enforced
+/// while it is unsynced, §13.3), and so can hide another standing, such as
+/// a suspension, while the clock is synced; and expiry was never a reason
+/// to rotate (§7.3). So being out of date neither adds a node nor takes
+/// one out: a node removed at the last look and out of date now stays
+/// removed, and one not removed then stays out.
+fn is_removed(status: &NodeStatus, was: bool) -> bool {
+    match status {
+        NodeStatus::Allied(_) => false,
+        NodeStatus::Expired => was,
+        _ => true,
+    }
 }
 
 fn jittered(d: Duration) -> Duration {

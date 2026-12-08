@@ -1378,3 +1378,54 @@ fn a_node_out_of_date_by_turns_rotates_nothing() {
     }
     assert_eq!(d.stats().rotations, before, "no rotation");
 }
+
+/// N3 is suspended and its NodeCert has lapsed: while the clock is
+/// synced it is out of date, and while unsynced (validity windows not
+/// enforced, §13.3) it is suspended. It stays removed through every
+/// change of clock state: no rotation after the first.
+#[test]
+fn a_suspended_node_out_of_date_by_turns_rotates_nothing() {
+    use mm_admission::object::SuspensionVote;
+    let mut net = Net::new(65, LinkProfile::perfect());
+    let boot = net.boot("N1");
+    let trust = Arc::new(RwLock::new(boot.kit.trust_set().unwrap()));
+    let dir = common::tempdir();
+    let n3 = net.id("N3");
+    let t = Arc::new(AtomicU64::new(now_ms() + 301 * DAY));
+    let st = Arc::new(AtomicU64::new(1));
+    let d = start_n1_with(&net, dir.path(), &trust, state_clock(&t, &st));
+    d.tick();
+    let mesh = net.ops.mesh;
+    for (key, chain) in net.ops.keys.values_mut() {
+        let vote = mm_admission::mint::suspension_vote(
+            key,
+            chain,
+            mesh,
+            SuspensionVote {
+                subject: n3,
+                subject_kind: revoke::NODE,
+                reason: 2,
+                evidence: vec![],
+                note: String::new(),
+            },
+            mm_admission::mint::hlc(t.load(Ordering::SeqCst) - MIN),
+        )
+        .unwrap();
+        trust.write().unwrap().insert(vote).unwrap();
+    }
+    d.tick();
+    assert!(!d.is_allied(&n3), "N3 suspended");
+    drain(&d, &t);
+    let before = d.stats().rotations;
+    for _ in 0..6 {
+        st.store(0, Ordering::SeqCst);
+        d.tick();
+        assert!(!d.is_allied(&n3), "out of date while synced");
+        drain(&d, &t);
+        st.store(1, Ordering::SeqCst);
+        d.tick();
+        assert!(!d.is_allied(&n3), "suspended while unsynced");
+        drain(&d, &t);
+    }
+    assert_eq!(d.stats().rotations, before, "no rotation");
+}
