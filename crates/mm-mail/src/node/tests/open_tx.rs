@@ -40,6 +40,11 @@ fn committed(f: &Fixture, local: &str) -> (Option<Vec<u8>>, u64) {
 /// seen: read, they would go out at a version that comes back with other
 /// content once the transaction is rolled back.
 fn leave_open(f: &Fixture) {
+    leave_open_with(f, true);
+}
+
+/// [`leave_open`], with alice's version raised in the transaction or not.
+fn leave_open_with(f: &Fixture, bump: bool) {
     let alice = &user_keys("alice").0.0[..];
     let mut store = f.core().store();
     let tx = store.tx().unwrap();
@@ -48,11 +53,13 @@ fn leave_open(f: &Fixture) {
         rusqlite::params![alice, b"a cert never committed".as_slice()],
     )
     .unwrap();
-    tx.execute(
-        "UPDATE versions SET version = version + 1 WHERE mailbox = ?1",
-        [alice],
-    )
-    .unwrap();
+    if bump {
+        tx.execute(
+            "UPDATE versions SET version = version + 1 WHERE mailbox = ?1",
+            [alice],
+        )
+        .unwrap();
+    }
     std::mem::forget(tx);
 }
 
@@ -164,7 +171,8 @@ impl Served {
 }
 
 /// The case of the review of #90: a cert change and its version bump made
-/// after another path left a transaction open, then a renewal of the
+/// after another path left a transaction open (that changed alice's cert,
+/// and raised her version or not), then a renewal of the
 /// NodeKeys, then another committed change. Under every count of failed
 /// rollbacks, with the renewal's own save left open too or not (where it
 /// gets that far), alice's record never goes out twice at one version with
@@ -173,11 +181,12 @@ impl Served {
 fn no_version_goes_out_twice_with_other_content() {
     let alice = user_keys("alice").0;
     for fails in [0, 1, 2, 3, 5, u32::MAX] {
-        for key_tx_left_open in [false, true] {
+        for (key_tx_left_open, bump) in [(false, false), (false, true), (true, false), (true, true)]
+        {
             let f = Fixture::new();
             let mut served = Served::default();
             served.look(&f, "at the start");
-            leave_open(&f);
+            leave_open_with(&f, bump);
             rollbacks_fail(fails);
             {
                 let store = f.core().store();
@@ -199,7 +208,8 @@ fn no_version_goes_out_twice_with_other_content() {
             assert_eq!(
                 own(f.core()).len(),
                 2,
-                "{fails} failed rollbacks, key save left open {key_tx_left_open}: records out again"
+                "{fails} failed rollbacks, key save left open {key_tx_left_open}, \
+                 leak bumped {bump}: records out again"
             );
         }
     }
