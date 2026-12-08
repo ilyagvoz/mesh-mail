@@ -179,8 +179,8 @@ impl AlliedNode {
 
     /// How many times the node has finished checking whether its own
     /// PeerRecord is due (once a discovery tick). A check that starts after
-    /// a change of addresses or of the clock acts on it, so once this has
-    /// grown by two since the change, the node has decided on it.
+    /// a change of addresses or of the clock acts on it, so a test can
+    /// wait for a number of checks rather than for time.
     pub fn own_record_checks(&self) -> u64 {
         self.record_checks.load(Ordering::Acquire)
     }
