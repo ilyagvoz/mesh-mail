@@ -1576,11 +1576,12 @@ async fn the_pages_of_a_push_go_one_after_another() {
 }
 
 /// §9.4: a page that gets no answer after all its sends ends the push to
-/// that peer. n3 answers nothing to op1's Revocations: n1 sends it the
-/// first page of the group's turn twice (`trust_push_sends`), and never
-/// the next, which could otherwise overtake a page the peer is still
-/// working on, and on a link that answers nothing would hold each page's
-/// sends in turn. What is left goes with the peer's next sync or turn.
+/// that peer, and its group is owed again. n3 answers nothing to op1's
+/// Revocations: n1 sends it the first page of the group's turn twice
+/// (`trust_push_sends`), never the next, which could otherwise overtake a
+/// page the peer is still working on, and on a link that answers nothing
+/// would hold each page's sends in turn; then, at each next turn the pace
+/// gives the group, the turn again from its first page.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_page_with_no_answer_ends_the_push() {
     let m = Mesh::new(40_953);
@@ -1663,15 +1664,12 @@ async fn a_page_with_no_answer_ends_the_push() {
         .await
         .unwrap();
     assert!(resp.is_ok());
-    wait_for("the first page sent twice", || {
-        got.lock().unwrap().len() >= 2
-    })
-    .await;
-    // Well past the second send's timeout.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_for("the turn sent again", || got.lock().unwrap().len() >= 4).await;
     let got = got.lock().unwrap().clone();
-    assert_eq!(got.len(), 2, "{} pages came", got.len());
-    assert_eq!(got[0], got[1], "the same page, sent again");
+    assert!(
+        got.iter().all(|p| *p == got[0]),
+        "only the first page, again and again"
+    );
     assert!(
         !got[0].contains(&s.honest.encode()),
         "the honest one goes last"
