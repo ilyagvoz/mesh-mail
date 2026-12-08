@@ -226,10 +226,10 @@ pub struct MailCore {
     /// every Pull tries them again until it works (and, should the process
     /// stop first, [`MailCore::attach`] does at the next start).
     pending_local: Mutex<HashMap<Oid, Vec<u8>>>,
-    /// A pass over every stored submission is owed (see
-    /// [`MailCore::requeue_stored`]): a start or a call made it before mesh
-    /// time settled, when the clock could not judge which mail is live
-    /// (design v1.4 row 48). Run once the time settles.
+    /// The start's pass over every stored submission is owed (see
+    /// [`MailCore::requeue_stored`]): the node started before its mesh time
+    /// settled, when its clock could not judge which mail is live (design
+    /// v1.4 row 48). Run once the time settles.
     requeue_owed: AtomicBool,
     /// Chunk lists of device uploads not whole yet, per mailbox and root
     /// (ChunkPut, design §11.6 item 4). Kept apart from the node's own
@@ -406,15 +406,17 @@ impl MailCore {
         self.retry_release_sends();
     }
 
-    /// The pass over every stored submission that a start, or a call
-    /// before mesh time settled, left owed: a no-op if none is, or while
-    /// the time is not settled (design v1.4 row 48). Which stored mail is
+    /// The pass over every stored submission that a start left owed: a
+    /// no-op if none is, or while the time is not settled (design v1.4
+    /// row 48). Which stored mail is
     /// still live is judged by the node's time. Read before it settles, a
     /// clock a day ahead would leave out live mail that nobody else holds
     /// (the device does not send it again), and one a day behind would put
     /// back mail long expired, to be bounced. So the pass waits: until
     /// then the node sends what its own queue kept across the restart, as
     /// always, and only mail a crash took out of that queue waits with it.
+    /// Runs once per start, as before: one that fails is tried again at
+    /// the next start.
     fn requeue_stored(&self) {
         if !self.clock.settled() || !self.requeue_owed.swap(false, Ordering::SeqCst) {
             return;
@@ -438,21 +440,16 @@ impl MailCore {
     /// crash or a failure between the two leaves it so) is filed now: no
     /// origin re-offers mail that this node originated itself.
     ///
-    /// Before mesh time settles nothing is judged (design v1.4 row 48):
-    /// the call leaves a pass over every stored submission owed, which
-    /// covers `stored`, and that pass runs once the time settles.
+    /// Before mesh time settles nothing is judged (design v1.4 row 48).
+    /// `stored` is then of stored submissions, which the start's pass
+    /// ([`Self::requeue_stored`]) reads once the time settles, so after
+    /// this call: that pass covers them.
     fn requeue_unknown(&self, stored: Vec<Vec<u8>>) -> Result<(), Refuse> {
         let Some(node) = self.node.get() else {
             return Err(Refuse(status::INTERNAL, "node not attached".into()));
         };
         if !self.clock.settled() {
-            self.requeue_owed.store(true, Ordering::SeqCst);
-            // Settled meanwhile: the node may have told this service so
-            // before the pass was owed, and tells it once. This list is
-            // judged now; the owed pass runs at the next Pull.
-            if !self.clock.settled() {
-                return Ok(());
-            }
+            return Ok(());
         }
         let now = self.clock.now_ms();
         let mut lost = Vec::new();
@@ -1618,8 +1615,9 @@ impl MailCore {
     fn file_here(&self, envelopes: &[Vec<u8>]) -> Result<(), Refuse> {
         let now = self.clock.now_ms();
         // Before mesh time settles `now` may be far off, and nothing is
-        // judged expired by it (design v1.4 row 48): filing answers BUSY
-        // then, and the mail is kept for the next Pull.
+        // judged expired by it (design v1.4 row 48): filing is refused
+        // then (the HLC is BUSY), the mail is kept for the next Pull, and
+        // the device is told it is not filed yet.
         let settled = self.clock.settled();
         let mut first = Ok(());
         for env in envelopes {
@@ -1669,13 +1667,11 @@ impl MailCore {
     /// filed (and other mail on its way) by the time any device syncs,
     /// without a restart, and once when mesh time settles. Before then it
     /// does nothing (design v1.4 row 48): a clock a day ahead would forget
-    /// live mail here as expired. It runs a pass over stored submissions
-    /// first, if one is owed ([`Self::requeue_stored`]).
+    /// live mail here as expired.
     fn settle_pending_local(&self) {
         if !self.clock.settled() {
             return;
         }
-        self.requeue_stored();
         let kept: Vec<(Oid, Vec<u8>)> = lock(&self.pending_local)
             .iter()
             .map(|(k, v)| (*k, v.clone()))
@@ -4431,8 +4427,9 @@ impl MailCore {
 impl Service for MailCore {
     fn time_settled(&self) {
         self.sign_held_back();
-        // What a start, or a call since, left to judge by settled time:
-        // the pass over stored submissions, and mail kept for a Pull.
+        // What a start left to judge by settled time: the pass over stored
+        // submissions, then mail kept for a Pull.
+        self.requeue_stored();
         self.settle_pending_local();
     }
 

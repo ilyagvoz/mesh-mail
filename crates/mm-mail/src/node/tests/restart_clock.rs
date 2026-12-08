@@ -74,14 +74,19 @@ fn sealed_to(f: &Fixture, ago: i64, to: (String, MailboxId, Vec<u8>)) -> Vec<u8>
 }
 
 /// Stores the Submission and loses its Envelope, as a crash between the
-/// two would: the node never queued it. The stored Envelope.
+/// two would: the node never queued it. The stored Envelope. From here on
+/// the fixture's core queues nothing: it stands for the process that
+/// crashed, though its node's housekeeping still runs (and tells it once
+/// that the time settled) beside the restarted one.
 fn stored_unqueued(f: &Fixture, submission: &[u8]) -> Vec<u8> {
-    f.core().faults.queue.store(1, Ordering::SeqCst);
+    let before = f.core().store().submission_envelopes().unwrap();
+    f.core().faults.queue.store(u32::MAX, Ordering::SeqCst);
     assert_eq!(
         Fixture::try_submit(f.core(), &f.alice.kid(), submission),
         Err(status::INTERNAL)
     );
     let mut stored = f.core().store().submission_envelopes().unwrap();
+    stored.retain(|e| !before.contains(e));
     assert_eq!(stored.len(), 1);
     stored.pop().unwrap()
 }
@@ -190,7 +195,28 @@ fn live_mail_a_day_fast_restart_finds_unqueued_is_queued_once_its_time_settles()
 #[test]
 fn a_pull_before_a_day_fast_restart_settles_forgets_no_kept_mail() {
     let f = Fixture::with_remote();
-    let env = stored_unqueued(&f, &sealed_long_ago(&f));
+    // An Envelope of this node's own with half a day left, and no stored
+    // submission behind it: only the kept-mail path can queue it.
+    let sealed = sealed_long_ago(&f);
+    Fixture::submit(f.core(), &f.alice.kid(), &sealed);
+    let stored = f.core().store().submission_envelopes().unwrap();
+    let limits = &f.core().limits;
+    let sent = SignedObject::decode(&stored[0], limits)
+        .unwrap()
+        .parse::<mm_core::types::Envelope>(limits)
+        .unwrap()
+        .body;
+    let core = f.core();
+    let env = core
+        .sign(
+            core.tick().unwrap(),
+            mm_core::types::Envelope {
+                dest: Kid([9; 32]),
+                ..sent
+            },
+        )
+        .unwrap()
+        .to_bytes();
     let (clock, node) = restart_a_day_ahead(&f);
     // Kept for the next Pull, as a queue that failed in this run keeps it.
     node.core.keep_pending(std::slice::from_ref(&env));
@@ -215,6 +241,9 @@ fn a_pull_before_a_day_fast_restart_settles_forgets_no_kept_mail() {
 #[test]
 fn expired_mail_a_day_slow_restart_finds_unqueued_is_not_put_back() {
     let f = Fixture::with_remote();
+    // Live, with half a day left: the pass that queues it has judged the
+    // other too.
+    let live = stored_unqueued(&f, &sealed_long_ago(&f));
     // Its ttl passed half a day ago.
     let env = stored_unqueued(&f, &sealed_ago(&f, 30 * DAY_MS + DAY_MS / 2));
     let (clock, node) = restart_off_by(&f, -DAY_MS);
@@ -229,11 +258,10 @@ fn expired_mail_a_day_slow_restart_finds_unqueued_is_not_put_back() {
     );
 
     settle_by(&clock, &node, -DAY_MS);
-    let end = Instant::now() + Duration::from_secs(10);
-    while node.core.requeue_owed.load(Ordering::SeqCst) {
-        assert!(Instant::now() < end, "the owed pass never ran");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        queued_within(&node, &live, Duration::from_secs(10)),
+        "the owed pass never ran"
+    );
     assert!(
         matches!(held(&node, &env), Held::Unknown),
         "expired mail queued again"
