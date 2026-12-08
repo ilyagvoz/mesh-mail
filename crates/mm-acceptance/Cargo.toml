@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
+# Test targets are listed below; see tests/integration.rs.
+autotests = false
 
 [lints]
 workspace = true
@@ -29,6 +31,10 @@ required-features = ["slow-tests"]
 name = "join_and_rogues"
 required-features = ["slow-tests"]
 
+# This crate's fast integration tests, in one binary (see the file).
+[[test]]
+name = "integration"
+
 [dependencies]
 mm-admission.workspace = true
 mm-client = { workspace = true, features = ["fault-hooks"] }
@@ -41,6 +47,7 @@ mm-node = { workspace = true, features = ["fault-hooks"] }
 sha2.workspace = true
 tracing = "0.1.44"
 mm-testkit.workspace = true
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 ruzstd = "0.9.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }

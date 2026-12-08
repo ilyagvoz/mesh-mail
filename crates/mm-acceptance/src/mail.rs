@@ -486,6 +486,62 @@ struct Running {
     run: u64,
 }
 
+/// A set of ids or key ids.
+type Ids = BTreeSet<Vec<u8>>;
+
+/// What `trust` holds ([`NodeView::trust_held`], [`NodeView::trust_peers`]):
+/// the ids of the trust set's stored and waiting objects, as the node
+/// judges by them, and of every object row in `trust.db` itself (its log,
+/// its waiting objects, the Revocations it keeps aside); and the peers that
+/// `trust.db` keeps a sync bookmark for or names as a waiting object's
+/// sender.
+fn trust_held(trust: &mm_node::NodeTrust) -> Result<(Ids, Ids), Error> {
+    let mut held: Ids = {
+        let set = trust.read();
+        set.stored_objects()
+            .iter()
+            .map(|o| o.oid().0.to_vec())
+            .chain(set.pending_oids().into_iter().map(|o| o.0.to_vec()))
+            .collect()
+    };
+    let path = trust.data_dir().join("trust.db");
+    let db = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("opening {}: {e}", path.display()))?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    let column = |sql: &str| -> Result<Vec<Vec<u8>>, Error> {
+        let mut stmt = db.prepare(sql).map_err(|e| format!("{sql}: {e}"))?;
+        let out = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| format!("{sql}: {e}"))?;
+        Ok(out)
+    };
+    for sql in [
+        "SELECT oid FROM log",
+        "SELECT oid FROM pending",
+        "SELECT oid FROM own_revocations",
+    ] {
+        held.extend(column(sql)?);
+    }
+    let mut peers = BTreeSet::new();
+    for sql in [
+        "SELECT peer FROM bookmarks",
+        "SELECT sender FROM pending WHERE sender IS NOT NULL",
+        "SELECT sender FROM pending_senders",
+    ] {
+        // A peer asked for an object is kept as a byte 1 and its id.
+        peers.extend(column(sql)?.into_iter().map(|p| match p.len() {
+            33 => p[1..].to_vec(),
+            _ => p,
+        }));
+    }
+    Ok((held, peers))
+}
+
 /// How a rogue reaches a node: its id and the keys its AuthInit is sealed
 /// and checked with. All of it is public mesh state.
 #[derive(Clone, Debug)]
@@ -870,6 +926,91 @@ mod alias_tests {
         assert_eq!(a.message_of(&bcc2), run);
     }
 }
+
+#[cfg(test)]
+mod file_recipient_tests {
+    use mm_core::types::DisclosedWrap;
+    use mm_crypto::evidence::Content;
+
+    use super::*;
+
+    fn mailbox(b: u8) -> MailboxId {
+        MailboxId([b; 16])
+    }
+
+    fn report_on(recipients: &[(MailboxId, u8)]) -> Report {
+        Report {
+            msg_id: mm_core::MessageId([1; 32]),
+            envelopes: Vec::new(),
+            origin: Kid([2; 32]),
+            envelope_hlc: 0,
+            content: Content::NotDisclosed,
+            sender: None,
+            recipients: recipients
+                .iter()
+                .map(|(mailbox, home)| RecipientReport {
+                    mailbox: *mailbox,
+                    home: Kid([*home; 32]),
+                    accept: Oid([*home; 32]),
+                    eid: Oid([3; 32]),
+                    accepted_at: 0,
+                    origin: Check::Passed,
+                    commitment: Check::Passed,
+                    reseal: Check::NotChecked("no wrap secret disclosed for this mailbox"),
+                    addressed: Check::Passed,
+                    node_conflict: false,
+                    devices: Vec::new(),
+                    rejections: Vec::new(),
+                })
+                .collect(),
+            bounces: Vec::new(),
+            problems: Vec::new(),
+        }
+    }
+
+    fn file(wraps: &[MailboxId]) -> EvidenceBundle {
+        EvidenceBundle {
+            statements: Vec::new(),
+            certificates: Vec::new(),
+            revocations: Vec::new(),
+            envelopes: Vec::new(),
+            sealed_body: Vec::new(),
+            cek: None,
+            wraps: wraps
+                .iter()
+                .map(|m| DisclosedWrap {
+                    mailbox: *m,
+                    rs: [4; 32],
+                    key_bundle: Oid([5; 32]),
+                })
+                .collect(),
+            capsules: Vec::new(),
+            list_hashes: None,
+            committed: Vec::new(),
+        }
+    }
+
+    /// A sender whose recipient rotated its keys since a variant it sealed
+    /// before it kept the sealed-to records exports a file with no wrap
+    /// secret. That file is still read, for the one recipient the verifier
+    /// reports on: on the node that accepted it, and on a namesake's too.
+    #[test]
+    fn a_file_without_a_wrap_is_read_for_its_one_recipient() {
+        let (a, b) = (mailbox(0xa), mailbox(0xb));
+        let found = |wraps: &[MailboxId], reported: &[(MailboxId, u8)]| {
+            file_recipient(&file(wraps), &report_on(reported)).map_err(|e| e.to_string())
+        };
+        assert_eq!(found(&[], &[(a, 1)]), Ok(a));
+        assert_eq!(found(&[], &[(a, 1), (a, 2)]), Ok(a));
+        // A disclosed wrap names the recipient, whatever else is reported.
+        assert_eq!(found(&[b], &[(a, 1)]), Ok(b));
+        assert_eq!(found(&[b], &[]), Ok(b));
+        // With no wrap, a file must name exactly one recipient.
+        assert!(found(&[], &[]).is_err());
+        assert!(found(&[], &[(a, 1), (b, 1)]).is_err());
+    }
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -1017,6 +1158,12 @@ impl NodeImpl for MailNodes {
                 .collect();
             let handle = &r.node.mail.handle;
             let core = &r.node.mail.core;
+            // A store that can't be read leaves both empty, which fails the
+            // rogue checks alone, not every check that inspects the node.
+            let (trust_held, trust_peers) = trust_held(&r.node.trust).unwrap_or_else(|e| {
+                tracing::warn!(node = %name, "reading the trust store: {e}");
+                Default::default()
+            });
             let stats = handle.stats().map_err(|e| e.to_string())?;
             let first_contact = r.node.discovery.first_contact().map(|f| Contact {
                 peer: name_of(&f.peer.0, &f.peer.to_string()),
@@ -1030,6 +1177,8 @@ impl NodeImpl for MailNodes {
             Ok(NodeView {
                 allied,
                 state_fingerprint: core.fingerprint(),
+                trust_held,
+                trust_peers,
                 origin_copies: handle
                     .origin_copies()
                     .map_err(|e| e.to_string())?
@@ -1067,7 +1216,7 @@ impl NodeImpl for MailNodes {
                     TimeState::Loose { .. } => TimeStatus::Loose,
                     TimeState::Unsynced => TimeStatus::Unsynced,
                 },
-                hlc_ms: Some(core.hlc_ms()),
+                hlc_ms: core.hlc_ms(),
                 mesh_offset_ms: r.node.mail.time.offset_ms(),
             })
         })
@@ -1823,9 +1972,15 @@ impl DeviceLoop {
                 let held = self.client.receipts(&v).map_err(|e| e.to_string())?;
                 let mailbox = MailboxId(mailbox.0);
                 return match (&sv.submission, &sv.sent_copy) {
-                    (Some(sub), _) => {
-                        evidence::export(&self.secrets, &self.dir, &v, sub, &held, &mailbox)
-                    }
+                    (Some(sub), _) => evidence::export(
+                        &self.secrets,
+                        &self.dir,
+                        &v,
+                        sub,
+                        &sv.sealed_to,
+                        &held,
+                        &mailbox,
+                    ),
                     (None, Some(copy)) => evidence::export_sent_copy(
                         &self.secrets,
                         &self.dir,
@@ -1973,6 +2128,8 @@ impl DeviceLoop {
                     verified: true,
                     linked,
                     stamped: r.stamp.is_some(),
+                    signed_ms: signed_ms(&r.statement, &limits),
+                    stamp_ms: r.stamp.as_deref().and_then(|s| signed_ms(s, &limits)),
                     status,
                     code,
                 }
@@ -2000,6 +2157,18 @@ impl DeviceLoop {
             obj.parse::<ReadReceipt>(limits).ok().map(|s| s.body)
         })
     }
+}
+
+/// The milliseconds of a signed statement's HLC, read without checking
+/// its signature (the client checked it when it took the receipt). `None`
+/// for bytes that are no signed statement, such as a sealed capsule.
+fn signed_ms(bytes: &[u8], limits: &Limits) -> Option<u64> {
+    let hlc = SignedObject::decode(bytes, limits)
+        .ok()?
+        .header(limits)
+        .ok()?
+        .hlc;
+    Some(hlc >> 16)
 }
 
 /// A statement's body, read without checking its signature (the client
@@ -2165,15 +2334,27 @@ impl EvidenceVerifier for MailEvidence {
         let limits = Limits::default();
         let bundle = EvidenceBundle::decode(bytes, MAX_EVIDENCE, &limits)
             .map_err(|e| format!("evidence file: {e}"))?;
-        let mailbox = bundle
-            .wraps
-            .first()
-            .ok_or("the file discloses no recipient's wrap")?
-            .mailbox;
         let report = mm_crypto::evidence::verify(&bundle, &facts.mesh, &facts.dir, &limits)
             .map_err(|e| format!("verifier: {e}"))?;
+        let mailbox = file_recipient(&bundle, &report)?;
         Ok(verdict_of(&report, &bundle, &mailbox, &limits))
     }
+}
+
+/// The recipient an evidence file is for: the one whose wrap it discloses,
+/// or, in a file that discloses none (its sender no longer holds the key
+/// the wrap was sealed to), the one recipient it reports on, on any number
+/// of nodes.
+fn file_recipient(bundle: &EvidenceBundle, report: &Report) -> Result<MailboxId, Error> {
+    if let Some(w) = bundle.wraps.first() {
+        return Ok(w.mailbox);
+    }
+    let mut reported = report.recipients.iter().map(|r| r.mailbox);
+    let first = reported.next().ok_or("the file names no recipient")?;
+    if reported.any(|m| m != first) {
+        return Err("the file discloses no wrap and reports on several recipients".into());
+    }
+    Ok(first)
 }
 
 fn check_result(c: &Check) -> CheckResult {

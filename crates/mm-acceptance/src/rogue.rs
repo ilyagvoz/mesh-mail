@@ -20,10 +20,12 @@ use std::time::Duration;
 
 use mm_admission::auth::{Creds, Initiator};
 use mm_admission::beacon::{self, DiscKey};
+use mm_admission::mint;
 use mm_admission::net::write_raw_frame;
+use mm_admission::object::{Body, Endorsement, endorse_kind};
 use mm_admission::rng::OsRng;
 use mm_admission::sig::SigningKey;
-use mm_admission::{DialTarget, MeshId};
+use mm_admission::{DialTarget, MeshId, Oid, SignedObject};
 use mm_net::auth::{
     AuthError, Authenticated, Authenticator, BoxFuture, EXPORTER_INITIATOR, EXPORTER_RESPONDER,
     MAX_AUTH_FRAME, Responded,
@@ -74,7 +76,9 @@ impl MailRogues {
 #[derive(Default)]
 struct Seen {
     close_code: Option<u64>,
+    close_reason_bytes: u64,
     app_bytes: u64,
+    stream_frames: u64,
     auth_accepted: bool,
 }
 
@@ -102,14 +106,57 @@ fn exporter(conn: &Connection, label: &[u8], mesh: &MeshId) -> Result<[u8; 32], 
     Ok(out)
 }
 
-/// The application close code the peer closed `conn` with, waiting a
-/// moment for the close to arrive.
-async fn close_code(conn: &Connection) -> Option<u64> {
+/// The application close code the peer closed `conn` with, and the length
+/// of the reason it gave with it, waiting a moment for the close to arrive.
+async fn close_code(conn: &Connection) -> (Option<u64>, u64) {
     let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
     match conn.close_reason() {
-        Some(quinn::ConnectionError::ApplicationClosed(c)) => Some(c.error_code.into_inner()),
-        _ => None,
+        Some(quinn::ConnectionError::ApplicationClosed(c)) => {
+            (Some(c.error_code.into_inner()), c.reason.len() as u64)
+        }
+        _ => (None, 0),
     }
+}
+
+/// The rogue's canary: an Endorsement of the first object of its bundle
+/// (its NodeCert, if it has one) signed by its own key, appended to the
+/// bundle it presents. No node holds it before the dial and nobody else
+/// ever sends it, so if a node holds it afterwards, stored or waiting for
+/// its signer, it kept what the rogue sent. Without it, every object of
+/// rogues (c), (d) and (e) is already held everywhere (N4's bundle, and
+/// R5's certificates in every kit's key 7), and rogue (a) presents nothing,
+/// so a node that kept the whole bundle would show nothing new.
+fn canary(identity: &SigningKey, mesh: MeshId, bundle: &[SignedObject]) -> Option<SignedObject> {
+    let me = mm_admission::sig::Signer::kid(identity);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let subject = bundle.first().map_or(Oid(me.0), SignedObject::oid);
+    mint::sign_chained(
+        identity,
+        &mut mint::Chain::new(),
+        mesh,
+        mint::hlc(now),
+        Body::Endorsement(Endorsement {
+            subject,
+            subject_node: me,
+            kind: endorse_kind::ADMIT,
+            checked: now,
+            note: Some("rogue canary".into()),
+        }),
+    )
+    .ok()
+}
+
+/// The stream and datagram frames the peer has sent on `conn`: STREAM
+/// (data or a bare end of stream), RESET_STREAM, STOP_SENDING and DATAGRAM,
+/// as the connection counted them on arrival. A close drops stream data
+/// the application has not read yet, so bytes a node wrote just before it
+/// closed may never reach [`RecvStream::read`](quinn::RecvStream::read);
+/// their frames still count here.
+fn stream_frames(conn: &Connection) -> u64 {
+    let f = conn.stats().frame_rx;
+    f.stream + f.reset_stream + f.stop_sending + f.datagram
 }
 
 /// Whether `got` starts with one whole raw frame (a varint length, then
@@ -175,11 +222,17 @@ impl Authenticator for RogueAuth {
                 lock(&self.seen).app_bytes += n as u64;
             }
             if whole_frame(&got) {
-                lock(&self.seen).auth_accepted = true;
+                let mut seen = lock(&self.seen);
+                seen.auth_accepted = true;
+                seen.stream_frames += stream_frames(conn);
                 return Err(AuthError::Refused("a rogue does not finish".into()));
             }
-            let code = close_code(conn).await;
-            lock(&self.seen).close_code = code;
+            let (code, reason) = close_code(conn).await;
+            let mut seen = lock(&self.seen);
+            seen.close_code = code;
+            seen.close_reason_bytes += reason;
+            seen.stream_frames += stream_frames(conn);
+            drop(seen);
             Err(AuthError::Refused("no AuthAccept".into()))
         })
     }
@@ -201,7 +254,14 @@ async fn run_rogue(
         mm_admission::sig::Signer::kid(&SigningKey::from_seed(&creds.identity_seed)).0,
         spec.name.clone(),
     );
-    let mut report = RogueReport::default();
+    let identity = SigningKey::from_seed(&creds.identity_seed);
+    let mut bundle = creds.bundle.clone();
+    bundle.extend(canary(&identity, creds.mesh, &bundle));
+    let mut report = RogueReport {
+        identity: mm_admission::sig::Signer::kid(&identity).0.to_vec(),
+        presented: bundle.iter().map(|o| o.oid().0.to_vec()).collect(),
+        ..RogueReport::default()
+    };
     let publish = |r: &RogueReport| {
         lock(&reports).insert(spec.name.clone(), r.clone());
     };
@@ -248,8 +308,8 @@ async fn run_rogue(
     };
     let auth = Arc::new(RogueAuth {
         mesh: creds.mesh,
-        identity: SigningKey::from_seed(&creds.identity_seed),
-        bundle: creds.bundle.clone(),
+        identity,
+        bundle,
         targets,
         seen: Mutex::default(),
         dials: AtomicU64::new(0),
@@ -280,7 +340,9 @@ async fn run_rogue(
         report.sessions.push(RogueSession {
             target: t.clone(),
             close_code: seen.close_code,
+            close_reason_bytes: seen.close_reason_bytes,
             app_bytes: seen.app_bytes,
+            stream_frames: seen.stream_frames,
             auth_accepted: seen.auth_accepted || matches!(dialled, Ok(Ok(_))),
         });
         publish(&report);

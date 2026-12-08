@@ -165,6 +165,21 @@ impl ClientDirectory {
     /// allied node its address names, its DeviceCerts and KeyBundle by the
     /// user's identity key, and its NodeKeys by that same node.
     pub fn add(&self, material: &[u8]) -> Result<Record, String> {
+        let record = self.check(material)?;
+        let mut i = self.lock();
+        i.wanted.remove(&record.address);
+        i.missed.remove(&record.address);
+        let old = i.records.insert(record.address.clone(), record.clone());
+        if old.is_none_or(|o| o.material != record.material) {
+            i.generation += 1;
+        }
+        Ok(record)
+    }
+
+    /// Checks a record as [`Self::add`] does, without keeping it: for one
+    /// the device kept itself, like a recipient's record as it was when a
+    /// message was sealed to it.
+    pub fn check(&self, material: &[u8]) -> Result<Record, String> {
         let m = Material::decode(material).map_err(|e| e.to_string())?;
         let dir = self.crypto_directory();
         let uc = SignedObject::decode(&m.user_cert, &self.limits).map_err(|e| e.to_string())?;
@@ -215,13 +230,6 @@ impl ClientDirectory {
             release_pk: suite_1_key(trust::node_release_key(nk.body()))?,
             material: material.to_vec(),
         };
-        let mut i = self.lock();
-        i.wanted.remove(&record.address);
-        i.missed.remove(&record.address);
-        let old = i.records.insert(record.address.clone(), record.clone());
-        if old.is_none_or(|o| o.material != record.material) {
-            i.generation += 1;
-        }
         Ok(record)
     }
 

@@ -459,7 +459,13 @@ fn start_over(
                 .collect(),
             trust,
             node_auth: Arc::new(SharedSecretTrust::new(PeerId(kid.0), mesh.0, [0x42; 32])),
-            params: NodeParams::default(),
+            // Dates by the node's own clock from the start, as the other
+            // test helpers do; the hold of design v1.4 row 48 has its own
+            // tests (`settle`).
+            params: NodeParams {
+                time_settle_wait: std::time::Duration::ZERO,
+                ..NodeParams::default()
+            },
             seed: 1,
             hooks: Vec::new(),
             trust_store: None,

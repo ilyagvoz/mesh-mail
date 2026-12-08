@@ -30,20 +30,21 @@
 
 use std::collections::HashSet;
 
-use mm_client::{StatementKind, StoredReceipt};
+use mm_client::{DirectoryRecord, StatementKind, StoredReceipt};
 use mm_core::MessageId;
 use mm_core::ids::{MailboxId, MeshId, NodeId, Oid};
 use mm_core::object::{ObjectType, SignedObject};
 use mm_core::params::Limits;
 use mm_core::types::{
-    CommittedWraps, DisclosedCapsule, DisclosedWrap, EvidenceBundle, Sealed, SentCopy, Submission,
-    SubmissionDest, SubmissionDests, SubmissionReceipt, Submit,
+    AcceptReceipt, CommittedWraps, DisclosedCapsule, DisclosedWrap, EvidenceBundle, Sealed,
+    SentCopy, Submission, SubmissionDest, SubmissionDests, SubmissionReceipt, Submit,
 };
 use mm_crypto::kem::KemPublic as _;
-use mm_crypto::{receipt, seal, sig, wrap};
+use mm_crypto::wrap::Secret32;
+use mm_crypto::{node, receipt, seal, sig, wrap};
 
 use super::crypto::DeviceSecrets;
-use super::directory::ClientDirectory;
+use super::directory::{ClientDirectory, Record};
 use crate::proto::{self, Material};
 
 /// The largest Submission a device keeps (the node's own bound).
@@ -416,6 +417,10 @@ pub fn rebuild_sent_copy(
 /// they go in whenever the Envelopes rebuild. A copy its node sent without
 /// the list makes no file: the error says the device cannot check it yet
 /// ([`Unchecked`]).
+///
+/// This device did not seal the message, so it holds only the recipient's
+/// current records: once the recipient has rotated its keys, the file
+/// discloses no wrap secret (see [`export`]).
 pub fn export_sent_copy(
     secrets: &DeviceSecrets,
     dir: &ClientDirectory,
@@ -453,6 +458,7 @@ pub fn export_sent_copy(
         msg_id,
         &h.submit_obj,
         (&h.copy.mek, &h.copy.sealed),
+        &[],
         receipts,
         recipient,
         rebuilt.rebuild.bodies,
@@ -493,12 +499,30 @@ fn certificates(material: &[u8], limits: &Limits) -> Result<(Vec<SignedObject>, 
 /// mailbox, as the sealing device exports it. It discloses the content key
 /// and that recipient's wrap secret, and carries every statement the device
 /// holds that concerns the message as a whole or that recipient.
+///
+/// The wrap secret names the recipient's KeyBundle the wrap was sealed to,
+/// which the file carries (keys 7 and 2): `sealed_to` holds the recipients'
+/// records as they were when this device sealed the variant
+/// ([`mm_client::SentVariant::sealed_to`]), so a recipient that has since
+/// rotated its keys is still judged by the ones it had. A record counts
+/// only if re-sealing the wrap to its key gives a wrap hash the sender
+/// filed, as the verifier's re-seal check will; when no record held here
+/// does (a variant sealed before the device kept them, whose recipient has
+/// rotated since), the file discloses no wrap secret, rather than one for
+/// a key the sender never sealed to. The re-seal check then is not done,
+/// so "could open" is not shown. That spares the file a failed check, not
+/// the sender the blame: the verifier weighs a rejection by the recipient
+/// the same way whether the re-seal check failed or was not done, and one
+/// that only a passed re-seal could refute stands against the sender,
+/// unless the commitment or origin check points to a server
+/// ([`mm_crypto::evidence::weigh`], design §11.5).
 #[allow(clippy::too_many_arguments)]
 pub fn export(
     secrets: &DeviceSecrets,
     dir: &ClientDirectory,
     msg_id: &MessageId,
     submission: &[u8],
+    sealed_to: &[DirectoryRecord],
     receipts: &[StoredReceipt],
     recipient: &MailboxId,
 ) -> Result<Vec<u8>, String> {
@@ -521,6 +545,7 @@ pub fn export(
         msg_id,
         &h.submission.submit,
         (&sc.mek, &sc.sealed),
+        sealed_to,
         receipts,
         recipient,
         rebuilt.bodies,
@@ -540,7 +565,9 @@ pub fn export(
 /// the content key and the recipient's wrap secret from the self copy
 /// (`self_copy`: the MEK it is sealed to and the sealed secrets), each read
 /// capsule's key, the list hashes (key 9) when the device checked them
-/// against the Submit, and the committed wrap hashes (key 10).
+/// against the Submit, and the committed wrap hashes (key 10). The wrap
+/// secret goes in only with the recipient's record it was sealed to
+/// ([`sealed_record`]), from `sealed_to` or the directory.
 #[allow(clippy::too_many_arguments)]
 fn bundle(
     secrets: &DeviceSecrets,
@@ -548,6 +575,7 @@ fn bundle(
     msg_id: &MessageId,
     submit: &SignedObject,
     self_copy: (&mm_core::ids::Kid, &Sealed),
+    sealed_to: &[DirectoryRecord],
     receipts: &[StoredReceipt],
     recipient: &MailboxId,
     envelopes: Vec<Vec<u8>>,
@@ -568,14 +596,48 @@ fn bundle(
         })
         .ok_or("the self copy does not open with this device's mailbox keys")?;
 
-    let rec = dir
-        .by_mailbox(recipient)
-        .ok_or("the recipient's records are not held here")?;
+    let accepts = accepted(receipts, msg_id, recipient, &limits);
+    let sealed = sealed_record(
+        dir,
+        sealed_to,
+        &sender_secrets,
+        msg_id,
+        recipient,
+        &accepts,
+        &committed,
+    );
+    // The recipient's record as the directory holds it now, on the node
+    // the wrap was sealed for or that accepted the message: its UserCert
+    // and DeviceCerts go in too, so devices enrolled or renewed since the
+    // sealing still count (a certificate added to the file only adds ways
+    // for a device to be valid).
+    let home = sealed
+        .as_ref()
+        .map(|(rec, _)| rec.home)
+        .or_else(|| accepts.first().map(|(home, _)| *home));
+    let current = match home {
+        Some(home) => dir.by_home_mailbox(&home, recipient),
+        None => dir.by_mailbox(recipient),
+    };
+    let mut certs = Vec::new();
+    let mut wraps = Vec::new();
+    if let Some((rec, rs)) = &sealed {
+        let (sealed_certs, key_bundle) = certificates(&rec.material, &limits)?;
+        certs.extend(sealed_certs);
+        wraps.push(DisclosedWrap {
+            mailbox: *recipient,
+            rs: **rs,
+            key_bundle,
+        });
+    }
+    match &current {
+        Some(rec) => certs.extend(certificates(&rec.material, &limits)?.0),
+        None if sealed.is_none() => return Err("the recipient's records are not held here".into()),
+        None => {}
+    }
     let own = dir
         .record(&secrets.address)
         .ok_or("this account's own records are not held here")?;
-    let rs = sender_secrets.recipient_seed_in(rec.mek.suite(), msg_id, &rec.home, recipient);
-    let (mut certs, key_bundle) = certificates(&rec.material, &limits)?;
     let (own_certs, _) = certificates(&own.material, &limits)?;
     certs.extend(own_certs);
     let mut seen_certs = HashSet::new();
@@ -630,16 +692,97 @@ fn bundle(
         envelopes,
         sealed_body: Vec::new(),
         cek: Some(*sender_secrets.cek),
-        wraps: vec![DisclosedWrap {
-            mailbox: *recipient,
-            rs: *rs,
-            key_bundle,
-        }],
+        wraps,
         capsules,
         list_hashes,
         committed,
     };
     Ok(bundle.to_bytes())
+}
+
+/// The held AcceptReceipts for `recipient` of message `msg_id`: each one's
+/// signer, the recipient's home node, and the wrap hash it filed.
+fn accepted(
+    receipts: &[StoredReceipt],
+    msg_id: &MessageId,
+    recipient: &MailboxId,
+    limits: &Limits,
+) -> Vec<(NodeId, [u8; 32])> {
+    receipts
+        .iter()
+        .filter(|r| r.kind == StatementKind::Accept)
+        .filter_map(|r| SignedObject::decode(&r.statement, limits).ok())
+        .filter_map(|obj| {
+            let signer = obj.header(limits).ok()?.signer;
+            let body = obj.parse::<AcceptReceipt>(limits).ok()?.body;
+            (body.msg_id == *msg_id && body.mailbox == *recipient)
+                .then_some((signer, body.wrap_hash))
+        })
+        .collect()
+}
+
+/// The recipient's record whose KeyBundle its wrap was sealed to, with the
+/// wrap secret `rs` for it: of the records held for `recipient`, those this
+/// device sealed with (`sealed_to`) first, then those its directory holds
+/// now, the first to which re-sealing the wrap, as the verifier's re-seal
+/// check does (design §11.7, "Could open"), gives the wrap hash that the
+/// recipient's node filed: that of a held AcceptReceipt the record's home
+/// node signed (`accepts`), or, with none held, one the sender committed
+/// to (key 10). Mailbox ids are unique only per node, and in suite 1 the
+/// wrap does not bind the home node, so a namesake on another node that
+/// publishes the same mailbox key would match the hash too: the home node
+/// of the acceptance tells it apart. `None` when no held record gives one.
+fn sealed_record(
+    dir: &ClientDirectory,
+    sealed_to: &[DirectoryRecord],
+    sender: &seal::SenderSecrets,
+    msg_id: &MessageId,
+    recipient: &MailboxId,
+    accepts: &[(NodeId, [u8; 32])],
+    committed: &[CommittedWraps],
+) -> Option<(Record, Secret32)> {
+    let mesh = dir.mesh();
+    let filed = |rec: &Record, hash: &[u8; 32]| {
+        if accepts.is_empty() {
+            committed.iter().any(|c| c.wrap_hashes.contains(hash))
+        } else {
+            accepts
+                .iter()
+                .any(|(home, h)| *home == rec.home && h == hash)
+        }
+    };
+    let candidates = sealed_to
+        .iter()
+        .filter_map(|r| dir.check(&r.material).ok())
+        .chain(dir.records())
+        .filter(|r| r.mailbox == *recipient);
+    for rec in candidates {
+        let to = seal::Recipient {
+            mailbox: *recipient,
+            uik: rec.uik.kid(),
+            home: rec.home,
+            mek: rec.mek,
+        };
+        // The Message may or may not have asked for certified read, which
+        // adds K3 to the wrap: one of the two is the wrap the sender made.
+        let committed_to = [false, true].into_iter().any(|certified| {
+            seal::recipient_entry(
+                &sender.wrap_seed,
+                &sender.cek,
+                certified,
+                &mesh,
+                msg_id,
+                &to,
+            )
+            .and_then(|entry| node::file_entry(&entry))
+            .is_ok_and(|f| filed(&rec, &f.wrap_hash))
+        });
+        if committed_to {
+            let rs = sender.recipient_seed_in(rec.mek.suite(), msg_id, &rec.home, recipient);
+            return Some((rec, rs));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -685,5 +828,177 @@ mod tests {
         );
         assert_eq!(class(max + 1, lists), Err(()));
         assert_eq!(class(u64::MAX, limits.max_submit_refs), Err(()));
+    }
+
+    mod namesakes {
+        use mm_core::object::{Seq, Statement};
+        use mm_core::types::{NodeKeys, UserCert, UserCertKind};
+        use mm_crypto::keys::MailboxKey;
+        use mm_crypto::{KemSecretKey, Signer as _, SigningKey};
+        use zeroize::Zeroizing;
+
+        use super::super::*;
+        use crate::proto::{Material, NodeEntry};
+
+        const NOW_MS: u64 = 1_780_000_000_000;
+
+        fn key(label: &str) -> [u8; 32] {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(format!("namesake {label}").as_bytes()).into()
+        }
+
+        fn node(name: &str) -> (SigningKey, NodeEntry) {
+            let signing = SigningKey::from_seed(&key(&format!("node {name}")));
+            let entry = NodeEntry {
+                id: signing.kid().0,
+                key: signing.public_key().to_bytes(),
+                name: name.to_owned(),
+            };
+            (signing, entry)
+        }
+
+        fn signed<B: mm_core::object::Body>(key: &SigningKey, mesh: &MeshId, body: B) -> Vec<u8> {
+            sig::sign(
+                key,
+                &Statement::new(*mesh, key.kid(), NOW_MS << 16, Seq::None, body),
+            )
+            .unwrap()
+            .to_bytes()
+        }
+
+        /// `user`'s record as node `name` publishes it: the same mailbox
+        /// id, identity key, device and mailbox key on every node, so only
+        /// the UserCert's signer, the home node, differs.
+        fn record(mesh: &MeshId, name: &str, user: &DeviceSecrets) -> Vec<u8> {
+            let (signing, _) = node(name);
+            let release = KemSecretKey::from_bytes(key(&format!("release {name}"))).public_key();
+            let (device_cert, key_bundle) = user.enrolment(mesh, NOW_MS);
+            Material {
+                address: format!("z@{name}"),
+                mailbox: user.mailbox,
+                user_cert: signed(
+                    &signing,
+                    mesh,
+                    UserCert {
+                        local: "z".into(),
+                        mailbox: user.mailbox,
+                        uik_pk: user.uik.public_key().to_bytes(),
+                        prev: None,
+                        kind: UserCertKind::NewAccount,
+                        rot_sig: None,
+                        moved: None,
+                    },
+                ),
+                device_certs: vec![device_cert.to_bytes()],
+                key_bundle: key_bundle.to_bytes(),
+                node_keys: signed(
+                    &signing,
+                    mesh,
+                    NodeKeys {
+                        epoch: 1,
+                        suite: 1,
+                        handshake_pk: signing.public_key().to_bytes().to_vec(),
+                        release_pk: release.0.to_vec(),
+                        not_before: NOW_MS - 1000,
+                        not_after: NOW_MS + 3650 * 86_400_000,
+                        bundle_pk: release.0.to_vec(),
+                    },
+                ),
+            }
+            .encode()
+        }
+
+        /// The wrap hash the home node files for the sender's wrap to `rec`.
+        fn wrap_hash(
+            mesh: &MeshId,
+            sender: &seal::SenderSecrets,
+            msg_id: &MessageId,
+            rec: &Record,
+        ) -> [u8; 32] {
+            let to = seal::Recipient {
+                mailbox: rec.mailbox,
+                uik: rec.uik.kid(),
+                home: rec.home,
+                mek: rec.mek,
+            };
+            let entry =
+                seal::recipient_entry(&sender.wrap_seed, &sender.cek, false, mesh, msg_id, &to)
+                    .unwrap();
+            node::file_entry(&entry).unwrap().wrap_hash
+        }
+
+        /// Mailbox ids are unique only per node, and in suite 1 the wrap
+        /// does not bind the home node: a namesake of the recipient on
+        /// another node that publishes the same identity and mailbox keys
+        /// gives the same wrap hash. The record the file names is the one
+        /// on the node that accepted the message, whichever of the two is
+        /// held first.
+        #[test]
+        fn the_accepting_node_tells_a_namesake_apart() {
+            let mesh = MeshId(key("mesh"));
+            let (n1, e1) = node("n1");
+            let (n2, e2) = node("n2");
+            let dir = ClientDirectory::new(mesh);
+            dir.set_nodes(&[e1, e2]);
+            let user = DeviceSecrets {
+                address: "z@n1".into(),
+                mailbox: MailboxId(key("mailbox")[..16].try_into().unwrap()),
+                home: n1.kid(),
+                uik: SigningKey::from_seed(&key("uik")),
+                device: SigningKey::from_seed(&key("device")),
+                device_kem: KemSecretKey::from_bytes(key("device kem")),
+                device_name: "Z".into(),
+                primary: true,
+                meks: vec![MailboxKey {
+                    epoch: 1,
+                    secret: KemSecretKey::from_bytes(key("mek")),
+                }],
+            };
+            let on_n1 = dir.add(&record(&mesh, "n1", &user)).unwrap();
+            let on_n2 = dir.add(&record(&mesh, "n2", &user)).unwrap();
+            assert_eq!((on_n1.home, on_n2.home), (n1.kid(), n2.kid()));
+            assert_eq!(on_n1.mailbox, on_n2.mailbox);
+
+            let sender = seal::SenderSecrets {
+                cek: Zeroizing::new(key("cek")),
+                wrap_seed: Zeroizing::new(key("wrap seed")),
+            };
+            let msg_id = MessageId(key("message"));
+            let hash = wrap_hash(&mesh, &sender, &msg_id, &on_n2);
+            assert_eq!(
+                hash,
+                wrap_hash(&mesh, &sender, &msg_id, &on_n1),
+                "the namesake's wrap hash is the same"
+            );
+            let kept = |rec: &Record| DirectoryRecord {
+                address: rec.address.clone(),
+                mailbox: mm_client::MailboxId(rec.mailbox.0),
+                material: rec.material.clone(),
+            };
+            let pick = |sealed_to: &[DirectoryRecord], accepted_by: &NodeId| {
+                sealed_record(
+                    &dir,
+                    sealed_to,
+                    &sender,
+                    &msg_id,
+                    &user.mailbox,
+                    &[(*accepted_by, hash)],
+                    &[],
+                )
+                .map(|(rec, _)| rec.home)
+            };
+            for accepted_by in [n1.kid(), n2.kid()] {
+                // From the directory, which holds both.
+                assert_eq!(pick(&[], &accepted_by), Some(accepted_by));
+                // From the records kept at sealing, in either order.
+                let both = [kept(&on_n1), kept(&on_n2)];
+                assert_eq!(pick(&both, &accepted_by), Some(accepted_by));
+                let both = [kept(&on_n2), kept(&on_n1)];
+                assert_eq!(pick(&both, &accepted_by), Some(accepted_by));
+            }
+            // An acceptance by a node that holds no such record names none.
+            let other = SigningKey::from_seed(&key("node n3")).kid();
+            assert!(pick(&[], &other).is_none());
+        }
     }
 }

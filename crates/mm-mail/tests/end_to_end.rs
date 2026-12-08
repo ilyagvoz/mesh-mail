@@ -110,7 +110,12 @@ fn start(
             mesh.0,
             SECRET,
         )),
-        params: NodeParams::default(),
+        // These tests are about the mail; the hold of design v1.4 row 48
+        // is the acceptance run's and the mail core's own tests'.
+        params: NodeParams {
+            time_settle_wait: Duration::ZERO,
+            ..NodeParams::default()
+        },
         seed: i as u64 + 1,
         hooks: Vec::new(),
         trust_store: None,
@@ -351,10 +356,8 @@ fn one_message_with_every_receipt() {
 
     // Alice's device rebuilds the one Envelope its node signed for, and its
     // evidence file for Bob checks out with a third party's verifier.
-    let submission = alice
-        .sent_variant(&msg_id)
-        .unwrap()
-        .unwrap()
+    let sent = alice.sent_variant(&msg_id).unwrap().unwrap();
+    let submission = sent
         .submission
         .expect("the sealing device keeps its Submission");
     let limits = mm_core::params::Limits::default();
@@ -368,6 +371,7 @@ fn one_message_with_every_receipt() {
         &alice_dir,
         &msg_id,
         &submission,
+        &sent.sealed_to,
         &receipts,
         &users[1].mailbox,
     )
